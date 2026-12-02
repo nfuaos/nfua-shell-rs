@@ -1,0 +1,5109 @@
+//! `nfua-actioncenter-rs`: 1:1 Drop-in Rust `org.freedesktop.Notifications` server,
+//! interactive stacked toast popups, and right-edge `Win+A` Action Center panel.
+//!
+//! - Native `zbus` `org.freedesktop.Notifications` 1.2 + `io.github.nfuaos.ActionCenter1`
+//!   D-Bus services (zero subprocesses), waking the X11 `poll(2)` loop via `pipe2`.
+//! - Exact 1:1 `panel.py` + `toasts.py` + `look.py` Dark/Light/Accent layout at 200% HiDPI,
+//!   hand-hinted Arial text, crisp vector icons + `IconLoader` app icons, clickable D-Bus
+//!   action buttons (`Stop` / `Snooze 5 min` / `Restart` / `Open`), Focus Assist, Keep Awake,
+//!   Volume + Per-App Mixer, Brightness slider, Quick Action tiles, and right-click menus.
+//! - Zero-flicker MIT-SHM rendering, device-pixel X11 SHAPE rounded toast corners,
+//!   `WheelCoalescer`, `CursorManager`, RAII `PanelGrab`, fail-closed `LockWatch`,
+//!   and immediate SHM release + `trim_heap()` when hidden (`< 8 MB` idle RSS).
+
+mod dbus;
+mod icons;
+mod look;
+mod render;
+mod store;
+mod system;
+
+use std::collections::{HashSet, VecDeque};
+use std::env;
+use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nfua_common_rs::cli::{self, KeySpec, KeyTable};
+use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::config;
+use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
+use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
+use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::lockwatch;
+use nfua_common_rs::modern_ui::ModernTokens;
+use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::shm_surface::{
+    self, create_popup_window, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN,
+    XK_ESCAPE, XK_RETURN, XK_TAB, XK_UP,
+};
+const XK_BACKSPACE: u32 = 0xff08;
+use nfua_common_rs::text::{TextEngine, TextMode};
+use nfua_common_rs::theme::{self, FontSmoothing, ThemeCache, ThemeMode};
+use nfua_common_rs::wheel::WheelCoalescer;
+use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use serde_json::{json, Map, Value};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    Allow, ConfigureWindowAux, ConnectionExt, EventMask, GrabMode, GrabStatus, StackMode, Window,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
+
+use crate::dbus::{DbusHandle, DbusToMain, IncomingNotification, MainToDbus, SharedQueue};
+use crate::look::{panel_look, panel_rect_phys_styled, taskbar_geom_path, toast_look, toast_spots_phys};
+use crate::render::{
+    app_track, compute_panel_layout, compute_toast_layout, fmt_hhmm, render_panel, render_toast,
+    save_surface_png, shape_panel_window, shape_toast_window, PanelHit, PanelLayout,
+    PanelRenderState, SubPanel, ToastHit, ToastLayout, DEFAULT_PANEL_W, SWIPE_DISMISS, SWIPE_START,
+    TOAST_GAP, TOAST_MARGIN, TOAST_MAX_VISIBLE, TOAST_QUEUE_MAX, TOAST_WIDTH, WHEEL_STEP,
+};
+use crate::store::{now_unix, Entry, Store};
+use crate::system::{
+    activate_tile, bt_connect, bt_disconnect, bt_set_powered, make_initial_tile, media_command,
+    read_brightness, read_bt_picker, read_media, read_mixer, read_tile, read_wifi_picker,
+    refresh_all, set_app_mute, set_app_volume, set_brightness, set_default_sink, set_mute,
+    set_volume, spawn_detached, tile_meta, tile_settings_cmd, wifi_connect, wifi_disconnect,
+    wifi_set_powered, BtSnapshot, CaffeineInhibitor, DragThrottle, LoadSampler, MediaPlayer,
+    MixerSnapshot, RefreshBundle, RoomGlance, SystemLoad, TileState, WifiSnapshot, DEFAULT_TILES,
+    TILE_IDS,
+};
+
+const APP: &str = "nfua-actioncenter";
+const ID: &str = "actioncenter";
+const UNDO_MS: u64 = 8000;
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_signals() {
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            on_signal as *const () as usize as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            on_signal as *const () as usize as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGHUP,
+            on_signal as *const () as usize as libc::sighandler_t,
+        );
+    }
+}
+
+fn socket_path() -> PathBuf {
+    if let Ok(s) = env::var("NFUA_AC_SERVER") {
+        if !s.is_empty() {
+            return if s.starts_with('/') {
+                PathBuf::from(s)
+            } else {
+                paths::runtime_dir().join(format!("{s}.sock"))
+            };
+        }
+    }
+    ipc::socket_path(APP, false)
+}
+
+fn config_path() -> PathBuf {
+    if let Ok(s) = env::var("NFUA_AC_CONFIG") {
+        if !s.is_empty() {
+            return PathBuf::from(s);
+        }
+    }
+    paths::app_dir(XdgKind::Config, ID)
+        .unwrap_or_else(|_| paths::xdg_base(XdgKind::Config).join("nfua").join(ID))
+        .join("config.json")
+}
+
+fn key_table() -> KeyTable {
+    let mut t = KeyTable::new();
+    t.insert(
+        "toast_ms",
+        KeySpec::Int {
+            default: 0,
+            min: 1000,
+            max: 60000,
+            also: vec![0],
+            clamp: false,
+            help: "time a toast stays on screen in ms: 0 (= 5000) or 1000-60000".into(),
+        },
+    );
+    t.insert(
+        "keep_low_urgency",
+        KeySpec::bool(true, "keep low-urgency notifications in the history"),
+    );
+    t.insert(
+        "toasts_over_fullscreen",
+        KeySpec::bool(false, "show toasts over a full-screen window"),
+    );
+    t.insert(
+        "low_urgency_toasts",
+        KeySpec::bool(false, "show toasts for low-urgency notifications"),
+    );
+    t.insert(
+        "tray_icon",
+        KeySpec::bool(false, "own tray icon (the taskbar button shows the count)"),
+    );
+    t.insert(
+        "dnd",
+        KeySpec::bool(false, "Focus assist / Do Not Disturb switch"),
+    );
+    t.insert(
+        "panel_width",
+        KeySpec::int(DEFAULT_PANEL_W as i64, 320, 640, "width of the panel in px (logical)"),
+    );
+    t.insert(
+        "tile_columns",
+        KeySpec::int(4, 3, 5, "quick action tiles per row"),
+    );
+    t.insert(
+        "tile_height",
+        KeySpec::int(58, 44, 84, "height of a quick action tile in px (logical)"),
+    );
+    t.insert(
+        "accent_tiles",
+        KeySpec::bool(true, "lit quick actions in the accent colour (off: a lighter grey)"),
+    );
+    t.insert(
+        "toast_corner",
+        KeySpec::word(
+            "auto",
+            &["auto", "bottom-right", "top-right", "bottom-left", "top-left"],
+            "where toasts appear (auto: the corner nearest the taskbar's clock)",
+        ),
+    );
+    t.insert(
+        "retention_days",
+        KeySpec::int(
+            30,
+            0,
+            365,
+            "auto-prune notifications older than this many days (0 = keep forever)",
+        ),
+    );
+    t.insert(
+        "tiles",
+        KeySpec::Names {
+            default: DEFAULT_TILES.iter().map(|s| (*s).to_string()).collect(),
+            most: 32,
+            max_len: 64,
+            help: "pinned quick actions in order".into(),
+        },
+    );
+    t.insert(
+        "muted",
+        KeySpec::Names {
+            default: Vec::new(),
+            most: 128,
+            max_len: 200,
+            help: "turned-off apps".into(),
+        },
+    );
+    t.insert(
+        "muted_apps",
+        KeySpec::Names {
+            default: Vec::new(),
+            most: 128,
+            max_len: 200,
+            help: "apps with all notifications turned off".into(),
+        },
+    );
+    t.insert(
+        "quiet_apps",
+        KeySpec::Names {
+            default: Vec::new(),
+            most: 128,
+            max_len: 200,
+            help: "apps delivered quietly (no pop-up toasts, kept in Action Center)".into(),
+        },
+    );
+    t.insert(
+        "quiet",
+        KeySpec::Names {
+            default: Vec::new(),
+            most: 128,
+            max_len: 200,
+            help: "apps delivered quietly (history, no toast)".into(),
+        },
+    );
+    t
+}
+
+fn rss_kb() -> u64 {
+    let Ok(txt) = fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for ln in txt.lines() {
+        if let Some(rest) = ln.strip_prefix("VmRSS:") {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// RAII Panel Keyboard Grab Guard (compile-time leak-proof!)
+// ---------------------------------------------------------------------------
+
+struct PanelGrab<'a> {
+    conn: &'a RustConnection,
+    kbd: bool,
+    ptr: bool,
+}
+
+impl<'a> PanelGrab<'a> {
+    fn acquire(conn: &'a RustConnection, win: Window) -> Self {
+        let kbd = conn
+            .grab_keyboard(
+                true,
+                win,
+                x11rb::CURRENT_TIME,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.status == GrabStatus::SUCCESS);
+        let ptr = conn
+            .grab_pointer(
+                true,
+                win,
+                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.status == GrabStatus::SUCCESS);
+        let _ = conn.flush();
+        Self { conn, kbd, ptr }
+    }
+}
+
+impl Drop for PanelGrab<'_> {
+    fn drop(&mut self) {
+        if self.ptr {
+            let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+        }
+        if self.kbd {
+            let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+        }
+        let _ = self
+            .conn
+            .allow_events(Allow::ASYNC_BOTH, x11rb::CURRENT_TIME);
+        let _ = self.conn.flush();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stacked Floating Toast Pool (up to 3 simultaneous rounded X11 popup windows)
+// ---------------------------------------------------------------------------
+
+struct ToastSlot {
+    win: Window,
+    gc: u32,
+    surf: ShmSurface,
+    visible: bool,
+    entry: Option<Entry>,
+    layout: Option<ToastLayout>,
+    hover: Option<ToastHit>,
+    pressed: Option<ToastHit>,
+    ms: u64,
+    sticky: bool,
+    pinned: bool,
+    menu_open: bool,
+    expires_at: Option<Instant>,
+    geom: (i32, i32, u32, u32),
+    shaped_state: (u32, u32, bool),
+}
+
+impl ToastSlot {
+    fn new(conn: &RustConnection, screen_num: usize) -> Result<Self, String> {
+        let (win, gc) = create_popup_window(
+            conn,
+            screen_num,
+            -2000,
+            -2000,
+            10,
+            10,
+            EventMask::EXPOSURE
+                | EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::POINTER_MOTION
+                | EventMask::ENTER_WINDOW
+                | EventMask::LEAVE_WINDOW,
+        )
+        .map_err(|e| format!("create toast window: {e}"))?;
+        Ok(Self {
+            win,
+            gc,
+            surf: ShmSurface::new(conn),
+            visible: false,
+            entry: None,
+            layout: None,
+            hover: None,
+            pressed: None,
+            ms: 5000,
+            sticky: false,
+            pinned: false,
+            menu_open: false,
+            expires_at: None,
+            geom: (0, 0, 0, 0),
+            shaped_state: (0, 0, false),
+        })
+    }
+
+    fn hide(&mut self, conn: &RustConnection) {
+        if self.visible {
+            let _ = conn.unmap_window(self.win);
+            let _ = conn.flush();
+            self.visible = false;
+        }
+        self.entry = None;
+        self.layout = None;
+        self.hover = None;
+        self.pressed = None;
+        self.pinned = false;
+        self.menu_open = false;
+        self.expires_at = None;
+        self.shaped_state = (0, 0, false);
+        self.surf.release(conn);
+    }
+
+    fn restart_timer(&mut self) {
+        if self.sticky || self.pinned || self.menu_open {
+            self.expires_at = None;
+        } else {
+            self.expires_at = Some(Instant::now() + Duration::from_millis(self.ms));
+        }
+    }
+
+    fn destroy(&mut self, conn: &RustConnection) {
+        self.hide(conn);
+        let _ = conn.destroy_window(self.win);
+        let _ = conn.free_gc(self.gc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App State & Helpers
+// ---------------------------------------------------------------------------
+
+fn parse_source_keys(val: Option<&Value>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let k = s.trim();
+            if !k.is_empty() && !out.iter().any(|(ek, _)| ek == k) {
+                out.push((k.to_string(), k.to_string()));
+            }
+        } else if let Some(pair) = item.as_array() {
+            if pair.len() == 2 {
+                if let (Some(k), Some(n)) = (pair[0].as_str(), pair[1].as_str()) {
+                    let k = k.trim();
+                    let n = if n.trim().is_empty() { k } else { n.trim() };
+                    if !k.is_empty() && !out.iter().any(|(ek, _)| ek == k) {
+                        out.push((k.to_string(), n.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_string_list(val: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let k = s.trim();
+            if !k.is_empty() && !out.iter().any(|ek: &String| ek.eq_ignore_ascii_case(k)) {
+                out.push(k.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` if either `app` or `key` is present in `list` (case-insensitive).
+pub fn is_app_in_list(list: &[String], app: &str, key: &str) -> bool {
+    let a = app.trim().to_lowercase();
+    let k = key.trim().to_lowercase();
+    list.iter().any(|m| {
+        let ml = m.trim().to_lowercase();
+        (!a.is_empty() && ml == a) || (!k.is_empty() && ml == k)
+    })
+}
+
+/// Returns `true` if either `app` or `key` is present in `muted_apps` (case-insensitive).
+pub fn is_app_muted_in(muted_apps: &[String], app: &str, key: &str) -> bool {
+    is_app_in_list(muted_apps, app, key)
+}
+
+fn remove_app_from_list(list: &mut Vec<String>, app: &str, key: &str) {
+    let al = app.trim().to_lowercase();
+    let kl = key.trim().to_lowercase();
+    list.retain(|m| {
+        let ml = m.trim().to_lowercase();
+        (al.is_empty() || ml != al) && (kl.is_empty() || ml != kl)
+    });
+}
+
+/// Add `<App>` to `quiet_apps` (no pop-ups, kept in Action Center) and remove it from `muted_apps`.
+pub fn set_app_quiet(quiet_apps: &mut Vec<String>, muted_apps: &mut Vec<String>, app: &str, key: &str) {
+    let a = app.trim();
+    let k = key.trim();
+    let target = if !a.is_empty() { a } else { k };
+    if target.is_empty() {
+        return;
+    }
+    remove_app_from_list(muted_apps, a, k);
+    if !is_app_in_list(quiet_apps, a, k) {
+        quiet_apps.push(target.to_string());
+    }
+}
+
+/// Add `<App>` to `muted_apps` (all notifications off) and remove it from `quiet_apps`.
+pub fn set_app_muted(quiet_apps: &mut Vec<String>, muted_apps: &mut Vec<String>, app: &str, key: &str) {
+    let a = app.trim();
+    let k = key.trim();
+    let target = if !a.is_empty() { a } else { k };
+    if target.is_empty() {
+        return;
+    }
+    remove_app_from_list(quiet_apps, a, k);
+    if !is_app_in_list(muted_apps, a, k) {
+        muted_apps.push(target.to_string());
+    }
+}
+
+/// Returns `true` iff a live toast should auto-dismiss at `now`.
+/// Pinned, sticky, menu-open, or hovered toasts never auto-dismiss.
+pub fn toast_should_auto_dismiss(
+    pinned: bool,
+    sticky: bool,
+    menu_open: bool,
+    hovered: bool,
+    expires_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if pinned || sticky || menu_open || hovered {
+        return false;
+    }
+    expires_at.is_some_and(|exp| now >= exp)
+}
+
+/// Toggle `<App>` in `muted_apps` (returns `true` if now muted, `false` if unmuted).
+pub fn toggle_muted_app(muted_apps: &mut Vec<String>, app: &str, key: &str) -> bool {
+    let a = app.trim();
+    let k = key.trim();
+    let target = if !a.is_empty() { a } else { k };
+    if target.is_empty() {
+        return false;
+    }
+    if is_app_muted_in(muted_apps, a, k) {
+        remove_app_from_list(muted_apps, a, k);
+        false
+    } else {
+        muted_apps.push(target.to_string());
+        true
+    }
+}
+
+fn parse_tile_order(val: Option<&Value>) -> Vec<String> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return DEFAULT_TILES.iter().map(|s| (*s).to_string()).collect();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            if TILE_IDS.contains(&s) && !out.iter().any(|x| x == s) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        DEFAULT_TILES.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        out
+    }
+}
+
+fn keycode_to_char(conn: &RustConnection, keycode: u8, shift: bool) -> Option<char> {
+    let reply = conn.get_keyboard_mapping(keycode, 1).ok()?.reply().ok()?;
+    let per = reply.keysyms_per_keycode as usize;
+    if per == 0 || reply.keysyms.is_empty() {
+        return None;
+    }
+    let sym = if shift && per > 1 && reply.keysyms[1] != 0 {
+        reply.keysyms[1]
+    } else {
+        reply.keysyms[0]
+    };
+    if (0x20..=0x7e).contains(&sym) {
+        return char::from_u32(sym);
+    }
+    if (0x0100_0000..=0x0110_ffff).contains(&sym) {
+        return char::from_u32(sym - 0x0100_0000);
+    }
+    None
+}
+
+fn active_window_fullscreen(conn: &RustConnection, root: Window) -> bool {
+    let Some(a_act) = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok().and_then(|c| c.reply().ok()) else {
+        return false;
+    };
+    let Some(a_state) = conn.intern_atom(false, b"_NET_WM_STATE").ok().and_then(|c| c.reply().ok()) else {
+        return false;
+    };
+    let Some(a_fs) = conn
+        .intern_atom(false, b"_NET_WM_STATE_FULLSCREEN")
+        .ok()
+        .and_then(|c| c.reply().ok())
+    else {
+        return false;
+    };
+    let Some(rep) = conn
+        .get_property(false, root, a_act.atom, x11rb::protocol::xproto::AtomEnum::WINDOW, 0, 1)
+        .ok()
+        .and_then(|c| c.reply().ok())
+    else {
+        return false;
+    };
+    let Some(win) = rep.value32().and_then(|mut it| it.next()) else {
+        return false;
+    };
+    if win == 0 {
+        return false;
+    }
+    let Some(srep) = conn
+        .get_property(false, win, a_state.atom, x11rb::protocol::xproto::AtomEnum::ATOM, 0, 32)
+        .ok()
+        .and_then(|c| c.reply().ok())
+    else {
+        return false;
+    };
+    srep.value32().is_some_and(|mut it| it.any(|a| a == a_fs.atom))
+}
+
+fn snooze_choices(now: f64) -> Vec<(&'static str, f64)> {
+    let t = now as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&t, &mut tm);
+    }
+    tm.tm_mday += 1;
+    tm.tm_hour = 9;
+    tm.tm_min = 0;
+    tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    let tomorrow = unsafe { libc::mktime(&mut tm) } as f64;
+    vec![
+        ("In 10 minutes", now + 600.0),
+        ("In 1 hour", now + 3600.0),
+        ("Tomorrow at 9:00", tomorrow),
+    ]
+}
+
+fn focus_choices(now: f64) -> Vec<(&'static str, f64)> {
+    let t = now as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&t, &mut tm);
+    }
+    if tm.tm_hour >= 8 {
+        tm.tm_mday += 1;
+    }
+    tm.tm_hour = 8;
+    tm.tm_min = 0;
+    tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    let morning = unsafe { libc::mktime(&mut tm) } as f64;
+    vec![
+        ("For 30 minutes", now + 1800.0),
+        ("For 1 hour", now + 3600.0),
+        ("For 2 hours", now + 7200.0),
+        ("Until 8:00", morning),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Main Daemon Event Loop
+// ---------------------------------------------------------------------------
+
+fn run_daemon(show_immediately: bool) -> i32 {
+    shm_surface::configure_glibc_allocator();
+    install_signals();
+
+    let sock = socket_path();
+    let _lock = match InstanceLock::acquire_app(APP) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            if show_immediately {
+                let _ = ipc::ask(&sock, "SHOW", Duration::from_secs(3));
+            }
+            return 0;
+        }
+        Err(e) => {
+            eprintln!("{APP}: lock error: {e}");
+            return 1;
+        }
+    };
+
+    let (conn, screen_num) = match RustConnection::connect(None) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{APP}: X11 connect failed: {e}");
+            return 1;
+        }
+    };
+    let screen = &conn.setup().roots[screen_num];
+    let root_win = screen.root;
+    let depth = screen.root_depth;
+    let scr_w = screen.width_in_pixels as i32;
+    let scr_h = screen.height_in_pixels as i32;
+
+    // Wakeup pipe for native zbus D-Bus server thread
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        eprintln!("{APP}: pipe2 failed");
+        return 1;
+    }
+    let wake_r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let wake_w = Arc::new(unsafe { OwnedFd::from_raw_fd(fds[1]) });
+    let queue = Arc::new(SharedQueue::new(wake_w.as_raw_fd()));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let dbus_handle: Option<DbusHandle> = if env::var("NFUA_AC_NO_DBUS").as_deref() == Ok("1") {
+        None
+    } else {
+        Some(dbus::spawn_dbus_thread(
+            Arc::clone(&queue),
+            Arc::clone(&stop_flag),
+        ))
+    };
+
+    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let phys_keys = PhysicalKeys::from_connection(&conn);
+    let keys = key_table();
+    let cfg_path = config_path();
+    let raw_cfg = config::read(&cfg_path);
+    let mut settings = keys.effective(&raw_cfg);
+
+    let mut store = Store::new(None);
+    store.load();
+    let retention_days = settings
+        .get("retention_days")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(30) as u32;
+    if store.prune_older_than(retention_days, now_unix()) > 0 {
+        let _ = store.save();
+    }
+    if system::stub_dir().is_none() {
+        let notifyrc = paths::xdg_base(XdgKind::Config).join("notifyrc");
+        if notifyrc.is_file() {
+            let _ = store::prune_notifyrc_file(&notifyrc);
+        }
+    }
+
+    let mut seen_uid: u64 = raw_cfg
+        .get("seen_uid")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let mut dnd_own: bool = settings
+        .get("dnd")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut dnd_until: f64 = raw_cfg
+        .get("dnd_until")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let mut inhibited = false;
+    let mut focus_holds: Vec<String> = Vec::new();
+    let mut collapsed: bool = raw_cfg
+        .get("collapsed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut tile_order: Vec<String> = parse_tile_order(settings.get("tiles"));
+    let mut muted_list: Vec<(String, String)> = parse_source_keys(settings.get("muted"));
+    let mut muted_apps: Vec<String> = parse_string_list(settings.get("muted_apps"));
+    let mut quiet_list: Vec<(String, String)> = parse_source_keys(settings.get("quiet"));
+    let mut quiet_apps: Vec<String> = parse_string_list(settings.get("quiet_apps"));
+
+    let mut panel_w_logical = settings
+        .get("panel_width")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(DEFAULT_PANEL_W as i64) as i32;
+    let mut tile_cols = settings
+        .get("tile_columns")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(4) as i32;
+    let mut tile_h_logical = settings
+        .get("tile_height")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(58) as i32;
+    let mut accent_tiles = settings
+        .get("accent_tiles")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let mut toast_corner = settings
+        .get("toast_corner")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto")
+        .to_string();
+
+    let mut theme_cache = ThemeCache::new();
+
+    let (init_px, init_py, mut panel_w_phys, mut panel_h_phys) = panel_rect_phys_styled(
+        scr_w,
+        scr_h,
+        panel_w_logical,
+        scale,
+        theme_cache.ui_style().is_modern(),
+    );
+
+    let (panel_win, panel_gc) = match create_popup_window(
+        &conn,
+        screen_num,
+        init_px as i16,
+        init_py as i16,
+        panel_w_phys as u16,
+        panel_h_phys as u16,
+        EventMask::EXPOSURE
+            | EventMask::KEY_PRESS
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION
+            | EventMask::LEAVE_WINDOW,
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{APP}: create panel window: {e}");
+            return 1;
+        }
+    };
+
+    let mut toast_slots: Vec<ToastSlot> = Vec::with_capacity(TOAST_MAX_VISIBLE);
+    for _ in 0..TOAST_MAX_VISIBLE {
+        match ToastSlot::new(&conn, screen_num) {
+            Ok(sl) => toast_slots.push(sl),
+            Err(e) => {
+                eprintln!("{APP}: {e}");
+                return 1;
+            }
+        }
+    }
+    let mut toast_queue: VecDeque<Entry> = VecDeque::new();
+    let mut toasts_shown_count: u64 = 0;
+    let mut toasts_suppressed: u64 = 0;
+
+    let mut server = match LineServer::bind(&sock) {
+        Ok(Some(s)) => s,
+        Ok(None) => return 0,
+        Err(e) => {
+            eprintln!("{APP}: bind socket: {e}");
+            return 1;
+        }
+    };
+
+    let mut watcher = FileWatcher::new(&[
+        theme::theme_file(),
+        theme::fonts_file(),
+        cfg_path.clone(),
+        taskbar_geom_path(),
+    ])
+    .ok();
+
+    let mut text_mode = match theme_cache.snapshot().font_smoothing {
+        FontSmoothing::Off => TextMode::HardPixel,
+        FontSmoothing::On => TextMode::Smooth,
+    };
+    // Lazy-initialized on first paint so cold idle daemon RSS stays < 8 MB!
+    let mut text_engine: Option<TextEngine> = None;
+    let mut icon_loader = IconLoader::new();
+    let mut cursors: Option<CursorManager> = None;
+    let mut clipboard = ClipboardManager::new(&conn).ok();
+    let mut wheel = WheelCoalescer::new();
+
+    let mut panel_surf = ShmSurface::new(&conn);
+    let mut panel_open = false;
+    let mut panel_geom = (init_px, init_py, panel_w_phys, panel_h_phys);
+    let mut panel_shaped_state: (u32, u32, i32) = (0, 0, 0);
+    let mut grab_guard: Option<PanelGrab<'_>> = None;
+
+    let mut caffeine = CaffeineInhibitor::new();
+    let mut sampler = LoadSampler::new();
+    let mut load = SystemLoad::default();
+    let mut glance = RoomGlance::default();
+    let mut volume: Option<(f32, bool)> = None;
+    let mut brightness: Option<i32> = None;
+    let mut mixer_open = false;
+    let mut mixer = MixerSnapshot::default();
+    let mut sub_panel = SubPanel::None;
+    let mut wifi_snap = WifiSnapshot::default();
+    let mut bt_snap = BtSnapshot::default();
+    let mut media: Option<MediaPlayer> = None;
+
+    let mut tiles: Vec<TileState> = tile_order
+        .iter()
+        .map(|id| make_initial_tile(id, dnd_own, None))
+        .collect();
+
+    struct RefreshReq {
+        tile_order: Vec<String>,
+        dnd_on: bool,
+        dnd_sub: Option<String>,
+        want_mixer: bool,
+    }
+    let (refresh_req_tx, refresh_req_rx) = std::sync::mpsc::channel::<RefreshReq>();
+    let (refresh_res_tx, refresh_res_rx) = std::sync::mpsc::channel::<RefreshBundle>();
+    {
+        let wake_bg = Arc::clone(&wake_w);
+        let _ = std::thread::Builder::new()
+            .name("ac-refresh".into())
+            .spawn(move || {
+                let mut bg_sampler = LoadSampler::new();
+                while let Ok(mut req) = refresh_req_rx.recv() {
+                    while let Ok(newer) = refresh_req_rx.try_recv() {
+                        req = newer;
+                    }
+                    let b = refresh_all(
+                        &req.tile_order,
+                        req.dnd_on,
+                        req.dnd_sub,
+                        &mut bg_sampler,
+                        req.want_mixer,
+                    );
+                    if refresh_res_tx.send(b).is_err() {
+                        break;
+                    }
+                    let byte = [1u8; 1];
+                    unsafe {
+                        let _ = libc::write(wake_bg.as_raw_fd(), byte.as_ptr().cast(), 1);
+                    }
+                }
+            });
+    }
+
+    let mut edit_tiles = false;
+    let mut filter = String::new();
+    let mut sel: Option<u64> = None;
+    let mut open_groups: HashSet<String> = HashSet::new();
+    let mut expanded: HashSet<u64> = HashSet::new();
+    let mut hover: Option<PanelHit> = None;
+    let mut pressed: Option<PanelHit> = None;
+    let mut drag: Option<PanelHit> = None;
+    let mut sb_drag: Option<(i32, i32, f32)> = None;
+    let mut swipe: Option<(u64, i32, i32)> = None; // (uid, start_x_logical, dx_logical)
+    let mut tile_drag: Option<(String, (i32, i32), bool)> = None;
+    let mut scroll: i32 = 0;
+    let mut layout = PanelLayout::default();
+
+    let mut undo_close: Vec<Entry> = Vec::new();
+    let mut undo_until: Option<Instant> = None;
+    let mut save_due: Option<Instant> = None;
+    let mut last_poll_open = Instant::now();
+    let mut last_clock_min = render::now_hhmm();
+    let mut vol_throttle = DragThrottle::new(40);
+    let mut bri_throttle = DragThrottle::new(120);
+
+    let mut open_ms: f64 = 0.0;
+    let mut received_count: u64 = 0;
+    let mut skipped_count: u64 = 0;
+    let mut muted_hits: u64 = 0;
+    let mut invoked_log: Vec<(u32, String)> = Vec::new();
+    let mut closed_now_count: u64 = 0;
+
+    let test_mode = env::var("NFUA_AC_TEST").as_deref() == Ok("1")
+        || env::var("NFUA_COMMON_RESTART_TEST")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+
+    // Helper closures for saving config fields & publishing D-Bus props
+    let save_cfg_fields = |pairs: &[(&str, Value)]| {
+        let mut obj = Map::new();
+        for (k, v) in pairs {
+            obj.insert((*k).to_string(), v.clone());
+        }
+        let _ = config::merge_write(&cfg_path, &obj, &[], true);
+    };
+
+    let dnd_active = |dnd_own: bool, inhibited: bool, holds: &[String]| -> bool {
+        dnd_own || inhibited || !holds.is_empty()
+    };
+
+    let dnd_sub = |dnd_own: bool, dnd_until: f64, holds: &[String]| -> Option<String> {
+        if dnd_own && dnd_until > 0.0 {
+            Some(format!("until {}", fmt_hhmm(dnd_until as i64)))
+        } else if !dnd_own && !holds.is_empty() {
+            Some(format!("On ({})", holds.join(", ")))
+        } else {
+            None
+        }
+    };
+
+    let publish_dbus = |store: &Store,
+                        seen_uid: u64,
+                        dnd_on: bool,
+                        panel_open: bool,
+                        dbus_handle: &Option<DbusHandle>| {
+        if let Some(ref dh) = dbus_handle {
+            let now = now_unix();
+            let _ = dh.tx.send(MainToDbus::UpdateProps {
+                unseen: store.unseen(seen_uid, now) as i32,
+                total: store.visible_count(now) as i32,
+                focus_assist: dnd_on,
+                visible: panel_open,
+            });
+        }
+    };
+
+    let emit_action = |nid: u32, key: &str, dbus_handle: &Option<DbusHandle>, invoked_log: &mut Vec<(u32, String)>| {
+        invoked_log.push((nid, key.to_string()));
+        if invoked_log.len() > 40 {
+            invoked_log.remove(0);
+        }
+        if let Some(ref dh) = dbus_handle {
+            let _ = dh.tx.send(MainToDbus::EmitActionInvoked {
+                nid,
+                action_key: key.to_string(),
+            });
+        }
+    };
+
+    let emit_closed = |nid: u32, reason: u32, dbus_handle: &Option<DbusHandle>| {
+        if let Some(ref dh) = dbus_handle {
+            let _ = dh.tx.send(MainToDbus::EmitNotificationClosed { nid, reason });
+        }
+    };
+
+    // Place & render all active toasts
+    let place_and_render_toasts = |conn: &RustConnection,
+                                   toast_slots: &mut [ToastSlot],
+                                   toast_queue: &VecDeque<Entry>,
+                                   store: &Store,
+                                   text_engine: &mut Option<TextEngine>,
+                                   icon_loader: &mut IconLoader,
+                                   toast_corner: &str,
+                                   theme_cache: &mut ThemeCache| {
+        theme_cache.refresh();
+        let th = theme_cache.snapshot().clone();
+        let ui_style = theme_cache.ui_style();
+        let modern = ui_style.is_modern();
+        if text_engine.is_none() {
+            if let Some(mut eng) = TextEngine::new(None) {
+                let m = match th.font_smoothing {
+                    FontSmoothing::Off => TextMode::HardPixel,
+                    FontSmoothing::On => TextMode::Smooth,
+                };
+                eng.set_mode(m);
+                *text_engine = Some(eng);
+            }
+        }
+        let is_light = th.shell_mode == ThemeMode::Light;
+        let tlook = toast_look(is_light, &th.accent);
+        let tok = ModernTokens::from_mode_accent(is_light, &th.accent);
+        let tw_phys = ((TOAST_WIDTH as f32) * scale).round() as i32;
+
+        let active_idxs: Vec<usize> = toast_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, sl)| sl.entry.as_ref().map(|_| i))
+            .collect();
+        if active_idxs.is_empty() {
+            return;
+        }
+        let mut heights_phys = Vec::with_capacity(active_idxs.len());
+        for &idx in &active_idxs {
+            let sl = &mut toast_slots[idx];
+            if sl.layout.is_none() {
+                if let Some(ref e) = sl.entry {
+                    sl.layout = Some(compute_toast_layout(e, text_engine, scale));
+                }
+            }
+            let lh = sl.layout.as_ref().map(|l| l.height).unwrap_or(104);
+            heights_phys.push(((lh as f32) * scale).round() as i32);
+        }
+
+        let spots = toast_spots_phys(
+            scr_w,
+            scr_h,
+            scale,
+            &heights_phys,
+            tw_phys,
+            TOAST_MARGIN,
+            TOAST_GAP,
+            toast_corner,
+        );
+
+        let last_pos = active_idxs.len().saturating_sub(1);
+        for (pos, &idx) in active_idxs.iter().enumerate() {
+            let sl = &mut toast_slots[idx];
+            let Some(ref entry) = sl.entry else { continue };
+            let Some(ref tlay) = sl.layout else { continue };
+            let (tx, ty) = spots[pos];
+            let th_phys = heights_phys[pos] as u32;
+            let tw_u = tw_phys as u32;
+            let more_q = if pos == last_pos { toast_queue.len() } else { 0 };
+
+            sl.surf.ensure_size(conn, tw_u, th_phys);
+            render_toast(
+                &mut sl.surf,
+                store,
+                entry,
+                tlay,
+                more_q,
+                sl.pinned,
+                &sl.hover,
+                text_engine,
+                icon_loader,
+                &tlook,
+                &tok,
+                ui_style,
+                scale,
+            );
+            let _ = conn.configure_window(
+                sl.win,
+                &ConfigureWindowAux::new()
+                    .x(tx)
+                    .y(ty)
+                    .width(tw_u)
+                    .height(th_phys)
+                    .stack_mode(StackMode::ABOVE),
+            );
+            sl.geom = (tx, ty, tw_u, th_phys);
+            if sl.shaped_state != (tw_u, th_phys, modern) {
+                shape_toast_window(conn, sl.win, tw_phys, th_phys as i32, scale, modern);
+                sl.shaped_state = (tw_u, th_phys, modern);
+            }
+            if !sl.visible {
+                let _ = conn.map_window(sl.win);
+                sl.visible = true;
+            }
+            let _ = sl.surf.present(conn, sl.win, sl.gc, depth);
+        }
+        let _ = conn.flush();
+    };
+
+    let hide_all_toasts = |conn: &RustConnection,
+                           toast_slots: &mut [ToastSlot],
+                           toast_queue: &mut VecDeque<Entry>,
+                           panel_open: bool,
+                           icon_loader: &mut IconLoader| {
+        toast_queue.clear();
+        for sl in toast_slots.iter_mut() {
+            sl.hide(conn);
+        }
+        if !panel_open {
+            icon_loader.clear();
+        }
+        shm_surface::trim_heap();
+    };
+
+    let fill_toast_slots = |conn: &RustConnection,
+                            toast_slots: &mut [ToastSlot],
+                            toast_queue: &mut VecDeque<Entry>,
+                            store: &Store,
+                            settings: &Map<String, Value>,
+                            text_engine: &mut Option<TextEngine>,
+                            icon_loader: &mut IconLoader,
+                            toast_corner: &str,
+                            theme_cache: &mut ThemeCache,
+                            toasts_shown_count: &mut u64| {
+        let cfg_ms = settings
+            .get("toast_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let default_ms = if cfg_ms >= 1000 { cfg_ms } else { 5000 };
+        while let Some(e) = toast_queue.front() {
+            let Some(free_idx) = toast_slots.iter().position(|sl| sl.entry.is_none()) else {
+                break;
+            };
+            let _ = e;
+            let entry = toast_queue.pop_front().unwrap();
+            let sticky = entry.urgency >= 2 || entry.resident;
+            let sl = &mut toast_slots[free_idx];
+            sl.entry = Some(entry);
+            sl.layout = None; // computed inside place_and_render_toasts after lazy TextEngine init
+            sl.hover = None;
+            sl.pressed = None;
+            sl.ms = default_ms;
+            sl.sticky = sticky;
+            sl.pinned = false;
+            sl.menu_open = false;
+            sl.restart_timer();
+            *toasts_shown_count += 1;
+        }
+        place_and_render_toasts(
+            conn,
+            toast_slots,
+            toast_queue,
+            store,
+            text_engine,
+            icon_loader,
+            toast_corner,
+            theme_cache,
+        );
+    };
+
+    let remove_toast_uid = |uid: u64,
+                            conn: &RustConnection,
+                            toast_slots: &mut [ToastSlot],
+                            toast_queue: &mut VecDeque<Entry>,
+                            store: &Store,
+                            settings: &Map<String, Value>,
+                            text_engine: &mut Option<TextEngine>,
+                            icon_loader: &mut IconLoader,
+                            toast_corner: &str,
+                            theme_cache: &mut ThemeCache,
+                            panel_open: bool,
+                            toasts_shown_count: &mut u64| {
+        let mut changed = false;
+        for sl in toast_slots.iter_mut() {
+            if sl.entry.as_ref().is_some_and(|e| e.uid == uid) {
+                sl.hide(conn);
+                changed = true;
+            }
+        }
+        toast_queue.retain(|e| e.uid != uid);
+        if changed {
+            fill_toast_slots(
+                conn,
+                toast_slots,
+                toast_queue,
+                store,
+                settings,
+                text_engine,
+                icon_loader,
+                toast_corner,
+                theme_cache,
+                toasts_shown_count,
+            );
+            if !panel_open && toast_slots.iter().all(|sl| !sl.visible) {
+                icon_loader.clear();
+                shm_surface::trim_heap();
+            }
+        }
+    };
+
+    let hide_panel = |conn: &RustConnection,
+                      panel_surf: &mut ShmSurface,
+                      grab_guard: &mut Option<PanelGrab<'_>>,
+                      panel_open: &mut bool,
+                      edit_tiles: &mut bool,
+                      toast_slots: &[ToastSlot],
+                      icon_loader: &mut IconLoader| {
+        grab_guard.take();
+        *edit_tiles = false;
+        if *panel_open {
+            let _ = conn.unmap_window(panel_win);
+            let _ = conn.flush();
+            *panel_open = false;
+        }
+        panel_surf.release(conn);
+        if toast_slots.iter().all(|sl| !sl.visible) {
+            icon_loader.clear();
+        }
+        shm_surface::trim_heap();
+    };
+
+    let refresh_panel_data = |tile_order: &[String],
+                              tiles: &mut Vec<TileState>,
+                              dnd_on: bool,
+                              dnd_sub_s: Option<String>,
+                              sampler: &mut LoadSampler,
+                              volume: &mut Option<(f32, bool)>,
+                              brightness: &mut Option<i32>,
+                              load: &mut SystemLoad,
+                              glance: &mut RoomGlance,
+                              media: &mut Option<MediaPlayer>,
+                              mixer_open: bool,
+                              mixer: &mut MixerSnapshot| {
+        let b = refresh_all(tile_order, dnd_on, dnd_sub_s, sampler, mixer_open);
+        *tiles = tile_order
+            .iter()
+            .map(|id| {
+                b.tiles
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| make_initial_tile(id, dnd_on, None))
+            })
+            .collect();
+        *volume = b.volume;
+        *brightness = b.brightness;
+        *load = b.load;
+        *glance = b.glance;
+        *media = b.media;
+        if let Some(m) = b.mixer {
+            *mixer = m;
+        }
+    };
+
+    // Undo expire helper
+    let expire_undo = |store: &mut Store,
+                       undo_close: &mut Vec<Entry>,
+                       undo_until: &mut Option<Instant>,
+                       dbus_handle: &Option<DbusHandle>| {
+        *undo_until = None;
+        for e in undo_close.drain(..) {
+            if e.nid != 0 {
+                emit_closed(e.nid, 2, dbus_handle);
+            }
+        }
+        store.purge_trash();
+    };
+
+    let handle_trashed = |gone: Vec<Entry>,
+                          store: &mut Store,
+                          undo_close: &mut Vec<Entry>,
+                          undo_until: &mut Option<Instant>,
+                          dbus_handle: &Option<DbusHandle>,
+                          closed_now_count: &mut u64| {
+        let mut normal = Vec::new();
+        for e in gone {
+            if e.urgency >= 2 {
+                if e.nid != 0 {
+                    emit_closed(e.nid, 2, dbus_handle);
+                }
+                store.trash.retain(|t| t.uid != e.uid);
+                *closed_now_count += 1;
+            } else {
+                normal.push(e);
+            }
+        }
+        *undo_close = normal;
+        if !store.trash.is_empty() {
+            *undo_until = Some(Instant::now() + Duration::from_millis(UNDO_MS));
+        } else {
+            *undo_until = None;
+        }
+    };
+
+    let open_toast_menu = |idx: usize,
+                           ent: &Entry,
+                           gx: i32,
+                           gy: i32,
+                           conn: &RustConnection,
+                           toast_slots: &mut [ToastSlot],
+                           toast_queue: &mut VecDeque<Entry>,
+                           store: &mut Store,
+                           settings: &Map<String, Value>,
+                           text_engine: &mut Option<TextEngine>,
+                           icon_loader: &mut IconLoader,
+                           toast_corner: &str,
+                           theme_cache: &mut ThemeCache,
+                           panel_open: bool,
+                           toasts_shown_count: &mut u64,
+                           quiet_apps: &mut Vec<String>,
+                           muted_apps: &mut Vec<String>,
+                           muted_list: &mut Vec<(String, String)>,
+                           quiet_list: &mut Vec<(String, String)>,
+                           undo_close: &mut Vec<Entry>,
+                           undo_until: &mut Option<Instant>,
+                           dbus_handle: &Option<DbusHandle>,
+                           closed_now_count: &mut u64,
+                           save_due: &mut Option<Instant>| {
+        toast_slots[idx].menu_open = true;
+        toast_slots[idx].expires_at = None;
+        let is_pinned = toast_slots[idx].pinned;
+        let pin_label = if is_pinned { "Unpin" } else { "Pin on screen" };
+        let items = vec![
+            MenuItem::action("pin", pin_label),
+            MenuItem::Separator,
+            MenuItem::action("quiet", format!("Quiet \"{}\" (no pop-ups)", ent.app)),
+            MenuItem::action("mute", format!("Turn off all notifications for \"{}\"", ent.app)),
+            MenuItem::Separator,
+            MenuItem::action("notif_settings", "Notification settings…"),
+        ];
+        theme_cache.refresh();
+        let is_light = theme_cache.snapshot().shell_mode == ThemeMode::Light;
+        let choice = if let Some(ref mut eng) = text_engine {
+            show_context_menu_with_expose(
+                conn,
+                screen_num,
+                eng,
+                icon_loader,
+                &items,
+                gx,
+                gy,
+                scale,
+                None,
+                Some(is_light),
+                None,
+            )
+        } else {
+            None
+        };
+        toast_slots[idx].menu_open = false;
+        match choice.as_deref() {
+            Some("pin") => {
+                toast_slots[idx].pinned = !toast_slots[idx].pinned;
+                toast_slots[idx].restart_timer();
+                place_and_render_toasts(
+                    conn,
+                    toast_slots,
+                    toast_queue,
+                    store,
+                    text_engine,
+                    icon_loader,
+                    toast_corner,
+                    theme_cache,
+                );
+            }
+            Some("quiet") => {
+                set_app_quiet(quiet_apps, muted_apps, &ent.app, &ent.key);
+                let kl = ent.key.to_lowercase();
+                muted_list.retain(|(k, _)| k.to_lowercase() != kl);
+                save_cfg_fields(&[
+                    ("quiet_apps", json!(quiet_apps)),
+                    ("muted_apps", json!(muted_apps)),
+                ]);
+                remove_toast_uid(
+                    ent.uid,
+                    conn,
+                    toast_slots,
+                    toast_queue,
+                    store,
+                    settings,
+                    text_engine,
+                    icon_loader,
+                    toast_corner,
+                    theme_cache,
+                    panel_open,
+                    toasts_shown_count,
+                );
+            }
+            Some("mute") => {
+                set_app_muted(quiet_apps, muted_apps, &ent.app, &ent.key);
+                let kl = ent.key.to_lowercase();
+                quiet_list.retain(|(k, _)| k.to_lowercase() != kl);
+                save_cfg_fields(&[
+                    ("quiet_apps", json!(quiet_apps)),
+                    ("muted_apps", json!(muted_apps)),
+                ]);
+                expire_undo(store, undo_close, undo_until, dbus_handle);
+                let gone = store.remove_group(&ent.key, true);
+                handle_trashed(
+                    gone,
+                    store,
+                    undo_close,
+                    undo_until,
+                    dbus_handle,
+                    closed_now_count,
+                );
+                *save_due = Some(Instant::now() + Duration::from_millis(400));
+                remove_toast_uid(
+                    ent.uid,
+                    conn,
+                    toast_slots,
+                    toast_queue,
+                    store,
+                    settings,
+                    text_engine,
+                    icon_loader,
+                    toast_corner,
+                    theme_cache,
+                    panel_open,
+                    toasts_shown_count,
+                );
+            }
+            Some("notif_settings") => {
+                spawn_detached("nfua-settings", &["notifications"]);
+                toast_slots[idx].restart_timer();
+            }
+            _ => {
+                toast_slots[idx].restart_timer();
+            }
+        }
+    };
+
+    let hidden_tile_count = |tile_order: &[String]| -> usize {
+        TILE_IDS
+            .iter()
+            .filter(|id| !tile_order.iter().any(|x| x == **id) && system::tile_present(id))
+            .count()
+    };
+
+    // Macro to repaint the open panel atomically with zero flicker
+    macro_rules! repaint_panel_now {
+        () => {{
+            theme_cache.refresh();
+            let th = theme_cache.snapshot().clone();
+            let ui_style = theme_cache.ui_style();
+            let now = now_unix();
+            let dnd_on = dnd_active(dnd_own, inhibited, &focus_holds);
+            let sub = dnd_sub(dnd_own, dnd_until, &focus_holds);
+            if let Some(tl) = tiles.iter_mut().find(|t| t.id == "dnd") {
+                tl.on = Some(dnd_on);
+                tl.sub = sub;
+            }
+            let pw_logical = ((panel_w_phys as f32) / scale).round() as i32;
+            let ph_logical = ((panel_h_phys as f32) / scale).round() as i32;
+            let state = PanelRenderState {
+                width: pw_logical,
+                height: ph_logical,
+                ui_style,
+                tile_cols,
+                tile_h: tile_h_logical,
+                accent_tiles,
+                collapsed,
+                edit_tiles,
+                awake: caffeine.active,
+                awake_until: caffeine.until,
+                load: &load,
+                glance: &glance,
+                volume,
+                brightness,
+                mixer_open,
+                mixer: &mixer,
+                sub_panel,
+                wifi: &wifi_snap,
+                bt: &bt_snap,
+                media: media.as_ref(),
+                tiles: &tiles,
+                hidden_tile_count: hidden_tile_count(&tile_order),
+                filter: &filter,
+                undo_n: store.trash.len(),
+                sel,
+                open_groups: &open_groups,
+                expanded: &expanded,
+                hover: &hover,
+                pressed: &pressed,
+                drag: &drag,
+                sb_drag: sb_drag.is_some(),
+                swipe: swipe.map(|(u, _, dx)| (u, dx)),
+                drag_tile_id: tile_drag
+                    .as_ref()
+                    .and_then(|(id, _, active)| if *active { Some(id.as_str()) } else { None }),
+                scroll,
+                now,
+            };
+            if text_engine.is_none() {
+                if let Some(mut eng) = TextEngine::new(None) {
+                    eng.set_mode(text_mode);
+                    text_engine = Some(eng);
+                }
+            }
+            layout = compute_panel_layout(&store, &state, &mut text_engine, scale);
+            scroll = scroll.clamp(0, layout.max_scroll);
+            let state2 = PanelRenderState { scroll, ..state };
+            let is_light = th.shell_mode == ThemeMode::Light;
+            let plook = panel_look(is_light, &th.accent);
+            let tok = ModernTokens::from_mode_accent(is_light, &th.accent);
+            panel_surf.ensure_size(&conn, panel_w_phys, panel_h_phys);
+            render_panel(
+                &mut panel_surf,
+                &store,
+                &state2,
+                &layout,
+                &mut text_engine,
+                &mut icon_loader,
+                &plook,
+                &tok,
+                scale,
+            );
+            let target_r = if ui_style.is_modern() {
+                ModernTokens::radius_px(tok.r_window, panel_w_phys as i32, panel_h_phys as i32, scale)
+            } else {
+                0
+            };
+            let want_shape = (panel_w_phys, panel_h_phys, target_r);
+            if panel_shaped_state != want_shape && (target_r > 0 || panel_shaped_state.2 > 0) {
+                shape_panel_window(&conn, panel_win, panel_w_phys as i32, panel_h_phys as i32, target_r);
+                panel_shaped_state = want_shape;
+            }
+            let _ = panel_surf.present(&conn, panel_win, panel_gc, depth);
+            let _ = conn.flush();
+        }};
+    }
+
+    macro_rules! open_panel_now {
+        () => {{
+            if !lockwatch::is_session_locked() {
+                let t0 = Instant::now();
+                hide_all_toasts(&conn, &mut toast_slots, &mut toast_queue, true, &mut icon_loader);
+                theme_cache.refresh();
+                let new_mode = match theme_cache.snapshot().font_smoothing {
+                    FontSmoothing::Off => TextMode::HardPixel,
+                    FontSmoothing::On => TextMode::Smooth,
+                };
+                if new_mode != text_mode {
+                    text_mode = new_mode;
+                    if let Some(ref mut eng) = text_engine {
+                        eng.set_mode(new_mode);
+                    }
+                }
+                let (px, py, pw, ph) = panel_rect_phys_styled(
+                    scr_w,
+                    scr_h,
+                    panel_w_logical,
+                    scale,
+                    theme_cache.ui_style().is_modern(),
+                );
+                panel_w_phys = pw;
+                panel_h_phys = ph;
+                panel_geom = (px, py, pw, ph);
+
+                let dnd_on = dnd_active(dnd_own, inhibited, &focus_holds);
+                let sub = dnd_sub(dnd_own, dnd_until, &focus_holds);
+                // Keep cached state for instant (<5 ms) first paint; update in-memory DND tile immediately
+                // and run blocking HA/network/tile refresh on the background worker thread!
+                for t in &mut tiles {
+                    if t.id == "dnd" {
+                        t.on = Some(dnd_on);
+                        t.sub = sub.clone();
+                    }
+                }
+                let _ = refresh_req_tx.send(RefreshReq {
+                    tile_order: tile_order.clone(),
+                    dnd_on,
+                    dnd_sub: sub,
+                    want_mixer: mixer_open,
+                });
+                hover = None;
+                pressed = None;
+                drag = None;
+                sb_drag = None;
+                swipe = None;
+                tile_drag = None;
+                sub_panel = SubPanel::None;
+                filter.clear();
+                sel = None;
+                open_groups.clear();
+                scroll = i32::MAX; // open at newest (bottom)
+                let ret_days = settings
+                    .get("retention_days")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30) as u32;
+                if store.prune_older_than(ret_days, now_unix()) > 0 {
+                    save_due = Some(Instant::now() + Duration::from_millis(400));
+                }
+
+                if let Some(last) = store.entries.last() {
+                    if last.uid != seen_uid {
+                        seen_uid = last.uid;
+                        save_cfg_fields(&[("seen_uid", json!(seen_uid))]);
+                    }
+                }
+
+                let _ = conn.configure_window(
+                    panel_win,
+                    &ConfigureWindowAux::new()
+                        .x(px)
+                        .y(py)
+                        .width(pw)
+                        .height(ph)
+                        .stack_mode(StackMode::ABOVE),
+                );
+                repaint_panel_now!();
+                if !panel_open {
+                    let _ = conn.map_window(panel_win);
+                    panel_open = true;
+                }
+                let _ = panel_surf.present(&conn, panel_win, panel_gc, depth);
+                let _ = conn.sync();
+                grab_guard.take();
+                grab_guard = Some(PanelGrab::acquire(&conn, panel_win));
+                open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                last_poll_open = Instant::now();
+                publish_dbus(
+                    &store,
+                    seen_uid,
+                    dnd_active(dnd_own, inhibited, &focus_holds),
+                    panel_open,
+                    &dbus_handle,
+                );
+            }
+        }};
+    }
+
+    if show_immediately {
+        open_panel_now!();
+    }
+
+    let xfd = conn.stream().as_raw_fd();
+    let sfd = server.listener_fd();
+    let wfd = wake_r.as_raw_fd();
+    let ifd = watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
+
+    while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        let mut need_panel_repaint = false;
+
+        // 0. Lock screen fail-closed: close panel and toasts immediately if locked
+        if (panel_open || toast_slots.iter().any(|s| s.visible)) && lockwatch::is_session_locked() {
+            hide_panel(
+                &conn,
+                &mut panel_surf,
+                &mut grab_guard,
+                &mut panel_open,
+                &mut edit_tiles,
+                &toast_slots,
+                &mut icon_loader,
+            );
+            hide_all_toasts(&conn, &mut toast_slots, &mut toast_queue, false, &mut icon_loader);
+            publish_dbus(
+                &store,
+                seen_uid,
+                dnd_active(dnd_own, inhibited, &focus_holds),
+                false,
+                &dbus_handle,
+            );
+        }
+
+        // 1. Drain D-Bus events & background refresh results
+        let mut drain_buf = [0u8; 64];
+        unsafe {
+            while libc::read(wfd, drain_buf.as_mut_ptr().cast(), drain_buf.len()) > 0 {}
+        }
+        let mut latest_bundle: Option<RefreshBundle> = None;
+        while let Ok(b) = refresh_res_rx.try_recv() {
+            latest_bundle = Some(b);
+        }
+        if let Some(b) = latest_bundle {
+            let dnd_on = dnd_active(dnd_own, inhibited, &focus_holds);
+            let sub = dnd_sub(dnd_own, dnd_until, &focus_holds);
+            tiles = tile_order
+                .iter()
+                .map(|id| {
+                    let mut t = b
+                        .tiles
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| make_initial_tile(id, dnd_on, None));
+                    if t.id == "dnd" {
+                        t.on = Some(dnd_on);
+                        t.sub = sub.clone();
+                    }
+                    t
+                })
+                .collect();
+            volume = b.volume;
+            brightness = b.brightness;
+            load = b.load;
+            glance = b.glance;
+            media = b.media;
+            if let Some(m) = b.mixer {
+                mixer = m;
+            }
+            if panel_open {
+                need_panel_repaint = true;
+            }
+        }
+        for ev in queue.drain() {
+            match ev {
+                DbusToMain::Notify(inc) => {
+                    handle_incoming_notification(
+                        inc,
+                        &mut store,
+                        &settings,
+                        &muted_list,
+                        &muted_apps,
+                        &quiet_list,
+                        &quiet_apps,
+                        dnd_active(dnd_own, inhibited, &focus_holds),
+                        panel_open,
+                        &conn,
+                        root_win,
+                        &mut toast_slots,
+                        &mut toast_queue,
+                        &mut text_engine,
+                        &mut icon_loader,
+                        &toast_corner,
+                        &mut theme_cache,
+                        &dbus_handle,
+                        &mut received_count,
+                        &mut skipped_count,
+                        &mut muted_hits,
+                        &mut toasts_shown_count,
+                        &mut toasts_suppressed,
+                        &mut save_due,
+                        &place_and_render_toasts,
+                        &fill_toast_slots,
+                    );
+                    if panel_open {
+                        need_panel_repaint = true;
+                    }
+                    publish_dbus(
+                        &store,
+                        seen_uid,
+                        dnd_active(dnd_own, inhibited, &focus_holds),
+                        panel_open,
+                        &dbus_handle,
+                    );
+                }
+                DbusToMain::CloseByApp(nid) => {
+                    if let Some(uid) = store.find_nid("", nid).map(|e| e.uid) {
+                        remove_toast_uid(
+                            uid,
+                            &conn,
+                            &mut toast_slots,
+                            &mut toast_queue,
+                            &store,
+                            &settings,
+                            &mut text_engine,
+                            &mut icon_loader,
+                            &toast_corner,
+                            &mut theme_cache,
+                            panel_open,
+                            &mut toasts_shown_count,
+                        );
+                        store.remove(uid, false);
+                        save_due = Some(Instant::now() + Duration::from_millis(400));
+                        if panel_open {
+                            need_panel_repaint = true;
+                        }
+                        publish_dbus(
+                            &store,
+                            seen_uid,
+                            dnd_active(dnd_own, inhibited, &focus_holds),
+                            panel_open,
+                            &dbus_handle,
+                        );
+                    }
+                }
+                DbusToMain::InhibitChanged(inh) => {
+                    inhibited = inh;
+                    if panel_open {
+                        need_panel_repaint = true;
+                    }
+                    publish_dbus(
+                        &store,
+                        seen_uid,
+                        dnd_active(dnd_own, inhibited, &focus_holds),
+                        panel_open,
+                        &dbus_handle,
+                    );
+                }
+                DbusToMain::AcToggle => {
+                    if panel_open {
+                        hide_panel(
+                            &conn,
+                            &mut panel_surf,
+                            &mut grab_guard,
+                            &mut panel_open,
+                            &mut edit_tiles,
+                            &toast_slots,
+                            &mut icon_loader,
+                        );
+                        publish_dbus(
+                            &store,
+                            seen_uid,
+                            dnd_active(dnd_own, inhibited, &focus_holds),
+                            false,
+                            &dbus_handle,
+                        );
+                    } else {
+                        open_panel_now!();
+                    }
+                }
+                DbusToMain::AcShow => {
+                    open_panel_now!();
+                }
+                DbusToMain::AcHide => {
+                    hide_panel(
+                        &conn,
+                        &mut panel_surf,
+                        &mut grab_guard,
+                        &mut panel_open,
+                        &mut edit_tiles,
+                        &toast_slots,
+                        &mut icon_loader,
+                    );
+                    publish_dbus(
+                        &store,
+                        seen_uid,
+                        dnd_active(dnd_own, inhibited, &focus_holds),
+                        false,
+                        &dbus_handle,
+                    );
+                }
+                DbusToMain::AcToggleDnd => {
+                    dnd_own = !dnd_own;
+                    dnd_until = 0.0;
+                    save_cfg_fields(&[("dnd", json!(dnd_own)), ("dnd_until", json!(0.0))]);
+                    if dnd_own {
+                        hide_all_toasts(&conn, &mut toast_slots, &mut toast_queue, panel_open, &mut icon_loader);
+                    }
+                    if panel_open {
+                        need_panel_repaint = true;
+                    }
+                    publish_dbus(
+                        &store,
+                        seen_uid,
+                        dnd_active(dnd_own, inhibited, &focus_holds),
+                        panel_open,
+                        &dbus_handle,
+                    );
+                }
+                DbusToMain::AcSetDnd(on) => {
+                    dnd_own = on;
+                    dnd_until = 0.0;
+                    save_cfg_fields(&[("dnd", json!(dnd_own)), ("dnd_until", json!(0.0))]);
+                    if dnd_own {
+                        hide_all_toasts(&conn, &mut toast_slots, &mut toast_queue, panel_open, &mut icon_loader);
+                    }
+                    if panel_open {
+                        need_panel_repaint = true;
+                    }
+                    publish_dbus(
+                        &store,
+                        seen_uid,
+                        dnd_active(dnd_own, inhibited, &focus_holds),
+                        panel_open,
+                        &dbus_handle,
+                    );
+                }
+                DbusToMain::AcHoldsChanged(holds) => {
+                    focus_holds = holds;
+                    if dnd_active(dnd_own, inhibited, &focus_holds) {
+                        hide_all_toasts(&conn, &mut toast_slots, &mut toast_queue, panel_open, &mut icon_loader);
+                    }
+                    if panel_open {
+                        need_panel_repaint = true;
+                    }
+                    publish_dbus(
+                        &store,
+                        seen_uid,
+                        dnd_active(dnd_own, inhibited, &focus_holds),
+                        panel_open,
+                        &dbus_handle,
+                    );
+                }
+            }
+        }
+
+        // 2. Timers: toast expiry, undo expiry, focus/caffeine timers, snooze wake, deferred save, open clock tick
+        let now_inst = Instant::now();
+        let now_u = now_unix();
+
+        let mut expired_uids = Vec::new();
+        for sl in &mut toast_slots {
+            if sl.pinned || sl.sticky || sl.menu_open {
+                sl.expires_at = None;
+                continue;
+            }
+            if let Some(exp) = sl.expires_at {
+                if now_inst >= exp {
+                    if sl.hover.is_some() {
+                        sl.expires_at = Some(now_inst + Duration::from_millis(1500));
+                    } else if toast_should_auto_dismiss(
+                        sl.pinned,
+                        sl.sticky,
+                        sl.menu_open,
+                        sl.hover.is_some(),
+                        sl.expires_at,
+                        now_inst,
+                    ) {
+                        if let Some(ref e) = sl.entry {
+                            expired_uids.push(e.uid);
+                        }
+                    }
+                }
+            }
+        }
+        for uid in expired_uids {
+            remove_toast_uid(
+                uid,
+                &conn,
+                &mut toast_slots,
+                &mut toast_queue,
+                &store,
+                &settings,
+                &mut text_engine,
+                &mut icon_loader,
+                &toast_corner,
+                &mut theme_cache,
+                panel_open,
+                &mut toasts_shown_count,
+            );
+        }
+
+        if let Some(uu) = undo_until {
+            if now_inst >= uu {
+                expire_undo(&mut store, &mut undo_close, &mut undo_until, &dbus_handle);
+                if panel_open {
+                    need_panel_repaint = true;
+                }
+            }
+        }
+
+        if dnd_own && dnd_until > 0.0 && now_u >= dnd_until {
+            dnd_own = false;
+            dnd_until = 0.0;
+            save_cfg_fields(&[("dnd", json!(false)), ("dnd_until", json!(0.0))]);
+            if panel_open {
+                need_panel_repaint = true;
+            }
+            publish_dbus(
+                &store,
+                seen_uid,
+                dnd_active(dnd_own, inhibited, &focus_holds),
+                panel_open,
+                &dbus_handle,
+            );
+        }
+
+        if caffeine.active && caffeine.until > 0.0 && now_u >= caffeine.until {
+            caffeine.stop();
+            if panel_open {
+                need_panel_repaint = true;
+            }
+        }
+
+        let due_snoozed = store.wake_due(now_u);
+        if !due_snoozed.is_empty() {
+            save_due = Some(now_inst + Duration::from_millis(400));
+            for e in due_snoozed {
+                if !panel_open
+                    && !lockwatch::is_session_locked()
+                    && (!dnd_active(dnd_own, inhibited, &focus_holds) || e.urgency >= 2)
+                {
+                    toast_queue.push_back(e);
+                    while toast_queue.len() > TOAST_QUEUE_MAX {
+                        toast_queue.pop_front();
+                    }
+                    fill_toast_slots(
+                        &conn,
+                        &mut toast_slots,
+                        &mut toast_queue,
+                        &store,
+                        &settings,
+                        &mut text_engine,
+                        &mut icon_loader,
+                        &toast_corner,
+                        &mut theme_cache,
+                        &mut toasts_shown_count,
+                    );
+                }
+            }
+            if panel_open {
+                need_panel_repaint = true;
+            }
+            publish_dbus(
+                &store,
+                seen_uid,
+                dnd_active(dnd_own, inhibited, &focus_holds),
+                panel_open,
+                &dbus_handle,
+            );
+        }
+
+        if let Some(sd) = save_due {
+            if now_inst >= sd {
+                save_due = None;
+                if store.dirty {
+                    let _ = store.save();
+                }
+            }
+        }
+
+        if panel_open && last_poll_open.elapsed() >= Duration::from_secs(2) {
+            last_poll_open = now_inst;
+            let hm = render::now_hhmm();
+            if hm != last_clock_min {
+                last_clock_min = hm;
+                need_panel_repaint = true;
+            }
+            let new_load = sampler.sample();
+            if new_load != load {
+                load = new_load;
+                need_panel_repaint = true;
+            }
+        }
+
+        // 3. X11 events
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            match ev {
+                Event::SelectionRequest(req) => {
+                    if let Some(ref mut cb) = clipboard {
+                        cb.handle_selection_request(&conn, &req);
+                    }
+                }
+                Event::SelectionClear(ev) => {
+                    if let Some(ref mut cb) = clipboard {
+                        cb.handle_selection_clear(&ev);
+                    }
+                }
+                Event::Expose(e) if e.count == 0 => {
+                    if e.window == panel_win && panel_open {
+                        let _ = panel_surf.present(&conn, panel_win, panel_gc, depth);
+                        let _ = conn.flush();
+                    } else if let Some(sl) = toast_slots.iter().find(|s| s.win == e.window && s.visible)
+                    {
+                        let _ = sl.surf.present(&conn, sl.win, sl.gc, depth);
+                        let _ = conn.flush();
+                    }
+                }
+                Event::EnterNotify(e) => {
+                    if let Some(sl) = toast_slots.iter_mut().find(|s| s.win == e.event && s.visible)
+                    {
+                        sl.expires_at = None;
+                    }
+                }
+                Event::LeaveNotify(e) => {
+                    if e.event == panel_win && panel_open {
+                        if hover.is_some() {
+                            hover = None;
+                            if let Some(ref mut cm) = cursors {
+                                cm.set(&conn, panel_win, CursorKind::Arrow);
+                            }
+                            need_panel_repaint = true;
+                        }
+                    } else if let Some(idx) =
+                        toast_slots.iter().position(|s| s.win == e.event && s.visible)
+                    {
+                        toast_slots[idx].hover = None;
+                        toast_slots[idx].restart_timer();
+                        if let Some(ref mut cm) = cursors {
+                            cm.set(&conn, toast_slots[idx].win, CursorKind::Arrow);
+                        }
+                        place_and_render_toasts(
+                            &conn,
+                            &mut toast_slots,
+                            &toast_queue,
+                            &store,
+                            &mut text_engine,
+                            &mut icon_loader,
+                            &toast_corner,
+                            &mut theme_cache,
+                        );
+                    }
+                }
+                Event::MotionNotify(e) => {
+                    let lx = (e.event_x as f32 / scale).round() as i32;
+                    let ly = (e.event_y as f32 / scale).round() as i32;
+                    if e.event == panel_win && panel_open {
+                        if let Some((y0, s0, k)) = sb_drag {
+                            scroll = (s0 as f32 + (ly - y0) as f32 * k).round() as i32;
+                            scroll = scroll.clamp(0, layout.max_scroll);
+                            need_panel_repaint = true;
+                            continue;
+                        }
+                        if let Some(ref d) = drag {
+                            match d {
+                                PanelHit::Vol => {
+                                    let v = ((lx - layout.vol_track.x) as f32
+                                        / layout.vol_track.w.max(1) as f32)
+                                        .clamp(0.0, 1.0);
+                                    let v = (v * 100.0).round() / 100.0;
+                                    volume = Some((v, volume.is_some_and(|(_, m)| m)));
+                                    if vol_throttle.ready() {
+                                        set_volume(v);
+                                    }
+                                    need_panel_repaint = true;
+                                }
+                                PanelHit::Bri => {
+                                    let b = (((lx - layout.bri_track.x) as f32
+                                        / layout.bri_track.w.max(1) as f32)
+                                        .clamp(0.0, 1.0)
+                                        * 100.0)
+                                        .round() as i32;
+                                    if brightness != Some(b) {
+                                        brightness = Some(b);
+                                        if bri_throttle.ready() {
+                                            set_brightness(b);
+                                        }
+                                        need_panel_repaint = true;
+                                    }
+                                }
+                                PanelHit::AppVol(aid) => {
+                                    if let Some((_, _, r)) = layout
+                                        .mix_rows
+                                        .iter()
+                                        .find(|(k, id, _)| k.starts_with("app:") && *id == *aid)
+                                    {
+                                        let tr = app_track(*r);
+                                        let v = ((lx - tr.x) as f32 / tr.w.max(1) as f32)
+                                            .clamp(0.0, 1.0);
+                                        let v = (v * 100.0).round() / 100.0;
+                                        if let Some(a) =
+                                            mixer.apps.iter_mut().find(|a| a.id == *aid)
+                                        {
+                                            a.volume = v;
+                                        }
+                                        if vol_throttle.ready() {
+                                            set_app_volume(*aid, v);
+                                        }
+                                        need_panel_repaint = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        if let Some((suid, x0, ref mut dx)) = swipe {
+                            let d = lx - x0;
+                            if *dx != 0 || d.abs() > SWIPE_START {
+                                *dx = d.max(1);
+                                let _ = suid;
+                                need_panel_repaint = true;
+                                continue;
+                            }
+                        }
+                        if let Some((ref tid, (x0, y0), ref mut dragging)) = tile_drag {
+                            if !*dragging && ((lx - x0).abs() + (ly - y0).abs()) > 6 {
+                                *dragging = true;
+                            }
+                            if *dragging {
+                                let mut best: Option<(String, i32)> = None;
+                                for (cand_id, r) in &layout.tile_rects {
+                                    if let Some(cid) = cand_id {
+                                        let dist =
+                                            (r.cx() as i32 - lx).abs() + (r.cy() as i32 - ly).abs();
+                                        if best.as_ref().is_none_or(|(_, bd)| dist < *bd) {
+                                            best = Some((cid.clone(), dist));
+                                        }
+                                    }
+                                }
+                                if let Some((target_id, _)) = best {
+                                    if target_id != *tid {
+                                        if let (Some(from_i), Some(to_i)) = (
+                                            tile_order.iter().position(|x| x == tid),
+                                            tile_order.iter().position(|x| x == &target_id),
+                                        ) {
+                                            let moved = tile_order.remove(from_i);
+                                            tile_order.insert(to_i, moved);
+                                            let moved_t = tiles.remove(from_i);
+                                            tiles.insert(to_i, moved_t);
+                                            need_panel_repaint = true;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+
+                        let h = layout.hit_test(lx, ly);
+                        if h != hover {
+                            let ck = if h.as_ref().is_some_and(PanelHit::is_pointer_hand) {
+                                CursorKind::Pointer
+                            } else {
+                                CursorKind::Arrow
+                            };
+                            cursors
+                                .get_or_insert_with(|| CursorManager::new(&conn, screen_num, scale))
+                                .set(&conn, panel_win, ck);
+                            hover = h;
+                            need_panel_repaint = true;
+                        }
+                    } else if let Some(idx) =
+                        toast_slots.iter().position(|s| s.win == e.event && s.visible)
+                    {
+                        let h = toast_slots[idx]
+                            .layout
+                            .as_ref()
+                            .and_then(|l| l.hit_test(lx, ly));
+                        if h != toast_slots[idx].hover {
+                            let ck = if h.is_some() {
+                                CursorKind::Pointer
+                            } else {
+                                CursorKind::Arrow
+                            };
+                            cursors
+                                .get_or_insert_with(|| CursorManager::new(&conn, screen_num, scale))
+                                .set(&conn, toast_slots[idx].win, ck);
+                            toast_slots[idx].hover = h;
+                            place_and_render_toasts(
+                                &conn,
+                                &mut toast_slots,
+                                &toast_queue,
+                                &store,
+                                &mut text_engine,
+                                &mut icon_loader,
+                                &toast_corner,
+                                &mut theme_cache,
+                            );
+                        }
+                    }
+                }
+                Event::ButtonPress(e) => {
+                    let lx = (e.event_x as f32 / scale).round() as i32;
+                    let ly = (e.event_y as f32 / scale).round() as i32;
+                    // Check toast windows first
+                    if let Some(idx) =
+                        toast_slots.iter().position(|s| s.win == e.event && s.visible)
+                    {
+                        let h = toast_slots[idx]
+                            .layout
+                            .as_ref()
+                            .and_then(|l| l.hit_test(lx, ly));
+                        toast_slots[idx].pressed = h.clone();
+                        let entry_opt = toast_slots[idx].entry.clone();
+                        if e.detail == 2 {
+                            // Middle click hides (or dismisses if critical)
+                            if let Some(ent) = entry_opt {
+                                if ent.urgency >= 2 {
+                                    expire_undo(&mut store, &mut undo_close, &mut undo_until, &dbus_handle);
+                                    if let Some(rem) = store.remove(ent.uid, true) {
+                                        handle_trashed(vec![rem], &mut store, &mut undo_close, &mut undo_until, &dbus_handle, &mut closed_now_count);
+                                    }
+                                    save_due = Some(Instant::now() + Duration::from_millis(400));
+                                }
+                                remove_toast_uid(
+                                    ent.uid,
+                                    &conn,
+                                    &mut toast_slots,
+                                    &mut toast_queue,
+                                    &store,
+                                    &settings,
+                                    &mut text_engine,
+                                    &mut icon_loader,
+                                    &toast_corner,
+                                    &mut theme_cache,
+                                    panel_open,
+                                    &mut toasts_shown_count,
+                                );
+                            }
+                        } else if e.detail == 3 {
+                            // Right click context menu on toast
+                            if let Some(ent) = entry_opt {
+                                open_toast_menu(
+                                    idx,
+                                    &ent,
+                                    e.root_x as i32,
+                                    e.root_y as i32,
+                                    &conn,
+                                    &mut toast_slots,
+                                    &mut toast_queue,
+                                    &mut store,
+                                    &settings,
+                                    &mut text_engine,
+                                    &mut icon_loader,
+                                    &toast_corner,
+                                    &mut theme_cache,
+                                    panel_open,
+                                    &mut toasts_shown_count,
+                                    &mut quiet_apps,
+                                    &mut muted_apps,
+                                    &mut muted_list,
+                                    &mut quiet_list,
+                                    &mut undo_close,
+                                    &mut undo_until,
+                                    &dbus_handle,
+                                    &mut closed_now_count,
+                                    &mut save_due,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+
+                    if e.event != panel_win || !panel_open {
+                        continue;
+                    }
+
+                    // Click outside panel bounds closes the panel (just like Qt::Popup)
+                    if e.event_x < 0
+                        || e.event_y < 0
+                        || (e.event_x as i32) >= panel_w_phys as i32
+                        || (e.event_y as i32) >= panel_h_phys as i32
+                    {
+                        hide_panel(
+                            &conn,
+                            &mut panel_surf,
+                            &mut grab_guard,
+                            &mut panel_open,
+                            &mut edit_tiles,
+                            &toast_slots,
+                            &mut icon_loader,
+                        );
+                        publish_dbus(
+                            &store,
+                            seen_uid,
+                            dnd_active(dnd_own, inhibited, &focus_holds),
+                            false,
+                            &dbus_handle,
+                        );
+                        continue;
+                    }
+
+                    // Wheel buttons 4/5
+                    if let Some(dir) = WheelCoalescer::dir_from_button(e.detail) {
+                        let up = dir < 0;
+                        let h = layout.hit_test(lx, ly);
+                        if layout.view_rect.contains(lx, ly) {
+                            let step = if up { -WHEEL_STEP } else { WHEEL_STEP };
+                            scroll = (scroll + step).clamp(0, layout.max_scroll);
+                            hover = layout.hit_test(lx, ly);
+                            need_panel_repaint = true;
+                        } else if wheel.accept(dir, e.time) {
+                            match h {
+                                Some(PanelHit::Vol) | Some(PanelHit::Speaker) if volume.is_some() => {
+                                    let (v, m) = volume.unwrap();
+                                    let nv = (v.min(1.0) + if up { 0.02 } else { -0.02 }).clamp(0.0, 1.0);
+                                    let nv = (nv * 100.0).round() / 100.0;
+                                    volume = Some((nv, m));
+                                    set_volume(nv);
+                                    need_panel_repaint = true;
+                                }
+                                Some(PanelHit::Bri) | Some(PanelHit::Sun) if brightness.is_some() => {
+                                    let nb = (brightness.unwrap() + if up { 5 } else { -5 }).clamp(0, 100);
+                                    brightness = Some(nb);
+                                    set_brightness(nb);
+                                    need_panel_repaint = true;
+                                }
+                                Some(PanelHit::AppVol(aid)) | Some(PanelHit::AppName(aid)) => {
+                                    if let Some(a) = mixer.apps.iter_mut().find(|a| a.id == aid) {
+                                        let nv = (a.volume.min(1.0) + if up { 0.02 } else { -0.02 }).clamp(0.0, 1.0);
+                                        a.volume = (nv * 100.0).round() / 100.0;
+                                        set_app_volume(aid, a.volume);
+                                        need_panel_repaint = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+
+                    let h = layout.hit_test(lx, ly);
+                    hover = h.clone();
+
+                    if e.detail == 2 {
+                        // Middle-click on notification card dismisses it
+                        if let Some(
+                            PanelHit::Card(uid)
+                            | PanelHit::CardClose(uid)
+                            | PanelHit::CardBtn(uid, _)
+                            | PanelHit::CardChev(uid)
+                            | PanelHit::CardLink(uid, _),
+                        ) = h
+                        {
+                            expire_undo(&mut store, &mut undo_close, &mut undo_until, &dbus_handle);
+                            if let Some(rem) = store.remove(uid, true) {
+                                handle_trashed(
+                                    vec![rem],
+                                    &mut store,
+                                    &mut undo_close,
+                                    &mut undo_until,
+                                    &dbus_handle,
+                                    &mut closed_now_count,
+                                );
+                                save_due = Some(Instant::now() + Duration::from_millis(400));
+                                need_panel_repaint = true;
+                                publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), panel_open, &dbus_handle);
+                            }
+                        }
+                        continue;
+                    }
+
+                    if e.detail == 3 {
+                        // Right-click context menu inside panel!
+                        grab_guard.take();
+                        theme_cache.refresh();
+                        let is_light = theme_cache.snapshot().shell_mode == ThemeMode::Light;
+                        let gx = e.root_x as i32;
+                        let gy = e.root_y as i32;
+                        let mut repaint_host = || {
+                            let _ = panel_surf.present(&conn, panel_win, panel_gc, depth);
+                            let _ = conn.flush();
+                        };
+                        match h {
+                            Some(PanelHit::Awake) | Some(PanelHit::AwakeDrop) => {
+                                let now = now_unix();
+                                let mut items = vec![
+                                    MenuItem::action("30m", "For 30 minutes"),
+                                    MenuItem::action("1h", "For 1 hour"),
+                                    MenuItem::action("indef", "Until turned off"),
+                                ];
+                                if caffeine.active {
+                                    items.push(MenuItem::Separator);
+                                    items.push(MenuItem::action("off", "Turn off"));
+                                }
+                                if let Some(ref mut eng) = text_engine {
+                                    if let Some(ch) = show_context_menu_with_expose(
+                                        &conn, screen_num, eng, &mut icon_loader, &items,
+                                        gx, gy, scale, None, Some(is_light), Some(&mut repaint_host),
+                                    ) {
+                                        match ch.as_str() {
+                                            "30m" => caffeine.start(now + 1800.0),
+                                            "1h" => caffeine.start(now + 3600.0),
+                                            "indef" => caffeine.start(0.0),
+                                            "off" => caffeine.stop(),
+                                            _ => {}
+                                        }
+                                        need_panel_repaint = true;
+                                    }
+                                }
+                            }
+                            Some(
+                                PanelHit::Group(grp_key) | PanelHit::GroupClose(grp_key),
+                            ) => {
+                                let app_name = store
+                                    .entries
+                                    .iter()
+                                    .rev()
+                                    .find(|e| e.key == grp_key)
+                                    .map(|e| e.app.clone())
+                                    .unwrap_or_else(|| grp_key.clone());
+                                let is_muted_app =
+                                    is_app_muted_in(&muted_apps, &app_name, &grp_key);
+                                let mute_label = if is_muted_app {
+                                    format!("Unmute pop-ups from {app_name}")
+                                } else {
+                                    format!("Mute pop-ups from {app_name}")
+                                };
+                                let items = vec![
+                                    MenuItem::action("mute_popups", mute_label),
+                                    MenuItem::action(
+                                        "clear_grp",
+                                        format!("Clear all from {app_name}"),
+                                    ),
+                                    MenuItem::Separator,
+                                    MenuItem::action("notif_settings", "Notification settings…"),
+                                ];
+                                if let Some(ref mut eng) = text_engine {
+                                    if let Some(ch) = show_context_menu_with_expose(
+                                        &conn,
+                                        screen_num,
+                                        eng,
+                                        &mut icon_loader,
+                                        &items,
+                                        gx,
+                                        gy,
+                                        scale,
+                                        None,
+                                        Some(is_light),
+                                        Some(&mut repaint_host),
+                                    ) {
+                                        if ch == "mute_popups" {
+                                            toggle_muted_app(&mut muted_apps, &app_name, &grp_key);
+                                            save_cfg_fields(&[("muted_apps", json!(muted_apps))]);
+                                            need_panel_repaint = true;
+                                        } else if ch == "clear_grp" {
+                                            expire_undo(
+                                                &mut store,
+                                                &mut undo_close,
+                                                &mut undo_until,
+                                                &dbus_handle,
+                                            );
+                                            let gone = store.remove_group(&grp_key, true);
+                                            handle_trashed(
+                                                gone,
+                                                &mut store,
+                                                &mut undo_close,
+                                                &mut undo_until,
+                                                &dbus_handle,
+                                                &mut closed_now_count,
+                                            );
+                                            save_due =
+                                                Some(Instant::now() + Duration::from_millis(400));
+                                            need_panel_repaint = true;
+                                        } else if ch == "notif_settings" {
+                                            hide_panel(
+                                                &conn,
+                                                &mut panel_surf,
+                                                &mut grab_guard,
+                                                &mut panel_open,
+                                                &mut edit_tiles,
+                                                &toast_slots,
+                                                &mut icon_loader,
+                                            );
+                                            spawn_detached("nfua-settings", &["notifications"]);
+                                        }
+                                    }
+                                }
+                            }
+                            Some(
+                                PanelHit::Card(uid)
+                                | PanelHit::CardClose(uid)
+                                | PanelHit::CardBtn(uid, _)
+                                | PanelHit::CardChev(uid)
+                                | PanelHit::CardLink(uid, _),
+                            ) => {
+                                if let Some(ent) = store.get(uid).cloned() {
+                                    let snoozes = snooze_choices(now_unix());
+                                    let is_quiet = quiet_list.iter().any(|(k, _)| k == &ent.key);
+                                    let is_muted_app =
+                                        is_app_muted_in(&muted_apps, &ent.app, &ent.key);
+                                    let mute_popup_label = if is_muted_app {
+                                        format!("Unmute pop-ups from {}", ent.app)
+                                    } else {
+                                        format!("Mute pop-ups from {}", ent.app)
+                                    };
+                                    let mut items = vec![
+                                        MenuItem::action("dismiss", "Dismiss"),
+                                        MenuItem::submenu(
+                                            "Remind me",
+                                            snoozes
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(i, (l, _))| MenuItem::action(format!("snooze:{i}"), *l))
+                                                .collect(),
+                                        ),
+                                        MenuItem::action("copy", "Copy text"),
+                                    ];
+                                    for (li, u) in ent.links.iter().take(5).enumerate() {
+                                        let short = u.split_once("://").map(|(_, r)| r).unwrap_or(u);
+                                        items.push(MenuItem::action(format!("link:{li}"), format!("Open {short}")));
+                                    }
+                                    items.push(MenuItem::Separator);
+                                    items.push(MenuItem::action("mute_popups", mute_popup_label));
+                                    items.push(MenuItem::action("clear_grp", format!("Clear all from {}", ent.app)));
+                                    items.push(
+                                        MenuItem::action("quiet", format!("Deliver quietly from {}", ent.app))
+                                            .with_mark(if is_quiet { MenuMark::Check } else { MenuMark::None }),
+                                    );
+                                    items.push(MenuItem::action("mute", format!("Turn off all notifications for {}", ent.app)));
+                                    items.push(MenuItem::Separator);
+                                    items.push(MenuItem::action("notif_settings", "Notification settings…"));
+                                    if let Some(ref mut eng) = text_engine {
+                                        if let Some(ch) = show_context_menu_with_expose(
+                                            &conn, screen_num, eng, &mut icon_loader, &items,
+                                            gx, gy, scale, None, Some(is_light), Some(&mut repaint_host),
+                                        ) {
+                                            if ch == "dismiss" {
+                                                expire_undo(&mut store, &mut undo_close, &mut undo_until, &dbus_handle);
+                                                if let Some(rem) = store.remove(uid, true) {
+                                                    handle_trashed(vec![rem], &mut store, &mut undo_close, &mut undo_until, &dbus_handle, &mut closed_now_count);
+                                                    save_due = Some(Instant::now() + Duration::from_millis(400));
+                                                    need_panel_repaint = true;
+                                                }
+                                            } else if ch == "copy" {
+                                                let txt = if ent.body.is_empty() {
+                                                    ent.summary.clone()
+                                                } else if ent.summary.is_empty() {
+                                                    ent.body.clone()
+                                                } else {
+                                                    format!("{}\n{}", ent.summary, ent.body)
+                                                };
+                                                if let Some(ref mut cb) = clipboard {
+                                                    cb.set_text(&conn, panel_win, txt);
+                                                }
+                                            } else if let Some(si) = ch.strip_prefix("snooze:").and_then(|s| s.parse::<usize>().ok()) {
+                                                if let Some(&(_, u)) = snoozes.get(si) {
+                                                    store.snooze(uid, u);
+                                                    save_due = Some(Instant::now() + Duration::from_millis(400));
+                                                    need_panel_repaint = true;
+                                                }
+                                            } else if let Some(li) = ch.strip_prefix("link:").and_then(|s| s.parse::<usize>().ok()) {
+                                                if let Some(url) = ent.links.get(li) {
+                                                    hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                                                    spawn_detached("xdg-open", &[url]);
+                                                }
+                                            } else if ch == "mute_popups" {
+                                                toggle_muted_app(&mut muted_apps, &ent.app, &ent.key);
+                                                save_cfg_fields(&[("muted_apps", json!(muted_apps))]);
+                                                need_panel_repaint = true;
+                                            } else if ch == "clear_grp" {
+                                                expire_undo(&mut store, &mut undo_close, &mut undo_until, &dbus_handle);
+                                                let gone = store.remove_group(&ent.key, true);
+                                                handle_trashed(gone, &mut store, &mut undo_close, &mut undo_until, &dbus_handle, &mut closed_now_count);
+                                                save_due = Some(Instant::now() + Duration::from_millis(400));
+                                                need_panel_repaint = true;
+                                            } else if ch == "quiet" {
+                                                if is_quiet {
+                                                    quiet_list.retain(|(k, _)| k != &ent.key);
+                                                } else {
+                                                    quiet_list.push((ent.key.clone(), ent.app.clone()));
+                                                }
+                                                save_cfg_fields(&[("quiet", json!(quiet_list))]);
+                                            } else if ch == "mute" {
+                                                if !muted_list.iter().any(|(k, _)| k == &ent.key) {
+                                                    muted_list.push((ent.key.clone(), ent.app.clone()));
+                                                    save_cfg_fields(&[("muted", json!(muted_list))]);
+                                                }
+                                                expire_undo(&mut store, &mut undo_close, &mut undo_until, &dbus_handle);
+                                                let gone = store.remove_group(&ent.key, true);
+                                                handle_trashed(gone, &mut store, &mut undo_close, &mut undo_until, &dbus_handle, &mut closed_now_count);
+                                                save_due = Some(Instant::now() + Duration::from_millis(400));
+                                                need_panel_repaint = true;
+                                            } else if ch == "notif_settings" {
+                                                hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                                                spawn_detached("nfua-settings", &["notifications"]);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Some(PanelHit::Tile(tid)) => {
+                                let mut items = Vec::new();
+                                let fchoices = focus_choices(now_unix());
+                                if tid == "dnd" {
+                                    for (i, (l, _)) in fchoices.iter().enumerate() {
+                                        items.push(MenuItem::action(format!("focus:{i}"), *l));
+                                    }
+                                    items.push(MenuItem::Separator);
+                                }
+                                items.push(
+                                    MenuItem::action("settings", "Go to Settings")
+                                        .with_enabled(tile_settings_cmd(&tid).is_some()),
+                                );
+                                items.push(MenuItem::action(
+                                    "edit",
+                                    if edit_tiles { "Done editing" } else { "Edit quick actions" },
+                                ));
+                                if let Some(ref mut eng) = text_engine {
+                                    if let Some(ch) = show_context_menu_with_expose(
+                                        &conn, screen_num, eng, &mut icon_loader, &items,
+                                        gx, gy, scale, None, Some(is_light), Some(&mut repaint_host),
+                                    ) {
+                                        if let Some(fi) = ch.strip_prefix("focus:").and_then(|s| s.parse::<usize>().ok()) {
+                                            if let Some(&(_, until)) = fchoices.get(fi) {
+                                                dnd_own = true;
+                                                dnd_until = until;
+                                                save_cfg_fields(&[("dnd", json!(true)), ("dnd_until", json!(until))]);
+                                                need_panel_repaint = true;
+                                            }
+                                        } else if ch == "settings" {
+                                            if let Some((prog, args)) = tile_settings_cmd(&tid) {
+                                                hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                                                spawn_detached(prog, args);
+                                            }
+                                        } else if ch == "edit" {
+                                            edit_tiles = !edit_tiles;
+                                            if !edit_tiles {
+                                                save_cfg_fields(&[("tiles", json!(tile_order))]);
+                                            }
+                                            need_panel_repaint = true;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        if panel_open {
+                            grab_guard = Some(PanelGrab::acquire(&conn, panel_win));
+                        }
+                        continue;
+                    }
+
+                    if e.detail != 1 {
+                        continue;
+                    }
+
+                    // Left button press
+                    if matches!(h, Some(PanelHit::Scrollbar)) {
+                        let vr = layout.view_rect;
+                        let th = (vr.h * vr.h / layout.content_h.max(1)).max(30);
+                        let k = layout.max_scroll as f32 / (vr.h - th).max(1) as f32;
+                        let ty = vr.y + ((vr.h - th) * scroll) / layout.max_scroll.max(1);
+                        if !(ty <= ly && ly < ty + th) {
+                            scroll = ((ly - vr.y - th / 2) as f32 * k).round() as i32;
+                            scroll = scroll.clamp(0, layout.max_scroll);
+                        }
+                        sb_drag = Some((ly, scroll, k));
+                        need_panel_repaint = true;
+                        continue;
+                    }
+                    if matches!(h, Some(PanelHit::Vol) | Some(PanelHit::Bri) | Some(PanelHit::AppVol(_))) {
+                        drag = h.clone();
+                        match drag.as_ref().unwrap() {
+                            PanelHit::Vol => {
+                                let v = ((lx - layout.vol_track.x) as f32 / layout.vol_track.w.max(1) as f32).clamp(0.0, 1.0);
+                                let v = (v * 100.0).round() / 100.0;
+                                volume = Some((v, volume.is_some_and(|(_, m)| m)));
+                                set_volume(v);
+                            }
+                            PanelHit::Bri => {
+                                let b = (((lx - layout.bri_track.x) as f32 / layout.bri_track.w.max(1) as f32).clamp(0.0, 1.0) * 100.0).round() as i32;
+                                brightness = Some(b);
+                                set_brightness(b);
+                            }
+                            PanelHit::AppVol(aid) => {
+                                if let Some((_, _, r)) = layout.mix_rows.iter().find(|(k, id, _)| k.starts_with("app:") && *id == *aid) {
+                                    let tr = app_track(*r);
+                                    let v = ((lx - tr.x) as f32 / tr.w.max(1) as f32).clamp(0.0, 1.0);
+                                    let v = (v * 100.0).round() / 100.0;
+                                    if let Some(a) = mixer.apps.iter_mut().find(|a| a.id == *aid) {
+                                        a.volume = v;
+                                    }
+                                    set_app_volume(*aid, v);
+                                }
+                            }
+                            _ => {}
+                        }
+                        need_panel_repaint = true;
+                        continue;
+                    }
+                    if let Some(PanelHit::Card(uid)) = h {
+                        swipe = Some((uid, lx, 0));
+                    }
+                    if edit_tiles {
+                        if let Some(PanelHit::Tile(ref tid)) = h {
+                            tile_drag = Some((tid.clone(), (lx, ly), false));
+                        }
+                    }
+                    pressed = h;
+                    need_panel_repaint = true;
+                }
+                Event::ButtonRelease(e) => {
+                    let lx = (e.event_x as f32 / scale).round() as i32;
+                    let ly = (e.event_y as f32 / scale).round() as i32;
+
+                    // Toast button release (interactive action buttons + close + body click!)
+                    if let Some(idx) =
+                        toast_slots.iter().position(|s| s.win == e.event && s.visible)
+                    {
+                        let pr = toast_slots[idx].pressed.take();
+                        if e.detail != 1 {
+                            continue;
+                        }
+                        let h = toast_slots[idx]
+                            .layout
+                            .as_ref()
+                            .and_then(|l| l.hit_test(lx, ly));
+                        if h.is_none() || h != pr {
+                            continue;
+                        }
+                        let Some(ent) = toast_slots[idx].entry.clone() else {
+                            continue;
+                        };
+                        match h.unwrap() {
+                            ToastHit::Close => {
+                                // Normal toast hides (stays in Action Center); CRITICAL toast dismisses + NotificationClosed(2)!
+                                if ent.urgency >= 2 {
+                                    expire_undo(&mut store, &mut undo_close, &mut undo_until, &dbus_handle);
+                                    if let Some(rem) = store.remove(ent.uid, true) {
+                                        handle_trashed(vec![rem], &mut store, &mut undo_close, &mut undo_until, &dbus_handle, &mut closed_now_count);
+                                    }
+                                    save_due = Some(Instant::now() + Duration::from_millis(400));
+                                }
+                                remove_toast_uid(
+                                    ent.uid,
+                                    &conn,
+                                    &mut toast_slots,
+                                    &mut toast_queue,
+                                    &store,
+                                    &settings,
+                                    &mut text_engine,
+                                    &mut icon_loader,
+                                    &toast_corner,
+                                    &mut theme_cache,
+                                    panel_open,
+                                    &mut toasts_shown_count,
+                                );
+                                publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), panel_open, &dbus_handle);
+                            }
+                            ToastHit::Options => {
+                                open_toast_menu(
+                                    idx,
+                                    &ent,
+                                    e.root_x as i32,
+                                    e.root_y as i32,
+                                    &conn,
+                                    &mut toast_slots,
+                                    &mut toast_queue,
+                                    &mut store,
+                                    &settings,
+                                    &mut text_engine,
+                                    &mut icon_loader,
+                                    &toast_corner,
+                                    &mut theme_cache,
+                                    panel_open,
+                                    &mut toasts_shown_count,
+                                    &mut quiet_apps,
+                                    &mut muted_apps,
+                                    &mut muted_list,
+                                    &mut quiet_list,
+                                    &mut undo_close,
+                                    &mut undo_until,
+                                    &dbus_handle,
+                                    &mut closed_now_count,
+                                    &mut save_due,
+                                );
+                            }
+                            ToastHit::Btn(action_key) => {
+                                remove_toast_uid(
+                                    ent.uid,
+                                    &conn,
+                                    &mut toast_slots,
+                                    &mut toast_queue,
+                                    &store,
+                                    &settings,
+                                    &mut text_engine,
+                                    &mut icon_loader,
+                                    &toast_corner,
+                                    &mut theme_cache,
+                                    panel_open,
+                                    &mut toasts_shown_count,
+                                );
+                                if ent.nid != 0 {
+                                    emit_action(ent.nid, &action_key, &dbus_handle, &mut invoked_log);
+                                    if !ent.resident {
+                                        emit_closed(ent.nid, 2, &dbus_handle);
+                                    }
+                                }
+                                store.remove(ent.uid, false);
+                                save_due = Some(Instant::now() + Duration::from_millis(400));
+                                publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), panel_open, &dbus_handle);
+                            }
+                            ToastHit::Body => {
+                                remove_toast_uid(
+                                    ent.uid,
+                                    &conn,
+                                    &mut toast_slots,
+                                    &mut toast_queue,
+                                    &store,
+                                    &settings,
+                                    &mut text_engine,
+                                    &mut icon_loader,
+                                    &toast_corner,
+                                    &mut theme_cache,
+                                    panel_open,
+                                    &mut toasts_shown_count,
+                                );
+                                let has_default = ent.actions.iter().any(|(k, _)| k == "default");
+                                if ent.nid != 0 {
+                                    if has_default {
+                                        emit_action(ent.nid, "default", &dbus_handle, &mut invoked_log);
+                                        if !ent.resident {
+                                            emit_closed(ent.nid, 2, &dbus_handle);
+                                        }
+                                    } else if !ent.resident {
+                                        emit_closed(ent.nid, 2, &dbus_handle);
+                                    }
+                                }
+                                store.remove(ent.uid, false);
+                                save_due = Some(Instant::now() + Duration::from_millis(400));
+                                publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), panel_open, &dbus_handle);
+                            }
+                        }
+                        continue;
+                    }
+
+                    if e.event != panel_win || !panel_open {
+                        continue;
+                    }
+
+                    if sb_drag.is_some() {
+                        sb_drag = None;
+                        need_panel_repaint = true;
+                        continue;
+                    }
+                    if let Some(d) = drag.take() {
+                        match d {
+                            PanelHit::Vol => {
+                                let v = ((lx - layout.vol_track.x) as f32 / layout.vol_track.w.max(1) as f32).clamp(0.0, 1.0);
+                                let v = (v * 100.0).round() / 100.0;
+                                volume = Some((v, volume.is_some_and(|(_, m)| m)));
+                                set_volume(v);
+                            }
+                            PanelHit::Bri => {
+                                let b = (((lx - layout.bri_track.x) as f32 / layout.bri_track.w.max(1) as f32).clamp(0.0, 1.0) * 100.0).round() as i32;
+                                brightness = Some(b);
+                                set_brightness(b);
+                            }
+                            PanelHit::AppVol(aid) => {
+                                if let Some((_, _, r)) = layout.mix_rows.iter().find(|(k, id, _)| k.starts_with("app:") && *id == aid) {
+                                    let tr = app_track(*r);
+                                    let v = ((lx - tr.x) as f32 / tr.w.max(1) as f32).clamp(0.0, 1.0);
+                                    let v = (v * 100.0).round() / 100.0;
+                                    if let Some(a) = mixer.apps.iter_mut().find(|a| a.id == aid) {
+                                        a.volume = v;
+                                    }
+                                    set_app_volume(aid, v);
+                                }
+                            }
+                            _ => {}
+                        }
+                        need_panel_repaint = true;
+                        continue;
+                    }
+                    if let Some((suid, _, sdx)) = swipe.take() {
+                        if sdx > 0 {
+                            pressed = None;
+                            if sdx >= SWIPE_DISMISS {
+                                expire_undo(&mut store, &mut undo_close, &mut undo_until, &dbus_handle);
+                                if let Some(rem) = store.remove(suid, true) {
+                                    handle_trashed(vec![rem], &mut store, &mut undo_close, &mut undo_until, &dbus_handle, &mut closed_now_count);
+                                    save_due = Some(Instant::now() + Duration::from_millis(400));
+                                    publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), panel_open, &dbus_handle);
+                                }
+                            }
+                            need_panel_repaint = true;
+                            continue;
+                        }
+                    }
+                    if let Some((_, _, dragged)) = tile_drag.take() {
+                        if dragged {
+                            pressed = None;
+                            need_panel_repaint = true;
+                            continue;
+                        }
+                    }
+
+                    let pr = pressed.take();
+                    need_panel_repaint = true;
+                    if e.detail != 1 {
+                        continue;
+                    }
+                    let h = layout.hit_test(lx, ly);
+                    if h.is_none() || h != pr {
+                        continue;
+                    }
+                    match h.unwrap() {
+                        PanelHit::Card(uid) => {
+                            if let Some(ent) = store.get(uid).cloned() {
+                                hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                                let has_default = ent.actions.iter().any(|(k, _)| k == "default");
+                                if ent.nid != 0 {
+                                    if has_default {
+                                        emit_action(ent.nid, "default", &dbus_handle, &mut invoked_log);
+                                        if !ent.resident {
+                                            emit_closed(ent.nid, 2, &dbus_handle);
+                                        }
+                                    } else if !ent.resident {
+                                        emit_closed(ent.nid, 2, &dbus_handle);
+                                    }
+                                }
+                                store.remove(uid, false);
+                                save_due = Some(Instant::now() + Duration::from_millis(400));
+                                publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), false, &dbus_handle);
+                            }
+                        }
+                        PanelHit::CardBtn(uid, key) => {
+                            if let Some(ent) = store.get(uid).cloned() {
+                                hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                                if ent.nid != 0 {
+                                    emit_action(ent.nid, &key, &dbus_handle, &mut invoked_log);
+                                    if !ent.resident {
+                                        emit_closed(ent.nid, 2, &dbus_handle);
+                                    }
+                                }
+                                store.remove(uid, false);
+                                save_due = Some(Instant::now() + Duration::from_millis(400));
+                                publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), false, &dbus_handle);
+                            }
+                        }
+                        PanelHit::CardClose(uid) => {
+                            expire_undo(&mut store, &mut undo_close, &mut undo_until, &dbus_handle);
+                            if let Some(rem) = store.remove(uid, true) {
+                                handle_trashed(vec![rem], &mut store, &mut undo_close, &mut undo_until, &dbus_handle, &mut closed_now_count);
+                                save_due = Some(Instant::now() + Duration::from_millis(400));
+                                publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), panel_open, &dbus_handle);
+                            }
+                        }
+                        PanelHit::CardChev(uid) => {
+                            if !expanded.remove(&uid) {
+                                expanded.insert(uid);
+                            }
+                        }
+                        PanelHit::CardLink(uid, idx) => {
+                            if let Some(url) = store.get(uid).and_then(|e| e.links.get(idx)).cloned() {
+                                hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                                spawn_detached("xdg-open", &[&url]);
+                            }
+                        }
+                        PanelHit::More(key) => {
+                            if !open_groups.remove(&key) {
+                                open_groups.insert(key);
+                            }
+                            hover = None;
+                        }
+                        PanelHit::GroupClose(key) => {
+                            expire_undo(&mut store, &mut undo_close, &mut undo_until, &dbus_handle);
+                            let gone = store.remove_group(&key, true);
+                            handle_trashed(gone, &mut store, &mut undo_close, &mut undo_until, &dbus_handle, &mut closed_now_count);
+                            save_due = Some(Instant::now() + Duration::from_millis(400));
+                            publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), panel_open, &dbus_handle);
+                        }
+                        PanelHit::ClearAll => {
+                            expire_undo(&mut store, &mut undo_close, &mut undo_until, &dbus_handle);
+                            let now = now_unix();
+                            let uids: Vec<u64> = store
+                                .entries
+                                .iter()
+                                .filter(|e| e.snooze_until <= now)
+                                .map(|e| e.uid)
+                                .collect();
+                            let mut gone = Vec::new();
+                            for u in uids {
+                                if let Some(e) = store.remove(u, true) {
+                                    gone.push(e);
+                                }
+                            }
+                            handle_trashed(gone, &mut store, &mut undo_close, &mut undo_until, &dbus_handle, &mut closed_now_count);
+                            save_due = Some(Instant::now() + Duration::from_millis(400));
+                            publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), panel_open, &dbus_handle);
+                        }
+                        PanelHit::Undo => {
+                            undo_until = None;
+                            undo_close.clear();
+                            store.undo();
+                            save_due = Some(Instant::now() + Duration::from_millis(400));
+                            publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), panel_open, &dbus_handle);
+                        }
+                        PanelHit::SearchPc => {
+                            let q = filter.trim().to_string();
+                            hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                            if q.is_empty() {
+                                spawn_detached("nfua-search", &["--show"]);
+                            } else {
+                                spawn_detached("nfua-search", &["--query", &q]);
+                            }
+                        }
+                        PanelHit::Load => {
+                            hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                            spawn_detached("nfua-taskmgr", &["--show", "performance"]);
+                        }
+                        PanelHit::Awake => {
+                            if caffeine.active {
+                                caffeine.stop();
+                            } else {
+                                caffeine.start(0.0);
+                            }
+                        }
+                        PanelHit::AwakeDrop => {
+                            grab_guard.take();
+                            theme_cache.refresh();
+                            let is_light = theme_cache.snapshot().shell_mode == ThemeMode::Light;
+                            let ar_p = layout.awake_rect.to_phys(scale);
+                            let mx = panel_geom.0 + ar_p.x;
+                            let my = panel_geom.1 + ar_p.bottom() + (2.0 * scale).round() as i32;
+                            let now = now_unix();
+                            let mut items = vec![
+                                MenuItem::action("30m", "For 30 minutes"),
+                                MenuItem::action("1h", "For 1 hour"),
+                                MenuItem::action("indef", "Until turned off"),
+                            ];
+                            if caffeine.active {
+                                items.push(MenuItem::Separator);
+                                items.push(MenuItem::action("off", "Turn off"));
+                            }
+                            let mut repaint_host = || {
+                                let _ = panel_surf.present(&conn, panel_win, panel_gc, depth);
+                                let _ = conn.flush();
+                            };
+                            if let Some(ref mut eng) = text_engine {
+                                if let Some(ch) = show_context_menu_with_expose(
+                                    &conn, screen_num, eng, &mut icon_loader, &items,
+                                    mx, my, scale, None, Some(is_light), Some(&mut repaint_host),
+                                ) {
+                                    match ch.as_str() {
+                                        "30m" => caffeine.start(now + 1800.0),
+                                        "1h" => caffeine.start(now + 3600.0),
+                                        "indef" => caffeine.start(0.0),
+                                        "off" => caffeine.stop(),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if panel_open {
+                                grab_guard = Some(PanelGrab::acquire(&conn, panel_win));
+                            }
+                        }
+                        PanelHit::Speaker => {
+                            if let Some((v, m)) = volume {
+                                volume = Some((v, !m));
+                                set_mute(!m);
+                            }
+                        }
+                        PanelHit::Sun => {
+                            if let Some(b) = brightness {
+                                let nb = if b > 80 { 60 } else { 100 };
+                                brightness = Some(nb);
+                                set_brightness(nb);
+                            }
+                        }
+                        PanelHit::MixChev => {
+                            mixer_open = !mixer_open;
+                            if mixer_open {
+                                mixer = read_mixer();
+                            }
+                            hover = None;
+                        }
+                        PanelHit::Sink(sname) => {
+                            for s in &mut mixer.sinks {
+                                s.default = s.name == sname;
+                            }
+                            set_default_sink(&sname);
+                        }
+                        PanelHit::AppName(aid) => {
+                            if let Some(a) = mixer.apps.iter_mut().find(|a| a.id == aid) {
+                                a.muted = !a.muted;
+                                set_app_mute(aid, a.muted);
+                            }
+                        }
+                        PanelHit::Media => {
+                            if let Some(ref m) = media {
+                                let _ = media_command(&m.bus, "Raise");
+                                hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                            }
+                        }
+                        PanelHit::MediaPlay => {
+                            if let Some(ref mut m) = media {
+                                let bus = m.bus.clone();
+                                let _ = media_command(&bus, "PlayPause");
+                                m.status = if m.status == "Playing" {
+                                    "Paused".into()
+                                } else {
+                                    "Playing".into()
+                                };
+                                if system::stub_dir().is_none() {
+                                    if let Some(fresh) = read_media() {
+                                        media = Some(fresh);
+                                    }
+                                }
+                            }
+                        }
+                        PanelHit::MediaPrev => {
+                            if let Some(ref m) = media {
+                                let bus = m.bus.clone();
+                                let _ = media_command(&bus, "Previous");
+                                if system::stub_dir().is_none() {
+                                    if let Some(fresh) = read_media() {
+                                        media = Some(fresh);
+                                    }
+                                }
+                            }
+                        }
+                        PanelHit::MediaNext => {
+                            if let Some(ref m) = media {
+                                let bus = m.bus.clone();
+                                let _ = media_command(&bus, "Next");
+                                if system::stub_dir().is_none() {
+                                    if let Some(fresh) = read_media() {
+                                        media = Some(fresh);
+                                    }
+                                }
+                            }
+                        }
+                        PanelHit::SubClose => {
+                            sub_panel = SubPanel::None;
+                            hover = None;
+                        }
+                        PanelHit::SubRefresh => {
+                            match sub_panel {
+                                SubPanel::Wifi => wifi_snap = read_wifi_picker(),
+                                SubPanel::Bluetooth => bt_snap = read_bt_picker(),
+                                SubPanel::None => {}
+                            }
+                        }
+                        PanelHit::SubPower => {
+                            match sub_panel {
+                                SubPanel::Wifi => {
+                                    let next = !wifi_snap.powered;
+                                    wifi_set_powered(next);
+                                    wifi_snap = read_wifi_picker();
+                                    if let Some(t) = tiles.iter_mut().find(|t| t.id == "wifi") {
+                                        *t = read_tile("wifi", false, None);
+                                    }
+                                }
+                                SubPanel::Bluetooth => {
+                                    let next = !bt_snap.powered;
+                                    bt_set_powered(next);
+                                    bt_snap = read_bt_picker();
+                                    if let Some(t) = tiles.iter_mut().find(|t| t.id == "bluetooth") {
+                                        *t = read_tile("bluetooth", false, None);
+                                    }
+                                }
+                                SubPanel::None => {}
+                            }
+                        }
+                        PanelHit::SubAllSettings => {
+                            let page = match sub_panel {
+                                SubPanel::Bluetooth => "bluetooth",
+                                _ => "network",
+                            };
+                            sub_panel = SubPanel::None;
+                            hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                            spawn_detached("nfua-settings", &["--page", page]);
+                        }
+                        PanelHit::WifiApRow(ssid) => {
+                            let is_active = wifi_snap
+                                .aps
+                                .iter()
+                                .find(|a| a.ssid == ssid)
+                                .is_some_and(|a| a.active);
+                            if is_active {
+                                wifi_disconnect(&ssid);
+                            } else {
+                                wifi_connect(&ssid);
+                            }
+                            wifi_snap = read_wifi_picker();
+                            if let Some(t) = tiles.iter_mut().find(|t| t.id == "network") {
+                                *t = read_tile("network", false, None);
+                            }
+                        }
+                        PanelHit::BtDevRow(addr) => {
+                            let is_conn = bt_snap
+                                .devices
+                                .iter()
+                                .find(|d| d.address == addr)
+                                .is_some_and(|d| d.connected);
+                            if is_conn {
+                                bt_disconnect(&addr);
+                            } else {
+                                bt_connect(&addr);
+                            }
+                            bt_snap = read_bt_picker();
+                        }
+                        PanelHit::TileChev(tid) => {
+                            if tid == "wifi" {
+                                if sub_panel == SubPanel::Wifi {
+                                    sub_panel = SubPanel::None;
+                                } else {
+                                    wifi_snap = read_wifi_picker();
+                                    sub_panel = SubPanel::Wifi;
+                                }
+                                hover = None;
+                            } else if tid == "bluetooth" {
+                                if sub_panel == SubPanel::Bluetooth {
+                                    sub_panel = SubPanel::None;
+                                } else {
+                                    bt_snap = read_bt_picker();
+                                    sub_panel = SubPanel::Bluetooth;
+                                }
+                                hover = None;
+                            }
+                        }
+                        PanelHit::Collapse => {
+                            if edit_tiles {
+                                edit_tiles = false;
+                                save_cfg_fields(&[("tiles", json!(tile_order))]);
+                            } else {
+                                collapsed = !collapsed;
+                                save_cfg_fields(&[("collapsed", json!(collapsed))]);
+                            }
+                            hover = None;
+                        }
+                        PanelHit::Edit => {
+                            edit_tiles = !edit_tiles;
+                            if !edit_tiles {
+                                save_cfg_fields(&[("tiles", json!(tile_order))]);
+                            }
+                            hover = None;
+                        }
+                        PanelHit::Unpin(tid) => {
+                            tile_order.retain(|x| x != &tid);
+                            tiles.retain(|t| t.id != tid);
+                            hover = None;
+                        }
+                        PanelHit::AddTile => {
+                            grab_guard.take();
+                            theme_cache.refresh();
+                            let is_light = theme_cache.snapshot().shell_mode == ThemeMode::Light;
+                            let items: Vec<MenuItem> = TILE_IDS
+                                .iter()
+                                .filter(|id| !tile_order.iter().any(|x| x == **id) && system::tile_present(id))
+                                .map(|id| MenuItem::action(*id, tile_meta(id).0))
+                                .collect();
+                            if !items.is_empty() {
+                                let mut repaint_host = || {
+                                    let _ = panel_surf.present(&conn, panel_win, panel_gc, depth);
+                                    let _ = conn.flush();
+                                };
+                                if let Some(ref mut eng) = text_engine {
+                                    if let Some(ch) = show_context_menu_with_expose(
+                                        &conn, screen_num, eng, &mut icon_loader, &items,
+                                        e.root_x as i32, e.root_y as i32, scale, None, Some(is_light), Some(&mut repaint_host),
+                                    ) {
+                                        tile_order.push(ch.clone());
+                                        let dnd_on = dnd_active(dnd_own, inhibited, &focus_holds);
+                                        tiles.push(read_tile(&ch, dnd_on, dnd_sub(dnd_own, dnd_until, &focus_holds)));
+                                    }
+                                }
+                            }
+                            if panel_open {
+                                grab_guard = Some(PanelGrab::acquire(&conn, panel_win));
+                            }
+                        }
+                        PanelHit::Tile(tid) => {
+                            if !edit_tiles {
+                                if tid == "dnd" {
+                                    dnd_own = !dnd_own;
+                                    dnd_until = 0.0;
+                                    save_cfg_fields(&[("dnd", json!(dnd_own)), ("dnd_until", json!(0.0))]);
+                                    publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), panel_open, &dbus_handle);
+                                } else if tid == "connect" {
+                                    if sub_panel == SubPanel::Bluetooth {
+                                        sub_panel = SubPanel::None;
+                                    } else {
+                                        bt_snap = read_bt_picker();
+                                        sub_panel = SubPanel::Bluetooth;
+                                    }
+                                    hover = None;
+                                } else if let Some(idx) = tiles.iter().position(|t| t.id == tid) {
+                                    let cur = tiles[idx].on;
+                                    let close_first = tiles[idx].close_first || tiles[idx].opens || !tiles[idx].toggle;
+                                    if close_first {
+                                        hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                                        let _ = activate_tile(&tid, cur);
+                                    } else if let Some(new_st) = activate_tile(&tid, cur) {
+                                        tiles[idx] = new_st;
+                                        if tid == "brightness" {
+                                            brightness = read_brightness();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        PanelHit::Manage => {
+                            grab_guard.take();
+                            theme_cache.refresh();
+                            let is_light = theme_cache.snapshot().shell_mode == ThemeMode::Light;
+                            let mr_p = layout.manage_rect.to_phys(scale);
+                            let mx = panel_geom.0 + mr_p.right() - (220.0 * scale).round() as i32;
+                            let my = panel_geom.1 + mr_p.bottom();
+                            let fchoices = focus_choices(now_unix());
+                            let off_items: Vec<MenuItem> = if muted_list.is_empty() {
+                                vec![MenuItem::action("none", "None").with_enabled(false)]
+                            } else {
+                                muted_list
+                                    .iter()
+                                    .map(|(k, n)| MenuItem::action(format!("unmute:{k}"), format!("Turn on {n}")))
+                                    .collect()
+                            };
+                            let quiet_items: Vec<MenuItem> = if quiet_list.is_empty() {
+                                vec![MenuItem::action("none", "None").with_enabled(false)]
+                            } else {
+                                quiet_list
+                                    .iter()
+                                    .map(|(k, n)| MenuItem::action(format!("unquiet:{k}"), format!("Show toasts from {n} again")))
+                                    .collect()
+                            };
+                            let mut fm_items: Vec<MenuItem> = fchoices
+                                .iter()
+                                .enumerate()
+                                .map(|(i, (l, _))| MenuItem::action(format!("focus:{i}"), *l))
+                                .collect();
+                            fm_items.push(MenuItem::Separator);
+                            fm_items.push(MenuItem::action("focus:on", "Until I turn it off"));
+                            fm_items.push(MenuItem::action("focus:off", "Off").with_enabled(dnd_own));
+
+                            let mut items = vec![
+                                MenuItem::submenu("Turned-off apps", off_items),
+                                MenuItem::submenu("Quiet apps", quiet_items),
+                                MenuItem::submenu("Focus assist", fm_items),
+                            ];
+                            let sn = store.snoozed_count(now_unix());
+                            if sn > 0 {
+                                items.push(MenuItem::action(
+                                    "wake_all",
+                                    format!("Show {sn} reminder{} now", if sn == 1 { "" } else { "s" }),
+                                ));
+                            }
+                            let over_fs = settings.get("toasts_over_fullscreen").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let low_t = settings.get("low_urgency_toasts").and_then(|v| v.as_bool()).unwrap_or(false);
+                            items.push(MenuItem::Separator);
+                            items.push(
+                                MenuItem::action("toggle_fs", "Toasts over full-screen windows")
+                                    .with_mark(if over_fs { MenuMark::Check } else { MenuMark::None }),
+                            );
+                            items.push(
+                                MenuItem::action("toggle_low", "Toasts for low-priority notifications")
+                                    .with_mark(if low_t { MenuMark::Check } else { MenuMark::None }),
+                            );
+                            items.push(MenuItem::action("edit_tiles", "Edit quick actions"));
+                            items.push(MenuItem::action("notif_settings", "Notification settings"));
+                            items.push(MenuItem::action("taskmgr", "Task Manager"));
+
+                            let mut repaint_host = || {
+                                let _ = panel_surf.present(&conn, panel_win, panel_gc, depth);
+                                let _ = conn.flush();
+                            };
+                            if let Some(ref mut eng) = text_engine {
+                                if let Some(ch) = show_context_menu_with_expose(
+                                    &conn, screen_num, eng, &mut icon_loader, &items,
+                                    mx, my, scale, None, Some(is_light), Some(&mut repaint_host),
+                                ) {
+                                    if let Some(k) = ch.strip_prefix("unmute:") {
+                                        muted_list.retain(|(ek, _)| ek != k);
+                                        save_cfg_fields(&[("muted", json!(muted_list))]);
+                                    } else if let Some(k) = ch.strip_prefix("unquiet:") {
+                                        quiet_list.retain(|(ek, _)| ek != k);
+                                        save_cfg_fields(&[("quiet", json!(quiet_list))]);
+                                    } else if ch == "focus:on" {
+                                        dnd_own = true;
+                                        dnd_until = 0.0;
+                                        save_cfg_fields(&[("dnd", json!(true)), ("dnd_until", json!(0.0))]);
+                                    } else if ch == "focus:off" {
+                                        dnd_own = false;
+                                        dnd_until = 0.0;
+                                        save_cfg_fields(&[("dnd", json!(false)), ("dnd_until", json!(0.0))]);
+                                    } else if let Some(fi) = ch.strip_prefix("focus:").and_then(|s| s.parse::<usize>().ok()) {
+                                        if let Some(&(_, until)) = fchoices.get(fi) {
+                                            dnd_own = true;
+                                            dnd_until = until;
+                                            save_cfg_fields(&[("dnd", json!(true)), ("dnd_until", json!(until))]);
+                                        }
+                                    } else if ch == "wake_all" {
+                                        store.wake_all(now_unix());
+                                        save_due = Some(Instant::now() + Duration::from_millis(400));
+                                    } else if ch == "toggle_fs" {
+                                        settings.insert("toasts_over_fullscreen".into(), json!(!over_fs));
+                                        save_cfg_fields(&[("toasts_over_fullscreen", json!(!over_fs))]);
+                                    } else if ch == "toggle_low" {
+                                        settings.insert("low_urgency_toasts".into(), json!(!low_t));
+                                        save_cfg_fields(&[("low_urgency_toasts", json!(!low_t))]);
+                                    } else if ch == "edit_tiles" {
+                                        edit_tiles = !edit_tiles;
+                                    } else if ch == "notif_settings" {
+                                        hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                                        spawn_detached("nfua-settings", &["--page", "notifications"]);
+                                    } else if ch == "taskmgr" {
+                                        hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                                        spawn_detached("nfua-taskmgr", &["--show", "processes"]);
+                                    }
+                                }
+                            }
+                            if panel_open {
+                                grab_guard = Some(PanelGrab::acquire(&conn, panel_win));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Event::KeyPress(e) if panel_open => {
+                    let kc = e.detail;
+                    let shift = (u16::from(e.state) & 1) != 0;
+                    let ctrl_alt_super = (u16::from(e.state) & (4 | 8 | 64)) != 0;
+                    if phys_keys.is_keycode(kc, XK_ESCAPE) {
+                        if sub_panel != SubPanel::None {
+                            sub_panel = SubPanel::None;
+                            hover = None;
+                            need_panel_repaint = true;
+                        } else if !filter.is_empty() {
+                            filter.clear();
+                            sel = None;
+                            need_panel_repaint = true;
+                        } else {
+                            hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                            publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), false, &dbus_handle);
+                        }
+                    } else if phys_keys.is_keycode(kc, XK_UP) || phys_keys.is_keycode(kc, XK_DOWN) {
+                        let uids = layout.card_uids();
+                        if !uids.is_empty() {
+                            let step = if phys_keys.is_keycode(kc, XK_UP) { -1i32 } else { 1i32 };
+                            let idx = match sel.and_then(|u| uids.iter().position(|x| *x == u)) {
+                                Some(i) => ((i as i32) + step).clamp(0, uids.len() as i32 - 1) as usize,
+                                None => if step < 0 { uids.len() - 1 } else { 0 },
+                            };
+                            sel = Some(uids[idx]);
+                            need_panel_repaint = true;
+                        }
+                    } else if phys_keys.is_keycode(kc, XK_DELETE) {
+                        let target = sel.or_else(|| match hover {
+                            Some(PanelHit::Card(u)) | Some(PanelHit::CardClose(u)) => Some(u),
+                            _ => None,
+                        });
+                        if let Some(uid) = target {
+                            expire_undo(&mut store, &mut undo_close, &mut undo_until, &dbus_handle);
+                            if let Some(rem) = store.remove(uid, true) {
+                                handle_trashed(vec![rem], &mut store, &mut undo_close, &mut undo_until, &dbus_handle, &mut closed_now_count);
+                                save_due = Some(Instant::now() + Duration::from_millis(400));
+                                if sel == Some(uid) {
+                                    sel = None;
+                                }
+                                need_panel_repaint = true;
+                                publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), panel_open, &dbus_handle);
+                            }
+                        }
+                    } else if phys_keys.is_keycode(kc, XK_RETURN) {
+                        if let Some(uid) = sel {
+                            if let Some(ent) = store.get(uid).cloned() {
+                                hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                                let has_def = ent.actions.iter().any(|(k, _)| k == "default");
+                                if ent.nid != 0 {
+                                    if has_def {
+                                        emit_action(ent.nid, "default", &dbus_handle, &mut invoked_log);
+                                        if !ent.resident {
+                                            emit_closed(ent.nid, 2, &dbus_handle);
+                                        }
+                                    } else if !ent.resident {
+                                        emit_closed(ent.nid, 2, &dbus_handle);
+                                    }
+                                }
+                                store.remove(uid, false);
+                                save_due = Some(Instant::now() + Duration::from_millis(400));
+                                publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), false, &dbus_handle);
+                            }
+                        } else if !filter.trim().is_empty() {
+                            let q = filter.trim().to_string();
+                            hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                            spawn_detached("nfua-search", &["--query", &q]);
+                        }
+                    } else if phys_keys.is_keycode(kc, XK_BACKSPACE) {
+                        if !filter.is_empty() {
+                            filter.pop();
+                            sel = None;
+                            need_panel_repaint = true;
+                        }
+                    } else if phys_keys.is_keycode(kc, XK_TAB) {
+                        edit_tiles = !edit_tiles;
+                        need_panel_repaint = true;
+                    } else if !ctrl_alt_super {
+                        if let Some(ch) = keycode_to_char(&conn, kc, shift) {
+                            if !ch.is_control() && !(filter.is_empty() && ch.is_whitespace()) && filter.chars().count() < 60 {
+                                filter.push(ch);
+                                sel = None;
+                                need_panel_repaint = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 4. Unix socket IPC commands
+        let mut quit_after = false;
+        let mut settings_changed = false;
+        let mut theme_changed = theme_cache.refresh();
+        let mut want_open = false;
+        let mut want_toggle = false;
+        let _ = server.poll_once(|line, _peer| {
+            let trimmed = line.trim();
+            if let Some(r) = cli::serve_hook(
+                trimmed,
+                &keys,
+                || keys.effective(&config::read(&cfg_path)),
+                |k, v| {
+                    let mut obj = Map::new();
+                    obj.insert(k.to_string(), v);
+                    let res = config::merge_write(&cfg_path, &obj, &[], true)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    settings_changed = true;
+                    res
+                },
+                || {
+                    let now = now_unix();
+                    let dnd_on = dnd_active(dnd_own, inhibited, &focus_holds);
+                    let toast_open = toast_slots.iter().any(|s| s.visible);
+                    let mut st = Map::new();
+                    st.insert("visible".into(), json!(panel_open));
+                    st.insert("toast_open".into(), json!(toast_open));
+                    st.insert("unseen".into(), json!(store.unseen(seen_uid, now)));
+                    st.insert("entries".into(), json!(store.count()));
+                    st.insert("dnd".into(), json!(dnd_on));
+                    st.insert("keep_awake".into(), json!(caffeine.active));
+                    st.insert("volume".into(), json!(volume.map(|(v, _)| (v * 100.0).round() as i32)));
+                    st.insert("brightness".into(), json!(brightness));
+                    st.insert("ram_pct".into(), json!(system::read_ram_pct().unwrap_or(0)));
+                    st.insert(
+                        "dbus_ready".into(),
+                        json!(dbus_handle
+                            .as_ref()
+                            .is_some_and(|d| d.ready.load(Ordering::Relaxed))),
+                    );
+                    st.insert("open_ms".into(), json!(open_ms));
+                    st.insert(
+                        "grab_keyboard".into(),
+                        json!(grab_guard.as_ref().is_some_and(|g| g.kbd)),
+                    );
+                    let toast_shm: u32 = toast_slots
+                        .iter()
+                        .map(|s| s.surf.width() * s.surf.height() * 4)
+                        .sum();
+                    st.insert(
+                        "shm_bytes".into(),
+                        json!(panel_surf.width() * panel_surf.height() * 4 + toast_shm),
+                    );
+                    st
+                },
+            ) {
+                return Some(r);
+            }
+
+            let mut parts = trimmed.splitn(2, ' ');
+            let verb = parts.next().unwrap_or("").to_uppercase();
+            let rest = parts.next().unwrap_or("").trim();
+            match verb.as_str() {
+                "PING" => Some("PONG".into()),
+                "SHOW" => {
+                    want_open = true;
+                    Some("OK".into())
+                }
+                "TOGGLE" => {
+                    want_toggle = true;
+                    Some("OK".into())
+                }
+                "HIDE" => {
+                    hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                    publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), false, &dbus_handle);
+                    Some("OK".into())
+                }
+                "CLEAR" => {
+                    expire_undo(&mut store, &mut undo_close, &mut undo_until, &dbus_handle);
+                    let now = now_unix();
+                    let uids: Vec<u64> = store.entries.iter().filter(|e| e.snooze_until <= now).map(|e| e.uid).collect();
+                    let mut gone = Vec::new();
+                    for u in uids {
+                        if let Some(e) = store.remove(u, true) {
+                            gone.push(e);
+                        }
+                    }
+                    handle_trashed(gone, &mut store, &mut undo_close, &mut undo_until, &dbus_handle, &mut closed_now_count);
+                    hide_all_toasts(&conn, &mut toast_slots, &mut toast_queue, panel_open, &mut icon_loader);
+                    save_due = Some(Instant::now() + Duration::from_millis(400));
+                    if panel_open {
+                        need_panel_repaint = true;
+                    }
+                    publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), panel_open, &dbus_handle);
+                    Some("OK".into())
+                }
+                "UNDO" => {
+                    undo_until = None;
+                    undo_close.clear();
+                    store.undo();
+                    if panel_open {
+                        need_panel_repaint = true;
+                    }
+                    Some("OK".into())
+                }
+                "WAKE" => {
+                    store.wake_all(now_unix());
+                    if panel_open {
+                        need_panel_repaint = true;
+                    }
+                    Some("OK".into())
+                }
+                "TOGGLE_DND" | "TOGGLE_FOCUS_ASSIST" => {
+                    dnd_own = !dnd_own;
+                    dnd_until = 0.0;
+                    save_cfg_fields(&[("dnd", json!(dnd_own)), ("dnd_until", json!(0.0))]);
+                    if dnd_own {
+                        hide_all_toasts(&conn, &mut toast_slots, &mut toast_queue, panel_open, &mut icon_loader);
+                    }
+                    if panel_open {
+                        need_panel_repaint = true;
+                    }
+                    publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), panel_open, &dbus_handle);
+                    Some("OK".into())
+                }
+                "SET_DND" => {
+                    let on = matches!(rest.to_lowercase().as_str(), "1" | "true" | "on" | "yes");
+                    dnd_own = on;
+                    dnd_until = 0.0;
+                    save_cfg_fields(&[("dnd", json!(dnd_own)), ("dnd_until", json!(0.0))]);
+                    if dnd_own {
+                        hide_all_toasts(&conn, &mut toast_slots, &mut toast_queue, panel_open, &mut icon_loader);
+                    }
+                    if panel_open {
+                        need_panel_repaint = true;
+                    }
+                    publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), panel_open, &dbus_handle);
+                    Some("OK".into())
+                }
+                "REFRESH" => {
+                    let dnd_on = dnd_active(dnd_own, inhibited, &focus_holds);
+                    refresh_panel_data(
+                        &tile_order,
+                        &mut tiles,
+                        dnd_on,
+                        dnd_sub(dnd_own, dnd_until, &focus_holds),
+                        &mut sampler,
+                        &mut volume,
+                        &mut brightness,
+                        &mut load,
+                        &mut glance,
+                        &mut media,
+                        mixer_open,
+                        &mut mixer,
+                    );
+                    if panel_open {
+                        need_panel_repaint = true;
+                    }
+                    Some("OK".into())
+                }
+                "STATS" => {
+                    if theme_cache.refresh() {
+                        theme_changed = true;
+                    }
+                    let now = now_unix();
+                    let t_uids: Vec<u64> = toast_slots
+                        .iter()
+                        .filter_map(|s| if s.visible { s.entry.as_ref().map(|e| e.uid) } else { None })
+                        .collect();
+                    let t_geoms: Vec<Value> = toast_slots
+                        .iter()
+                        .filter(|s| s.visible)
+                        .map(|s| json!([s.geom.0, s.geom.1, s.geom.2, s.geom.3]))
+                        .collect();
+                    let t_btns: Vec<Value> = toast_slots
+                        .iter()
+                        .filter(|s| s.visible)
+                        .map(|s| {
+                            let mut m = Map::new();
+                            if let Some(ref l) = s.layout {
+                                for ((k, _), r) in l.buttons.iter().zip(l.btn_rects.iter()) {
+                                    let pr = r.to_phys(scale);
+                                    m.insert(
+                                        k.clone(),
+                                        json!([s.geom.0 + pr.x, s.geom.1 + pr.y, pr.w, pr.h]),
+                                    );
+                                }
+                                let pc = l.close_rect.to_phys(scale);
+                                m.insert(
+                                    "_close".into(),
+                                    json!([s.geom.0 + pc.x, s.geom.1 + pc.y, pc.w, pc.h]),
+                                );
+                            }
+                            Value::Object(m)
+                        })
+                        .collect();
+                    let shown_t: Vec<&str> = tiles.iter().filter(|t| t.present).map(|t| t.id.as_str()).collect();
+                    let to_scr = |r: render::Rect| {
+                        let pr = r.to_phys(scale);
+                        json!([panel_geom.0 + pr.x, panel_geom.1 + pr.y, pr.w, pr.h])
+                    };
+                    let mut tile_geoms = Map::new();
+                    for (tid, r) in &layout.tile_rects {
+                        if let Some(id) = tid {
+                            tile_geoms.insert(id.clone(), to_scr(*r));
+                        }
+                    }
+                    let panel_geoms = json!({
+                        "awake": to_scr(layout.awake_rect),
+                        "collapse": to_scr(layout.collapse_rect),
+                        "clear": to_scr(layout.clear_rect),
+                        "undo_link": to_scr(layout.undo_rect),
+                        "bri": to_scr(layout.bri_track),
+                        "vol": to_scr(layout.vol_track),
+                        "tiles": tile_geoms,
+                    });
+                    let st = json!({
+                        "pid": std::process::id(),
+                        "visible": panel_open,
+                        "grabbed": grab_guard.as_ref().is_some_and(|g| g.kbd),
+                        "geometry": [panel_geom.0, panel_geom.1, panel_geom.2, panel_geom.3],
+                        "geom": panel_geoms,
+                        "entries": store.count(),
+                        "received": received_count,
+                        "skipped": skipped_count,
+                        "muted_hits": muted_hits,
+                        "unseen": store.unseen(seen_uid, now),
+                        "registered": dbus_handle.as_ref().is_some_and(|d| d.ready.load(Ordering::Relaxed)),
+                        "dbus": dbus_handle.as_ref().is_some_and(|d| d.ac_svc_ok.load(Ordering::Relaxed)),
+                        "dnd": dnd_active(dnd_own, inhibited, &focus_holds),
+                        "dnd_own": dnd_own,
+                        "awake": caffeine.active,
+                        "shown_tiles": shown_t,
+                        "volume": volume.map(|(v, m)| json!([v, m])),
+                        "brightness": brightness,
+                        "collapsed": collapsed,
+                        "mixer_open": mixer_open,
+                        "undo": store.trash.len(),
+                        "invoked": invoked_log,
+                        "closed_now": closed_now_count,
+                        "toasts": t_uids,
+                        "toast_geom": t_geoms,
+                        "toast_btns": t_btns,
+                        "toasts_shown": toasts_shown_count,
+                        "toasts_suppressed": toasts_suppressed,
+                        "toast_queue": toast_queue.len(),
+                        "ui_style": theme_cache.ui_style().as_str(),
+                        "open_ms": [open_ms],
+                        "rss_kb": rss_kb(),
+                    });
+                    Some(st.to_string())
+                }
+                "QUIT" => {
+                    hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                    hide_all_toasts(&conn, &mut toast_slots, &mut toast_queue, false, &mut icon_loader);
+                    quit_after = true;
+                    Some("OK".into())
+                }
+                "SHOT" if test_mode && !rest.is_empty() => {
+                    match save_surface_png(&panel_surf, Path::new(rest)) {
+                        Ok(()) => Some("OK".into()),
+                        Err(e) => Some(format!("ERR {e}")),
+                    }
+                }
+                "TOAST_SHOT" if test_mode && !rest.is_empty() => {
+                    if let Some(sl) = toast_slots.iter().rev().find(|s| s.visible) {
+                        match save_surface_png(&sl.surf, Path::new(rest)) {
+                            Ok(()) => Some("OK".into()),
+                            Err(e) => Some(format!("ERR {e}")),
+                        }
+                    } else {
+                        Some("ERR no visible toast".into())
+                    }
+                }
+                _ => Some("ERR unknown command".into()),
+            }
+        });
+
+        if quit_after {
+            break;
+        }
+        if want_toggle {
+            if panel_open {
+                hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                publish_dbus(&store, seen_uid, dnd_active(dnd_own, inhibited, &focus_holds), false, &dbus_handle);
+            } else {
+                open_panel_now!();
+            }
+        } else if want_open {
+            open_panel_now!();
+        }
+
+        if settings_changed {
+            let raw = config::read(&cfg_path);
+            settings = keys.effective(&raw);
+            dnd_own = settings.get("dnd").and_then(|v| v.as_bool()).unwrap_or(false);
+            panel_w_logical = settings.get("panel_width").and_then(|v| v.as_i64()).unwrap_or(DEFAULT_PANEL_W as i64) as i32;
+            tile_cols = settings.get("tile_columns").and_then(|v| v.as_i64()).unwrap_or(4) as i32;
+            tile_h_logical = settings.get("tile_height").and_then(|v| v.as_i64()).unwrap_or(58) as i32;
+            accent_tiles = settings.get("accent_tiles").and_then(|v| v.as_bool()).unwrap_or(true);
+            toast_corner = settings.get("toast_corner").and_then(|v| v.as_str()).unwrap_or("auto").to_string();
+            tile_order = parse_tile_order(settings.get("tiles"));
+            muted_list = parse_source_keys(settings.get("muted"));
+            muted_apps = parse_string_list(settings.get("muted_apps"));
+            quiet_list = parse_source_keys(settings.get("quiet"));
+            quiet_apps = parse_string_list(settings.get("quiet_apps"));
+            if panel_open {
+                let (px, py, pw, ph) = panel_rect_phys_styled(
+                    scr_w,
+                    scr_h,
+                    panel_w_logical,
+                    scale,
+                    theme_cache.ui_style().is_modern(),
+                );
+                panel_w_phys = pw;
+                panel_h_phys = ph;
+                panel_geom = (px, py, pw, ph);
+                let _ = conn.configure_window(
+                    panel_win,
+                    &ConfigureWindowAux::new().x(px).y(py).width(pw).height(ph),
+                );
+                need_panel_repaint = true;
+            }
+            if toast_slots.iter().any(|s| s.visible) {
+                place_and_render_toasts(
+                    &conn,
+                    &mut toast_slots,
+                    &toast_queue,
+                    &store,
+                    &mut text_engine,
+                    &mut icon_loader,
+                    &toast_corner,
+                    &mut theme_cache,
+                );
+            }
+        }
+
+        let mut files_changed = false;
+        if let Some(ref mut w) = watcher {
+            if !w.drain_changes().is_empty() {
+                files_changed = true;
+            }
+        }
+        if theme_cache.refresh() {
+            theme_changed = true;
+        }
+        if files_changed || theme_changed {
+            if files_changed {
+                let raw = config::read(&cfg_path);
+                settings = keys.effective(&raw);
+            }
+            let new_mode = match theme_cache.snapshot().font_smoothing {
+                FontSmoothing::Off => TextMode::HardPixel,
+                FontSmoothing::On => TextMode::Smooth,
+            };
+            if new_mode != text_mode {
+                text_mode = new_mode;
+                if let Some(ref mut eng) = text_engine {
+                    eng.set_mode(new_mode);
+                }
+            }
+            if panel_open {
+                let (px, py, pw, ph) = panel_rect_phys_styled(
+                    scr_w,
+                    scr_h,
+                    panel_w_logical,
+                    scale,
+                    theme_cache.ui_style().is_modern(),
+                );
+                panel_w_phys = pw;
+                panel_h_phys = ph;
+                panel_geom = (px, py, pw, ph);
+                let _ = conn.configure_window(
+                    panel_win,
+                    &ConfigureWindowAux::new().x(px).y(py).width(pw).height(ph),
+                );
+                need_panel_repaint = true;
+            }
+            if toast_slots.iter().any(|s| s.visible) {
+                place_and_render_toasts(
+                    &conn,
+                    &mut toast_slots,
+                    &toast_queue,
+                    &store,
+                    &mut text_engine,
+                    &mut icon_loader,
+                    &toast_corner,
+                    &mut theme_cache,
+                );
+            }
+        }
+
+        if need_panel_repaint && panel_open {
+            repaint_panel_now!();
+        }
+
+        // Compute minimal sleep timeout: -1 (ZERO idle wakeups!) when completely idle!
+        let mut next_ms: Option<i32> = None;
+        let mut consider = |ms: u128| {
+            let clamped = ms.clamp(10, 60_000) as i32;
+            next_ms = Some(next_ms.map_or(clamped, |cur| cur.min(clamped)));
+        };
+        for sl in &toast_slots {
+            if let Some(exp) = sl.expires_at {
+                consider(exp.saturating_duration_since(Instant::now()).as_millis());
+            }
+        }
+        if let Some(uu) = undo_until {
+            consider(uu.saturating_duration_since(Instant::now()).as_millis());
+        }
+        if let Some(sd) = save_due {
+            consider(sd.saturating_duration_since(Instant::now()).as_millis());
+        }
+        if let Some(nxt_sn) = store.next_snooze_time() {
+            let left = ((nxt_sn - now_unix()).max(0.05) * 1000.0) as u128;
+            consider(left);
+        }
+        if dnd_own && dnd_until > 0.0 {
+            let left = ((dnd_until - now_unix()).max(0.05) * 1000.0) as u128;
+            consider(left);
+        }
+        if caffeine.active && caffeine.until > 0.0 {
+            let left = ((caffeine.until - now_unix()).max(0.05) * 1000.0) as u128;
+            consider(left);
+        }
+        if panel_open {
+            consider(1000);
+        }
+        let timeout_ms = next_ms.unwrap_or(-1);
+
+        let mut pfds = Vec::with_capacity(8);
+        pfds.push(libc::pollfd {
+            fd: xfd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        pfds.push(libc::pollfd {
+            fd: sfd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        pfds.push(libc::pollfd {
+            fd: wfd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        if ifd >= 0 {
+            pfds.push(libc::pollfd {
+                fd: ifd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        for cfd in server.client_fds() {
+            pfds.push(libc::pollfd {
+                fd: cfd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        unsafe {
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+        }
+    }
+
+    stop_flag.store(true, Ordering::SeqCst);
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+    caffeine.stop();
+    expire_undo(&mut store, &mut undo_close, &mut undo_until, &dbus_handle);
+    if store.dirty {
+        let _ = store.save();
+    }
+    hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+    for sl in &mut toast_slots {
+        sl.destroy(&conn);
+    }
+    if let Some(ref mut cm) = cursors {
+        cm.release(&conn);
+    }
+    let _ = conn.destroy_window(panel_win);
+    let _ = conn.free_gc(panel_gc);
+    let _ = conn.flush();
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_incoming_notification<F1, F2>(
+    inc: IncomingNotification,
+    store: &mut Store,
+    settings: &Map<String, Value>,
+    muted_list: &[(String, String)],
+    muted_apps: &[String],
+    quiet_list: &[(String, String)],
+    quiet_apps: &[String],
+    dnd_on: bool,
+    panel_open: bool,
+    conn: &RustConnection,
+    root_win: Window,
+    toast_slots: &mut [ToastSlot],
+    toast_queue: &mut VecDeque<Entry>,
+    text_engine: &mut Option<TextEngine>,
+    icon_loader: &mut IconLoader,
+    toast_corner: &str,
+    theme_cache: &mut ThemeCache,
+    dbus_handle: &Option<DbusHandle>,
+    received_count: &mut u64,
+    skipped_count: &mut u64,
+    muted_hits: &mut u64,
+    toasts_shown_count: &mut u64,
+    toasts_suppressed: &mut u64,
+    save_due: &mut Option<Instant>,
+    place_and_render_toasts: &F1,
+    fill_toast_slots: &F2,
+) where
+    F1: Fn(&RustConnection, &mut [ToastSlot], &VecDeque<Entry>, &Store, &mut Option<TextEngine>, &mut IconLoader, &str, &mut ThemeCache),
+    F2: Fn(&RustConnection, &mut [ToastSlot], &mut VecDeque<Entry>, &Store, &Map<String, Value>, &mut Option<TextEngine>, &mut IconLoader, &str, &mut ThemeCache, &mut u64),
+{
+    if inc.transient {
+        *skipped_count += 1;
+        return;
+    }
+    let keep_low = settings
+        .get("keep_low_urgency")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    if inc.urgency == 0 && !keep_low {
+        *skipped_count += 1;
+        return;
+    }
+    let key = if !inc.desktop_entry.is_empty() {
+        inc.desktop_entry.clone()
+    } else if !inc.app_name.is_empty() {
+        inc.app_name.clone()
+    } else {
+        "Notifications".to_string()
+    };
+    let app = if !inc.app_name.is_empty() {
+        inc.app_name.clone()
+    } else if !inc.desktop_entry.is_empty() {
+        inc.desktop_entry.clone()
+    } else {
+        "Notifications".to_string()
+    };
+    let key_l = key.to_lowercase();
+    if muted_list.iter().any(|(k, _)| k.to_lowercase() == key_l)
+        || is_app_muted_in(muted_apps, &app, &key)
+    {
+        *skipped_count += 1;
+        *muted_hits += 1;
+        if let Some(ref dh) = dbus_handle {
+            let _ = dh.tx.send(MainToDbus::EmitNotificationClosed {
+                nid: inc.nid,
+                reason: 2,
+            });
+        }
+        return;
+    }
+
+    let uid = store.new_uid();
+    let mut image_name = String::new();
+    let mut image_icon = String::new();
+    if let Some(ref raw) = inc.image_data {
+        let fname = format!("{uid}.png");
+        if dbus::save_raw_image_png(raw, &store.img_dir.join(&fname)) {
+            image_name = fname;
+        }
+    } else if !inc.image_path.is_empty() {
+        let p = inc.image_path.strip_prefix("file://").unwrap_or(&inc.image_path);
+        if p.starts_with('/') {
+            if let Ok(meta) = fs::metadata(p) {
+                if meta.is_file() && meta.len() < (64 << 20) {
+                    let fname = format!("{uid}.png");
+                    let dest = store.img_dir.join(&fname);
+                    if fs::copy(p, &dest).is_ok() {
+                        image_name = fname;
+                    }
+                }
+            }
+        } else {
+            image_icon = p.to_string();
+        }
+    }
+
+    let entry = Entry {
+        uid,
+        nid: inc.nid,
+        owner: inc.owner,
+        key: key.clone(),
+        app,
+        desktop: inc.desktop_entry,
+        icon: inc.app_icon,
+        summary: store::plain(&inc.summary, false).chars().take(500).collect(),
+        body: store::plain(&inc.body, true).chars().take(4000).collect(),
+        actions: inc.actions,
+        time: now_unix(),
+        image: image_name,
+        image_icon,
+        urgency: inc.urgency,
+        pid: inc.sender_pid,
+        resident: inc.resident,
+        snooze_until: 0.0,
+        reminded: false,
+        value: inc.value,
+        links: store::links(&inc.body),
+    };
+
+    let stored = store.add(entry, inc.replaces_id);
+    *received_count += 1;
+    *save_due = Some(Instant::now() + Duration::from_millis(400));
+
+    // Decide whether to show toast
+    let low_toasts = settings
+        .get("low_urgency_toasts")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let over_fs = settings
+        .get("toasts_over_fullscreen")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let is_quiet = quiet_list.iter().any(|(k, _)| k.to_lowercase() == key_l)
+        || is_app_in_list(quiet_apps, &stored.app, &key);
+
+    if lockwatch::is_session_locked() {
+        *toasts_suppressed += 1;
+        return;
+    }
+    if panel_open {
+        return;
+    }
+    if stored.urgency < 2 && (dnd_on || is_quiet) {
+        *toasts_suppressed += 1;
+        return;
+    }
+    if stored.urgency == 0 && !low_toasts {
+        return;
+    }
+    if !over_fs && active_window_fullscreen(conn, root_win) {
+        *toasts_suppressed += 1;
+        return;
+    }
+
+    // Replace existing shown toast if replaces_id matches
+    if inc.replaces_id != 0 {
+        if let Some(sl) = toast_slots
+            .iter_mut()
+            .find(|s| s.entry.as_ref().is_some_and(|e| e.nid == inc.replaces_id))
+        {
+            let cfg_ms = settings.get("toast_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            sl.ms = if inc.expire_timeout > 0 {
+                inc.expire_timeout as u64
+            } else if cfg_ms >= 1000 {
+                cfg_ms
+            } else {
+                5000
+            };
+            sl.sticky = stored.urgency >= 2 || stored.resident;
+            sl.layout = Some(compute_toast_layout(&stored, text_engine, 2.0));
+            sl.entry = Some(stored);
+            sl.layout = None; // recomputed with exact scale in place_and_render_toasts
+            sl.restart_timer();
+            place_and_render_toasts(
+                conn,
+                toast_slots,
+                toast_queue,
+                store,
+                text_engine,
+                icon_loader,
+                toast_corner,
+                theme_cache,
+            );
+            return;
+        }
+    }
+
+    toast_queue.push_back(stored);
+    while toast_queue.len() > TOAST_QUEUE_MAX {
+        toast_queue.pop_front();
+    }
+    fill_toast_slots(
+        conn,
+        toast_slots,
+        toast_queue,
+        store,
+        settings,
+        text_engine,
+        icon_loader,
+        toast_corner,
+        theme_cache,
+        toasts_shown_count,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// CLI Entrypoint
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliAction {
+    Help,
+    Hook,
+    Daemon,
+    Standalone,
+    Show,
+    Hide,
+    Toggle,
+    Dnd(Option<String>),
+    Stats,
+    Quit,
+    Restart,
+    Unknown(String),
+}
+
+pub fn parse_cli_action(args: &[String]) -> CliAction {
+    let a0 = args.first().map(|s| s.as_str()).unwrap_or("--toggle");
+    match a0 {
+        "-h" | "--help" => CliAction::Help,
+        "--status" | "--get" | "--set" | "--keys" => CliAction::Hook,
+        "--daemon" => CliAction::Daemon,
+        "--standalone" => CliAction::Standalone,
+        "--show" => CliAction::Show,
+        "--hide" => CliAction::Hide,
+        "--toggle" => CliAction::Toggle,
+        "--dnd" | "--toggle-dnd" | "--toggle-focus-assist" => CliAction::Dnd(args.get(1).cloned()),
+        "--stats" => CliAction::Stats,
+        "--quit" => CliAction::Quit,
+        "--restart" => CliAction::Restart,
+        other => CliAction::Unknown(other.to_string()),
+    }
+}
+
+fn spawn_detached_daemon() -> bool {
+    let mut cmd = paths::self_command("nfua-actioncenter");
+    cmd.arg("--daemon")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    paths::spawn_reaped(&mut cmd).is_ok()
+}
+
+fn cmd_restart(sock: &Path) -> i32 {
+    if env::vars().any(|(k, _)| k.starts_with("CLAUDE"))
+        && env::var("NFUA_AC_SERVER").map(|v| v.is_empty()).unwrap_or(true)
+    {
+        eprintln!("{APP}: --restart refused inside an automation session without $NFUA_AC_SERVER");
+        return 1;
+    }
+    let _ = ipc::ask(sock, "QUIT", Duration::from_secs(2));
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl {
+        if matches!(
+            ipc::ask(sock, "PING", Duration::from_millis(150)),
+            AskResult::NoServer
+        ) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    if !spawn_detached_daemon() {
+        eprintln!("{APP}: restart failed");
+        return 1;
+    }
+    let dl2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl2 {
+        if matches!(
+            ipc::ask(sock, "PING", Duration::from_millis(200)),
+            AskResult::Reply(_)
+        ) {
+            println!("{APP}: restarted");
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    eprintln!("{APP}: restart timed out");
+    1
+}
+
+pub fn __nfua_applet_main() -> std::process::ExitCode {
+    std::process::Termination::report(__nfua_orig_main())
+}
+
+fn __nfua_orig_main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let action = parse_cli_action(&args);
+    let keys = key_table();
+    let sock = socket_path();
+
+    match action {
+        CliAction::Help => {
+            println!(
+                "usage: nfua-actioncenter-rs [--daemon | --standalone | --show | --hide | --toggle | --dnd [on|off] | --toggle-dnd | --stats | --status | --get K | --set K=V | --keys [--json] | --quit | --restart]"
+            );
+            std::process::exit(0);
+        }
+        CliAction::Hook => {
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            let rc = cli::run_hooks(
+                &args,
+                APP,
+                &keys,
+                Some(&sock),
+                &config_path(),
+                true,
+                || {
+                    let mut m = Map::new();
+                    m.insert("visible".into(), json!(false));
+                    m.insert("unseen".into(), json!(0));
+                    m.insert("entries".into(), json!(0));
+                    m
+                },
+                || ipc::lock_pid(APP),
+                &mut out,
+                &mut err,
+            )
+            .unwrap_or(2);
+            std::process::exit(rc);
+        }
+        CliAction::Daemon => std::process::exit(run_daemon(false)),
+        CliAction::Standalone => std::process::exit(run_daemon(true)),
+        CliAction::Show => {
+            if matches!(ipc::ask(&sock, "SHOW", Duration::from_secs(3)), AskResult::Reply(_)) {
+                std::process::exit(0);
+            }
+            std::process::exit(run_daemon(true));
+        }
+        CliAction::Hide => {
+            let _ = ipc::ask(&sock, "HIDE", Duration::from_secs(2));
+            std::process::exit(0);
+        }
+        CliAction::Toggle => {
+            if matches!(ipc::ask(&sock, "TOGGLE", Duration::from_secs(3)), AskResult::Reply(_)) {
+                std::process::exit(0);
+            }
+            std::process::exit(run_daemon(true));
+        }
+        CliAction::Dnd(arg_val) => {
+            let cmd = if let Some(ref v) = arg_val {
+                format!("SET_DND {v}")
+            } else {
+                "TOGGLE_DND".into()
+            };
+            if matches!(ipc::ask(&sock, &cmd, Duration::from_secs(3)), AskResult::Reply(_)) {
+                std::process::exit(0);
+            }
+            let cp = config_path();
+            let cur = config::read(&cp)
+                .get("dnd")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let next = if let Some(v) = arg_val {
+                matches!(v.to_lowercase().as_str(), "1" | "true" | "on" | "yes")
+            } else {
+                !cur
+            };
+            let mut obj = Map::new();
+            obj.insert("dnd".into(), json!(next));
+            obj.insert("dnd_until".into(), json!(0.0));
+            let _ = config::merge_write(&cp, &obj, &[], true);
+            std::process::exit(0);
+        }
+        CliAction::Stats => {
+            match ipc::ask(&sock, "STATS", Duration::from_secs(3)) {
+                AskResult::Reply(s) => println!("{s}"),
+                _ => println!("not running"),
+            }
+            std::process::exit(0);
+        }
+        CliAction::Quit => {
+            match ipc::ask(&sock, "QUIT", Duration::from_secs(3)) {
+                AskResult::Reply(s) => println!("{s}"),
+                _ => println!("not running"),
+            }
+            std::process::exit(0);
+        }
+        CliAction::Restart => std::process::exit(cmd_restart(&sock)),
+        CliAction::Unknown(other) => {
+            eprintln!("{APP}: unknown argument: {other}");
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_palettes_match_look_py() {
+        let dark = panel_look(false, "#0078d7");
+        assert_eq!(dark.bg, (31, 31, 31));
+        assert_eq!(dark.card, (43, 43, 43));
+        assert_eq!(dark.tile, (58, 58, 58));
+        assert_eq!(dark.accent, (0, 120, 215));
+        assert_eq!(dark.crit, (196, 43, 28));
+
+        let light = panel_look(true, "#0078d7");
+        assert_eq!(light.bg, (228, 228, 228));
+        assert_eq!(light.card, (245, 245, 245));
+        assert_eq!(light.tile, (205, 205, 205));
+
+        let td = toast_look(false, "#0078d7");
+        assert_eq!(td.bg, (36, 36, 36));
+        assert_eq!(td.head, (27, 27, 27));
+        let tl = toast_look(true, "#0078d7");
+        assert_eq!(tl.bg, (242, 242, 242));
+        assert_eq!(tl.head, (224, 224, 224));
+    }
+
+    #[test]
+    fn test_store_plain_links_grouping_undo_snooze() {
+        assert_eq!(
+            store::plain("<b>Hello</b><br/>World &amp; <a href=\"https://example.org\">link</a>", true),
+            "Hello\nWorld & link"
+        );
+        let ls = store::links("Check <a href=\"https://nfua.org/docs\">here</a> or http://example.net/status.");
+        assert_eq!(ls, vec!["https://nfua.org/docs", "http://example.net/status"]);
+
+        let tmp = env::temp_dir().join(format!("nfua-ac-store-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut st = Store::new(Some(tmp.clone()));
+        st.load();
+        let u1 = st.new_uid();
+        st.add(
+            Entry {
+                uid: u1,
+                nid: 10,
+                owner: ":1.1".into(),
+                key: "Clock".into(),
+                app: "Clock".into(),
+                desktop: "".into(),
+                icon: "".into(),
+                summary: "Timer".into(),
+                body: "Done".into(),
+                actions: vec![("stop".into(), "Stop".into()), ("snooze".into(), "Snooze 5 min".into())],
+                time: 1000.0,
+                image: "".into(),
+                image_icon: "".into(),
+                urgency: 2,
+                pid: 0,
+                resident: true,
+                snooze_until: 0.0,
+                reminded: false,
+                value: None,
+                links: vec![],
+            },
+            0,
+        );
+        let u2 = st.new_uid();
+        st.add(
+            Entry {
+                uid: u2,
+                nid: 11,
+                owner: ":1.1".into(),
+                key: "System".into(),
+                app: "System".into(),
+                desktop: "".into(),
+                icon: "".into(),
+                summary: "Ready".into(),
+                body: "OK".into(),
+                actions: vec![],
+                time: 1005.0,
+                image: "".into(),
+                image_icon: "".into(),
+                urgency: 1,
+                pid: 0,
+                resident: false,
+                snooze_until: 0.0,
+                reminded: false,
+                value: Some(60),
+                links: vec![],
+            },
+            0,
+        );
+        assert_eq!(st.count(), 2);
+        let grps = st.groups(2000.0);
+        assert_eq!(grps.len(), 2);
+        assert_eq!(grps[0].0, "System");
+        assert_eq!(grps[1].0, "Clock");
+
+        // Undo
+        st.remove(u2, true);
+        assert_eq!(st.count(), 1);
+        assert_eq!(st.undo().len(), 1);
+        assert_eq!(st.count(), 2);
+
+        // Snooze + wake
+        st.snooze(u2, 1500.0);
+        assert_eq!(st.visible_count(1200.0), 1);
+        assert_eq!(st.snoozed_count(1200.0), 1);
+        let woke = st.wake_due(1600.0);
+        assert_eq!(woke.len(), 1);
+        assert!(woke[0].reminded);
+
+        // Persist + reload
+        st.save().unwrap();
+        let mut st2 = Store::new(Some(tmp.clone()));
+        st2.load();
+        assert_eq!(st2.count(), 2);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_taskbar_toast_spots_placement() {
+        let spots = toast_spots_phys(3840, 2160, 2.0, &[184, 184, 268], 744, 12, 8, "bottom-right");
+        assert_eq!(spots.len(), 3);
+        // Newest (index 2) is at bottom right; older ones stack upward
+        assert!(spots[2].1 > spots[1].1);
+        assert!(spots[1].1 > spots[0].1);
+        assert_eq!(spots[0].0, 3840 - 24 - 744);
+    }
+
+    #[test]
+    fn test_toast_action_buttons_layout() {
+        let e = Entry {
+            uid: 1,
+            nid: 1,
+            owner: ":1.1".into(),
+            key: "Clock".into(),
+            app: "Clock".into(),
+            desktop: "".into(),
+            icon: "".into(),
+            summary: "Timer finished".into(),
+            body: "Coffee timer (05:00) has ended.".into(),
+            actions: vec![
+                ("stop".into(), "Stop".into()),
+                ("snooze".into(), "Snooze 5 min".into()),
+                ("restart".into(), "Restart".into()),
+            ],
+            time: 1000.0,
+            image: "".into(),
+            image_icon: "".into(),
+            urgency: 2,
+            pid: 0,
+            resident: true,
+            snooze_until: 0.0,
+            reminded: false,
+            value: None,
+            links: vec![],
+        };
+        let mut eng = None;
+        let lay = compute_toast_layout(&e, &mut eng, 2.0);
+        assert_eq!(lay.buttons.len(), 3);
+        assert_eq!(lay.btn_rects.len(), 3);
+        let b0 = lay.btn_rects[0];
+        assert_eq!(lay.hit_test(b0.x + 5, b0.y + 5), Some(ToastHit::Btn("stop".into())));
+        assert_eq!(lay.hit_test(lay.close_rect.x + 4, lay.close_rect.y + 4), Some(ToastHit::Close));
+    }
+
+    #[test]
+    fn test_panel_rect_classic_vs_modern_inset() {
+        let classic = panel_rect_phys_styled(3840, 2160, DEFAULT_PANEL_W, 2.0, false);
+        assert_eq!(classic, crate::look::panel_rect_phys(3840, 2160, DEFAULT_PANEL_W, 2.0));
+        let modern = panel_rect_phys_styled(3840, 2160, DEFAULT_PANEL_W, 2.0, true);
+        // 8 lpx * 2.0 scale = 16 px inset on right, top, and bottom
+        assert_eq!(classic.0 - modern.0, 16);
+        assert_eq!(modern.1 - classic.1, 16);
+        assert_eq!(classic.2, modern.2);
+        assert_eq!(classic.3 - modern.3, 32);
+    }
+
+    #[test]
+    fn test_panel_layout_dual_mode_hit_targets() {
+        use nfua_common_rs::theme::UiStyle;
+
+        let tmp = env::temp_dir().join(format!("nfua-ac-layout-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut st = Store::new(Some(tmp.clone()));
+        let u1 = st.new_uid();
+        st.add(
+            Entry {
+                uid: u1,
+                nid: 42,
+                owner: ":1.1".into(),
+                key: "Files".into(),
+                app: "Files".into(),
+                desktop: "".into(),
+                icon: "".into(),
+                summary: "USB drive ready".into(),
+                body: "Mounted at /run/media/user/USB".into(),
+                actions: vec![
+                    ("open".into(), "Open folder".into()),
+                    ("always".into(), "Always open".into()),
+                    ("noop".into(), "Do nothing".into()),
+                ],
+                time: 1000.0,
+                image: "".into(),
+                image_icon: "".into(),
+                urgency: 1,
+                pid: 0,
+                resident: false,
+                snooze_until: 0.0,
+                reminded: false,
+                value: None,
+                links: vec![],
+            },
+            0,
+        );
+
+        let load = SystemLoad {
+            cpu: Some(18),
+            ram: Some(42),
+            gpu: Some(9),
+        };
+        let glance = RoomGlance::default();
+        let mixer = MixerSnapshot::default();
+        let wifi = WifiSnapshot::default();
+        let bt = BtSnapshot::default();
+        let tiles = vec![make_initial_tile("dnd", false, None)];
+        let open_groups = HashSet::new();
+        let expanded = HashSet::new();
+        let mut eng = None;
+
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            let state = PanelRenderState {
+                width: DEFAULT_PANEL_W,
+                height: 1020,
+                ui_style: style,
+                tile_cols: 4,
+                tile_h: 58,
+                accent_tiles: true,
+                collapsed: false,
+                edit_tiles: false,
+                awake: false,
+                awake_until: 0.0,
+                load: &load,
+                glance: &glance,
+                volume: Some((0.65, false)),
+                brightness: Some(80),
+                mixer_open: false,
+                mixer: &mixer,
+                sub_panel: SubPanel::None,
+                wifi: &wifi,
+                bt: &bt,
+                media: None,
+                tiles: &tiles,
+                hidden_tile_count: 0,
+                filter: "",
+                undo_n: 0,
+                sel: None,
+                open_groups: &open_groups,
+                expanded: &expanded,
+                hover: &None,
+                pressed: &None,
+                drag: &None,
+                sb_drag: false,
+                swipe: None,
+                drag_tile_id: None,
+                scroll: 0,
+                now: 1200.0,
+            };
+            let lay = compute_panel_layout(&st, &state, &mut eng, 2.0);
+            assert_eq!(
+                lay.hit_test(lay.awake_rect.x + 12, lay.awake_rect.y + lay.awake_rect.h / 2),
+                Some(PanelHit::Awake)
+            );
+            assert_eq!(
+                lay.hit_test(lay.clear_rect.x + lay.clear_rect.w / 2, lay.clear_rect.y + lay.clear_rect.h / 2),
+                Some(PanelHit::ClearAll)
+            );
+            assert_eq!(
+                lay.hit_test(lay.manage_rect.x + lay.manage_rect.w / 2, lay.manage_rect.y + lay.manage_rect.h / 2),
+                Some(PanelHit::Manage)
+            );
+            assert_eq!(
+                lay.hit_test(lay.vol_track.x + lay.vol_track.w / 2, lay.vol_track.y + lay.vol_track.h / 2),
+                Some(PanelHit::Vol)
+            );
+            assert_eq!(
+                lay.hit_test(lay.bri_track.x + lay.bri_track.w / 2, lay.bri_track.y + lay.bri_track.h / 2),
+                Some(PanelHit::Bri)
+            );
+            assert!(lay.hits.iter().any(|(h, _)| h == &PanelHit::CardBtn(u1, "open".into())));
+            assert!(lay.hits.iter().any(|(h, _)| h == &PanelHit::CardBtn(u1, "always".into())));
+            assert!(lay.hits.iter().any(|(h, _)| h == &PanelHit::CardBtn(u1, "noop".into())));
+            if style.is_modern() {
+                assert_eq!(lay.awake_rect.h, 28);
+                assert_eq!(lay.clear_rect.h, 26);
+            } else {
+                assert_eq!(lay.awake_rect.h, 24);
+                assert_eq!(lay.clear_rect.h, render::HEAD_H);
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_mpris_metadata_parsing_and_player_selection() {
+        use std::collections::HashMap;
+        use zbus::zvariant::{OwnedValue, Value as ZValue};
+
+        let mut md: HashMap<String, OwnedValue> = HashMap::new();
+        md.insert(
+            "xesam:title".into(),
+            OwnedValue::try_from(ZValue::from("Midnight City")).unwrap(),
+        );
+        md.insert(
+            "xesam:artist".into(),
+            OwnedValue::try_from(ZValue::from(vec!["M83", "Synth"])).unwrap(),
+        );
+        md.insert(
+            "mpris:artUrl".into(),
+            OwnedValue::try_from(ZValue::from("file:///tmp/my%20cover.png")).unwrap(),
+        );
+
+        let mut props_playing: HashMap<String, OwnedValue> = HashMap::new();
+        props_playing.insert(
+            "PlaybackStatus".into(),
+            OwnedValue::try_from(ZValue::from("Playing")).unwrap(),
+        );
+        props_playing.insert("Metadata".into(), OwnedValue::try_from(md).unwrap());
+        props_playing.insert(
+            "CanGoNext".into(),
+            OwnedValue::try_from(ZValue::from(true)).unwrap(),
+        );
+        props_playing.insert(
+            "CanGoPrevious".into(),
+            OwnedValue::try_from(ZValue::from(false)).unwrap(),
+        );
+        props_playing.insert(
+            "CanPause".into(),
+            OwnedValue::try_from(ZValue::from(true)).unwrap(),
+        );
+
+        let p1 = system::parse_mpris_player_props(
+            "org.mpris.MediaPlayer2.mpv.instance42",
+            None,
+            &props_playing,
+        )
+        .expect("playing mpv player should parse");
+        assert_eq!(p1.name, "Mpv");
+        assert_eq!(p1.title, "Midnight City");
+        assert_eq!(p1.artist, "M83, Synth");
+        assert_eq!(p1.art, "file:///tmp/my%20cover.png");
+        assert!(p1.can_next);
+        assert!(!p1.can_prev);
+        assert!(p1.can_play);
+
+        // Idle Stopped player without title must be skipped
+        let mut props_idle: HashMap<String, OwnedValue> = HashMap::new();
+        props_idle.insert(
+            "PlaybackStatus".into(),
+            OwnedValue::try_from(ZValue::from("Stopped")).unwrap(),
+        );
+        assert!(system::parse_mpris_player_props(
+            "org.mpris.MediaPlayer2.vlc",
+            Some("VLC"),
+            &props_idle
+        )
+        .is_none());
+
+        // Selection prefers Playing over Paused
+        let paused = MediaPlayer {
+            bus: "org.mpris.MediaPlayer2.audacious".into(),
+            name: "Audacious".into(),
+            status: "Paused".into(),
+            title: "Paused Track".into(),
+            artist: "Band".into(),
+            art: "".into(),
+            can_next: true,
+            can_prev: true,
+            can_play: true,
+        };
+        let best = system::select_best_media_player(vec![paused.clone(), p1.clone()]).unwrap();
+        assert_eq!(best.bus, p1.bus);
+        assert_eq!(best.status, "Playing");
+        assert_eq!(system::fallback_mpris_name("org.mpris.MediaPlayer2.spotify"), "Spotify");
+    }
+
+    #[test]
+    fn test_brightness_sysfs_and_ha_config_parsing() {
+        let tmp = env::temp_dir().join(format!("nfua-ac-sysfs-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let bl = tmp.join("class/backlight/amdgpu_bl0");
+        fs::create_dir_all(&bl).unwrap();
+        fs::write(bl.join("brightness"), "150\n").unwrap();
+        fs::write(bl.join("max_brightness"), "200\n").unwrap();
+        assert_eq!(system::read_sysfs_backlight(&tmp), Some(75));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // HA config parsing
+        let cfg = system::parse_ha_config(
+            r#"{"url":"http://127.0.0.1:8123/","switch":"switch.fan","title":"Room Fan","co2":"sensor.co2","temperature":"sensor.temp"}"#,
+        )
+        .expect("valid HA config");
+        assert_eq!(cfg.urls, vec!["http://127.0.0.1:8123"]);
+        assert_eq!(cfg.switch, "switch.fan");
+        assert_eq!(cfg.title, "Room Fan");
+        assert_eq!(cfg.co2, "sensor.co2");
+        assert_eq!(cfg.temperature, "sensor.temp");
+        assert!(system::parse_ha_config("{}").is_none());
+    }
+
+    #[test]
+    fn test_wifi_and_bt_parsers_and_subpanel_layout() {
+        use nfua_common_rs::theme::UiStyle;
+
+        let nm_out = "*:Home\\:5G:84:WPA2\n :Home\\:5G:42:WPA2\n :GuestNet:65:--\n :Office:91:WPA3\n";
+        let aps = system::parse_nmcli_wifi_list(nm_out);
+        assert_eq!(aps.len(), 3);
+        assert_eq!(aps[0].ssid, "Home:5G");
+        assert!(aps[0].active);
+        assert!(aps[0].secure);
+        assert_eq!(aps[0].signal, 84);
+        assert_eq!(aps[1].ssid, "Office");
+        assert_eq!(aps[2].ssid, "GuestNet");
+        assert!(!aps[2].secure);
+
+        let bt_list = "Device AA:BB:CC:DD:EE:01 Studio Headphones\nDevice 11:22:33:44:55:66 Mouse\n";
+        let devs = system::parse_bluetoothctl_devices(bt_list);
+        assert_eq!(devs.len(), 2);
+        let info = "Device AA:BB:CC:DD:EE:01\n\tAlias: Studio Headphones\n\tIcon: audio-headphones\n\tConnected: yes\n\tBattery Percentage: 0x50 (80)\n";
+        let parsed = system::parse_bluetoothctl_info(&devs[0].0, &devs[0].1, info);
+        assert!(parsed.connected);
+        assert_eq!(parsed.battery, Some(80));
+        assert_eq!(parsed.kind, "headset");
+        assert_eq!(system::bt_device_line(&parsed), "Connected · 80 %");
+
+        // Sub-panel layout hit testing
+        let tmp = env::temp_dir().join(format!("nfua-ac-sub-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let st = Store::new(Some(tmp.clone()));
+        let load = SystemLoad::default();
+        let glance = RoomGlance::default();
+        let mixer = MixerSnapshot::default();
+        let wifi = WifiSnapshot { powered: true, aps };
+        let bt = BtSnapshot {
+            present: true,
+            powered: true,
+            devices: vec![parsed],
+        };
+        let tiles = vec![make_initial_tile("wifi", false, None)];
+        let open_groups = HashSet::new();
+        let expanded = HashSet::new();
+        let mut eng = None;
+
+        let state = PanelRenderState {
+            width: DEFAULT_PANEL_W,
+            height: 1020,
+            ui_style: UiStyle::Modern,
+            tile_cols: 4,
+            tile_h: 58,
+            accent_tiles: true,
+            collapsed: false,
+            edit_tiles: false,
+            awake: false,
+            awake_until: 0.0,
+            load: &load,
+            glance: &glance,
+            volume: Some((0.5, false)),
+            brightness: Some(70),
+            mixer_open: false,
+            mixer: &mixer,
+            sub_panel: SubPanel::Wifi,
+            wifi: &wifi,
+            bt: &bt,
+            media: None,
+            tiles: &tiles,
+            hidden_tile_count: 0,
+            filter: "",
+            undo_n: 0,
+            sel: None,
+            open_groups: &open_groups,
+            expanded: &expanded,
+            hover: &None,
+            pressed: &None,
+            drag: &None,
+            sb_drag: false,
+            swipe: None,
+            drag_tile_id: None,
+            scroll: 0,
+            now: 1200.0,
+        };
+        let lay = compute_panel_layout(&st, &state, &mut eng, 2.0);
+        assert!(lay.sub_rect.is_some());
+        assert!(lay.hits.iter().any(|(h, _)| h == &PanelHit::WifiApRow("Home:5G".into())));
+        assert!(lay.hits.iter().any(|(h, _)| h == &PanelHit::SubAllSettings));
+        assert!(lay.hits.iter().any(|(h, _)| h == &PanelHit::SubPower));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_notification_retention_pruning_and_cli_restart() {
+        let tmp = env::temp_dir().join(format!("nfua-ac-prune-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut st = Store::new(Some(tmp.clone()));
+        st.load();
+        let now = 10_000_000.0;
+        let mk = |uid: u64, time: f64, snooze: f64| Entry {
+            uid,
+            nid: uid as u32,
+            owner: ":1.1".into(),
+            key: "App".into(),
+            app: "App".into(),
+            desktop: "".into(),
+            icon: "".into(),
+            summary: format!("Item {uid}"),
+            body: "".into(),
+            actions: vec![],
+            time,
+            image: "".into(),
+            image_icon: "".into(),
+            urgency: 1,
+            pid: 0,
+            resident: false,
+            snooze_until: snooze,
+            reminded: false,
+            value: None,
+            links: vec![],
+        };
+        // 40 days old (pruned)
+        st.add(mk(1, now - 40.0 * 86_400.0, 0.0), 0);
+        // 40 days old but actively snoozed into the future (kept)
+        st.add(mk(2, now - 40.0 * 86_400.0, now + 3600.0), 0);
+        // 5 days old (kept)
+        st.add(mk(3, now - 5.0 * 86_400.0, 0.0), 0);
+
+        // 0 days disables pruning
+        assert_eq!(st.prune_older_than(0, now), 0);
+        assert_eq!(st.count(), 3);
+
+        // 30 days prunes only entry 1
+        assert_eq!(st.prune_older_than(30, now), 1);
+        assert_eq!(st.count(), 2);
+        assert!(st.get(1).is_none());
+        assert!(st.get(2).is_some());
+        assert!(st.get(3).is_some());
+
+        // notifyrc pruning
+        let rc = "[Applications][oldapp]\nSeen=true\n\n[Applications][customgone]\nShowPopups=false\n\n[Applications][alive]\nInstalled=false\nSeen=true\n";
+        let (pruned_rc, rep) = store::prune_notifyrc_text(rc, |a| a == "alive");
+        assert_eq!(rep.dropped, vec!["oldapp"]);
+        assert_eq!(rep.marked, vec!["customgone"]);
+        assert_eq!(rep.unmarked, vec!["alive"]);
+        assert!(!pruned_rc.contains("[Applications][oldapp]"));
+        assert!(pruned_rc.contains("Installed=false"));
+
+        // CLI --restart parsing
+        assert_eq!(parse_cli_action(&["--restart".into()]), CliAction::Restart);
+        assert_eq!(parse_cli_action(&["--daemon".into()]), CliAction::Daemon);
+        assert_eq!(parse_cli_action(&[]), CliAction::Toggle);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_right_click_mute_toggles_muted_apps() {
+        let mut muted_apps: Vec<String> = Vec::new();
+        assert!(!is_app_muted_in(&muted_apps, "Discord", "discord"));
+
+        // Right-click "Mute pop-ups from Discord" adds to muted_apps
+        assert!(toggle_muted_app(&mut muted_apps, "Discord", "discord"));
+        assert_eq!(muted_apps, vec!["Discord".to_string()]);
+        assert!(is_app_muted_in(&muted_apps, "Discord", "discord"));
+        assert!(is_app_muted_in(&muted_apps, "discord", ""));
+
+        // KeyTable validates and round-trips muted_apps config cleanly
+        let keys = key_table();
+        let mut raw = Map::new();
+        raw.insert("muted_apps".into(), json!(muted_apps));
+        let eff = keys.effective(&raw);
+        let loaded = parse_string_list(eff.get("muted_apps"));
+        assert_eq!(loaded, vec!["Discord".to_string()]);
+
+        // Right-click "Unmute pop-ups from Discord" removes cleanly
+        assert!(!toggle_muted_app(&mut muted_apps, "Discord", "discord"));
+        assert!(muted_apps.is_empty());
+        assert!(!is_app_muted_in(&muted_apps, "Discord", "discord"));
+    }
+
+    #[test]
+    fn test_toast_pin_suppresses_autodismiss_and_quiet_mute_updates_lists() {
+        let now = Instant::now();
+        let expired = Some(now - Duration::from_secs(1));
+        let future = Some(now + Duration::from_secs(5));
+
+        // Normal expired toast auto-dismisses
+        assert!(toast_should_auto_dismiss(false, false, false, false, expired, now));
+        // Unexpired toast does not auto-dismiss
+        assert!(!toast_should_auto_dismiss(false, false, false, false, future, now));
+        // Pinned toast NEVER auto-dismisses even when past expiry
+        assert!(!toast_should_auto_dismiss(true, false, false, false, expired, now));
+        // Toast with open context menu NEVER auto-dismisses even when past expiry
+        assert!(!toast_should_auto_dismiss(false, false, true, false, expired, now));
+        // Hovered toast does not auto-dismiss
+        assert!(!toast_should_auto_dismiss(false, false, false, true, expired, now));
+
+        // Toast layout hit-tests Options gear button next to Close
+        let mut eng = TextEngine::new(None);
+        let e = Entry {
+            uid: 1,
+            nid: 1,
+            owner: String::new(),
+            key: "chat".into(),
+            app: "ChatApp".into(),
+            desktop: String::new(),
+            icon: String::new(),
+            summary: "New message".into(),
+            body: "Hello from toast".into(),
+            actions: vec![],
+            time: 0.0,
+            image: String::new(),
+            image_icon: String::new(),
+            urgency: 1,
+            pid: 0,
+            resident: false,
+            snooze_until: 0.0,
+            reminded: false,
+            value: None,
+            links: vec![],
+        };
+        let lay = compute_toast_layout(&e, &mut eng, 2.0);
+        assert!(lay.options_rect.x + lay.options_rect.w <= lay.close_rect.x);
+        assert_eq!(
+            lay.hit_test(lay.options_rect.x + 4, lay.options_rect.y + 4),
+            Some(ToastHit::Options)
+        );
+        assert_eq!(
+            lay.hit_test(lay.close_rect.x + 4, lay.close_rect.y + 4),
+            Some(ToastHit::Close)
+        );
+
+        // Quiet and Mute updates keep quiet_apps & muted_apps mutually exclusive and round-trip via KeyTable
+        let mut quiet_apps: Vec<String> = Vec::new();
+        let mut muted_apps: Vec<String> = Vec::new();
+        set_app_quiet(&mut quiet_apps, &mut muted_apps, "ChatApp", "chat");
+        assert!(is_app_in_list(&quiet_apps, "ChatApp", "chat"));
+        assert!(!is_app_muted_in(&muted_apps, "ChatApp", "chat"));
+
+        // Switching to muted removes from quiet_apps and adds to muted_apps
+        set_app_muted(&mut quiet_apps, &mut muted_apps, "ChatApp", "chat");
+        assert!(!is_app_in_list(&quiet_apps, "ChatApp", "chat"));
+        assert!(is_app_muted_in(&muted_apps, "ChatApp", "chat"));
+
+        // Switching back to quiet removes from muted_apps and adds to quiet_apps
+        set_app_quiet(&mut quiet_apps, &mut muted_apps, "ChatApp", "chat");
+        assert!(is_app_in_list(&quiet_apps, "ChatApp", "chat"));
+        assert!(!is_app_muted_in(&muted_apps, "ChatApp", "chat"));
+
+        let keys = key_table();
+        let mut raw = Map::new();
+        raw.insert("quiet_apps".into(), json!(quiet_apps));
+        raw.insert("muted_apps".into(), json!(muted_apps));
+        let eff = keys.effective(&raw);
+        assert_eq!(parse_string_list(eff.get("quiet_apps")), vec!["ChatApp".to_string()]);
+        assert!(parse_string_list(eff.get("muted_apps")).is_empty());
+    }
+}

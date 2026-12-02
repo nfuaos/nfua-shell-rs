@@ -1,0 +1,14 @@
+[package]
+name = "nfua-snip-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Drop-in Rust 4K MIT-SHM screenshot & color-picker daemon with R12 grab-safe delay"
+
+[dependencies]
+nfua-common-rs = { path = "../../crates/nfua-common-rs" }
+libc.workspace = true
+png.workspace = true
+serde_json.workspace = true
+x11rb.workspace = true

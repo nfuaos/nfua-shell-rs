@@ -1,0 +1,792 @@
+//! Comprehensive, strictly fenced unit & integration tests for `nfua-shell-rs`.
+//! Every filesystem / process / slot test uses a private temp directory cleaned
+//! up on exit; live desktop daemons are NEVER touched or restarted.
+
+use crate::brand::{check_slots_manifest, parse_rules, scan_paths};
+use crate::doctor::{canon_hotkey, programs_of, sudo_change_findings};
+use crate::env_paths::{
+    fnmatch, is_interpreter, shlex_join, shlex_split, AppSpec, PackagedSpec, RestartSpec,
+    ShellContext, TestSpec,
+};
+use crate::licences::{
+    classify, dep5, detect_spdx, notice_of, release_problems, root_licence_file, shipped,
+    source_holders, CODE,
+};
+use crate::parse_cli;
+use crate::proc_scan::{display_key, on_real_display};
+use crate::regex_lite::Regex;
+use crate::restart::{restart_plan, unit_command};
+use crate::sha256::sha256_hex;
+use crate::status::{pretty_json_1, read_json, theme_of};
+use crate::test_runner::{
+    claim_slot, conflict_keys, drop_tickets, failing_lines, job_order, output_problems,
+    parse_counts, run_suite, slot_holders, strip_ansi,
+};
+use crate::toml_lite;
+use crate::units::{is_old, leftover_scope, shown_cmd, unit_state, UnitSpec};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "nfua-rust-lab-shell-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn mock_ctx(base: &Path) -> ShellContext {
+    let here = base.join("nfua-shell");
+    let cache = base.join("cache");
+    let home = base.join("home");
+    let _ = fs::create_dir_all(&here);
+    let _ = fs::create_dir_all(&cache);
+    let _ = fs::create_dir_all(&home);
+    ShellContext {
+        here,
+        root: base.to_path_buf(),
+        home: home.clone(),
+        cache,
+        autostart_dir: home.join(".config/autostart"),
+        packaged_root: base.join("pkg"),
+        system_bin: vec![base.join("sysbin")],
+        legacy: BTreeMap::new(),
+        agent_prefixes: vec!["AGENT_MARKER_".into()],
+        keep_displays: BTreeSet::from([":99".into()]),
+        packaged_dirs: BTreeMap::new(),
+        packaged_commands: BTreeMap::new(),
+        packaged_launchers: BTreeMap::new(),
+        packaged_autostart: BTreeMap::new(),
+        test_slots: Some(4),
+        test_slots_light: Some(6),
+        apps: Vec::new(),
+    }
+}
+
+fn mock_app(id: &str, dir: &str, kind: &str, order: i64, base: &Path) -> AppSpec {
+    AppSpec {
+        id: id.into(),
+        name: id.to_uppercase(),
+        dir: dir.into(),
+        new_dir: dir.into(),
+        old_dirs: Vec::new(),
+        path: base.join(dir),
+        kind: kind.into(),
+        launcher: None,
+        hotkeys: Vec::new(),
+        autostart: Vec::new(),
+        startup_items: Vec::new(),
+        unit: None,
+        order,
+        procs: Vec::new(),
+        status: None,
+        status_kind: "json".into(),
+        status_limit: None,
+        status_needs: None,
+        restart: None,
+        switched_on_when: None,
+        theme: None,
+        theme_scaled: Vec::new(),
+        x_events: None,
+        shares: None,
+        distro: true,
+        not_shipped: Vec::new(),
+        packaged: PackagedSpec::default(),
+        derived_licence: BTreeMap::new(),
+        root_licence: None,
+        copyright: None,
+        no_test: None,
+        tests: Vec::new(),
+        not_run: Vec::new(),
+    }
+}
+
+#[test]
+fn test_sha256_vectors() {
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+}
+
+#[test]
+fn test_toml_lite_nested_tables_and_arrays() {
+    let sample = r#"
+# Top comment
+test_slots = 6
+test_slots_light = 8
+
+[[app]]
+id = "demo"
+name = "Demo App"
+dir = "nfua-demo"
+kind = "resident"
+order = 10
+procs = [
+  { script = "nfua-demo/run.py", args = ["--daemon"], role = "main" },
+]
+restart = { how = "own", cmd = ["/usr/bin/true"], default = false, why = "busy" }
+
+[[app.test]]
+name = "unit"
+cmd = "bash tests/unit.sh"
+timeout = 120
+light = true
+"#;
+    let tbl = toml_lite::parse(sample).unwrap();
+    assert_eq!(tbl.get("test_slots").and_then(|v| v.as_i64()), Some(6));
+    assert_eq!(tbl.get("test_slots_light").and_then(|v| v.as_i64()), Some(8));
+    let apps = tbl.get("app").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(apps.len(), 1);
+    let a = &apps[0];
+    assert_eq!(a.get("id").and_then(|v| v.as_str()), Some("demo"));
+    let tests = a.get("test").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(tests.len(), 1);
+    assert_eq!(tests[0].get("light").and_then(|v| v.as_bool()), Some(true));
+}
+
+#[test]
+fn test_regex_lite_lookaround_and_blanking() {
+    let rx = Regex::new(r"(?<![A-Za-z0-9])alpha(?![A-Za-z0-9])").unwrap();
+    assert!(rx.is_match("hello alpha world"));
+    assert!(!rx.is_match("hello alpha1 world"));
+    assert_eq!(rx.blank_matches("x alpha y"), "x       y");
+
+    let rx_ic = Regex::new_icase(r"^(?:license|licence)\s*:\s*MIT$").unwrap();
+    assert!(rx_ic.is_match("Licence: mit"));
+    assert!(!rx_ic.is_match("Other: mit"));
+
+    let rx_lb = Regex::new(r#"(?<=["'])token(?=["'])"#).unwrap();
+    assert!(rx_lb.is_match(r#"val = "token""#));
+    assert!(!rx_lb.is_match("val = token"));
+}
+
+#[test]
+fn test_cli_parsing_parity() {
+    let args: Vec<String> = vec!["--status", "--json", "search"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let cli = parse_cli(&args, true).unwrap();
+    assert_eq!(cli.mode.as_deref(), Some("--status"));
+    assert!(cli.json);
+    assert_eq!(cli.names, vec!["search"]);
+    assert_eq!(cli.wait_min, 0);
+
+    // Non-TTY defaults to 90-minute wait.
+    let cli_bg = parse_cli(&["--test".into(), "shell".into()], false).unwrap();
+    assert_eq!(cli_bg.wait_min, 90);
+
+    // Explicit --no-wait overrides non-TTY default.
+    let cli_nw = parse_cli(&["--test".into(), "--no-wait".into()], false).unwrap();
+    assert_eq!(cli_nw.wait_min, 0);
+
+    // --wait=15 and repeatable --tree and --jobs=4.
+    let cli_complex = parse_cli(
+        &[
+            "--test".into(),
+            "--wait=15".into(),
+            "--jobs=4".into(),
+            "--tree".into(),
+            "/tmp/a".into(),
+            "--tree=/tmp/b".into(),
+            "--no-static-gate".into(),
+        ],
+        true,
+    )
+    .unwrap();
+    assert_eq!(cli_complex.wait_min, 15);
+    assert_eq!(cli_complex.jobs, Some(4));
+    assert_eq!(cli_complex.trees, vec!["/tmp/a", "/tmp/b"]);
+    assert!(cli_complex.no_static_gate);
+
+    // Multiple modes refused.
+    assert!(parse_cli(&["--status".into(), "--doctor".into()], true).is_err());
+    // Unknown flag refused.
+    assert!(parse_cli(&["--bogus-flag".into()], true).is_err());
+    // Invalid profile refused.
+    assert!(parse_cli(&["--test".into(), "--profile".into(), "toaster".into()], true).is_err());
+}
+
+#[test]
+fn test_shlex_fnmatch_and_env_filters() {
+    let words = shlex_split(r#"sh -c 'exec "$HOME/.local/bin/demo" --flag' # comment"#, true).unwrap();
+    assert_eq!(words, vec!["sh", "-c", r#"exec "$HOME/.local/bin/demo" --flag"#]);
+    assert_eq!(
+        shlex_join(&["echo".into(), "hello world".into(), "plain".into()]),
+        "echo 'hello world' plain"
+    );
+    assert!(fnmatch("assets/icon_16.png", "assets/*.png"));
+    assert!(!fnmatch("assets/icon_16.svg", "assets/*.png"));
+    assert!(is_interpreter("python3.12"));
+    assert!(is_interpreter("bash"));
+    assert!(!is_interpreter("nfua-osd"));
+
+    let tmp = TempDir::new("env");
+    let ctx = mock_ctx(tmp.path());
+    assert!(ctx.keep_env("__NV_PRIME_RENDER_OFFLOAD", &[]));
+    assert!(ctx.keep_env("DISPLAY", &[]));
+    assert!(!ctx.keep_env("AGENT_MARKER_FOO", &[]));
+    assert!(!ctx.keep_env("INVOCATION_ID", &[]));
+    assert!(!ctx.keep_env("MEMORY_PRESSURE_WATCH", &[]));
+    assert!(!ctx.keep_env("_", &[]));
+}
+
+#[test]
+fn test_display_key_and_real_displays() {
+    assert_eq!(display_key(Some(":0")).as_deref(), Some(":0"));
+    assert_eq!(display_key(Some(":0.0")).as_deref(), Some(":0"));
+    assert_eq!(display_key(Some("unix:12")).as_deref(), Some(":12"));
+    assert_eq!(display_key(Some("")).as_deref(), Some(""));
+    assert_eq!(display_key(Some("remotehost:10")), None);
+
+    let real = vec![":0".to_string()];
+    let mut env_ok = BTreeMap::new();
+    env_ok.insert("DISPLAY".into(), ":0.0".into());
+    assert!(on_real_display(&env_ok, &real));
+
+    let mut env_test = BTreeMap::new();
+    env_test.insert("DISPLAY".into(), ":125".into());
+    assert!(!on_real_display(&env_test, &real));
+}
+
+#[test]
+fn test_status_json_and_theme_of() {
+    let raw = "banner line\n{\"running\": true, \"theme\": \"dark\", \"theme_which\": \"shell\"}";
+    let parsed = read_json(raw).unwrap();
+    let th = theme_of(Some(&parsed), ("dark", "dark")).unwrap();
+    assert_eq!(th.follows, Some(true));
+    assert_eq!(th.text, "dark (shell), follows");
+
+    let mismatch = theme_of(Some(&parsed), ("light", "light")).unwrap();
+    assert_eq!(mismatch.follows, Some(false));
+    assert_eq!(mismatch.text, "dark (shell), file says light");
+
+    let pinned = json!({"theme": "light", "theme_which": "apps", "theme_setting": "light"});
+    let pth = theme_of(Some(&pinned), ("dark", "dark")).unwrap();
+    assert_eq!(pth.follows, Some(false));
+    assert_eq!(pth.text, "light (apps), pinned light");
+
+    let always = json!({"theme": "dark"});
+    let ath = theme_of(Some(&always), ("light", "light")).unwrap();
+    assert_eq!(ath.follows, None);
+    assert_eq!(ath.text, "dark, always dark");
+
+    assert!(pretty_json_1(&json!({"a": 1})).contains("\n \"a\": 1\n"));
+}
+
+#[test]
+fn test_units_matching_and_plan() {
+    let u = UnitSpec {
+        name: "nfua-explorer".into(),
+        app: "explorer".into(),
+        description: "File Explorer (background)".into(),
+        exec: vec!["/usr/bin/true".into()],
+        old: vec!["legacy-explorer".into(), "nfua-explorer-*".into()],
+        main: true,
+        restart: None,
+    };
+    assert!(!is_old("nfua-explorer", &u));
+    assert!(is_old("nfua-explorer-1795119022", &u));
+    assert!(!is_old("nfua-explorer-helper", &u));
+    assert!(is_old("legacy-explorer", &u));
+
+    let mut tbl = BTreeMap::new();
+    tbl.insert(
+        "nfua-explorer".into(),
+        ("active".into(), "running".into(), "File Explorer (background)".into()),
+    );
+    tbl.insert(
+        "nfua-explorer-999".into(),
+        ("failed".into(), "failed".into(), "old".into()),
+    );
+    let st = unit_state(&u, &tbl);
+    assert_eq!(st.state, "active");
+    assert_eq!(st.old, vec![("nfua-explorer-999".into(), "failed".into())]);
+
+    let cmd = vec![
+        "systemd-run".into(),
+        "-E".into(),
+        "A=1".into(),
+        "-E".into(),
+        "B=2".into(),
+        "/bin/true".into(),
+    ];
+    let (shown, n) = shown_cmd(&cmd);
+    assert_eq!(shown, vec!["systemd-run", "/bin/true"]);
+    assert_eq!(n, 2);
+
+    let sc = leftover_scope("nfua-explorer", Some(1_700_000_000), 1);
+    assert!(sc.starts_with("nfua-explorer-leftovers-"));
+    assert!(sc.ends_with("-1.scope"));
+}
+
+#[test]
+fn test_restart_plan_and_unit_command_fenced() {
+    let tmp = TempDir::new("restart");
+    let mut ctx = mock_ctx(tmp.path());
+
+    let mut exp = mock_app("explorer", "nfua-explorer", "resident", 40, tmp.path());
+    exp.restart = Some(RestartSpec {
+        how: "systemd-run".into(),
+        cmd: Vec::new(),
+        exec: vec!["/bin/true".into()],
+        quit: Vec::new(),
+        unit: Some("nfua-explorer".into()),
+        doc: "doc".into(),
+        default_restart: false,
+        why: "closes windows".into(),
+        also: vec!["desktop".into()],
+        busy_key: None,
+        busy_keys: Vec::new(),
+        drop_env: vec!["SECRET_".into()],
+    });
+    let mut desk = mock_app("desktop", "nfua-desktop", "resident", 60, tmp.path());
+    desk.restart = Some(RestartSpec {
+        how: "own".into(),
+        cmd: vec!["/bin/true".into()],
+        exec: Vec::new(),
+        quit: Vec::new(),
+        unit: None,
+        doc: "doc".into(),
+        default_restart: true,
+        why: String::new(),
+        also: Vec::new(),
+        busy_key: None,
+        busy_keys: Vec::new(),
+        drop_env: Vec::new(),
+    });
+    let calc = mock_app("calc", "nfua-calc", "ondemand", 200, tmp.path());
+    ctx.apps = vec![exp.clone(), desk, calc];
+
+    // Bare --restart skips explorer (default=false), includes desktop, skips calc.
+    let bare = restart_plan(&ctx, &[], &[]).unwrap();
+    assert_eq!(bare.len(), 2);
+    assert_eq!(bare[0].0.id, "explorer");
+    assert!(bare[0].1.as_deref().unwrap().contains("left out"));
+    assert_eq!(bare[1].0.id, "desktop");
+    assert!(bare[1].1.is_none());
+
+    // Naming explorer pulls desktop via `also`, in order 40 -> 60.
+    let named = restart_plan(&ctx, &[], &["explorer".into()]).unwrap();
+    assert_eq!(named.len(), 2);
+    assert_eq!(named[0].0.id, "explorer");
+    assert!(named[0].1.is_none());
+    assert_eq!(named[1].0.id, "desktop");
+    assert!(named[1].1.is_none());
+
+    let mut env = BTreeMap::new();
+    env.insert("DISPLAY".into(), ":120".into());
+    env.insert("SECRET_KEY".into(), "dropme".into());
+    env.insert("AGENT_MARKER_1".into(), "dropme".into());
+    let (uname, cmd) = unit_command(&exp, &env, 12345, &ctx);
+    assert_eq!(uname, "nfua-explorer");
+    assert!(cmd.iter().any(|w| w == "DISPLAY=:120"));
+    assert!(!cmd.iter().any(|w| w.contains("SECRET_KEY")));
+    assert!(!cmd.iter().any(|w| w.contains("AGENT_MARKER_1")));
+}
+
+#[test]
+fn test_licences_classify_and_dep5() {
+    let tmp = TempDir::new("lic");
+    let repo = tmp.path().join("nfua-demo");
+    fs::create_dir_all(repo.join("assets")).unwrap();
+    fs::create_dir_all(repo.join("third/libx")).unwrap();
+    fs::write(
+        repo.join("LICENSE"),
+        "This is free and unencumbered software released into the public domain.\n",
+    )
+    .unwrap();
+    fs::write(repo.join("main.py"), "print('hi')\n").unwrap();
+    fs::write(repo.join("assets/logo.svg"), "<svg/>").unwrap();
+    fs::write(
+        repo.join("third/libx/LICENSE"),
+        "Copyright 2025 Upstream Author\nPermission is hereby granted, free of charge\n",
+    )
+    .unwrap();
+    fs::write(repo.join("third/libx/helper.c"), "int x;\n").unwrap();
+
+    assert_eq!(
+        detect_spdx("Permission is hereby granted, free of charge").as_deref(),
+        Some("MIT")
+    );
+    assert_eq!(
+        notice_of("Copyright (c) 2025 Example Org\n").as_deref(),
+        Some("2025 Example Org")
+    );
+    assert_eq!(
+        source_holders("Copyright 2020-2025 Foo Bar: icons of foo").as_deref(),
+        Some("2020-2025 Foo Bar")
+    );
+
+    let lf = root_licence_file(&repo, None);
+    assert!(lf.present);
+    assert!(lf.unlicense);
+
+    let files = vec![
+        "LICENSE".into(),
+        "assets/logo.svg".into(),
+        "main.py".into(),
+        "tests/t.py".into(),
+        "third/libx/LICENSE".into(),
+        "third/libx/helper.c".into(),
+    ];
+    let sh = shipped(&files, &[]);
+    assert!(sh.contains(&"main.py".to_string()));
+    assert!(!sh.contains(&"tests/t.py".to_string()));
+    assert!(!sh.contains(&"LICENSE".to_string()));
+
+    let cls = classify(&repo, Some(&files[..3]));
+    assert_eq!(cls.root_licence.as_deref(), Some(CODE));
+    assert_eq!(cls.art, vec!["assets/logo.svg"]);
+    assert!(release_problems(&cls, CODE).is_empty());
+
+    let text = dep5(
+        "nfua-demo",
+        &cls,
+        &[],
+        &BTreeMap::new(),
+        None,
+        None,
+        "2026 NFUA OS Contributors",
+        None,
+    );
+    assert!(text.starts_with("Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n"));
+    assert!(text.contains("License: Unlicense"));
+    assert!(text.contains("License: CC0-1.0"));
+}
+
+#[test]
+fn test_brand_rules_scanner_and_slots() {
+    let tmp = TempDir::new("brand");
+    let repo = tmp.path().join("demo");
+    fs::create_dir_all(repo.join("assets")).unwrap();
+    fs::write(repo.join("ok.txt"), "clean NFUA content\n").unwrap();
+    fs::write(
+        repo.join("hit.txt"),
+        "forbidden_brand_term here\nallowed_context\nsecret@example.org\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("assets/slots.json"),
+        r#"{"format": 1, "app": "demo", "root": "..", "slots": [
+            {"id": "demo.icon", "where": "bar", "sizes": [16], "current": null,
+             "origin": "free", "source": null, "fallback": "fluent:home", "tint": true}
+        ]}"#,
+    )
+    .unwrap();
+
+    let mail_hash = sha256_hex(b"secret@example.org");
+    let rules_text = format!(
+        "[banned]\nforbidden\n[allow]\nallowed_context\n[personal]\nemail {}\n[bogus-sec]\nfoo\n",
+        mail_hash
+    );
+    let rules = parse_rules(&rules_text, "data");
+    assert_eq!(rules.problems.len(), 1);
+
+    let rep = scan_paths(
+        &repo,
+        &["ok.txt".into(), "hit.txt".into()],
+        &rules,
+    );
+    assert_eq!(rep.files, 2);
+    assert!(!rep.clean);
+    assert_eq!(rep.counts.get("forbidden"), Some(&1));
+    assert!(!rep.personal_clean);
+    assert_eq!(rep.personal_counts.get("email"), Some(&1));
+    assert_eq!(rep.personal[0].text, "<e-mail>");
+
+    let slots = check_slots_manifest(&repo.join("assets/slots.json"), &rules.sha256);
+    assert!(slots.problems.is_empty());
+    assert_eq!(slots.counts.get("slots"), Some(&1));
+    assert_eq!(slots.counts.get("free"), Some(&1));
+}
+
+#[test]
+fn test_doctor_helpers_programs_hotkeys_and_sudo_scan() {
+    let tmp = TempDir::new("doc");
+    let home = tmp.path();
+    let progs = programs_of("env FOO=1 sh -c 'exec /bin/true --arg'", home);
+    assert!(progs.iter().any(|(p, ok)| p == "/bin/true" && *ok));
+
+    let miss = programs_of("/nonexistent/program/xyz --flag", home);
+    assert_eq!(miss, vec![("/nonexistent/program/xyz".into(), false)]);
+
+    assert_eq!(canon_hotkey("<Control><Alt>L"), "<Primary><Alt>l");
+    assert_eq!(canon_hotkey("<Super><Shift>S"), "<Shift><Super>s");
+
+    // Verify sudo_change_findings catches mutating `sudo -n` but allows read-only probes.
+    let repo = tmp.path().join("nfua-fake");
+    fs::create_dir_all(&repo).unwrap();
+    // Initialize a temp git repo so tracked_files finds our files.
+    let _ = crate::env_paths::run_cmd(
+        &["git".into(), "init".into(), "-q".into(), repo.to_string_lossy().into_owned()],
+        10.0,
+        None,
+        None,
+    );
+    fs::write(
+        repo.join("app.py"),
+        "a = [\"sudo\", \"-n\", \"smartctl\", \"-H\"]\nb = [\"sudo\", \"-n\", \"apt\", \"install\"]\n",
+    )
+    .unwrap();
+    let _ = crate::env_paths::run_cmd(
+        &[
+            "git".into(),
+            "-C".into(),
+            repo.to_string_lossy().into_owned(),
+            "add".into(),
+            "app.py".into(),
+        ],
+        10.0,
+        None,
+        None,
+    );
+    let ctx = mock_ctx(tmp.path());
+    let app = mock_app("fake", "nfua-fake", "ondemand", 10, tmp.path());
+    let (bad, _listed, probes, scanned) = sudo_change_findings(&ctx, &[&app], None);
+    assert_eq!(scanned, 1);
+    assert_eq!(probes, 1);
+    assert_eq!(bad.len(), 1);
+    assert!(bad[0].contains("apt install"));
+}
+
+#[test]
+fn test_runner_counts_slots_and_mock_suite() {
+    assert_eq!(strip_ansi("\x1b[32m10 passed, 0 failed\x1b[0m"), "10 passed, 0 failed");
+    assert_eq!(parse_counts("42 checks, 2 failed"), (40, 2, true));
+    assert_eq!(parse_counts("15 passed, 0 failed"), (15, 0, true));
+    assert_eq!(parse_counts("9 / 10 checks passed"), (9, 1, true));
+    assert_eq!(parse_counts("176 checks (120 engine), errors 0 -> ALL OK"), (176, 0, true));
+    assert_eq!(parse_counts("PASS a\nPASS b\nFAIL c\n"), (2, 1, true));
+
+    let fails = failing_lines("ok a\nFAIL bad check\nAssertionError: boom\n");
+    assert_eq!(fails.len(), 2);
+
+    let probs = output_problems("Traceback (most recent call last):\nboom\n", Some(1), false, true);
+    assert!(probs.len() >= 2);
+
+    let tmp = TempDir::new("runner");
+    let ctx = mock_ctx(tmp.path());
+    let mut app = mock_app("explorer", "nfua-explorer", "resident", 10, tmp.path());
+    fs::create_dir_all(&app.path).unwrap();
+    let t_pass = TestSpec {
+        name: "pass".into(),
+        cmd: "echo '5 passed, 0 failed'".into(),
+        timeout: 15,
+        slow: false,
+        exclusive: false,
+        light: true,
+        note: String::new(),
+        shares: None,
+        locks: vec!["lockA".into()],
+        reads: Vec::new(),
+        root: Vec::new(),
+        root_refused_ok: Vec::new(),
+        summary: None,
+        snapshots: false,
+        expected_crashes: Vec::new(),
+    };
+    let t_excl = TestSpec {
+        name: "excl".into(),
+        cmd: "echo '1 passed, 0 failed'".into(),
+        timeout: 15,
+        slow: false,
+        exclusive: true,
+        light: false,
+        note: String::new(),
+        shares: None,
+        locks: Vec::new(),
+        reads: Vec::new(),
+        root: Vec::new(),
+        root_refused_ok: Vec::new(),
+        summary: None,
+        snapshots: false,
+        expected_crashes: Vec::new(),
+    };
+    app.tests = vec![t_excl.clone(), t_pass.clone()];
+
+    assert_eq!(
+        conflict_keys(&app, Some(&t_pass)),
+        vec!["explorer+desktop", "lockA"]
+    );
+    let ordered = job_order(&[(&app, &t_excl), (&app, &t_pass)], 4);
+    assert_eq!(ordered[0].1.name, "pass");
+    assert_eq!(ordered[1].1.name, "excl");
+
+    // Slot claiming & conflict check in isolated temp cache dir.
+    let s1 = claim_slot(
+        &ctx,
+        &["demo".into()],
+        false,
+        "demo:unit",
+        false,
+        Some("t1"),
+        Some(std::process::id() as i32),
+    )
+    .unwrap();
+    assert_eq!(slot_holders(&ctx).len(), 1);
+    let clash = claim_slot(
+        &ctx,
+        &["demo".into()],
+        false,
+        "demo:other",
+        false,
+        Some("t2"),
+        Some(std::process::id() as i32),
+    );
+    assert!(clash.is_err());
+    drop(s1);
+    drop_tickets(&ctx, std::process::id() as i32);
+    assert!(slot_holders(&ctx).is_empty());
+
+    // Execute a mock passing suite in temp dir.
+    let log_dir = tmp.path().join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let res = run_suite(&ctx, &app, &t_pass, &log_dir, None, None);
+    assert!(res.ok);
+    assert_eq!(res.passed, Some(5));
+    assert_eq!(res.failed, 0);
+}
+
+#[test]
+fn test_pick_by_id_dir_and_legacy_alias() {
+    let tmp = TempDir::new("pick");
+    let mut ctx = mock_ctx(tmp.path());
+    let mut app = mock_app("calc", "nfua-calc", "ondemand", 100, tmp.path());
+    app.old_dirs = vec!["legacy-calc".into()];
+    ctx.apps = vec![app];
+
+    assert_eq!(ctx.pick(&["calc".into()], "--status").unwrap().len(), 1);
+    assert_eq!(ctx.pick(&["nfua-calc".into()], "--status").unwrap().len(), 1);
+    assert_eq!(ctx.pick(&["legacy-calc".into()], "--status").unwrap().len(), 1);
+    // Deduplicated when given twice under different aliases.
+    assert_eq!(
+        ctx.pick(&["calc".into(), "legacy-calc".into()], "--status")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(ctx.pick(&["nonexistent".into()], "--status").is_err());
+}
+
+#[test]
+fn test_sudo_scan_skips_docstrings_and_multiline_prints() {
+    let tmp = TempDir::new("sudodoc");
+    let repo = tmp.path().join("nfua-demo");
+    fs::create_dir_all(&repo).unwrap();
+    let _ = crate::env_paths::run_cmd(
+        &["git".into(), "init".into(), "-q".into(), repo.to_string_lossy().into_owned()],
+        10.0,
+        None,
+        None,
+    );
+    fs::write(
+        repo.join("helper_doc.py"),
+        "\"\"\"Docs: sudo -n python3 install.py\"\"\"\nprint(\"run manually: \"\n      \"sudo -n python3 install.py --undo\")\n",
+    )
+    .unwrap();
+    let _ = crate::env_paths::run_cmd(
+        &[
+            "git".into(),
+            "-C".into(),
+            repo.to_string_lossy().into_owned(),
+            "add".into(),
+            "helper_doc.py".into(),
+        ],
+        10.0,
+        None,
+        None,
+    );
+    let ctx = mock_ctx(tmp.path());
+    let app = mock_app("demo", "nfua-demo", "ondemand", 10, tmp.path());
+    let (bad, _listed, _probes, _scanned) = sudo_change_findings(&ctx, &[&app], None);
+    assert!(bad.is_empty(), "unexpected hits: {:?}", bad);
+}
+
+#[test]
+fn test_mock_unit_restart_dry_and_standin() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("unitmock");
+    let ctx = mock_ctx(tmp.path());
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let sc = bin.join("fake-systemctl");
+    fs::write(
+        &sc,
+        "#!/bin/sh\nif [ \"$1\" = \"list-units\" ]; then echo 'nfua-demo.service loaded active running Demo'; exit 0; fi\nif [ \"$1\" = \"is-active\" ]; then echo 'active'; exit 0; fi\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&sc, fs::Permissions::from_mode(0o755)).unwrap();
+    let sr = bin.join("fake-systemd-run");
+    fs::write(&sr, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&sr, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let u = UnitSpec {
+        name: "nfua-demo".into(),
+        app: "demo".into(),
+        description: "Demo service".into(),
+        exec: vec!["/bin/true".into()],
+        old: vec!["nfua-demo-*".into()],
+        main: true,
+        restart: None,
+    };
+    let sc_v = vec![sc.to_string_lossy().into_owned()];
+    let sr_v = vec![sr.to_string_lossy().into_owned()];
+    let env = BTreeMap::from([("DISPLAY".into(), ":120".into())]);
+    // Dry run returns true without running anything.
+    assert!(crate::units::restart_unit(
+        &u,
+        &env,
+        &ctx,
+        true,
+        None,
+        Some("Demo"),
+        Some(&sc_v),
+        Some(&sr_v),
+        None
+    ));
+    // Stand-in real path uses fake-systemctl / fake-systemd-run (never real systemd!).
+    assert!(crate::units::restart_unit(
+        &u,
+        &env,
+        &ctx,
+        false,
+        None,
+        Some("Demo"),
+        Some(&sc_v),
+        Some(&sr_v),
+        None
+    ));
+}

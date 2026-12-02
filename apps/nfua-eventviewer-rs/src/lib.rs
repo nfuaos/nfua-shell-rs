@@ -1,0 +1,2867 @@
+//! NFUA OS Native Event Viewer (`nfua-eventviewer-rs`).
+//!
+//! 1:1 MMC 3-pane Event Viewer over `journalctl` / apt / coredump / mock JSONL with
+//! 200% HiDPI FreeType rendering, zero-flicker MIT-SHM presentation, non-blocking
+//! background journal streaming, drift-free window geometry persistence, native X11
+//! clipboard, themed HiDPI Xcursors, menubar flyover, and `--embed-into` support.
+
+mod cli_hooks;
+mod icons;
+mod journal;
+mod menu;
+mod modal;
+mod palette;
+mod ui;
+
+use std::env;
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::config;
+use nfua_common_rs::context_menu::{MenuItem, MenuMark, MenuOutcome};
+use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::ipc::{self, LineServer};
+use nfua_common_rs::paths;
+use nfua_common_rs::shm_surface::{
+    self, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN,
+    XK_RIGHT, XK_UP,
+};
+use nfua_common_rs::text::{TextEngine, TextMode};
+use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget};
+use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
+use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use serde_json::{json, Map, Value};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask, Window,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+
+use crate::cli_hooks::{LaunchOpts, APP_NAME, SERVER_APP};
+use crate::journal::{
+    BootInfo, EventStore, LoaderMsg, LogKind, LogLoader, LogSpec, SortCol, TimeRange, UnitGroups,
+};
+use crate::menu::{show_context_menu_with_expose, show_menubar_menu_with_expose};
+use crate::ui::{
+    AppState, DetailsTab, DetailsView, DragKind, FocusTarget, HitTarget, Rect, ThemePref,
+    TreeNodeKind,
+};
+
+const XK_BACKSPACE: u32 = 0xff08;
+const XK_PAGE_UP: u32 = 0xff55;
+const XK_PAGE_DOWN: u32 = 0xff56;
+const XK_F1: u32 = 0xffbe;
+const XK_F3: u32 = 0xffc0;
+const XK_F5: u32 = 0xffc2;
+const XK_KP_ENTER: u32 = 0xff8d;
+
+static SIG_QUIT: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_sig(_sig: libc::c_int) {
+    SIG_QUIT.store(true, Ordering::Relaxed);
+}
+
+fn install_signal_handlers() {
+    unsafe {
+        libc::signal(libc::SIGTERM, handle_sig as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, handle_sig as *const () as libc::sighandler_t);
+    }
+}
+
+fn max_load_events() -> usize {
+    env::var("EVENTVIEWER_MAX_LOAD")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 100)
+        .unwrap_or(25_000)
+}
+
+fn load_viewer_prefs(state: &mut AppState) {
+    let cfg = config::read(&cli_hooks::viewer_config_path());
+    if let Some(arr) = cfg.get("split").and_then(Value::as_array) {
+        if arr.len() == 3 {
+            if let (Some(l), Some(r)) = (arr[0].as_i64(), arr[2].as_i64()) {
+                state.left_w = (l as i32).clamp(150, 520);
+                state.right_w = (r as i32).clamp(150, 480);
+            }
+        }
+    }
+    if let Some(arr) = cfg.get("vsplit").and_then(Value::as_array) {
+        if arr.len() == 2 {
+            if let Some(ph) = arr[1].as_i64() {
+                state.preview_h = (ph as i32).clamp(140, 700);
+            }
+        }
+    }
+    if let Some(cols) = cfg.get("columns").and_then(Value::as_array) {
+        for (i, v) in cols.iter().take(7).enumerate() {
+            if let Some(w) = v.as_i64() {
+                if w > 24 {
+                    state.col_widths[i] = (w as i32).min(900);
+                }
+            }
+        }
+    }
+    if let Some(extra) = cfg.get("extra_columns").and_then(Value::as_array) {
+        state.show_user_col = extra.iter().any(|v| v.as_i64() == Some(5));
+        state.show_msg_col = extra.iter().any(|v| v.as_i64() == Some(6));
+    }
+    if !state.embedded {
+        if let Some(b) = cfg.get("tree").and_then(Value::as_bool) {
+            state.show_tree = b;
+        }
+    }
+    if let Some(b) = cfg.get("actions").and_then(Value::as_bool) {
+        state.show_actions = b;
+    }
+    if let Some(b) = cfg.get("preview").and_then(Value::as_bool) {
+        state.show_preview = b;
+    }
+    if cfg.get("details_tab").and_then(Value::as_i64) == Some(1) {
+        state.details_tab = DetailsTab::Details;
+    }
+    if cfg.get("details_view").and_then(Value::as_str) == Some("text") {
+        state.details_view = DetailsView::Text;
+    }
+    if let Some(th) = cfg.get("theme").and_then(Value::as_str) {
+        state.set_theme_pref(ThemePref::parse(th));
+    }
+}
+
+fn save_viewer_prefs(state: &AppState) {
+    if state.embedded {
+        return;
+    }
+    let mut changes = Map::new();
+    let mid_w = ((state.width as f32 / state.scale).round() as i32 - state.left_w - state.right_w)
+        .max(200);
+    changes.insert("split".into(), json!([state.left_w, mid_w, state.right_w]));
+    let table_h = ((state.height as f32 / state.scale).round() as i32 - state.preview_h - 100)
+        .max(120);
+    changes.insert("vsplit".into(), json!([table_h, state.preview_h]));
+    changes.insert("columns".into(), json!(state.col_widths.to_vec()));
+    let mut extra = Vec::new();
+    if state.show_user_col {
+        extra.push(5);
+    }
+    if state.show_msg_col {
+        extra.push(6);
+    }
+    changes.insert("extra_columns".into(), json!(extra));
+    changes.insert("tree".into(), json!(state.show_tree));
+    changes.insert("actions".into(), json!(state.show_actions));
+    changes.insert("preview".into(), json!(state.show_preview));
+    changes.insert(
+        "details_tab".into(),
+        json!(if state.details_tab == DetailsTab::Details { 1 } else { 0 }),
+    );
+    changes.insert(
+        "details_view".into(),
+        json!(if state.details_view == DetailsView::Text { "text" } else { "friendly" }),
+    );
+    changes.insert("theme".into(), json!(state.theme_pref.as_str()));
+    if state.is_log_selected() {
+        changes.insert("last_log".into(), json!(state.selected_tree_key));
+    }
+    let _ = config::merge_write(&cli_hooks::viewer_config_path(), &changes, &[], true);
+}
+
+fn open_log_key(
+    state: &mut AppState,
+    loader: &mut Option<LogLoader>,
+    key: &str,
+    record_history: bool,
+    keep_filter: bool,
+) {
+    if let Some(old) = loader.take() {
+        old.stop();
+    }
+    state.selected_tree_key = key.to_string();
+    if record_history {
+        if state.history.get(state.hpos).map(String::as_str) != Some(key) {
+            state.history.truncate(state.hpos + 1);
+            state.history.push(key.to_string());
+            state.hpos = state.history.len() - 1;
+        }
+    }
+    // Expand parent folders so selected key is visible
+    let mut parent = state
+        .tree_nodes
+        .iter()
+        .find(|n| n.key == key)
+        .and_then(|n| n.parent.clone());
+    while let Some(pk) = parent {
+        state.expanded.insert(pk.clone());
+        parent = state
+            .tree_nodes
+            .iter()
+            .find(|n| n.key == pk)
+            .and_then(|n| n.parent.clone());
+    }
+
+    if !keep_filter {
+        if let Some((_, _, _, saved_flt)) = state.custom_views.iter().find(|v| v.0 == key).cloned()
+        {
+            state.filter = saved_flt;
+        } else {
+            state.filter.clear();
+        }
+        state.search_cursor = state.filter.search.chars().count();
+    }
+
+    state.store = EventStore::new();
+    state.view_rows.clear();
+    state.level_counts = [0; 4];
+    state.selected_view_row = None;
+    state.table_scroll = 0;
+    state.msg_scroll = 0;
+    state.details_scroll = 0;
+
+    if let Some(spec) = state.specs.get(key).cloned() {
+        let boot_id = state.active_boot.as_ref().map(|(b, _)| b.clone());
+        *loader = Some(LogLoader::spawn(spec, boot_id, max_load_events()));
+    } else {
+        // Root or Folder summary view
+        if key == "root" {
+            if let Some(admin_spec) = state.specs.get("admin").cloned() {
+                *loader = Some(LogLoader::spawn(admin_spec, None, 5_000));
+            }
+        }
+        state.rebuild_summary();
+    }
+}
+
+fn default_export_path(spec_name: &str, selected_only: bool) -> PathBuf {
+    let dir = paths::app_dir(paths::XdgKind::Data, APP_NAME)
+        .unwrap_or_else(|_| paths::home_dir().join(".local/share/nfua/eventviewer"))
+        .join("exports");
+    let slug: String = spec_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let suffix = if selected_only { "selected" } else { "events" };
+    let ts = journal::now_usec() / 1_000_000;
+    dir.join(format!("{slug}_{suffix}_{ts}.csv"))
+}
+
+fn default_saved_log_dir() -> PathBuf {
+    let exports = paths::app_dir(paths::XdgKind::Data, APP_NAME)
+        .unwrap_or_else(|_| paths::home_dir().join(".local/share/nfua/eventviewer"))
+        .join("exports");
+    if exports.is_dir()
+        && std::fs::read_dir(&exports)
+            .ok()
+            .and_then(|mut rd| rd.next())
+            .is_some()
+    {
+        return exports;
+    }
+    let sys_journal = PathBuf::from("/var/log/journal");
+    if sys_journal.is_dir() && std::fs::read_dir(&sys_journal).is_ok() {
+        return sys_journal;
+    }
+    let _ = std::fs::create_dir_all(&exports);
+    exports
+}
+
+fn expand_user_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        Some(paths::home_dir().join(rest))
+    } else if trimmed == "~" {
+        Some(paths::home_dir())
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_open_saved_log(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    state: &AppState,
+    text: &mut TextEngine,
+    repaint_parent: &mut dyn FnMut(),
+) -> Option<PathBuf> {
+    use std::process::{Command, Stdio};
+    let start_dir = default_saved_log_dir();
+    let dir_str = start_dir.to_string_lossy().into_owned();
+    let theme_arg = if state.light { "light" } else { "dark" };
+
+    if let Ok(out) = Command::new("nfua-filedialog")
+        .args([
+            "--open",
+            "--title",
+            "Open Saved Log",
+            "--dir",
+            &dir_str,
+            "--theme",
+            theme_arg,
+            "--filter",
+            "Event Logs|*.journal;*.json;*.jsonl;*.log",
+            "--filter",
+            "All files|*",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        repaint_parent();
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            return expand_user_path(&line);
+        }
+        return None;
+    }
+
+    let with_slash = if dir_str.ends_with('/') {
+        dir_str.clone()
+    } else {
+        format!("{dir_str}/")
+    };
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=Open Saved Log",
+            &format!("--filename={with_slash}"),
+            "--file-filter=Event Logs | *.journal *.json *.jsonl *.log",
+            "--file-filter=All files | *",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        repaint_parent();
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            return expand_user_path(&line);
+        }
+        return None;
+    }
+
+    if let Ok(out) = Command::new("kdialog")
+        .args([
+            "--getopenfilename",
+            &dir_str,
+            "*.journal *.json *.jsonl|Event Logs",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        repaint_parent();
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            return expand_user_path(&line);
+        }
+        return None;
+    }
+
+    modal::show_path_input_dialog(
+        conn,
+        screen_num,
+        parent,
+        state,
+        text,
+        "Open Saved Log",
+        "Path to .journal, .json, or .jsonl log file:",
+        &dir_str,
+        repaint_parent,
+    )
+    .and_then(|s| expand_user_path(&s))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_save_events_path(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    state: &AppState,
+    text: &mut TextEngine,
+    default_path: &std::path::Path,
+    title: &str,
+    repaint_parent: &mut dyn FnMut(),
+) -> Option<PathBuf> {
+    use std::process::{Command, Stdio};
+    let dir = default_path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(paths::home_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let dir_str = dir.to_string_lossy().into_owned();
+    let name_str = default_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("events.csv");
+    let theme_arg = if state.light { "light" } else { "dark" };
+
+    if let Ok(out) = Command::new("nfua-filedialog")
+        .args([
+            "--save",
+            "--title",
+            title,
+            "--dir",
+            &dir_str,
+            "--name",
+            name_str,
+            "--theme",
+            theme_arg,
+            "--filter",
+            "CSV (Comma Delimited)|*.csv",
+            "--filter",
+            "Text (Tab Delimited)|*.txt",
+            "--filter",
+            "JSON Lines|*.jsonl;*.json",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        repaint_parent();
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            return expand_user_path(&line);
+        }
+        return None;
+    }
+
+    let def_str = default_path.to_string_lossy().into_owned();
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            &format!("--title={title}"),
+            &format!("--filename={def_str}"),
+            "--file-filter=CSV (Comma Delimited) (*.csv) | *.csv",
+            "--file-filter=Text (Tab Delimited) (*.txt) | *.txt",
+            "--file-filter=JSON Lines (*.jsonl *.json) | *.jsonl *.json",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        repaint_parent();
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            return expand_user_path(&line);
+        }
+        return None;
+    }
+
+    if let Ok(out) = Command::new("kdialog")
+        .args([
+            "--getsavefilename",
+            &def_str,
+            "*.csv|CSV\n*.txt|Tab-delimited Text\n*.jsonl *.json|JSON Lines",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        repaint_parent();
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            return expand_user_path(&line);
+        }
+        return None;
+    }
+
+    modal::show_path_input_dialog(
+        conn,
+        screen_num,
+        parent,
+        state,
+        text,
+        title,
+        "Output file path (.csv, .txt, or .jsonl):",
+        &def_str,
+        repaint_parent,
+    )
+    .and_then(|s| expand_user_path(&s))
+}
+
+fn build_menubar_items(state: &AppState, idx: usize) -> Vec<MenuItem> {
+    let is_log = state.is_log_selected();
+    let has_ev = state.current_event_idx().is_some();
+    let has_flt = is_log && state.filter.is_active();
+    match idx {
+        0 => vec![
+            MenuItem::action("open_saved", "Open Saved Log..."),
+            MenuItem::action("save_all", "Save All Events As...")
+                .with_shortcut("Ctrl+S")
+                .with_enabled(is_log),
+            MenuItem::Separator,
+            MenuItem::action("exit", "Exit").with_shortcut("Alt+F4"),
+        ],
+        1 => vec![
+            MenuItem::action("custom_view", "Create Custom View...").with_enabled(is_log),
+            MenuItem::Separator,
+            MenuItem::action("filter", "Filter Current Log...")
+                .with_shortcut("Ctrl+L")
+                .with_enabled(is_log),
+            MenuItem::action("clear_filter", "Clear Filter").with_enabled(has_flt),
+            MenuItem::action("find", "Find...")
+                .with_shortcut("Ctrl+F")
+                .with_enabled(is_log),
+            MenuItem::action("find_next", "Find Next")
+                .with_shortcut("F3")
+                .with_enabled(is_log && !state.find_last_query.is_empty()),
+            MenuItem::Separator,
+            MenuItem::action("log_props", "Properties")
+                .with_shortcut("Alt+Enter")
+                .with_enabled(is_log),
+            MenuItem::action("ev_props", "Event Properties")
+                .with_shortcut("Enter")
+                .with_enabled(has_ev),
+            MenuItem::action("copy_details", "Copy Details as Text")
+                .with_shortcut("Ctrl+C")
+                .with_enabled(has_ev),
+            MenuItem::action("save_sel", "Save Selected Events...").with_enabled(has_ev),
+            MenuItem::Separator,
+            MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+        ],
+        2 => {
+            let mut boot_items = vec![MenuItem::action("boot:all", "All boots").with_mark(
+                if state.active_boot.is_none() {
+                    MenuMark::Radio
+                } else {
+                    MenuMark::None
+                },
+            )];
+            for b in state.boots.iter().take(20) {
+                let checked = state
+                    .active_boot
+                    .as_ref()
+                    .map(|(cur, _)| cur == &b.boot_id)
+                    .unwrap_or(false);
+                boot_items.push(
+                    MenuItem::action(format!("boot:{}", b.boot_id), b.label()).with_mark(
+                        if checked {
+                            MenuMark::Radio
+                        } else {
+                            MenuMark::None
+                        },
+                    ),
+                );
+            }
+            vec![
+                MenuItem::action("toggle_tree", "Console Tree").with_mark(if state.show_tree {
+                    MenuMark::Check
+                } else {
+                    MenuMark::None
+                }),
+                MenuItem::action("toggle_actions", "Action Pane").with_mark(
+                    if state.show_actions {
+                        MenuMark::Check
+                    } else {
+                        MenuMark::None
+                    },
+                ),
+                MenuItem::action("toggle_preview", "Preview Pane").with_mark(
+                    if state.show_preview {
+                        MenuMark::Check
+                    } else {
+                        MenuMark::None
+                    },
+                ),
+                MenuItem::submenu(
+                    "Add/Remove Columns",
+                    vec![
+                        MenuItem::action("col_user", "User").with_mark(if state.show_user_col {
+                            MenuMark::Check
+                        } else {
+                            MenuMark::None
+                        }),
+                        MenuItem::action("col_msg", "Message").with_mark(if state.show_msg_col {
+                            MenuMark::Check
+                        } else {
+                            MenuMark::None
+                        }),
+                    ],
+                ),
+                MenuItem::Separator,
+                MenuItem::submenu(
+                    "Theme",
+                    vec![
+                        MenuItem::action("theme:auto", "Follow system").with_mark(
+                            if state.theme_pref == ThemePref::Auto {
+                                MenuMark::Radio
+                            } else {
+                                MenuMark::None
+                            },
+                        ),
+                        MenuItem::action("theme:dark", "Dark").with_mark(
+                            if state.theme_pref == ThemePref::Dark {
+                                MenuMark::Radio
+                            } else {
+                                MenuMark::None
+                            },
+                        ),
+                        MenuItem::action("theme:light", "Light").with_mark(
+                            if state.theme_pref == ThemePref::Light {
+                                MenuMark::Radio
+                            } else {
+                                MenuMark::None
+                            },
+                        ),
+                    ],
+                ),
+                MenuItem::Separator,
+                MenuItem::submenu("Boot", boot_items),
+            ]
+        }
+        _ => vec![MenuItem::action("about", "About Event Viewer...").with_shortcut("F1")],
+    }
+}
+
+fn translate_to_root(conn: &RustConnection, win: Window, root: Window, x: i16, y: i16) -> (i32, i32) {
+    conn.translate_coordinates(win, root, x, y)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| (r.dst_x as i32, r.dst_y as i32))
+        .unwrap_or((x as i32, y as i32))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_command(
+    id: &str,
+    conn: &RustConnection,
+    screen_num: usize,
+    win: Window,
+    gc: u32,
+    depth: u8,
+    state: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    clip: &mut ClipboardManager,
+    loader: &mut Option<LogLoader>,
+    should_quit: &mut bool,
+) {
+    let repaint = |st: &mut AppState, sf: &mut ShmSurface, tx: &mut TextEngine| {
+        ui::render_app(st, sf, tx);
+        let _ = sf.present(conn, win, gc, depth);
+        let _ = conn.flush();
+    };
+
+    if let Some(bid) = id.strip_prefix("boot:") {
+        if bid == "all" {
+            state.active_boot = None;
+        } else if let Some(info) = state.boots.iter().find(|b| b.boot_id == bid) {
+            state.active_boot = Some((info.boot_id.clone(), info.short_label()));
+        }
+        let cur = state.selected_tree_key.clone();
+        open_log_key(state, loader, &cur, false, true);
+        return;
+    }
+
+    if let Some(th) = id.strip_prefix("theme:") {
+        let pref = ThemePref::parse(th);
+        state.set_theme_pref(pref);
+        if !state.embedded {
+            let _ = cli_hooks::save_viewer_theme_pref(pref.as_str());
+        }
+        let msg = match pref {
+            ThemePref::Auto => "Theme: Follow system.",
+            ThemePref::Dark => "Theme: Dark.",
+            ThemePref::Light => "Theme: Light.",
+        };
+        state.set_status(msg);
+        repaint(state, surf, text);
+        return;
+    }
+
+    if let Some(tr) = id.strip_prefix("time:") {
+        state.filter.time_range = match tr {
+            "1h" => TimeRange::LastHour,
+            "12h" => TimeRange::Last12Hours,
+            "24h" => TimeRange::Last24Hours,
+            "7d" => TimeRange::Last7Days,
+            "30d" => TimeRange::Last30Days,
+            _ => TimeRange::AnyTime,
+        };
+        state.recompute_view();
+        return;
+    }
+
+    if let Some(rest) = id.strip_prefix("ignore_all:") {
+        if let Ok(rule) = cli_hooks::add_tray_ignore_rule(rest, None) {
+            state.set_status(format!("Tray watcher now ignores {rule}"));
+        }
+        return;
+    }
+    if let Some(rest) = id.strip_prefix("ignore_eid:") {
+        if let Some((eid_s, src)) = rest.split_once(':') {
+            if let Ok(eid) = eid_s.parse::<u16>() {
+                if let Ok(rule) = cli_hooks::add_tray_ignore_rule(src, Some(eid)) {
+                    state.set_status(format!("Tray watcher now ignores {rule}"));
+                }
+            }
+        }
+        return;
+    }
+
+    match id {
+        "exit" => *should_quit = true,
+        "refresh" => {
+            let cur = state.selected_tree_key.clone();
+            open_log_key(state, loader, &cur, false, true);
+            state.set_status("Refreshed log.");
+        }
+        "clear_filter" | "clear" => {
+            state.filter.clear();
+            state.search_cursor = 0;
+            state.recompute_view();
+            state.set_status("Filter cleared.");
+        }
+        "find" => {
+            state.focus = FocusTarget::Search;
+            state.search_cursor = state.filter.search.chars().count();
+        }
+        "find_next" => {
+            let q = if !state.filter.search.is_empty() {
+                state.filter.search.clone()
+            } else {
+                state.find_last_query.clone()
+            };
+            state.find_next_match(&q, true);
+        }
+        "filter" => {
+            let new_flt = {
+                let mut rp = || {
+                    let _ = surf.present(conn, win, gc, depth);
+                    let _ = conn.flush();
+                };
+                modal::show_filter_dialog(conn, screen_num, win, state, text, &mut rp)
+            };
+            if let Some(f) = new_flt {
+                state.filter = f;
+                state.search_cursor = state.filter.search.chars().count();
+                state.recompute_view();
+                state.set_status(format!(
+                    "Filter applied ({} events shown).",
+                    journal::format_number(state.view_rows.len() as u64)
+                ));
+            }
+        }
+        "log_props" | "props" => {
+            let mut rp = || {
+                let _ = surf.present(conn, win, gc, depth);
+                let _ = conn.flush();
+            };
+            modal::show_log_properties(conn, screen_num, win, state, text, &mut rp);
+        }
+        "ev_props" | "evprops" => {
+            let mut copied: Option<String> = None;
+            {
+                let mut on_copy = |s: String| {
+                    copied = Some(s);
+                };
+                let mut rp = || {
+                    let _ = surf.present(conn, win, gc, depth);
+                    let _ = conn.flush();
+                };
+                modal::show_event_properties(
+                    conn,
+                    screen_num,
+                    win,
+                    state,
+                    text,
+                    &mut on_copy,
+                    &mut rp,
+                );
+            }
+            if let Some(txt) = copied {
+                clip.set_text(conn, win, txt);
+                state.set_status("Copied event details to clipboard.");
+            }
+        }
+        "copy_details" | "copy" => {
+            if let Some(idx) = state.current_event_idx() {
+                let name = state
+                    .current_spec()
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| "System".into());
+                let kind = state
+                    .current_spec()
+                    .map(|s| s.kind)
+                    .unwrap_or(LogKind::System);
+                let txt = state.store.format_details_text(idx, &name, kind);
+                clip.set_text(conn, win, txt);
+                state.set_status("Copied event details to clipboard.");
+            }
+        }
+        "copy_message" => {
+            if let Some(idx) = state.current_event_idx() {
+                let msg = state.store.events[idx].message.clone();
+                clip.set_text(conn, win, msg);
+                state.set_status("Copied event message to clipboard.");
+            }
+        }
+        "save_all" | "saveall" => {
+            if let Some(sp) = state.current_spec().cloned() {
+                let default_path = default_export_path(&sp.name, false);
+                let mut rp = || {
+                    let _ = surf.present(conn, win, gc, depth);
+                    let _ = conn.flush();
+                };
+                if let Some(path) = pick_save_events_path(
+                    conn,
+                    screen_num,
+                    win,
+                    state,
+                    text,
+                    &default_path,
+                    "Save All Events As",
+                    &mut rp,
+                ) {
+                    let fmt = journal::ExportFormat::from_path(&path);
+                    match journal::export_events_fmt(&state.store, &state.view_rows, &path, fmt) {
+                        Ok(n) => state.set_status(format!(
+                            "Saved {} events to {}",
+                            journal::format_number(n as u64),
+                            path.display()
+                        )),
+                        Err(e) => state.set_status(format!("Export failed: {e}")),
+                    }
+                }
+            }
+        }
+        "save_sel" | "savesel" => {
+            if let (Some(sp), Some(idx)) = (state.current_spec().cloned(), state.current_event_idx())
+            {
+                let default_path = default_export_path(&sp.name, true);
+                let mut rp = || {
+                    let _ = surf.present(conn, win, gc, depth);
+                    let _ = conn.flush();
+                };
+                if let Some(path) = pick_save_events_path(
+                    conn,
+                    screen_num,
+                    win,
+                    state,
+                    text,
+                    &default_path,
+                    "Save Selected Event As",
+                    &mut rp,
+                ) {
+                    let fmt = journal::ExportFormat::from_path(&path);
+                    match journal::export_events_fmt(&state.store, &[idx], &path, fmt) {
+                        Ok(n) => state.set_status(format!("Saved {n} event to {}", path.display())),
+                        Err(e) => state.set_status(format!("Export failed: {e}")),
+                    }
+                }
+            }
+        }
+        "custom_view" | "custom" => {
+            let base_spec = state
+                .current_spec()
+                .cloned()
+                .or_else(|| state.specs.get("system").cloned());
+            if let Some(sp) = base_spec {
+                let n = state.custom_views.len() + 1;
+                let desc = state.filter.describe();
+                let default_name = if desc.is_empty() {
+                    format!("{} View {n}", sp.name)
+                } else {
+                    let short: String = desc.chars().take(28).collect();
+                    format!("{} - {short}", sp.name)
+                };
+                let mut default_units = sp.system_units.clone();
+                for u in &sp.user_units {
+                    if !default_units.contains(u) {
+                        default_units.push(u.clone());
+                    }
+                }
+                let default_units_str = default_units.join(", ");
+                let mut rp = || {
+                    let _ = surf.present(conn, win, gc, depth);
+                    let _ = conn.flush();
+                };
+                if let Some(cv) = modal::show_custom_view_dialog(
+                    conn,
+                    screen_num,
+                    win,
+                    state,
+                    text,
+                    &default_name,
+                    &default_units_str,
+                    &mut rp,
+                ) {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(n as u128);
+                    let key = format!("custom:{ts}");
+                    let units = journal::parse_units_csv(&cv.units_text);
+                    let mut cspec = sp;
+                    cspec.key = key.clone();
+                    cspec.name = cv.name.clone();
+                    cspec.full_path = format!("Custom Views\\{}", cv.name);
+                    if !units.is_empty() {
+                        cspec.kind = LogKind::Unit;
+                        cspec.system_units = units.clone();
+                        cspec.user_units = units;
+                    }
+                    state.specs.insert(key.clone(), cspec.clone());
+                    state.custom_views.push((
+                        key.clone(),
+                        cv.name.clone(),
+                        cspec,
+                        cv.filter.clone(),
+                    ));
+                    let save_res = journal::save_custom_views(&state.custom_views);
+                    state.expanded.insert("folder:custom".into());
+                    state.rebuild_tree(&Default::default());
+                    open_log_key(state, loader, &key, true, false);
+                    if let Err(e) = save_res {
+                        state.set_status(format!(
+                            "Created custom view \"{}\" (save warning: {e}).",
+                            cv.name
+                        ));
+                    } else {
+                        state.set_status(format!("Created custom view \"{}\".", cv.name));
+                    }
+                }
+            }
+        }
+        "delete_custom_view" => {
+            let sel = state.selected_tree_key.clone();
+            if sel.starts_with("custom:") {
+                if let Some(pos) = state.custom_views.iter().position(|v| v.0 == sel) {
+                    let (_, removed_name, _, _) = state.custom_views.remove(pos);
+                    state.specs.remove(&sel);
+                    let _ = journal::save_custom_views(&state.custom_views);
+                    state.rebuild_tree(&Default::default());
+                    open_log_key(state, loader, "system", true, false);
+                    state.set_status(format!("Deleted custom view \"{removed_name}\"."));
+                }
+            }
+        }
+        "open_saved" | "open" => {
+            let mut rp = || {
+                let _ = surf.present(conn, win, gc, depth);
+                let _ = conn.flush();
+            };
+            if let Some(p) = pick_open_saved_log(conn, screen_num, win, state, text, &mut rp) {
+                if !p.is_file() {
+                    state.set_status(format!("File not found: {}", p.display()));
+                } else {
+                    let name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("saved.log")
+                        .to_string();
+                    let key = format!("saved:{}", p.display());
+                    state.specs.insert(
+                        key.clone(),
+                        LogSpec {
+                            key: key.clone(),
+                            name: name.clone(),
+                            full_path: format!("Saved Logs\\{name}"),
+                            kind: LogKind::Saved,
+                            system_units: Vec::new(),
+                            user_units: Vec::new(),
+                            saved_path: Some(p),
+                        },
+                    );
+                    state.expanded.insert("folder:saved".into());
+                    state.rebuild_tree(&Default::default());
+                    open_log_key(state, loader, &key, true, false);
+                }
+            }
+        }
+        "toggle_tree" => {
+            state.show_tree = !state.show_tree;
+        }
+        "toggle_actions" => {
+            state.show_actions = !state.show_actions;
+        }
+        "toggle_preview" => {
+            state.show_preview = !state.show_preview;
+        }
+        "col_user" => {
+            state.show_user_col = !state.show_user_col;
+        }
+        "col_msg" => {
+            state.show_msg_col = !state.show_msg_col;
+        }
+        "theme_toggle" => {
+            let next = if state.light {
+                ThemePref::Dark
+            } else {
+                ThemePref::Light
+            };
+            state.set_theme_pref(next);
+            if !state.embedded {
+                let _ = cli_hooks::save_viewer_theme_pref(next.as_str());
+            }
+            state.set_status(if state.light {
+                "Theme: Light."
+            } else {
+                "Theme: Dark."
+            });
+        }
+        "about" => {
+            let mut rp = || {
+                let _ = surf.present(conn, win, gc, depth);
+                let _ = conn.flush();
+            };
+            modal::show_about(
+                conn,
+                screen_num,
+                win,
+                text,
+                state.scale,
+                state.light,
+                &mut rp,
+            );
+        }
+        _ => {}
+    }
+    repaint(state, surf, text);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_menubar_cascade(
+    start_idx: usize,
+    conn: &RustConnection,
+    screen_num: usize,
+    win: Window,
+    root: Window,
+    gc: u32,
+    depth: u8,
+    state: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    clip: &mut ClipboardManager,
+    loader: &mut Option<LogLoader>,
+    should_quit: &mut bool,
+) {
+    let mut cur = start_idx;
+    loop {
+        state.active_menu_idx = Some(cur);
+        ui::render_app(state, surf, text);
+        let _ = surf.present(conn, win, gc, depth);
+        let _ = conn.flush();
+
+        let items = build_menubar_items(state, cur);
+        let Some(&(rx, ry, _rw, rh)) = state.menubar_rects.get(cur) else {
+            break;
+        };
+        let (ax, ay) = translate_to_root(conn, win, root, rx as i16, (ry + rh) as i16);
+        let (wx, wy) = translate_to_root(conn, win, root, 0, 0);
+        let screen_mb_rects: Vec<(i32, i32, i32, i32)> = state
+            .menubar_rects
+            .iter()
+            .map(|&(x, y, w, h)| (wx + x, wy + y, w, h))
+            .collect();
+
+        let outcome = {
+            let mut rp = || {
+                let _ = surf.present(conn, win, gc, depth);
+                let _ = conn.flush();
+            };
+            show_menubar_menu_with_expose(
+                conn,
+                screen_num,
+                text,
+                icons,
+                &items,
+                ax,
+                ay,
+                state.scale,
+                None,
+                Some(state.light),
+                Some(&mut rp),
+                &screen_mb_rects,
+                cur,
+            )
+        };
+        match outcome {
+            MenuOutcome::SwitchMenu(next_idx) => {
+                cur = next_idx;
+            }
+            MenuOutcome::Picked(cmd_id) => {
+                state.active_menu_idx = None;
+                execute_command(
+                    &cmd_id,
+                    conn,
+                    screen_num,
+                    win,
+                    gc,
+                    depth,
+                    state,
+                    surf,
+                    text,
+                    clip,
+                    loader,
+                    should_quit,
+                );
+                break;
+            }
+            MenuOutcome::Closed => {
+                state.active_menu_idx = None;
+                break;
+            }
+        }
+    }
+    ui::render_app(state, surf, text);
+    let _ = surf.present(conn, win, gc, depth);
+    let _ = conn.flush();
+}
+
+fn handle_ipc_line(
+    line: &str,
+    conn: &RustConnection,
+    win: Window,
+    gc: u32,
+    depth: u8,
+    state: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    clip: &mut ClipboardManager,
+    loader: &mut Option<LogLoader>,
+    should_quit: &mut bool,
+    need_paint: &mut bool,
+) -> String {
+    let trimmed = line.trim();
+    if trimmed == "PING" {
+        return "PONG".into();
+    }
+    if trimmed == "QUIT" {
+        *should_quit = true;
+        return "OK".into();
+    }
+    if trimmed == "STATUS" {
+        return json!({
+            "app": SERVER_APP,
+            "painted": surf.width() > 0 && surf.height() > 0,
+            "log": state.selected_tree_key,
+            "total_events": state.store.events.len(),
+            "visible_events": state.view_rows.len(),
+            "selected_row": state.selected_view_row,
+            "details_tab": if state.details_tab == DetailsTab::Details { "details" } else { "general" },
+            "details_view": if state.details_view == DetailsView::Text { "text" } else { "friendly" },
+            "filter_active": state.filter.is_active(),
+            "search": state.filter.search,
+            "levels": state.filter.levels,
+            "theme": if state.light { "light" } else { "dark" },
+            "theme_pref": state.theme_pref.as_str(),
+            "width": state.width,
+            "height": state.height,
+            "scale": state.scale,
+            "history_done": state.store.history_done,
+            "embedded": state.embedded,
+        })
+        .to_string();
+    }
+    if let Some(key) = trimmed.strip_prefix("LOG ") {
+        open_log_key(state, loader, key.trim(), true, false);
+        *need_paint = true;
+        return "OK".into();
+    }
+    if let Some(q) = trimmed.strip_prefix("SEARCH ") {
+        state.filter.search = q.to_string();
+        state.search_cursor = state.filter.search.chars().count();
+        state.recompute_view();
+        *need_paint = true;
+        return format!("OK {}", state.view_rows.len());
+    }
+    if trimmed == "SEARCH" {
+        state.filter.search.clear();
+        state.search_cursor = 0;
+        state.recompute_view();
+        *need_paint = true;
+        return format!("OK {}", state.view_rows.len());
+    }
+    if let Some(lv) = trimmed.strip_prefix("LEVELS ") {
+        let lvls: Vec<u8> = lv
+            .split(',')
+            .filter_map(|p| p.trim().parse::<u8>().ok())
+            .filter(|&l| (1..=4).contains(&l))
+            .collect();
+        state.filter.set_only_levels(&lvls);
+        state.recompute_view();
+        *need_paint = true;
+        return format!("OK {}", state.view_rows.len());
+    }
+    if let Some(tr) = trimmed.strip_prefix("TIME ") {
+        state.filter.time_range = match tr.trim() {
+            "1h" => TimeRange::LastHour,
+            "12h" => TimeRange::Last12Hours,
+            "24h" => TimeRange::Last24Hours,
+            "7d" => TimeRange::Last7Days,
+            "30d" => TimeRange::Last30Days,
+            _ => TimeRange::AnyTime,
+        };
+        state.recompute_view();
+        *need_paint = true;
+        return format!("OK {}", state.view_rows.len());
+    }
+    if let Some(r_s) = trimmed.strip_prefix("SELECT ") {
+        if let Ok(r) = r_s.trim().parse::<usize>() {
+            if r < state.view_rows.len() {
+                state.selected_view_row = Some(r);
+                state.ensure_selected_visible();
+                *need_paint = true;
+                return "OK".into();
+            }
+        }
+        return "ERR out_of_range".into();
+    }
+    if let Some(tb) = trimmed.strip_prefix("TAB ") {
+        state.details_tab = if tb.trim().eq_ignore_ascii_case("details") {
+            DetailsTab::Details
+        } else {
+            DetailsTab::General
+        };
+        *need_paint = true;
+        return "OK".into();
+    }
+    if let Some(dv) = trimmed.strip_prefix("DVIEW ") {
+        state.details_view = if dv.trim().eq_ignore_ascii_case("text") {
+            DetailsView::Text
+        } else {
+            DetailsView::Friendly
+        };
+        *need_paint = true;
+        return "OK".into();
+    }
+    if let Some(rest) = trimmed.strip_prefix("SORT ") {
+        let mut parts = rest.split_whitespace();
+        let col = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
+        let desc = parts.next().map(|s| s != "asc").unwrap_or(true);
+        state.sort_col = SortCol::from_index(col);
+        state.sort_desc = desc;
+        state.recompute_view();
+        *need_paint = true;
+        return "OK".into();
+    }
+    if trimmed == "COPY" {
+        if let Some(idx) = state.current_event_idx() {
+            let name = state
+                .current_spec()
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "System".into());
+            let kind = state
+                .current_spec()
+                .map(|s| s.kind)
+                .unwrap_or(LogKind::System);
+            let txt = state.store.format_details_text(idx, &name, kind);
+            clip.set_text(conn, win, txt);
+            state.set_status("Copied event details to clipboard.");
+            *need_paint = true;
+            return "OK".into();
+        }
+        return "ERR no_selection".into();
+    }
+    if let Some(p_str) = trimmed.strip_prefix("EXPORT ") {
+        let p = PathBuf::from(p_str.trim());
+        let is_txt = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case("txt"))
+            .unwrap_or(false);
+        return match journal::export_events(&state.store, &state.view_rows, &p, is_txt) {
+            Ok(n) => {
+                state.set_status(format!("Saved {n} events to {}", p.display()));
+                *need_paint = true;
+                format!("OK {n}")
+            }
+            Err(e) => format!("ERR {e}"),
+        };
+    }
+    if let Some(th) = trimmed.strip_prefix("THEME ") {
+        let arg = th.trim().to_ascii_lowercase();
+        let pref = if arg == "toggle" {
+            if state.light {
+                ThemePref::Dark
+            } else {
+                ThemePref::Light
+            }
+        } else {
+            match arg.as_str() {
+                "auto" | "follow" | "system" => ThemePref::Auto,
+                "dark" => ThemePref::Dark,
+                "light" => ThemePref::Light,
+                _ => return "ERR invalid_theme".into(),
+            }
+        };
+        state.set_theme_pref(pref);
+        if !state.embedded {
+            let _ = cli_hooks::save_viewer_theme_pref(pref.as_str());
+        }
+        *need_paint = true;
+        return format!("OK {}", if state.light { "light" } else { "dark" });
+    }
+    if let Some(p_str) = trimmed.strip_prefix("SHOT ") {
+        ui::render_app(state, surf, text);
+        let _ = surf.present(conn, win, gc, depth);
+        let _ = conn.flush();
+        return match surf.save_png(&PathBuf::from(p_str.trim())) {
+            Ok(()) => "OK".into(),
+            Err(e) => format!("ERR {e}"),
+        };
+    }
+    "ERR unknown".into()
+}
+
+fn run_gui(opts: LaunchOpts) -> Result<(), String> {
+    install_signal_handlers();
+
+    let (conn, screen_num) = RustConnection::connect(None).map_err(|e| format!("X11 connect: {e}"))?;
+    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let th = theme::current_theme();
+    let light = th.mode(ThemeTarget::Apps) == ThemeMode::Light;
+    let mut text = TextEngine::new(None).ok_or_else(|| "TextEngine init failed".to_string())?;
+    text.set_mode(TextMode::from(th.font_smoothing));
+    let mut icons_loader = IconLoader::new();
+    let mut cursors = CursorManager::new(&conn, screen_num, scale);
+    let mut clip = ClipboardManager::new(&conn)?;
+    let pkeys = PhysicalKeys::from_connection(&conn);
+
+    let embedded = opts.embed_into.is_some();
+    let geom_store = WindowGeomStore::for_app(APP_NAME).ok();
+
+    let (init_x, init_y, init_w, init_h) = if let Some(host_xid) = opts.embed_into {
+        let geom = conn
+            .get_geometry(host_xid)
+            .map_err(|e| format!("embed host geometry: {e}"))?
+            .reply()
+            .map_err(|e| format!("embed host invalid XID {host_xid}: {e}"))?;
+        (0, 0, (geom.width as u32).max(320), (geom.height as u32).max(240))
+    } else {
+        let def_w = (1400.0 * scale).round() as u32;
+        let def_h = (860.0 * scale).round() as u32;
+        let g = geom_store
+            .as_ref()
+            .and_then(|st| st.load("main", scale))
+            .unwrap_or_else(|| SavedGeom::new(100, 80, def_w, def_h, false, scale));
+        let min_w = (680.0 * scale).round() as u32;
+        let min_h = (420.0 * scale).round() as u32;
+        window_geom::clamp_to_workarea(&conn, screen_num, g.x, g.y, g.w, g.h, min_w, min_h)
+    };
+
+    let min_w = if embedded { 200 } else { (680.0 * scale).round() as u32 };
+    let min_h = if embedded { 160 } else { (420.0 * scale).round() as u32 };
+    let win = window_geom::create_zero_flicker_window(
+        &conn,
+        screen_num,
+        init_x,
+        init_y,
+        init_w,
+        init_h,
+        min_w,
+        min_h,
+        None,
+        EventMask::EXPOSURE
+            | EventMask::STRUCTURE_NOTIFY
+            | EventMask::KEY_PRESS
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION
+            | EventMask::LEAVE_WINDOW
+            | EventMask::FOCUS_CHANGE,
+    )?;
+    window_geom::set_window_title(&conn, win.window, "Event Viewer");
+    window_geom::set_wm_class(&conn, win.window, "nfua-eventviewer", "nfua-eventviewer");
+
+    if let Some(host_xid) = opts.embed_into {
+        conn.reparent_window(win.window, host_xid, 0, 0)
+            .map_err(|e| format!("reparent_window: {e}"))?;
+    }
+
+    let mut state = AppState::new(embedded, init_w, init_h, scale, light, th.accent.clone());
+    load_viewer_prefs(&mut state);
+    // Reload persisted custom views from ~/.config/nfua/eventviewer/custom-views.json
+    let persisted_views = journal::load_custom_views();
+    if !persisted_views.is_empty() {
+        for (ckey, cname, cspec, cflt) in persisted_views {
+            state.specs.insert(ckey.clone(), cspec.clone());
+            state.custom_views.push((ckey, cname, cspec, cflt));
+        }
+        state.expanded.insert("folder:custom".into());
+        state.rebuild_tree(&Default::default());
+    }
+    if let Some(ref ov) = opts.theme_override {
+        state.set_theme_pref(ThemePref::parse(ov));
+    }
+
+    let mut surf = ShmSurface::new(&conn);
+    surf.ensure_size(&conn, init_w, init_h);
+
+    // Paint initial frame BEFORE mapping window (zero white/black flash!)
+    let start_key = opts.start_log.clone().unwrap_or_else(|| "system".into());
+    let valid_start = if state.specs.contains_key(&start_key) {
+        start_key
+    } else {
+        "system".into()
+    };
+    if !opts.levels.is_empty() {
+        state.filter.set_only_levels(&opts.levels);
+    }
+    if let Some(s) = opts.since_usec {
+        state.filter.time_range = TimeRange::CustomSince(s);
+    }
+
+    let mut loader: Option<LogLoader> = None;
+    open_log_key(&mut state, &mut loader, &valid_start, false, true);
+
+    ui::render_app(&mut state, &mut surf, &mut text);
+    let _ = conn.map_window(win.window);
+    let _ = surf.present(&conn, win.window, win.gc, win.depth);
+    let _ = conn.flush();
+
+    // Background units + boots discovery (never blocks startup!)
+    let (units_tx, units_rx) = mpsc::channel::<UnitGroups>();
+    let (boots_tx, boots_rx) = mpsc::channel::<Vec<BootInfo>>();
+    thread::spawn(move || {
+        let _ = units_tx.send(journal::load_unit_groups());
+    });
+    thread::spawn(move || {
+        let _ = boots_tx.send(journal::list_boots());
+    });
+
+    // Optional Unix domain control socket for tests & A/B benchmarks
+    let sock_path = ipc::socket_path(SERVER_APP, true);
+    let mut server = LineServer::bind(&sock_path).ok().flatten();
+
+    let mut theme_sig = config::signature(&theme::theme_file());
+    let mut fonts_sig = config::signature(&theme::fonts_file());
+    let mut last_cfg_poll = Instant::now();
+    let mut last_host_check = Instant::now();
+    let mut last_stream_paint = Instant::now();
+    let mut stream_dirty = false;
+    let mut should_quit = false;
+    let mut shot_pending = opts.shot_path;
+
+    let autoclose_ms: Option<u64> = env::var("EVENTVIEWER_AUTOCLOSE_MS")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let started_at = Instant::now();
+
+    while !should_quit && !SIG_QUIT.load(Ordering::Relaxed) {
+        if let Some(ms) = autoclose_ms {
+            if started_at.elapsed().as_millis() as u64 >= ms {
+                break;
+            }
+        }
+
+        let mut need_paint = false;
+
+        // 1. Drain background log loader batches & live journal tailer entries
+        if let Some(ref ld) = loader {
+            let mut got_any = false;
+            for _ in 0..32 {
+                match ld.rx.try_recv() {
+                    Ok(LoaderMsg::Batch(batch)) => {
+                        for ev in batch {
+                            state.store.push_raw(ev);
+                        }
+                        got_any = true;
+                    }
+                    Ok(LoaderMsg::Live(ev)) => {
+                        state.store.push_raw(ev);
+                        got_any = true;
+                    }
+                    Ok(LoaderMsg::Done) => {
+                        state.store.history_done = true;
+                        shm_surface::trim_heap();
+                        got_any = true;
+                        break;
+                    }
+                    Ok(LoaderMsg::Error(e)) => {
+                        state.store.error = Some(e);
+                        state.store.history_done = true;
+                        got_any = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if got_any {
+                if state.is_log_selected() {
+                    state.recompute_view();
+                } else {
+                    state.rebuild_summary();
+                }
+                if state.store.history_done || last_stream_paint.elapsed() >= Duration::from_millis(40)
+                {
+                    need_paint = true;
+                    stream_dirty = false;
+                    last_stream_paint = Instant::now();
+                } else {
+                    stream_dirty = true;
+                }
+            }
+        }
+        if stream_dirty && last_stream_paint.elapsed() >= Duration::from_millis(50) {
+            need_paint = true;
+            stream_dirty = false;
+            last_stream_paint = Instant::now();
+        }
+
+        // 2. Drain background units / boots results
+        if let Ok(groups) = units_rx.try_recv() {
+            if !groups.is_empty() {
+                state.rebuild_tree(&groups);
+                need_paint = true;
+            }
+        }
+        if let Ok(boots) = boots_rx.try_recv() {
+            state.boots = boots;
+        }
+
+        // 3. Handle deterministic `--shot` once initial history is done (or 2s fallback)
+        if shot_pending.is_some()
+            && (state.store.history_done || started_at.elapsed() >= Duration::from_secs(2))
+        {
+            if let Some(p) = shot_pending.take() {
+                ui::render_app(&mut state, &mut surf, &mut text);
+                let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                let _ = conn.flush();
+                let _ = surf.save_png(&p);
+                break;
+            }
+        }
+
+        // 4. Poll live theme.json / fonts.json changes
+        if last_cfg_poll.elapsed() >= Duration::from_millis(350) {
+            last_cfg_poll = Instant::now();
+            let ns = config::signature(&theme::theme_file());
+            let fs = config::signature(&theme::fonts_file());
+            if ns != theme_sig || fs != fonts_sig {
+                theme_sig = ns;
+                fonts_sig = fs;
+                let cur = theme::current_theme();
+                state.system_light = cur.mode(ThemeTarget::Apps) == ThemeMode::Light;
+                state.light = state.theme_pref.resolve_light(state.system_light);
+                state.accent_hex = cur.accent.clone();
+                text.set_mode(TextMode::from(cur.font_smoothing));
+                need_paint = true;
+            }
+        }
+
+        // 5. Embedded host health check (quit cleanly if host window disappears)
+        if let Some(host_xid) = opts.embed_into {
+            if last_host_check.elapsed() >= Duration::from_millis(400) {
+                last_host_check = Instant::now();
+                if let Ok(cookie) = conn.get_geometry(host_xid) {
+                    match cookie.reply() {
+                        Ok(g) => {
+                            let hw = (g.width as u32).max(200);
+                            let hh = (g.height as u32).max(160);
+                            if hw != state.width || hh != state.height {
+                                let _ = conn.configure_window(
+                                    win.window,
+                                    &ConfigureWindowAux::new().width(hw).height(hh),
+                                );
+                                state.width = hw;
+                                state.height = hh;
+                                surf.ensure_size(&conn, hw, hh);
+                                need_paint = true;
+                            }
+                        }
+                        Err(_) => {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Poll Unix domain IPC commands
+        if let Some(ref mut srv) = server {
+            srv.poll_once(|line, _pid| {
+                Some(handle_ipc_line(
+                    line,
+                    &conn,
+                    win.window,
+                    win.gc,
+                    win.depth,
+                    &mut state,
+                    &mut surf,
+                    &mut text,
+                    &mut clip,
+                    &mut loader,
+                    &mut should_quit,
+                    &mut need_paint,
+                ))
+            });
+        }
+
+        // 7. Drain all pending X11 events (coalescing MotionNotify to avoid drag lag!)
+        let mut last_motion: Option<(i32, i32)> = None;
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            match ev {
+                Event::Expose(e) if e.window == win.window => {
+                    if e.count == 0 {
+                        need_paint = true;
+                    }
+                }
+                Event::ConfigureNotify(e) if e.window == win.window => {
+                    let nw = (e.width as u32).max(1);
+                    let nh = (e.height as u32).max(1);
+                    if nw != state.width || nh != state.height {
+                        state.width = nw;
+                        state.height = nh;
+                        surf.ensure_size(&conn, nw, nh);
+                        need_paint = true;
+                    }
+                }
+                Event::ClientMessage(cm) if cm.window == win.window => {
+                    if cm.data.as_data32()[0] == win.wm_delete_window {
+                        should_quit = true;
+                        break;
+                    }
+                }
+                Event::SelectionRequest(req) => {
+                    clip.handle_selection_request(&conn, &req);
+                }
+                Event::SelectionClear(ev_clr) => {
+                    clip.handle_selection_clear(&ev_clr);
+                }
+                Event::LeaveNotify(_) => {
+                    if state.hover.is_some() {
+                        state.hover = None;
+                        cursors.set(&conn, win.window, CursorKind::Arrow);
+                        need_paint = true;
+                    }
+                }
+                Event::MotionNotify(m) if m.event == win.window => {
+                    last_motion = Some((m.event_x as i32, m.event_y as i32));
+                }
+                Event::ButtonPress(b) if b.event == win.window => {
+                    let (mx, my) = (b.event_x as i32, b.event_y as i32);
+
+                    // Mouse wheel (buttons 4 = up, 5 = down): direct per-event scroll for smooth 3x scrolling
+                    if b.detail == 4 || b.detail == 5 {
+                        let step = if b.detail == 4 { -1 } else { 1 };
+                        if state.tree_rect.contains(mx, my) {
+                            state.tree_scroll =
+                                (state.tree_scroll + step * state.row_h_px() * 2).max(0);
+                        } else if state.preview_msg_rect.contains(mx, my)
+                            && state.details_tab == DetailsTab::General
+                        {
+                            state.msg_scroll =
+                                (state.msg_scroll + step * state.row_h_px() * 2).max(0);
+                        } else if state.details_area_rect.contains(mx, my)
+                            && state.details_tab == DetailsTab::Details
+                        {
+                            state.details_scroll =
+                                (state.details_scroll + step * state.row_h_px() * 2).max(0);
+                        } else {
+                            state.table_scroll =
+                                (state.table_scroll + step * state.row_h_px() * 3).max(0);
+                            state.clamp_table_scroll();
+                        }
+                        need_paint = true;
+                        continue;
+                    }
+
+                    let hit = state.hit_test(mx, my);
+
+                    // Right-click context menus (button 3)
+                    if b.detail == 3 {
+                        let (rx, ry) = translate_to_root(&conn, win.window, win.root, b.event_x, b.event_y);
+                        if let Some(HitTarget::TableRow(vr)) = hit {
+                            state.selected_view_row = Some(vr);
+                            state.focus = FocusTarget::Table;
+                            ui::render_app(&mut state, &mut surf, &mut text);
+                            let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                            let _ = conn.flush();
+                            let mut items = vec![
+                                MenuItem::action("ev_props", "Event Properties").with_shortcut("Enter"),
+                                MenuItem::Separator,
+                                MenuItem::action("copy_details", "Copy Details as Text").with_shortcut("Ctrl+C"),
+                                MenuItem::action("copy_message", "Copy Message"),
+                                MenuItem::action("save_sel", "Save Selected Events..."),
+                            ];
+                            if let Some(idx) = state.current_event_idx() {
+                                let src = state.store.source(idx).to_string();
+                                let eid = state.store.events[idx].eid;
+                                items.push(MenuItem::submenu(
+                                    "Ignore in tray notifications",
+                                    vec![
+                                        MenuItem::action(
+                                            format!("ignore_all:{src}"),
+                                            format!("All events from {src}"),
+                                        ),
+                                        MenuItem::action(
+                                            format!("ignore_eid:{eid}:{src}"),
+                                            format!("Event {eid} from {src}"),
+                                        ),
+                                    ],
+                                ));
+                            }
+                            items.push(MenuItem::Separator);
+                            items.push(MenuItem::action("refresh", "Refresh").with_shortcut("F5"));
+                            let picked = {
+                                let mut rp = || {
+                                    let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                                    let _ = conn.flush();
+                                };
+                                show_context_menu_with_expose(
+                                    &conn,
+                                    screen_num,
+                                    &mut text,
+                                    &mut icons_loader,
+                                    &items,
+                                    rx,
+                                    ry,
+                                    state.scale,
+                                    None,
+                                    Some(state.light),
+                                    Some(&mut rp),
+                                )
+                            };
+                            if let Some(cmd) = picked {
+                                execute_command(
+                                    &cmd,
+                                    &conn,
+                                    screen_num,
+                                    win.window,
+                                    win.gc,
+                                    win.depth,
+                                    &mut state,
+                                    &mut surf,
+                                    &mut text,
+                                    &mut clip,
+                                    &mut loader,
+                                    &mut should_quit,
+                                );
+                            }
+                            need_paint = true;
+                        } else if let Some(HitTarget::TreeRow(k)) = hit {
+                            open_log_key(&mut state, &mut loader, &k, true, false);
+                            ui::render_app(&mut state, &mut surf, &mut text);
+                            let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                            let _ = conn.flush();
+                            let is_log = state.is_log_selected();
+                            let has_flt = is_log && state.filter.is_active();
+                            let mut items = vec![MenuItem::action("open_saved", "Open Saved Log...")];
+                            if is_log {
+                                items.push(MenuItem::action("custom_view", "Create Custom View..."));
+                                if k.starts_with("custom:") {
+                                    items.push(MenuItem::action(
+                                        "delete_custom_view",
+                                        "Delete Custom View",
+                                    ));
+                                }
+                                items.push(MenuItem::action("filter", "Filter Current Log...").with_shortcut("Ctrl+L"));
+                                items.push(MenuItem::action("clear_filter", "Clear Filter").with_enabled(has_flt));
+                                items.push(MenuItem::action("log_props", "Properties").with_shortcut("Alt+Enter"));
+                                items.push(MenuItem::action("find", "Find...").with_shortcut("Ctrl+F"));
+                                items.push(MenuItem::action("save_all", "Save All Events As...").with_shortcut("Ctrl+S"));
+                            }
+                            items.push(MenuItem::Separator);
+                            items.push(MenuItem::action("refresh", "Refresh").with_shortcut("F5"));
+                            let picked = {
+                                let mut rp = || {
+                                    let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                                    let _ = conn.flush();
+                                };
+                                show_context_menu_with_expose(
+                                    &conn,
+                                    screen_num,
+                                    &mut text,
+                                    &mut icons_loader,
+                                    &items,
+                                    rx,
+                                    ry,
+                                    state.scale,
+                                    None,
+                                    Some(state.light),
+                                    Some(&mut rp),
+                                )
+                            };
+                            if let Some(cmd) = picked {
+                                execute_command(
+                                    &cmd,
+                                    &conn,
+                                    screen_num,
+                                    win.window,
+                                    win.gc,
+                                    win.depth,
+                                    &mut state,
+                                    &mut surf,
+                                    &mut text,
+                                    &mut clip,
+                                    &mut loader,
+                                    &mut should_quit,
+                                );
+                            }
+                            need_paint = true;
+                        }
+                        continue;
+                    }
+
+                    if b.detail != 1 {
+                        continue;
+                    }
+
+                    match hit {
+                        Some(HitTarget::Menubar(idx)) => {
+                            open_menubar_cascade(
+                                idx,
+                                &conn,
+                                screen_num,
+                                win.window,
+                                win.root,
+                                win.gc,
+                                win.depth,
+                                &mut state,
+                                &mut surf,
+                                &mut text,
+                                &mut icons_loader,
+                                &mut clip,
+                                &mut loader,
+                                &mut should_quit,
+                            );
+                            need_paint = true;
+                        }
+                        Some(HitTarget::ToolbarBtn(id)) => {
+                            match id {
+                                "back" => {
+                                    if state.hpos > 0 {
+                                        state.hpos -= 1;
+                                        let k = state.history[state.hpos].clone();
+                                        open_log_key(&mut state, &mut loader, &k, false, false);
+                                    }
+                                }
+                                "fwd" => {
+                                    if state.hpos + 1 < state.history.len() {
+                                        state.hpos += 1;
+                                        let k = state.history[state.hpos].clone();
+                                        open_log_key(&mut state, &mut loader, &k, false, false);
+                                    }
+                                }
+                                "tree" => state.show_tree = !state.show_tree,
+                                "actions" => state.show_actions = !state.show_actions,
+                                other => execute_command(
+                                    other,
+                                    &conn,
+                                    screen_num,
+                                    win.window,
+                                    win.gc,
+                                    win.depth,
+                                    &mut state,
+                                    &mut surf,
+                                    &mut text,
+                                    &mut clip,
+                                    &mut loader,
+                                    &mut should_quit,
+                                ),
+                            }
+                            need_paint = true;
+                        }
+                        Some(HitTarget::SevAll) => {
+                            state.filter.levels = [true, true, true, true];
+                            state.recompute_view();
+                            need_paint = true;
+                        }
+                        Some(HitTarget::SevToggle(lvl)) => {
+                            state.filter.toggle_level(lvl);
+                            state.recompute_view();
+                            need_paint = true;
+                        }
+                        Some(HitTarget::ClearFilter) => {
+                            execute_command(
+                                "clear_filter",
+                                &conn,
+                                screen_num,
+                                win.window,
+                                win.gc,
+                                win.depth,
+                                &mut state,
+                                &mut surf,
+                                &mut text,
+                                &mut clip,
+                                &mut loader,
+                                &mut should_quit,
+                            );
+                            need_paint = true;
+                        }
+                        Some(HitTarget::TimeDropdown) => {
+                            let tr = state.time_btn_rect;
+                            let (ax, ay) = translate_to_root(
+                                &conn,
+                                win.window,
+                                win.root,
+                                tr.x as i16,
+                                (tr.y + tr.h) as i16,
+                            );
+                            let presets = [
+                                ("time:any", "Any time", TimeRange::AnyTime),
+                                ("time:1h", "Last hour", TimeRange::LastHour),
+                                ("time:12h", "Last 12 hours", TimeRange::Last12Hours),
+                                ("time:24h", "Last 24 hours", TimeRange::Last24Hours),
+                                ("time:7d", "Last 7 days", TimeRange::Last7Days),
+                                ("time:30d", "Last 30 days", TimeRange::Last30Days),
+                            ];
+                            let items: Vec<MenuItem> = presets
+                                .iter()
+                                .map(|&(id, lbl, val)| {
+                                    MenuItem::action(id, lbl).with_mark(
+                                        if state.filter.time_range == val {
+                                            MenuMark::Radio
+                                        } else {
+                                            MenuMark::None
+                                        },
+                                    )
+                                })
+                                .collect();
+                            let picked = {
+                                let mut rp = || {
+                                    let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                                    let _ = conn.flush();
+                                };
+                                show_context_menu_with_expose(
+                                    &conn,
+                                    screen_num,
+                                    &mut text,
+                                    &mut icons_loader,
+                                    &items,
+                                    ax,
+                                    ay,
+                                    state.scale,
+                                    None,
+                                    Some(state.light),
+                                    Some(&mut rp),
+                                )
+                            };
+                            if let Some(cmd) = picked {
+                                execute_command(
+                                    &cmd,
+                                    &conn,
+                                    screen_num,
+                                    win.window,
+                                    win.gc,
+                                    win.depth,
+                                    &mut state,
+                                    &mut surf,
+                                    &mut text,
+                                    &mut clip,
+                                    &mut loader,
+                                    &mut should_quit,
+                                );
+                            }
+                            need_paint = true;
+                        }
+                        Some(HitTarget::SearchBox) => {
+                            state.focus = FocusTarget::Search;
+                            state.search_cursor = state.filter.search.chars().count();
+                            need_paint = true;
+                        }
+                        Some(HitTarget::SearchClear) => {
+                            state.filter.search.clear();
+                            state.search_cursor = 0;
+                            state.recompute_view();
+                            need_paint = true;
+                        }
+                        Some(HitTarget::TreeChevron(k)) => {
+                            if state.expanded.contains(&k) {
+                                state.expanded.remove(&k);
+                            } else {
+                                state.expanded.insert(k);
+                            }
+                            need_paint = true;
+                        }
+                        Some(HitTarget::TreeRow(k)) => {
+                            state.focus = FocusTarget::Tree;
+                            if state.selected_tree_key == k {
+                                if let Some(n) = state.tree_nodes.iter().find(|n| n.key == k) {
+                                    if n.kind != TreeNodeKind::Log {
+                                        if state.expanded.contains(&k) {
+                                            state.expanded.remove(&k);
+                                        } else {
+                                            state.expanded.insert(k.clone());
+                                        }
+                                    }
+                                }
+                            } else {
+                                open_log_key(&mut state, &mut loader, &k, true, false);
+                            }
+                            need_paint = true;
+                        }
+                        Some(HitTarget::SplitLeft) => {
+                            state.drag = Some(DragKind::SplitLeft);
+                        }
+                        Some(HitTarget::SplitRight) => {
+                            state.drag = Some(DragKind::SplitRight);
+                        }
+                        Some(HitTarget::SplitPreview) => {
+                            state.drag = Some(DragKind::SplitPreview);
+                        }
+                        Some(HitTarget::ColDivider(col)) => {
+                            state.drag = Some(DragKind::ColResize {
+                                col,
+                                start_x: mx,
+                                orig_w: state.col_widths[col],
+                            });
+                        }
+                        Some(HitTarget::ColHeader(col)) => {
+                            let target = SortCol::from_index(col);
+                            if state.sort_col == target {
+                                state.sort_desc = !state.sort_desc;
+                            } else {
+                                state.sort_col = target;
+                                state.sort_desc = target == SortCol::DateTime;
+                            }
+                            state.recompute_view();
+                            need_paint = true;
+                        }
+                        Some(HitTarget::TableRow(vr)) => {
+                            state.focus = FocusTarget::Table;
+                            let is_dbl = state
+                                .last_click_row
+                                .map(|(prev_r, at)| {
+                                    prev_r == vr && at.elapsed() < Duration::from_millis(420)
+                                })
+                                .unwrap_or(false);
+                            state.selected_view_row = Some(vr);
+                            state.msg_scroll = 0;
+                            state.details_scroll = 0;
+                            state.last_click_row = Some((vr, Instant::now()));
+                            if is_dbl {
+                                execute_command(
+                                    "ev_props",
+                                    &conn,
+                                    screen_num,
+                                    win.window,
+                                    win.gc,
+                                    win.depth,
+                                    &mut state,
+                                    &mut surf,
+                                    &mut text,
+                                    &mut clip,
+                                    &mut loader,
+                                    &mut should_quit,
+                                );
+                            }
+                            need_paint = true;
+                        }
+                        Some(HitTarget::TableScrollbar) => {
+                            let tr = state.table_thumb_rect;
+                            if my >= tr.y && my < tr.y + tr.h {
+                                state.drag = Some(DragKind::TableScroll {
+                                    grab_off_y: my - tr.y,
+                                });
+                            } else if state.table_track_rect.h > 0 {
+                                let travel = (state.table_track_rect.h - tr.h).max(1);
+                                let grab = tr.h / 2;
+                                let pos = (my - grab - state.table_track_rect.y).clamp(0, travel);
+                                let frac = pos as f64 / travel as f64;
+                                let total_h = (state.view_rows.len() as i32)
+                                    .saturating_mul(state.row_h_px());
+                                let max_s = (total_h - state.table_rect.h).max(0);
+                                state.table_scroll = (frac * max_s as f64).round() as i32;
+                                state.clamp_table_scroll();
+                                state.drag = Some(DragKind::TableScroll { grab_off_y: grab });
+                                need_paint = true;
+                            }
+                        }
+                        Some(HitTarget::SummaryRow(idx)) => {
+                            let target = state
+                                .summary_rows
+                                .get(idx)
+                                .and_then(|r| r.target_key.clone());
+                            if state.summary_selected == Some(idx) {
+                                if let Some(k) = target {
+                                    open_log_key(&mut state, &mut loader, &k, true, false);
+                                }
+                            } else {
+                                state.summary_selected = Some(idx);
+                            }
+                            need_paint = true;
+                        }
+                        Some(HitTarget::PreviewCopy) => {
+                            execute_command(
+                                "copy_details",
+                                &conn,
+                                screen_num,
+                                win.window,
+                                win.gc,
+                                win.depth,
+                                &mut state,
+                                &mut surf,
+                                &mut text,
+                                &mut clip,
+                                &mut loader,
+                                &mut should_quit,
+                            );
+                            need_paint = true;
+                        }
+                        Some(HitTarget::PreviewClose) => {
+                            state.show_preview = false;
+                            need_paint = true;
+                        }
+                        Some(HitTarget::PreviewTab(tab)) => {
+                            state.details_tab = tab;
+                            state.details_scroll = 0;
+                            need_paint = true;
+                        }
+                        Some(HitTarget::DetailsRadio(dv)) => {
+                            state.details_view = dv;
+                            state.details_scroll = 0;
+                            need_paint = true;
+                        }
+                        Some(HitTarget::DetailsSectionToggle(is_data)) => {
+                            if is_data {
+                                state.details_expand_data = !state.details_expand_data;
+                            } else {
+                                state.details_expand_sys = !state.details_expand_sys;
+                            }
+                            need_paint = true;
+                        }
+                        Some(HitTarget::ActionSection(title)) => {
+                            if state.collapsed_actions.contains(&title) {
+                                state.collapsed_actions.remove(&title);
+                            } else {
+                                state.collapsed_actions.insert(title);
+                            }
+                            need_paint = true;
+                        }
+                        Some(HitTarget::ActionItem(key)) => {
+                            let anchor = state
+                                .action_item_rects
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(Rect::new(mx, my, 10, 20));
+                            let (ax, ay) = translate_to_root(
+                                &conn,
+                                win.window,
+                                win.root,
+                                (anchor.x + 24) as i16,
+                                (anchor.y + anchor.h) as i16,
+                            );
+                            match key.as_str() {
+                                "boot" => {
+                                    let mut items = vec![MenuItem::action("boot:all", "All boots")
+                                        .with_mark(if state.active_boot.is_none() {
+                                            MenuMark::Radio
+                                        } else {
+                                            MenuMark::None
+                                        })];
+                                    for b in state.boots.iter().take(20) {
+                                        let ch = state
+                                            .active_boot
+                                            .as_ref()
+                                            .map(|(cur, _)| cur == &b.boot_id)
+                                            .unwrap_or(false);
+                                        items.push(
+                                            MenuItem::action(
+                                                format!("boot:{}", b.boot_id),
+                                                b.label(),
+                                            )
+                                            .with_mark(if ch {
+                                                MenuMark::Radio
+                                            } else {
+                                                MenuMark::None
+                                            }),
+                                        );
+                                    }
+                                    let picked = {
+                                        let mut rp = || {
+                                            let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                                            let _ = conn.flush();
+                                        };
+                                        show_context_menu_with_expose(
+                                            &conn, screen_num, &mut text, &mut icons_loader, &items,
+                                            ax, ay, state.scale, None, Some(state.light), Some(&mut rp),
+                                        )
+                                    };
+                                    if let Some(cmd) = picked {
+                                        execute_command(
+                                            &cmd, &conn, screen_num, win.window, win.gc, win.depth,
+                                            &mut state, &mut surf, &mut text, &mut clip, &mut loader,
+                                            &mut should_quit,
+                                        );
+                                    }
+                                }
+                                "view" => {
+                                    let items = build_menubar_items(&state, 2);
+                                    let picked = {
+                                        let mut rp = || {
+                                            let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                                            let _ = conn.flush();
+                                        };
+                                        show_context_menu_with_expose(
+                                            &conn, screen_num, &mut text, &mut icons_loader, &items,
+                                            ax, ay, state.scale, None, Some(state.light), Some(&mut rp),
+                                        )
+                                    };
+                                    if let Some(cmd) = picked {
+                                        execute_command(
+                                            &cmd, &conn, screen_num, win.window, win.gc, win.depth,
+                                            &mut state, &mut surf, &mut text, &mut clip, &mut loader,
+                                            &mut should_quit,
+                                        );
+                                    }
+                                }
+                                "help" => {
+                                    let items = vec![MenuItem::action("about", "About Event Viewer...")
+                                        .with_shortcut("F1")];
+                                    let picked = {
+                                        let mut rp = || {
+                                            let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                                            let _ = conn.flush();
+                                        };
+                                        show_context_menu_with_expose(
+                                            &conn, screen_num, &mut text, &mut icons_loader, &items,
+                                            ax, ay, state.scale, None, Some(state.light), Some(&mut rp),
+                                        )
+                                    };
+                                    if let Some(cmd) = picked {
+                                        execute_command(
+                                            &cmd, &conn, screen_num, win.window, win.gc, win.depth,
+                                            &mut state, &mut surf, &mut text, &mut clip, &mut loader,
+                                            &mut should_quit,
+                                        );
+                                    }
+                                }
+                                "copy" => {
+                                    let items = vec![
+                                        MenuItem::action("copy_details", "Copy Details as Text")
+                                            .with_shortcut("Ctrl+C"),
+                                        MenuItem::action("copy_message", "Copy Message"),
+                                    ];
+                                    let picked = {
+                                        let mut rp = || {
+                                            let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                                            let _ = conn.flush();
+                                        };
+                                        show_context_menu_with_expose(
+                                            &conn, screen_num, &mut text, &mut icons_loader, &items,
+                                            ax, ay, state.scale, None, Some(state.light), Some(&mut rp),
+                                        )
+                                    };
+                                    if let Some(cmd) = picked {
+                                        execute_command(
+                                            &cmd, &conn, screen_num, win.window, win.gc, win.depth,
+                                            &mut state, &mut surf, &mut text, &mut clip, &mut loader,
+                                            &mut should_quit,
+                                        );
+                                    }
+                                }
+                                other => {
+                                    execute_command(
+                                        other, &conn, screen_num, win.window, win.gc, win.depth,
+                                        &mut state, &mut surf, &mut text, &mut clip, &mut loader,
+                                        &mut should_quit,
+                                    );
+                                }
+                            }
+                            need_paint = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                    if state.drag.is_some() {
+                        state.drag = None;
+                        need_paint = true;
+                    }
+                }
+                Event::KeyPress(k) if k.event == win.window => {
+                    let mods = u16::from(k.state);
+                    let shift = (mods & u16::from(KeyButMask::SHIFT)) != 0;
+                    let ctrl = (mods & u16::from(KeyButMask::CONTROL)) != 0;
+                    let alt = (mods & u16::from(KeyButMask::MOD1)) != 0;
+                    let g0 = pkeys.group0_keysym(k.detail);
+                    let ks = pkeys.shifted_keysym(k.detail, shift);
+
+                    if g0 == XK_F1 {
+                        execute_command(
+                            "about", &conn, screen_num, win.window, win.gc, win.depth,
+                            &mut state, &mut surf, &mut text, &mut clip, &mut loader,
+                            &mut should_quit,
+                        );
+                        need_paint = true;
+                    } else if g0 == XK_F5 {
+                        execute_command(
+                            "refresh", &conn, screen_num, win.window, win.gc, win.depth,
+                            &mut state, &mut surf, &mut text, &mut clip, &mut loader,
+                            &mut should_quit,
+                        );
+                        need_paint = true;
+                    } else if g0 == XK_F3 {
+                        execute_command(
+                            "find_next", &conn, screen_num, win.window, win.gc, win.depth,
+                            &mut state, &mut surf, &mut text, &mut clip, &mut loader,
+                            &mut should_quit,
+                        );
+                        need_paint = true;
+                    } else if alt && !ctrl {
+                        match g0 {
+                            XK_LEFT => {
+                                if state.hpos > 0 {
+                                    state.hpos -= 1;
+                                    let key = state.history[state.hpos].clone();
+                                    open_log_key(&mut state, &mut loader, &key, false, false);
+                                    need_paint = true;
+                                }
+                            }
+                            XK_RIGHT => {
+                                if state.hpos + 1 < state.history.len() {
+                                    state.hpos += 1;
+                                    let key = state.history[state.hpos].clone();
+                                    open_log_key(&mut state, &mut loader, &key, false, false);
+                                    need_paint = true;
+                                }
+                            }
+                            XK_RETURN | XK_KP_ENTER => {
+                                execute_command(
+                                    "log_props", &conn, screen_num, win.window, win.gc, win.depth,
+                                    &mut state, &mut surf, &mut text, &mut clip, &mut loader,
+                                    &mut should_quit,
+                                );
+                                need_paint = true;
+                            }
+                            0x66 | 0x46 if !state.embedded => {
+                                // Alt+F -> File
+                                open_menubar_cascade(
+                                    0, &conn, screen_num, win.window, win.root, win.gc, win.depth,
+                                    &mut state, &mut surf, &mut text, &mut icons_loader, &mut clip,
+                                    &mut loader, &mut should_quit,
+                                );
+                                need_paint = true;
+                            }
+                            0x61 | 0x41 if !state.embedded => {
+                                // Alt+A -> Action
+                                open_menubar_cascade(
+                                    1, &conn, screen_num, win.window, win.root, win.gc, win.depth,
+                                    &mut state, &mut surf, &mut text, &mut icons_loader, &mut clip,
+                                    &mut loader, &mut should_quit,
+                                );
+                                need_paint = true;
+                            }
+                            0x76 | 0x56 if !state.embedded => {
+                                // Alt+V -> View
+                                open_menubar_cascade(
+                                    2, &conn, screen_num, win.window, win.root, win.gc, win.depth,
+                                    &mut state, &mut surf, &mut text, &mut icons_loader, &mut clip,
+                                    &mut loader, &mut should_quit,
+                                );
+                                need_paint = true;
+                            }
+                            0x68 | 0x48 if !state.embedded => {
+                                // Alt+H -> Help
+                                open_menubar_cascade(
+                                    3, &conn, screen_num, win.window, win.root, win.gc, win.depth,
+                                    &mut state, &mut surf, &mut text, &mut icons_loader, &mut clip,
+                                    &mut loader, &mut should_quit,
+                                );
+                                need_paint = true;
+                            }
+                            _ => {}
+                        }
+                    } else if ctrl && !alt {
+                        match g0 {
+                            0x66 | 0x46 => {
+                                // Ctrl+F -> Search box
+                                state.focus = FocusTarget::Search;
+                                state.search_cursor = state.filter.search.chars().count();
+                                need_paint = true;
+                            }
+                            0x6c | 0x4c => {
+                                // Ctrl+L -> Filter Current Log dialog
+                                execute_command(
+                                    "filter", &conn, screen_num, win.window, win.gc, win.depth,
+                                    &mut state, &mut surf, &mut text, &mut clip, &mut loader,
+                                    &mut should_quit,
+                                );
+                                need_paint = true;
+                            }
+                            0x63 | 0x43 => {
+                                // Ctrl+C -> Copy event details
+                                execute_command(
+                                    "copy_details", &conn, screen_num, win.window, win.gc, win.depth,
+                                    &mut state, &mut surf, &mut text, &mut clip, &mut loader,
+                                    &mut should_quit,
+                                );
+                                need_paint = true;
+                            }
+                            0x73 | 0x53 => {
+                                // Ctrl+S -> Save All Events
+                                execute_command(
+                                    "save_all", &conn, screen_num, win.window, win.gc, win.depth,
+                                    &mut state, &mut surf, &mut text, &mut clip, &mut loader,
+                                    &mut should_quit,
+                                );
+                                need_paint = true;
+                            }
+                            0x71 | 0x51 => {
+                                should_quit = true;
+                            }
+                            _ => {}
+                        }
+                    } else if state.focus == FocusTarget::Search {
+                        if g0 == XK_ESCAPE {
+                            if !state.filter.search.is_empty() {
+                                state.filter.search.clear();
+                                state.search_cursor = 0;
+                                state.recompute_view();
+                            }
+                            state.focus = FocusTarget::Table;
+                            need_paint = true;
+                        } else if g0 == XK_RETURN || g0 == XK_KP_ENTER {
+                            let q = state.filter.search.clone();
+                            state.find_next_match(&q, true);
+                            need_paint = true;
+                        } else if g0 == XK_BACKSPACE {
+                            if state.search_cursor > 0 {
+                                let mut chars: Vec<char> = state.filter.search.chars().collect();
+                                state.search_cursor = state.search_cursor.min(chars.len());
+                                if state.search_cursor > 0 {
+                                    chars.remove(state.search_cursor - 1);
+                                    state.search_cursor -= 1;
+                                    state.filter.search = chars.into_iter().collect();
+                                    state.recompute_view();
+                                }
+                            }
+                            need_paint = true;
+                        } else if g0 == XK_LEFT {
+                            state.search_cursor = state.search_cursor.saturating_sub(1);
+                            need_paint = true;
+                        } else if g0 == XK_RIGHT {
+                            let max_c = state.filter.search.chars().count();
+                            state.search_cursor = (state.search_cursor + 1).min(max_c);
+                            need_paint = true;
+                        } else if (0x20..=0x7e).contains(&ks) {
+                            if let Some(ch) = char::from_u32(ks) {
+                                let mut chars: Vec<char> = state.filter.search.chars().collect();
+                                let idx = state.search_cursor.min(chars.len());
+                                chars.insert(idx, ch);
+                                state.search_cursor = idx + 1;
+                                state.filter.search = chars.into_iter().collect();
+                                state.recompute_view();
+                                need_paint = true;
+                            }
+                        }
+                    } else {
+                        match g0 {
+                            XK_UP => {
+                                state.move_selection(-1);
+                                need_paint = true;
+                            }
+                            XK_DOWN => {
+                                state.move_selection(1);
+                                need_paint = true;
+                            }
+                            XK_PAGE_UP => {
+                                let page = (state.table_rect.h / state.row_h_px().max(1)).max(1);
+                                state.move_selection(-page);
+                                need_paint = true;
+                            }
+                            XK_PAGE_DOWN => {
+                                let page = (state.table_rect.h / state.row_h_px().max(1)).max(1);
+                                state.move_selection(page);
+                                need_paint = true;
+                            }
+                            XK_HOME => {
+                                if !state.view_rows.is_empty() {
+                                    state.selected_view_row = Some(0);
+                                    state.ensure_selected_visible();
+                                    need_paint = true;
+                                }
+                            }
+                            XK_END => {
+                                if !state.view_rows.is_empty() {
+                                    state.selected_view_row = Some(state.view_rows.len() - 1);
+                                    state.ensure_selected_visible();
+                                    need_paint = true;
+                                }
+                            }
+                            XK_RETURN | XK_KP_ENTER => {
+                                execute_command(
+                                    "ev_props", &conn, screen_num, win.window, win.gc, win.depth,
+                                    &mut state, &mut surf, &mut text, &mut clip, &mut loader,
+                                    &mut should_quit,
+                                );
+                                need_paint = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Process coalesced MotionNotify once per frame
+        if let Some((mx, my)) = last_motion {
+            if let Some(drag) = state.drag {
+                match drag {
+                    DragKind::SplitLeft => {
+                        state.left_w = ((mx as f32) / state.scale).round() as i32;
+                        state.left_w = state.left_w.clamp(140, 500);
+                        need_paint = true;
+                    }
+                    DragKind::SplitRight => {
+                        let rw = (((state.width as i32 - mx) as f32) / state.scale).round() as i32;
+                        state.right_w = rw.clamp(150, 480);
+                        need_paint = true;
+                    }
+                    DragKind::SplitPreview => {
+                        let sb_h = (24.0 * state.scale).round() as i32;
+                        let ph = (((state.height as i32 - sb_h - my) as f32) / state.scale).round()
+                            as i32;
+                        state.preview_h = ph.clamp(150, 680);
+                        need_paint = true;
+                    }
+                    DragKind::ColResize {
+                        col,
+                        start_x,
+                        orig_w,
+                    } => {
+                        let dx = (((mx - start_x) as f32) / state.scale).round() as i32;
+                        state.col_widths[col] = (orig_w + dx).clamp(48, 800);
+                        need_paint = true;
+                    }
+                    DragKind::TableScroll { grab_off_y } => {
+                        let track = state.table_track_rect;
+                        let thumb_h = state.table_thumb_rect.h;
+                        let avail = (track.h - thumb_h).max(1);
+                        let rel = (my - grab_off_y - track.y).clamp(0, avail);
+                        let total_h =
+                            (state.view_rows.len() as i32).saturating_mul(state.row_h_px());
+                        let max_s = (total_h - state.table_rect.h).max(0);
+                        state.table_scroll =
+                            ((rel as i64 * max_s as i64) / avail as i64) as i32;
+                        state.clamp_table_scroll();
+                        need_paint = true;
+                    }
+                }
+            } else {
+                let nh = state.hit_test(mx, my);
+                if nh != state.hover {
+                    let kind = match nh {
+                        Some(HitTarget::SplitLeft | HitTarget::SplitRight | HitTarget::ColDivider(_)) => {
+                            CursorKind::ResizeEW
+                        }
+                        Some(HitTarget::SplitPreview) => CursorKind::ResizeNS,
+                        Some(HitTarget::SearchBox) => CursorKind::Text,
+                        Some(
+                            HitTarget::ActionItem(_)
+                            | HitTarget::SevAll
+                            | HitTarget::SevToggle(_)
+                            | HitTarget::ClearFilter
+                            | HitTarget::PreviewCopy
+                            | HitTarget::PreviewClose
+                            | HitTarget::PreviewTab(_)
+                            | HitTarget::DetailsRadio(_)
+                            | HitTarget::ToolbarBtn(_)
+                            | HitTarget::TimeDropdown
+                            | HitTarget::SearchClear,
+                        ) => CursorKind::Pointer,
+                        _ => CursorKind::Arrow,
+                    };
+                    cursors.set(&conn, win.window, kind);
+                    state.hover = nh;
+                    need_paint = true;
+                }
+            }
+        }
+
+        if need_paint {
+            ui::render_app(&mut state, &mut surf, &mut text);
+            let _ = surf.present(&conn, win.window, win.gc, win.depth);
+            let _ = conn.flush();
+        }
+
+        // Wait via poll(2) on X11 + IPC fds for sub-millisecond wakeup and 0.0% idle CPU
+        let mut fds = Vec::with_capacity(8);
+        fds.push(libc::pollfd {
+            fd: conn.stream().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        if let Some(ref srv) = server {
+            fds.push(libc::pollfd {
+                fd: srv.listener_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for cfd in srv.client_fds() {
+                fds.push(libc::pollfd {
+                    fd: cfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+        }
+        let timeout_ms: libc::c_int = if !state.store.history_done || stream_dirty {
+            10
+        } else {
+            80
+        };
+        unsafe {
+            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
+        }
+    }
+
+    // Clean shutdown: stop loader, save drift-free outer window geometry + prefs, release resources
+    if let Some(old) = loader.take() {
+        old.stop();
+    }
+    if !embedded {
+        if let Some(ref st) = geom_store {
+            if let Some((ox, oy, ow, oh)) =
+                window_geom::query_outer_geometry(&conn, win.root, win.window)
+            {
+                let maxd = window_geom::is_maximized(&conn, win.window);
+                let _ = st.save("main", SavedGeom::new(ox, oy, ow, oh, maxd, scale));
+            }
+        }
+        save_viewer_prefs(&state);
+    }
+    cursors.release(&conn);
+    surf.release(&conn);
+    let _ = conn.destroy_window(win.window);
+    let _ = conn.free_gc(win.gc);
+    let _ = conn.flush();
+    Ok(())
+}
+
+pub fn __nfua_applet_main() -> std::process::ExitCode {
+    std::process::Termination::report(__nfua_orig_main())
+}
+
+fn __nfua_orig_main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    if let Some(code) = cli_hooks::try_run_cli_hook(&args) {
+        std::process::exit(code);
+    }
+
+    let opts = match cli_hooks::parse_launch_opts(&args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("nfua-eventviewer: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    if let Err(e) = run_gui(opts) {
+        eprintln!("nfua-eventviewer: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nfua_common_rs::text::FontRole;
+
+    #[test]
+    fn test_theme_pref_resolution_and_view_menu_marks() {
+        let mut st = AppState::new(false, 2800, 1720, 2.0, false, "#0078d7".into());
+        assert_eq!(st.theme_pref, ThemePref::Auto);
+        assert!(!st.light);
+
+        st.set_theme_pref(ThemePref::Light);
+        assert!(st.light);
+        st.set_theme_pref(ThemePref::Dark);
+        assert!(!st.light);
+
+        st.system_light = true;
+        st.set_theme_pref(ThemePref::Auto);
+        assert!(st.light);
+
+        let view_items = build_menubar_items(&st, 2);
+        let theme_sub = view_items
+            .iter()
+            .find_map(|it| match it {
+                MenuItem::Submenu { label, items, .. } if label == "Theme" => Some(items),
+                _ => None,
+            })
+            .expect("View menu must contain Theme submenu");
+        assert_eq!(theme_sub.len(), 3);
+        let labels: Vec<&str> = theme_sub
+            .iter()
+            .filter_map(|it| match it {
+                MenuItem::Action { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, vec!["Follow system", "Dark", "Light"]);
+    }
+
+    #[test]
+    fn test_zero_truncation_in_all_menus_at_hidpi() {
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        let mut st = AppState::new(false, 2800, 1720, 2.0, false, "#0078d7".into());
+        st.boots.push(BootInfo {
+            index: 0,
+            boot_id: "abcdef0123456789".into(),
+            first_usec: 1_764_600_000_000_000,
+            last_usec: 1_764_640_000_000_000,
+        });
+        st.boots.push(BootInfo {
+            index: -1,
+            boot_id: "fedcba9876543210".into(),
+            first_usec: 1_764_500_000_000_000,
+            last_usec: 1_764_590_000_000_000,
+        });
+
+        for scale in [1.0f32, 2.0f32] {
+            for idx in 0..4 {
+                let items = build_menubar_items(&st, idx);
+                let bad = menu::find_truncated_menu_labels(&items, &mut text, scale);
+                assert!(
+                    bad.is_empty(),
+                    "menubar idx={idx} @ scale={scale} had truncated labels: {bad:?}"
+                );
+            }
+
+            // Right-click table row menu
+            let row_menu = vec![
+                MenuItem::action("ev_props", "Event Properties").with_shortcut("Enter"),
+                MenuItem::Separator,
+                MenuItem::action("copy_details", "Copy Details as Text").with_shortcut("Ctrl+C"),
+                MenuItem::action("copy_message", "Copy Message"),
+                MenuItem::action("save_sel", "Save Selected Events..."),
+                MenuItem::submenu(
+                    "Ignore in tray notifications",
+                    vec![
+                        MenuItem::action("ignore_all:systemd-resolved", "All events from systemd-resolved"),
+                        MenuItem::action("ignore_eid:54337:systemd-resolved", "Event 54337 from systemd-resolved"),
+                    ],
+                ),
+                MenuItem::Separator,
+                MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+            ];
+            let bad_row = menu::find_truncated_menu_labels(&row_menu, &mut text, scale);
+            assert!(
+                bad_row.is_empty(),
+                "row context menu @ scale={scale} had truncated labels: {bad_row:?}"
+            );
+
+            // Actions > Copy popup
+            let copy_menu = vec![
+                MenuItem::action("copy_details", "Copy Details as Text").with_shortcut("Ctrl+C"),
+                MenuItem::action("copy_message", "Copy Message"),
+            ];
+            let bad_copy = menu::find_truncated_menu_labels(&copy_menu, &mut text, scale);
+            assert!(
+                bad_copy.is_empty(),
+                "copy menu @ scale={scale} had truncated labels: {bad_copy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_zero_truncation_in_tree_actions_columns_and_toolbar() {
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        let mut st = AppState::new(false, 2800, 1720, 2.0, false, "#0078d7".into());
+        let sc = st.scale;
+        let spx = |v: i32| ((v as f32) * sc).round() as i32;
+
+        // 1. Console Tree standard nodes at default left_w
+        let tree_w = spx(st.left_w);
+        let indent = spx(14);
+        let ico_s = spx(16);
+        for node in &st.tree_nodes {
+            let base_x = spx(6) + (node.depth as i32) * indent;
+            let text_x = base_x + spx(15) + ico_s + spx(6);
+            let avail = (tree_w - spx(6)) - text_x;
+            let el = text.elide_right(&node.label, avail, ui::UI_LPX, sc, FontRole::UiRegular);
+            assert_eq!(
+                el, node.label,
+                "Tree node '{}' truncated to '{}' at default left_w={}",
+                node.label, el, st.left_w
+            );
+        }
+
+        // 2. Actions pane items (unfiltered & filtered) at default right_w
+        let act_w = spx(st.right_w);
+        for filtered in [false, true] {
+            if filtered {
+                st.filter.search = "test".into();
+            } else {
+                st.filter.clear();
+            }
+            for (_, items) in st.action_sections() {
+                for (_, lbl, _, _, _, has_sub) in items {
+                    let rpad = if has_sub { spx(18) } else { spx(8) };
+                    let avail = (act_w - rpad) - spx(32);
+                    let el = text.elide_right(lbl, avail, ui::UI_LPX, sc, FontRole::UiRegular);
+                    assert_eq!(
+                        el, lbl,
+                        "Action item '{}' truncated to '{}' at default right_w={}",
+                        lbl, el, st.right_w
+                    );
+                }
+            }
+        }
+
+        // 3. Table column headers (even WITH sort arrow active!)
+        let headers = [
+            "Level",
+            "Date and Time",
+            "Source",
+            "Event ID",
+            "Task Category",
+            "User",
+            "Message",
+        ];
+        for (i, hdr) in headers.iter().enumerate() {
+            let cw = spx(st.col_widths[i]);
+            let avail = (cw - spx(18)) - spx(6);
+            let el = text.elide_right(hdr, avail, ui::UI_LPX, sc, FontRole::UiRegular);
+            assert_eq!(
+                el, *hdr,
+                "Column header '{}' truncated to '{}' at default col_widths[{}]={}",
+                hdr, el, i, st.col_widths[i]
+            );
+        }
+
+        // 4. Time Range dropdown presets
+        for tr in TimeRange::PRESETS {
+            let lbl = tr.label();
+            let time_text_w =
+                text.measure_width(&lbl, ui::UI_LPX * 0.92, sc, FontRole::UiRegular);
+            let time_w = spx(118).max(time_text_w + spx(26)).min(spx(220));
+            let avail = (time_w - spx(16)) - spx(6);
+            let el = text.elide_right(&lbl, avail, ui::UI_LPX * 0.92, sc, FontRole::UiRegular);
+            assert_eq!(el, lbl, "TimeRange '{}' truncated to '{}'", lbl, el);
+        }
+    }
+}

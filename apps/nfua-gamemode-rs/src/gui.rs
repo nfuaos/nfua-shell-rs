@@ -1,0 +1,2240 @@
+//! Native C6 — Titanium Neon Desktop GUI for `nfua-gamemode-rs`.
+//!
+//! 5-page sidebar application matching `nfua-gamemode/app.py`:
+//!   0. Overview         — Master toggle, live telemetry cards (CPU governor, compositor,
+//!                         GPU power, active game, MangoHud), 1-click Apply/Restore.
+//!   1. Games & Apps     — Detected Steam & running/custom games with per-game toggle
+//!                         and Launch Options helper (`nfua-gamemode --run %command%` / `nfua-games --run`).
+//!   2. CPU Core Affinity — Interactive CPU core tile grid from `/proc/cpuinfo`, click to toggle
+//!                         game affinity mask, presets: Auto / All / First Half / Physical.
+//!   3. Benchmarks       — MangoHud / GameMode CSV runs, FPS & frametime summary cards,
+//!                         Game Mode vs Normal comparison verdict, and frametime chart.
+//!   4. Settings         — Compositor disable, CPU governor, process nice, MangoHud preset,
+//!                         notifications/OSD, auto-start, stop-with-game, off-on-lock, focus assist.
+
+use crate::{core, guard, mangolog, topo};
+use nfua_common_rs::modern_ui::{
+    draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
+};
+use nfua_common_rs::scrollbar::VScrollbar;
+use nfua_common_rs::shm_surface::{
+    self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN,
+};
+use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
+use nfua_common_rs::theme::{self, FontSmoothing, ThemeTarget};
+use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
+use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{ConnectionExt, EventMask};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+
+const TITLE: &str = "Game Mode";
+const CLASS: &str = "nfua-gamemode";
+const DEFAULT_W: f32 = 960.0;
+const DEFAULT_H: f32 = 660.0;
+const MIN_W: f32 = 760.0;
+const MIN_H: f32 = 520.0;
+const SIDEBAR_W: f32 = 210.0;
+
+const NICE_LEVELS: [i64; 4] = [0, -5, -10, -15];
+const MANGOHUD_PRESETS: [&str; 4] = ["off", "minimal", "compact", "full"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Overview = 0,
+    Games = 1,
+    CpuAffinity = 2,
+    Benchmarks = 3,
+    Settings = 4,
+}
+
+impl Page {
+    pub const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Games,
+        Self::CpuAffinity,
+        Self::Benchmarks,
+        Self::Settings,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Games => "Games & Apps",
+            Self::CpuAffinity => "CPU Core Affinity",
+            Self::Benchmarks => "Benchmarks",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HitRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl HitRect {
+    pub fn contains(self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HitAction {
+    Nav(Page),
+    ToggleMaster,
+    ApplyRestore,
+    RefreshAll,
+    ToggleGame(usize),
+    CopyLaunchOpt,
+    ToggleCore(usize),
+    CpuPreset(&'static str),
+    SelectRun(usize),
+    ToggleSetting(&'static str),
+    CycleSetting(&'static str),
+}
+
+#[derive(Debug, Clone)]
+pub struct DetectedGame {
+    pub name: String,
+    pub key: String,
+    pub source: String,
+    pub enabled: bool,
+    pub running: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BenchRunView {
+    pub file: PathBuf,
+    pub game: String,
+    pub mode: String,
+    pub avg_fps: f64,
+    pub low1_fps: f64,
+    pub low01_fps: f64,
+    pub worst_ms: f64,
+    pub stutters: u64,
+    pub frames: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Telemetry {
+    pub cpu_governor: String,
+    pub compositor: String,
+    pub gpu_power: String,
+    pub active_game: String,
+    pub mangohud: String,
+}
+
+/// Detect real logical CPU count from `/proc/cpuinfo` (fallback: available_parallelism).
+pub fn detect_cpu_count() -> usize {
+    if let Ok(txt) = fs::read_to_string("/proc/cpuinfo") {
+        let count = txt
+            .lines()
+            .filter(|l| l.starts_with("processor") && l.contains(':'))
+            .count();
+        if count > 0 {
+            return count;
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+}
+
+/// Detect primary physical (non-SMT sibling) core indices via sysfs topology.
+pub fn detect_physical_cores(ncpu: usize) -> BTreeSet<usize> {
+    let mut phys = BTreeSet::new();
+    let mut seen_groups: BTreeSet<String> = BTreeSet::new();
+    for cpu in 0..ncpu {
+        let p = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+        if let Ok(raw) = fs::read_to_string(&p) {
+            let key = raw.trim().to_string();
+            if seen_groups.insert(key.clone()) {
+                let first = topo::parse_list(&key).into_iter().next().unwrap_or(cpu);
+                if first < ncpu {
+                    phys.insert(first);
+                }
+            }
+        }
+    }
+    if phys.is_empty() || phys.len() == ncpu {
+        // Fallback: first half or even cores
+        for c in (0..ncpu).step_by(2) {
+            phys.insert(c);
+        }
+    }
+    if phys.is_empty() && ncpu > 0 {
+        phys.insert(0);
+    }
+    phys
+}
+
+pub fn read_cpu_governor() -> String {
+    fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+pub fn read_compositor_state() -> String {
+    if let Ok(out) = Command::new("xfconf-query")
+        .args(["-c", "xfwm4", "-p", "/general/use_compositing"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+            return match s.as_str() {
+                "true" => "Enabled".into(),
+                "false" => "Disabled (low latency)".into(),
+                _ => s,
+            };
+        }
+    }
+    "Unknown".into()
+}
+
+pub fn read_gpu_power() -> String {
+    // Try sysfs hwmon first (fast, zero-process, works for AMD/Intel/open drivers)
+    if let Ok(cards) = fs::read_dir("/sys/class/drm") {
+        for ent in cards.flatten() {
+            let hwmon_dir = ent.path().join("device/hwmon");
+            if let Ok(hws) = fs::read_dir(hwmon_dir) {
+                for hw in hws.flatten() {
+                    let avg_p = hw.path().join("power1_average");
+                    let cap_p = hw.path().join("power1_cap");
+                    if let Ok(raw) = fs::read_to_string(&avg_p) {
+                        if let Ok(uw) = raw.trim().parse::<u64>() {
+                            let w = uw as f64 / 1_000_000.0;
+                            if let Ok(cap_raw) = fs::read_to_string(&cap_p) {
+                                if let Ok(cap_uw) = cap_raw.trim().parse::<u64>() {
+                                    return format!("{w:.0} W / {:.0} W", cap_uw as f64 / 1_000_000.0);
+                                }
+                            }
+                            return format!("{w:.0} W");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: nvidia-smi when NVIDIA driver is active
+    if Path::new("/proc/driver/nvidia/gpus").is_dir() {
+        if let Ok(out) = Command::new("nvidia-smi")
+            .args(["--query-gpu=power.draw,power.limit", "--format=csv,noheader,nounits"])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                if let Some(first) = s.lines().next() {
+                    let parts: Vec<&str> = first.split(',').map(str::trim).collect();
+                    if parts.len() >= 2 {
+                        return format!("{} W / {} W", parts[0], parts[1]);
+                    }
+                }
+            }
+        }
+    }
+    "N/A".into()
+}
+
+pub fn detect_mangohud_status() -> String {
+    if let Ok(path) = std::env::var("PATH") {
+        for d in std::env::split_paths(&path) {
+            if d.join("mangohud").is_file() {
+                return "Installed".into();
+            }
+        }
+    }
+    for dir in [
+        PathBuf::from("/usr/share/vulkan/implicit_layer.d"),
+        nfua_common_rs::paths::home_dir().join(".local/share/vulkan/implicit_layer.d"),
+    ] {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                if ent
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with("mangohud")
+                {
+                    return "Installed (Vulkan layer)".into();
+                }
+            }
+        }
+    }
+    "Not installed".into()
+}
+
+/// Parse Valve ACF (`appmanifest_*.acf`) name/appid fields cleanly.
+pub fn parse_steam_manifest(text: &str) -> Option<(String, String)> {
+    let mut appid = String::new();
+    let mut name = String::new();
+    for line in text.lines() {
+        let mut parts = line.split('"');
+        let _ = parts.next();
+        let Some(k) = parts.next() else { continue };
+        let _ = parts.next();
+        let Some(v) = parts.next() else { continue };
+        match k {
+            "appid" => appid = v.trim().to_string(),
+            "name" => name = v.trim().to_string(),
+            _ => {}
+        }
+    }
+    if !name.is_empty() {
+        Some((if appid.is_empty() { name.clone() } else { appid }, name))
+    } else {
+        None
+    }
+}
+
+/// Scan Steam libraries + running games + user allowlist for the Games & Apps page.
+pub fn discover_games(settings: &Value, running_games_json: &Value) -> Vec<DetectedGame> {
+    let mut map: BTreeMap<String, DetectedGame> = BTreeMap::new();
+
+    let allowlist: BTreeSet<String> = settings
+        .get("game_allowlist")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let blocklist: BTreeSet<String> = settings
+        .get("game_blocklist")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 1. Currently running games from core::list_games()
+    if let Some(arr) = running_games_json.get("games").and_then(Value::as_array) {
+        for g in arr {
+            let name = g
+                .get("comm")
+                .and_then(Value::as_str)
+                .or_else(|| g.get("name").and_then(Value::as_str))
+                .unwrap_or("Running Game")
+                .to_string();
+            let key = name.to_ascii_lowercase();
+            let enabled = !blocklist.contains(&key);
+            map.insert(
+                key.clone(),
+                DetectedGame {
+                    name,
+                    key,
+                    source: "Running".into(),
+                    enabled,
+                    running: true,
+                },
+            );
+        }
+    }
+
+    // 2. Steam manifests in ~/.local/share/Steam/steamapps & ~/.steam/steam/steamapps
+    let home = nfua_common_rs::paths::home_dir();
+    let mut steamapps_dirs = vec![
+        home.join(".local/share/Steam/steamapps"),
+        home.join(".steam/steam/steamapps"),
+    ];
+    // Parse libraryfolders.vdf if present
+    for base in steamapps_dirs.clone() {
+        let vdf = base.join("libraryfolders.vdf");
+        if let Ok(txt) = fs::read_to_string(&vdf) {
+            for line in txt.lines() {
+                let mut parts = line.split('"');
+                let _ = parts.next();
+                let Some(k) = parts.next() else { continue };
+                let _ = parts.next();
+                let Some(v) = parts.next() else { continue };
+                if k == "path" && !v.is_empty() {
+                    let p = PathBuf::from(v).join("steamapps");
+                    if !steamapps_dirs.contains(&p) {
+                        steamapps_dirs.push(p);
+                    }
+                }
+            }
+        }
+    }
+    for dir in steamapps_dirs {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let fname = ent.file_name().to_string_lossy().to_string();
+            if !(fname.starts_with("appmanifest_") && fname.ends_with(".acf")) {
+                continue;
+            }
+            if let Ok(txt) = fs::read_to_string(ent.path()) {
+                if let Some((_appid, name)) = parse_steam_manifest(&txt) {
+                    let low = name.to_ascii_lowercase();
+                    // Skip Proton / Steam Linux Runtime utility entries
+                    if low.contains("proton")
+                        || low.contains("steam linux runtime")
+                        || low.contains("steamworks common")
+                    {
+                        continue;
+                    }
+                    let enabled = !blocklist.contains(&low);
+                    map.entry(low.clone()).or_insert(DetectedGame {
+                        name,
+                        key: low,
+                        source: "Steam".into(),
+                        enabled,
+                        running: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Custom allowlist entries
+    for k in allowlist {
+        map.entry(k.clone()).or_insert(DetectedGame {
+            name: k.clone(),
+            key: k,
+            source: "Custom".into(),
+            enabled: true,
+            running: false,
+        });
+    }
+
+    let mut out: Vec<DetectedGame> = map.into_values().collect();
+    out.sort_by(|a, b| b.running.cmp(&a.running).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// Collect comprehensive diagnostics JSON (`--collect`).
+pub fn collect_snapshot() -> Value {
+    let st = core::status();
+    let pl = core::plan(None);
+    let lg = core::list_games();
+    let res = core::results();
+    let settings = core::read_settings();
+    let ncpu = detect_cpu_count();
+    let games = discover_games(&settings, &lg);
+    json!({
+        "ok": true,
+        "status": st,
+        "plan": pl,
+        "running_games": lg,
+        "detected_games": games.iter().map(|g| json!({
+            "name": g.name,
+            "key": g.key,
+            "source": g.source,
+            "enabled": g.enabled,
+            "running": g.running,
+        })).collect::<Vec<_>>(),
+        "results": res,
+        "telemetry": {
+            "cpu_count": ncpu,
+            "cpu_governor": read_cpu_governor(),
+            "compositor": read_compositor_state(),
+            "gpu_power": read_gpu_power(),
+            "mangohud": detect_mangohud_status(),
+        },
+        "settings": settings,
+    })
+}
+
+pub struct GuiState {
+    pub page: Page,
+    pub scroll_y: [i32; 5],
+    pub max_scroll: [i32; 5],
+    pub vscroll: Option<VScrollbar>,
+    pub sb_drag_grab: Option<i32>,
+    pub sb_hovered: bool,
+    pub status_json: Value,
+    pub plan_json: Value,
+    pub settings: Value,
+    pub telemetry: Telemetry,
+    pub games: Vec<DetectedGame>,
+    pub ncpu: usize,
+    pub game_cores: BTreeSet<usize>,
+    pub bench_runs: Vec<BenchRunView>,
+    pub bench_compare: Value,
+    pub selected_run: usize,
+    pub launch_opt: String,
+    pub toast: String,
+    pub toast_until: Option<Instant>,
+    pub hovered: Option<HitAction>,
+    pub hits: Vec<(HitRect, HitAction)>,
+    pub may_act: bool,
+}
+
+impl GuiState {
+    pub fn load() -> Self {
+        let mut st = Self {
+            page: Page::Overview,
+            scroll_y: [0; 5],
+            max_scroll: [0; 5],
+            vscroll: None,
+            sb_drag_grab: None,
+            sb_hovered: false,
+            status_json: json!({}),
+            plan_json: json!({}),
+            settings: core::read_settings(),
+            telemetry: Telemetry {
+                cpu_governor: "unknown".into(),
+                compositor: "unknown".into(),
+                gpu_power: "N/A".into(),
+                active_game: "None".into(),
+                mangohud: "Unknown".into(),
+            },
+            games: Vec::new(),
+            ncpu: detect_cpu_count(),
+            game_cores: BTreeSet::new(),
+            bench_runs: Vec::new(),
+            bench_compare: json!({}),
+            selected_run: 0,
+            launch_opt: String::new(),
+            toast: String::new(),
+            toast_until: None,
+            hovered: None,
+            hits: Vec::new(),
+            may_act: core::may_act(),
+        };
+        st.refresh();
+        st
+    }
+
+    pub fn refresh(&mut self) {
+        self.may_act = core::may_act();
+        self.settings = core::read_settings();
+        self.status_json = core::status();
+        self.plan_json = core::plan(Some(&self.settings));
+        let lg = core::list_games();
+        self.games = discover_games(&self.settings, &lg);
+
+        let active_game = lg
+            .get("games")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|g| g.get("comm").or_else(|| g.get("name")))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| "None detected".into());
+
+        self.telemetry = Telemetry {
+            cpu_governor: read_cpu_governor(),
+            compositor: read_compositor_state(),
+            gpu_power: read_gpu_power(),
+            active_game,
+            mangohud: detect_mangohud_status(),
+        };
+
+        self.ncpu = detect_cpu_count();
+        let choice = core::cpu_choice(Some(&self.settings));
+        if !choice.game.is_empty() {
+            self.game_cores = choice.game;
+        } else {
+            self.game_cores = (0..self.ncpu).collect();
+        }
+
+        let folder = core::logs_dir();
+        let wrapper = format!("{} --run", core::launcher_path());
+        self.launch_opt = mangolog::launch_option(&folder.to_string_lossy(), 60, &wrapper);
+
+        let raw_runs = mangolog::runs(&folder, core::mode_between);
+        self.bench_compare = mangolog::compare(&raw_runs, None, "normal", "game");
+        self.bench_runs = raw_runs
+            .iter()
+            .filter_map(|r| {
+                let file_str = r.get("file").and_then(Value::as_str)?;
+                let fpath = PathBuf::from(file_str);
+                let frames = mangolog::read_frames(&fpath);
+                Some(BenchRunView {
+                    file: fpath,
+                    game: r.get("game").and_then(Value::as_str).unwrap_or("Unknown").into(),
+                    mode: r.get("mode").and_then(Value::as_str).unwrap_or("normal").into(),
+                    avg_fps: r.get("avg_fps").and_then(Value::as_f64).unwrap_or(0.0),
+                    low1_fps: r.get("low1_fps").and_then(Value::as_f64).unwrap_or(0.0),
+                    low01_fps: r.get("low01_fps").and_then(Value::as_f64).unwrap_or(0.0),
+                    worst_ms: r.get("worst_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                    stutters: r.get("stutters").and_then(Value::as_u64).unwrap_or(0),
+                    frames,
+                })
+            })
+            .collect();
+        if self.selected_run >= self.bench_runs.len() {
+            self.selected_run = 0;
+        }
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.status_json
+            .get("on")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = msg.into();
+        self.toast_until = Some(Instant::now() + Duration::from_secs(3));
+    }
+
+    fn save_manual_cores(&mut self, cores: BTreeSet<usize>) {
+        let mut obj = self.settings.as_object().cloned().unwrap_or_default();
+        obj.insert("cpu_mode".into(), json!("manual"));
+        let mut mg = obj
+            .get("manual_game")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let key = self.ncpu.to_string();
+        let list: Vec<usize> = cores.iter().copied().collect();
+        mg.insert(key, json!(list));
+        obj.insert("manual_game".into(), Value::Object(mg));
+        self.settings = Value::Object(obj);
+        if self.may_act {
+            core::write_settings(&self.settings);
+            self.set_toast(format!("Saved manual affinity ({} game cores)", cores.len()));
+        } else {
+            self.set_toast("Read-only in agent session");
+        }
+        self.game_cores = cores;
+    }
+
+    pub fn apply_cpu_preset(&mut self, preset: &str) {
+        match preset {
+            "auto" => {
+                if let Some(obj) = self.settings.as_object_mut() {
+                    obj.insert("cpu_mode".into(), json!("auto"));
+                }
+                if self.may_act {
+                    core::write_settings(&self.settings);
+                    self.set_toast("CPU split set to Auto");
+                } else {
+                    self.set_toast("Read-only in agent session");
+                }
+                let ch = core::cpu_choice(Some(&self.settings));
+                self.game_cores = if ch.game.is_empty() {
+                    (0..self.ncpu).collect()
+                } else {
+                    ch.game
+                };
+            }
+            "all" => {
+                if let Some(obj) = self.settings.as_object_mut() {
+                    obj.insert("cpu_mode".into(), json!("off"));
+                }
+                if self.may_act {
+                    core::write_settings(&self.settings);
+                    self.set_toast("All CPU cores enabled for games");
+                } else {
+                    self.set_toast("Read-only in agent session");
+                }
+                self.game_cores = (0..self.ncpu).collect();
+            }
+            "half" => {
+                let half = (self.ncpu / 2).max(1);
+                let cores: BTreeSet<usize> = (0..half).collect();
+                self.save_manual_cores(cores);
+            }
+            "physical" => {
+                let cores = detect_physical_cores(self.ncpu);
+                self.save_manual_cores(cores);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle_action(&mut self, act: HitAction) {
+        match act {
+            HitAction::Nav(p) => {
+                self.page = p;
+            }
+            HitAction::ToggleMaster | HitAction::ApplyRestore => {
+                if !self.may_act {
+                    self.set_toast("Read-only inside agent/test session");
+                    return;
+                }
+                let r = if self.is_on() {
+                    core::off("user", false)
+                } else {
+                    let res = core::on(Some(&self.settings), None, false);
+                    if res.get("on").and_then(Value::as_bool).unwrap_or(false) {
+                        guard::start_watcher();
+                    }
+                    res
+                };
+                let say = r
+                    .get("say")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Updated Game Mode")
+                    .to_string();
+                self.refresh();
+                self.set_toast(say);
+            }
+            HitAction::RefreshAll => {
+                self.refresh();
+                self.set_toast("Refreshed status & telemetry");
+            }
+            HitAction::ToggleGame(idx) => {
+                if let Some((key, gname, now_on)) = self.games.get_mut(idx).map(|g| {
+                    g.enabled = !g.enabled;
+                    (g.key.clone(), g.name.clone(), g.enabled)
+                }) {
+                    let mut bl: Vec<String> = self
+                        .settings
+                        .get("game_blocklist")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+                        .unwrap_or_default();
+                    bl.retain(|x| !x.eq_ignore_ascii_case(&key));
+                    if !now_on {
+                        bl.push(key);
+                    }
+                    if let Some(obj) = self.settings.as_object_mut() {
+                        obj.insert("game_blocklist".into(), json!(bl));
+                    }
+                    if self.may_act {
+                        core::write_settings(&self.settings);
+                        self.set_toast(format!(
+                            "{}: {}",
+                            gname,
+                            if now_on { "Game Mode enabled" } else { "Excluded" }
+                        ));
+                    } else {
+                        self.set_toast("Read-only inside agent session");
+                    }
+                }
+            }
+            HitAction::CopyLaunchOpt => {
+                let text = self.launch_opt.clone();
+                let ok = Command::new("xclip")
+                    .args(["-selection", "clipboard"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .and_then(|mut c| {
+                        use std::io::Write;
+                        if let Some(ref mut sin) = c.stdin {
+                            sin.write_all(text.as_bytes())?;
+                        }
+                        c.wait()
+                    })
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok {
+                    self.set_toast("Copied launch option to clipboard");
+                } else {
+                    self.set_toast("Launch option ready: copy from box");
+                }
+            }
+            HitAction::ToggleCore(cpu) => {
+                if cpu >= self.ncpu {
+                    return;
+                }
+                let mut next = self.game_cores.clone();
+                if next.contains(&cpu) {
+                    if next.len() <= 1 {
+                        self.set_toast("At least 1 game core is required");
+                        return;
+                    }
+                    next.remove(&cpu);
+                } else {
+                    if self.ncpu > 1 && next.len() + 1 >= self.ncpu {
+                        self.set_toast("Leave at least 1 core for background tasks (or pick All)");
+                        return;
+                    }
+                    next.insert(cpu);
+                }
+                self.save_manual_cores(next);
+            }
+            HitAction::CpuPreset(p) => self.apply_cpu_preset(p),
+            HitAction::SelectRun(idx) => {
+                if idx < self.bench_runs.len() {
+                    self.selected_run = idx;
+                }
+            }
+            HitAction::ToggleSetting(key) => {
+                let cur = self
+                    .settings
+                    .get(key)
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(obj) = self.settings.as_object_mut() {
+                    obj.insert(key.into(), json!(!cur));
+                }
+                if self.may_act {
+                    core::write_settings(&self.settings);
+                    self.set_toast("Setting saved");
+                } else {
+                    self.set_toast("Read-only inside agent session");
+                }
+            }
+            HitAction::CycleSetting(key) => {
+                if key == "process_nice" {
+                    let cur = self
+                        .settings
+                        .get(key)
+                        .and_then(Value::as_i64)
+                        .unwrap_or(-10);
+                    let idx = NICE_LEVELS.iter().position(|&v| v == cur).unwrap_or(0);
+                    let next = NICE_LEVELS[(idx + 1) % NICE_LEVELS.len()];
+                    if let Some(obj) = self.settings.as_object_mut() {
+                        obj.insert(key.into(), json!(next));
+                    }
+                } else if key == "mangohud_preset" {
+                    let cur = self
+                        .settings
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .unwrap_or("compact");
+                    let idx = MANGOHUD_PRESETS.iter().position(|&v| v == cur).unwrap_or(0);
+                    let next = MANGOHUD_PRESETS[(idx + 1) % MANGOHUD_PRESETS.len()];
+                    if let Some(obj) = self.settings.as_object_mut() {
+                        obj.insert(key.into(), json!(next));
+                    }
+                }
+                if self.may_act {
+                    core::write_settings(&self.settings);
+                    self.set_toast("Setting saved");
+                } else {
+                    self.set_toast("Read-only inside agent session");
+                }
+            }
+        }
+    }
+
+    pub fn hit_test(&self, px: i32, py: i32) -> Option<HitAction> {
+        for (rect, act) in self.hits.iter().rev() {
+            if rect.contains(px, py) {
+                return Some(act.clone());
+            }
+        }
+        None
+    }
+}
+
+fn draw_button(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    rect: HitRect,
+    label: &str,
+    primary: bool,
+    hovered: bool,
+    tok: &ModernTokens,
+    scale: f32,
+) {
+    let r = ModernTokens::radius_px(tok.r_input, rect.w, rect.h, scale);
+    let bw = (1.0 * scale).round().max(1.0) as i32;
+    let bg = if primary {
+        if hovered {
+            mix_rgb(tok.accent, (255, 255, 255), 0.14)
+        } else {
+            tok.accent
+        }
+    } else if hovered {
+        tok.hover
+    } else {
+        tok.card2
+    };
+    fill_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, r, bg);
+    if !primary {
+        stroke_rounded_rect(
+            surf,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            r,
+            bw,
+            if hovered { tok.accent } else { tok.border_strong },
+        );
+    }
+    let fg = if primary { tok.accent_ink } else { tok.text };
+    let (a, d, _) = text.line_metrics(12.5, scale, FontRole::UiBold);
+    let tw = text
+        .layout_line(label, 12.5, scale, FontRole::UiBold)
+        .width_phys;
+    surf.draw_text(
+        text,
+        rect.x + (rect.w - tw) / 2,
+        rect.y + (rect.h + a - d) / 2,
+        rect.x + rect.w - 4,
+        label,
+        12.5,
+        scale,
+        FontRole::UiBold,
+        fg,
+    );
+}
+
+/// Pure offscreen-safe C6 Titanium Neon renderer for all 5 Game Mode pages.
+pub fn render_gui(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &mut GuiState,
+    tok: &ModernTokens,
+    scale: f32,
+) {
+    let s = |v: f32| (v * scale).round() as i32;
+    let w = surf.width() as i32;
+    let h = surf.height() as i32;
+    let bw = s(1.0).max(1);
+    st.hits.clear();
+
+    // Background canvas + Sidebar
+    surf.clear(tok.canvas);
+    let sb_w = s(SIDEBAR_W);
+    surf.fill_rect(0, 0, sb_w, h, tok.sidebar);
+    surf.fill_rect(sb_w - bw, 0, bw, h, tok.border);
+
+    // Sidebar Header
+    let (a_h1, _, lh_h1) = text.line_metrics(17.0, scale, FontRole::UiBold);
+    surf.draw_text(
+        text,
+        s(18.0),
+        s(20.0) + a_h1,
+        sb_w - s(16.0),
+        "Game Mode",
+        17.0,
+        scale,
+        FontRole::UiBold,
+        tok.text,
+    );
+    let (a_sm, _, _) = text.line_metrics(11.0, scale, FontRole::UiRegular);
+    let status_pill = if st.is_on() { "ACTIVE" } else { "STANDBY" };
+    let pill_col = if st.is_on() { tok.success } else { tok.muted };
+    surf.draw_text(
+        text,
+        s(18.0),
+        s(20.0) + lh_h1 + s(4.0) + a_sm,
+        sb_w - s(16.0),
+        status_pill,
+        11.0,
+        scale,
+        FontRole::UiBold,
+        pill_col,
+    );
+
+    // Sidebar Navigation Items
+    let mut ny = s(76.0);
+    let nav_h = s(38.0);
+    let nav_r = ModernTokens::radius_px(tok.r_input, sb_w - s(20.0), nav_h, scale);
+    let (a_nav, d_nav, _) = text.line_metrics(13.0, scale, FontRole::UiRegular);
+    for p in Page::ALL {
+        let rect = HitRect {
+            x: s(10.0),
+            y: ny,
+            w: sb_w - s(20.0),
+            h: nav_h,
+        };
+        let active = st.page == p;
+        let hov = st.hovered == Some(HitAction::Nav(p));
+        if active {
+            fill_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, nav_r, tok.accent_soft);
+            let bar_w = s(tok.accent_bar_w as f32).max(3);
+            fill_rounded_rect(
+                surf,
+                rect.x,
+                rect.y + s(8.0),
+                bar_w,
+                rect.h - s(16.0),
+                bar_w / 2,
+                tok.accent,
+            );
+        } else if hov {
+            fill_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, nav_r, tok.hover);
+        }
+        surf.draw_text(
+            text,
+            rect.x + s(14.0),
+            rect.y + (rect.h + a_nav - d_nav) / 2,
+            rect.x + rect.w - s(8.0),
+            p.label(),
+            13.0,
+            scale,
+            if active {
+                FontRole::UiBold
+            } else {
+                FontRole::UiRegular
+            },
+            if active { tok.text } else { tok.muted },
+        );
+        st.hits.push((rect, HitAction::Nav(p)));
+        ny += nav_h + s(4.0);
+    }
+
+    // Bottom sidebar Refresh button
+    let ref_rect = HitRect {
+        x: s(14.0),
+        y: h - s(48.0),
+        w: sb_w - s(28.0),
+        h: s(32.0),
+    };
+    draw_button(
+        surf,
+        text,
+        ref_rect,
+        "Refresh",
+        false,
+        st.hovered == Some(HitAction::RefreshAll),
+        tok,
+        scale,
+    );
+    st.hits.push((ref_rect, HitAction::RefreshAll));
+
+    // Main Content Area
+    let cx = sb_w + s(24.0);
+    let cw = (w - sb_w - s(48.0)).max(s(200.0));
+    let scroll = st.scroll_y[st.page as usize];
+    let mut cy = s(22.0) - scroll;
+
+    // Page Title
+    let (a_pt, _, lh_pt) = text.line_metrics(20.0, scale, FontRole::UiBold);
+    surf.draw_text(
+        text,
+        cx,
+        cy + a_pt,
+        cx + cw,
+        st.page.label(),
+        20.0,
+        scale,
+        FontRole::UiBold,
+        tok.text,
+    );
+    cy += lh_pt + s(14.0);
+
+    // Optional Read-Only banner in agent/test sessions
+    if !st.may_act {
+        let bh = s(34.0);
+        let br = ModernTokens::radius_px(tok.r_input, cw, bh, scale);
+        fill_rounded_rect(surf, cx, cy, cw, bh, br, mix_rgb(tok.card, tok.warning, 0.16));
+        stroke_rounded_rect(surf, cx, cy, cw, bh, br, bw, tok.warning);
+        let (aw, dw, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
+        surf.draw_text(
+            text,
+            cx + s(12.0),
+            cy + (bh + aw - dw) / 2,
+            cx + cw - s(12.0),
+            "Automation session detected: read-only preview mode (no live system changes).",
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            tok.warning,
+        );
+        cy += bh + s(12.0);
+    }
+
+    let (a_h2, _, lh_h2) = text.line_metrics(14.5, scale, FontRole::UiBold);
+    let (a_body, d_body, lh_body) = text.line_metrics(12.5, scale, FontRole::UiRegular);
+    let (a_dim, _, lh_dim) = text.line_metrics(11.0, scale, FontRole::UiRegular);
+
+    match st.page {
+        Page::Overview => {
+            // Hero Master Toggle Card
+            let hero_h = s(104.0);
+            draw_card(surf, cx, cy, cw, hero_h, scale, tok);
+            let on = st.is_on();
+            let title_str = if on {
+                "Game Mode is Active"
+            } else {
+                "Game Mode is Off"
+            };
+            let sub_str = if on {
+                "Background apps throttled and CPU cores dedicated to your game."
+            } else {
+                "Turn on to free CPU cores, pause heavy background tasks, and cut latency."
+            };
+            surf.draw_text(
+                text,
+                cx + s(20.0),
+                cy + s(20.0) + a_h2,
+                cx + cw - s(190.0),
+                title_str,
+                16.0,
+                scale,
+                FontRole::UiBold,
+                if on { tok.success } else { tok.text },
+            );
+            surf.draw_text(
+                text,
+                cx + s(20.0),
+                cy + s(48.0) + a_body,
+                cx + cw - s(190.0),
+                sub_str,
+                12.5,
+                scale,
+                FontRole::UiRegular,
+                tok.muted,
+            );
+
+            // Big master toggle switch + 1-click Apply/Restore button
+            let sw_w = s(56.0);
+            let sw_h = s(28.0);
+            let sw_rect = HitRect {
+                x: cx + cw - s(20.0) - sw_w,
+                y: cy + s(18.0),
+                w: sw_w,
+                h: sw_h,
+            };
+            draw_toggle_switch(surf, sw_rect.x, sw_rect.y, sw_rect.w, sw_rect.h, on, tok);
+            st.hits.push((sw_rect, HitAction::ToggleMaster));
+
+            let btn_w = s(148.0);
+            let btn_h = s(32.0);
+            let btn_rect = HitRect {
+                x: cx + cw - s(20.0) - btn_w,
+                y: cy + hero_h - s(14.0) - btn_h,
+                w: btn_w,
+                h: btn_h,
+            };
+            draw_button(
+                surf,
+                text,
+                btn_rect,
+                if on { "Restore Normal" } else { "Apply Game Mode" },
+                !on,
+                st.hovered == Some(HitAction::ApplyRestore),
+                tok,
+                scale,
+            );
+            st.hits.push((btn_rect, HitAction::ApplyRestore));
+            cy += hero_h + s(16.0);
+
+            // Live Telemetry Status Cards Grid (2 columns x 3 rows)
+            let gap = s(12.0);
+            let col_w = (cw - gap) / 2;
+            let tile_h = s(68.0);
+            let cards = [
+                ("CPU Governor", st.telemetry.cpu_governor.as_str(), tok.accent),
+                ("Compositor", st.telemetry.compositor.as_str(), tok.text),
+                ("GPU Power", st.telemetry.gpu_power.as_str(), tok.text),
+                ("Active Game", st.telemetry.active_game.as_str(), tok.success),
+                ("MangoHud", st.telemetry.mangohud.as_str(), tok.text),
+                (
+                    "CPU Split Mode",
+                    st.settings
+                        .get("cpu_mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("auto"),
+                    tok.accent,
+                ),
+            ];
+            for (idx, (k, v, val_col)) in cards.iter().enumerate() {
+                let col = (idx % 2) as i32;
+                let row = (idx / 2) as i32;
+                let tx = cx + col * (col_w + gap);
+                let ty = cy + row * (tile_h + gap);
+                draw_card(surf, tx, ty, col_w, tile_h, scale, tok);
+                surf.draw_text(
+                    text,
+                    tx + s(16.0),
+                    ty + s(14.0) + a_dim,
+                    tx + col_w - s(12.0),
+                    k,
+                    11.0,
+                    scale,
+                    FontRole::UiRegular,
+                    tok.muted,
+                );
+                surf.draw_text(
+                    text,
+                    tx + s(16.0),
+                    ty + s(34.0) + a_h2,
+                    tx + col_w - s(12.0),
+                    v,
+                    14.0,
+                    scale,
+                    FontRole::UiBold,
+                    *val_col,
+                );
+            }
+            cy += 3 * (tile_h + gap) + s(6.0);
+
+            // Plan Summary Card
+            let freeze_n = st
+                .plan_json
+                .get("freeze")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let lower_n = st
+                .plan_json
+                .get("lower")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let plan_h = s(76.0);
+            draw_card(surf, cx, cy, cw, plan_h, scale, tok);
+            surf.draw_text(
+                text,
+                cx + s(16.0),
+                cy + s(14.0) + a_h2,
+                cx + cw - s(16.0),
+                "Action Plan",
+                14.0,
+                scale,
+                FontRole::UiBold,
+                tok.text,
+            );
+            let summary = format!(
+                "Game cores: {} ({} cores)   |   Apps to freeze: {}   |   Apps to lower: {}",
+                topo::span(&st.game_cores),
+                st.game_cores.len(),
+                freeze_n,
+                lower_n
+            );
+            surf.draw_text(
+                text,
+                cx + s(16.0),
+                cy + s(42.0) + a_body,
+                cx + cw - s(16.0),
+                &summary,
+                12.5,
+                scale,
+                FontRole::UiRegular,
+                tok.muted,
+            );
+            cy += plan_h + s(16.0);
+        }
+
+        Page::Games => {
+            // Launch Options Helper Card
+            let lh_card = s(108.0);
+            draw_card(surf, cx, cy, cw, lh_card, scale, tok);
+            surf.draw_text(
+                text,
+                cx + s(16.0),
+                cy + s(14.0) + a_h2,
+                cx + cw - s(16.0),
+                "Steam / Launcher Command Helper",
+                14.0,
+                scale,
+                FontRole::UiBold,
+                tok.text,
+            );
+            surf.draw_text(
+                text,
+                cx + s(16.0),
+                cy + s(38.0) + a_dim,
+                cx + cw - s(16.0),
+                "Paste into Steam Launch Options (or run via nfua-games --run):",
+                11.0,
+                scale,
+                FontRole::UiRegular,
+                tok.muted,
+            );
+            let code_w = cw - s(166.0);
+            let code_h = s(32.0);
+            let code_x = cx + s(16.0);
+            let code_y = cy + s(62.0);
+            let code_r = ModernTokens::radius_px(tok.r_input, code_w, code_h, scale);
+            fill_rounded_rect(surf, code_x, code_y, code_w, code_h, code_r, tok.card2);
+            stroke_rounded_rect(surf, code_x, code_y, code_w, code_h, code_r, bw, tok.border);
+            surf.draw_text(
+                text,
+                code_x + s(10.0),
+                code_y + (code_h + a_dim - d_body / 2) / 2,
+                code_x + code_w - s(8.0),
+                &st.launch_opt,
+                11.0,
+                scale,
+                FontRole::Mono,
+                tok.accent,
+            );
+            let copy_rect = HitRect {
+                x: code_x + code_w + s(10.0),
+                y: code_y,
+                w: s(124.0),
+                h: code_h,
+            };
+            draw_button(
+                surf,
+                text,
+                copy_rect,
+                "Copy Option",
+                true,
+                st.hovered == Some(HitAction::CopyLaunchOpt),
+                tok,
+                scale,
+            );
+            st.hits.push((copy_rect, HitAction::CopyLaunchOpt));
+            cy += lh_card + s(14.0);
+
+            // Detected Games List
+            surf.draw_text(
+                text,
+                cx,
+                cy + a_h2,
+                cx + cw,
+                &format!("Detected Games & Apps ({})", st.games.len()),
+                14.5,
+                scale,
+                FontRole::UiBold,
+                tok.text,
+            );
+            cy += lh_h2 + s(10.0);
+
+            if st.games.is_empty() {
+                let eh = s(64.0);
+                draw_card(surf, cx, cy, cw, eh, scale, tok);
+                surf.draw_text(
+                    text,
+                    cx + s(16.0),
+                    cy + s(22.0) + a_body,
+                    cx + cw - s(16.0),
+                    "No Steam or running games detected yet. Launch a game or add launch options above.",
+                    12.5,
+                    scale,
+                    FontRole::UiRegular,
+                    tok.muted,
+                );
+                cy += eh + s(12.0);
+            } else {
+                let row_h = s(52.0);
+                for (idx, g) in st.games.iter().enumerate() {
+                    draw_card(surf, cx, cy, cw, row_h, scale, tok);
+                    let badge_col = if g.running { tok.success } else { tok.muted };
+                    surf.draw_text(
+                        text,
+                        cx + s(16.0),
+                        cy + s(10.0) + a_body,
+                        cx + cw - s(120.0),
+                        &g.name,
+                        13.0,
+                        scale,
+                        FontRole::UiBold,
+                        tok.text,
+                    );
+                    let sub = format!(
+                        "{}{}",
+                        g.source,
+                        if g.running { "  •  Running now" } else { "" }
+                    );
+                    surf.draw_text(
+                        text,
+                        cx + s(16.0),
+                        cy + s(30.0) + a_dim,
+                        cx + cw - s(120.0),
+                        &sub,
+                        11.0,
+                        scale,
+                        FontRole::UiRegular,
+                        badge_col,
+                    );
+                    let sw_w = s(46.0);
+                    let sw_h = s(24.0);
+                    let sw_r = HitRect {
+                        x: cx + cw - s(16.0) - sw_w,
+                        y: cy + (row_h - sw_h) / 2,
+                        w: sw_w,
+                        h: sw_h,
+                    };
+                    draw_toggle_switch(surf, sw_r.x, sw_r.y, sw_r.w, sw_r.h, g.enabled, tok);
+                    st.hits.push((sw_r, HitAction::ToggleGame(idx)));
+                    cy += row_h + s(8.0);
+                }
+            }
+        }
+
+        Page::CpuAffinity => {
+            // Presets bar
+            let mode_str = st
+                .settings
+                .get("cpu_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            let info_h = s(86.0);
+            draw_card(surf, cx, cy, cw, info_h, scale, tok);
+            surf.draw_text(
+                text,
+                cx + s(16.0),
+                cy + s(14.0) + a_body,
+                cx + cw - s(16.0),
+                &format!(
+                    "Detected {} logical CPUs   •   Mode: {}   •   Game mask: {}",
+                    st.ncpu,
+                    mode_str,
+                    topo::span(&st.game_cores)
+                ),
+                13.0,
+                scale,
+                FontRole::UiBold,
+                tok.text,
+            );
+            let presets: [(&str, &str); 4] = [
+                ("auto", "Auto"),
+                ("all", "All Cores"),
+                ("half", "First Half"),
+                ("physical", "Physical"),
+            ];
+            let mut bx = cx + s(16.0);
+            let by = cy + s(44.0);
+            let bh = s(30.0);
+            for (pid, label) in presets {
+                let bw_btn = s(106.0);
+                let rect = HitRect {
+                    x: bx,
+                    y: by,
+                    w: bw_btn,
+                    h: bh,
+                };
+                let is_cur = (pid == "auto" && mode_str == "auto")
+                    || (pid == "all" && mode_str == "off");
+                draw_button(
+                    surf,
+                    text,
+                    rect,
+                    label,
+                    is_cur,
+                    st.hovered == Some(HitAction::CpuPreset(pid)),
+                    tok,
+                    scale,
+                );
+                st.hits.push((rect, HitAction::CpuPreset(pid)));
+                bx += bw_btn + s(8.0);
+            }
+            cy += info_h + s(14.0);
+
+            // Interactive Core Tile Grid
+            surf.draw_text(
+                text,
+                cx,
+                cy + a_dim,
+                cx + cw,
+                "Click any CPU core tile to toggle between Game (green) and Background (slate):",
+                11.5,
+                scale,
+                FontRole::UiRegular,
+                tok.muted,
+            );
+            cy += lh_dim + s(10.0);
+
+            let cols = if st.ncpu <= 8 { 4 } else { 8 };
+            let gap = s(8.0);
+            let tile_w = ((cw - gap * (cols as i32 - 1)) / cols as i32).max(s(58.0));
+            let tile_h = s(56.0);
+            let tile_r = ModernTokens::radius_px(tok.r_tile, tile_w, tile_h, scale);
+
+            for cpu in 0..st.ncpu {
+                let col = (cpu % cols) as i32;
+                let row = (cpu / cols) as i32;
+                let tx = cx + col * (tile_w + gap);
+                let ty = cy + row * (tile_h + gap);
+                let is_game = st.game_cores.contains(&cpu);
+                let is_hov = st.hovered == Some(HitAction::ToggleCore(cpu));
+
+                let fill = if is_game {
+                    mix_rgb(tok.card, tok.success, if is_hov { 0.34 } else { 0.22 })
+                } else if is_hov {
+                    tok.hover
+                } else {
+                    tok.card2
+                };
+                let border = if is_game {
+                    tok.success
+                } else if is_hov {
+                    tok.accent
+                } else {
+                    tok.border_strong
+                };
+                fill_rounded_rect(surf, tx, ty, tile_w, tile_h, tile_r, fill);
+                stroke_rounded_rect(surf, tx, ty, tile_w, tile_h, tile_r, bw, border);
+
+                let lbl = format!("CPU {cpu}");
+                let lw = text.layout_line(&lbl, 12.0, scale, FontRole::UiBold).width_phys;
+                surf.draw_text(
+                    text,
+                    tx + (tile_w - lw) / 2,
+                    ty + s(12.0) + a_body,
+                    tx + tile_w - 2,
+                    &lbl,
+                    12.0,
+                    scale,
+                    FontRole::UiBold,
+                    tok.text,
+                );
+                let role_lbl = if is_game { "GAME" } else { "BG" };
+                let rw = text.layout_line(role_lbl, 10.0, scale, FontRole::UiBold).width_phys;
+                surf.draw_text(
+                    text,
+                    tx + (tile_w - rw) / 2,
+                    ty + s(34.0) + a_dim,
+                    tx + tile_w - 2,
+                    role_lbl,
+                    10.0,
+                    scale,
+                    FontRole::UiBold,
+                    if is_game { tok.success } else { tok.muted },
+                );
+
+                st.hits.push((
+                    HitRect {
+                        x: tx,
+                        y: ty,
+                        w: tile_w,
+                        h: tile_h,
+                    },
+                    HitAction::ToggleCore(cpu),
+                ));
+            }
+            let rows = ((st.ncpu + cols - 1) / cols) as i32;
+            cy += rows * (tile_h + gap) + s(16.0);
+        }
+
+        Page::Benchmarks => {
+            if st.bench_runs.is_empty() {
+                let eh = s(96.0);
+                draw_card(surf, cx, cy, cw, eh, scale, tok);
+                surf.draw_text(
+                    text,
+                    cx + s(18.0),
+                    cy + s(20.0) + a_h2,
+                    cx + cw - s(18.0),
+                    "No MangoHud / GameMode Benchmark Logs Yet",
+                    14.5,
+                    scale,
+                    FontRole::UiBold,
+                    tok.text,
+                );
+                surf.draw_text(
+                    text,
+                    cx + s(18.0),
+                    cy + s(50.0) + a_body,
+                    cx + cw - s(18.0),
+                    &format!("Logs folder: {}", core::logs_dir().display()),
+                    12.0,
+                    scale,
+                    FontRole::UiRegular,
+                    tok.muted,
+                );
+                cy += eh + s(16.0);
+            } else {
+                let run = &st.bench_runs[st.selected_run.min(st.bench_runs.len() - 1)];
+                // Summary Cards (4 metrics)
+                let gap = s(10.0);
+                let card_w = (cw - gap * 3) / 4;
+                let card_h = s(70.0);
+                let metrics = [
+                    ("Avg FPS", format!("{:.1}", run.avg_fps), tok.accent),
+                    ("1% Low", format!("{:.1}", run.low1_fps), tok.success),
+                    ("0.1% Low", format!("{:.1}", run.low01_fps), tok.warning),
+                    ("Worst ms", format!("{:.1} ms", run.worst_ms), tok.danger),
+                ];
+                for (i, (lbl, val, col)) in metrics.iter().enumerate() {
+                    let mx = cx + (i as i32) * (card_w + gap);
+                    draw_card(surf, mx, cy, card_w, card_h, scale, tok);
+                    surf.draw_text(
+                        text,
+                        mx + s(12.0),
+                        cy + s(12.0) + a_dim,
+                        mx + card_w - s(8.0),
+                        lbl,
+                        11.0,
+                        scale,
+                        FontRole::UiRegular,
+                        tok.muted,
+                    );
+                    surf.draw_text(
+                        text,
+                        mx + s(12.0),
+                        cy + s(34.0) + a_h2,
+                        mx + card_w - s(8.0),
+                        val,
+                        16.0,
+                        scale,
+                        FontRole::UiBold,
+                        *col,
+                    );
+                }
+                cy += card_h + s(14.0);
+
+                // Frametime Chart Card
+                let chart_h = s(170.0);
+                draw_card(surf, cx, cy, cw, chart_h, scale, tok);
+                let verdict = st
+                    .bench_compare
+                    .get("verdict")
+                    .and_then(|v| v.get("avg_fps"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("recorded");
+                let fname = run
+                    .file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                surf.draw_text(
+                    text,
+                    cx + s(14.0),
+                    cy + s(12.0) + a_body,
+                    cx + cw - s(14.0),
+                    &format!(
+                        "{} ({})  •  {}  •  {} frames  •  {} stutters  •  Verdict: {}",
+                        run.game,
+                        run.mode,
+                        fname,
+                        run.frames.len(),
+                        run.stutters,
+                        verdict
+                    ),
+                    12.0,
+                    scale,
+                    FontRole::UiBold,
+                    tok.text,
+                );
+                let plot_x = cx + s(14.0);
+                let plot_y = cy + s(38.0);
+                let plot_w = (cw - s(28.0)).max(20);
+                let plot_h = (chart_h - s(52.0)).max(20);
+                fill_rounded_rect(surf, plot_x, plot_y, plot_w, plot_h, s(6.0), tok.canvas);
+
+                if !run.frames.is_empty() {
+                    let max_ft = run
+                        .frames
+                        .iter()
+                        .copied()
+                        .fold(16.7f64, f64::max)
+                        .min(80.0);
+                    let cols_n = (plot_w / s(3.0).max(2)).max(1) as usize;
+                    let step = (run.frames.len() as f64 / cols_n as f64).max(1.0);
+                    let bar_w = (plot_w / cols_n as i32).max(1);
+                    for bi in 0..cols_n {
+                        let start = (bi as f64 * step) as usize;
+                        let end = (((bi + 1) as f64 * step) as usize)
+                            .max(start + 1)
+                            .min(run.frames.len());
+                        if start >= run.frames.len() {
+                            break;
+                        }
+                        let avg = run.frames[start..end].iter().sum::<f64>()
+                            / (end - start) as f64;
+                        let frac = (avg / max_ft).clamp(0.03, 1.0);
+                        let bh = ((plot_h as f64) * frac).round() as i32;
+                        let col = if avg > 20.0 {
+                            tok.danger
+                        } else if avg > 12.0 {
+                            tok.warning
+                        } else {
+                            tok.accent
+                        };
+                        surf.fill_rect(
+                            plot_x + (bi as i32) * bar_w,
+                            plot_y + plot_h - bh,
+                            (bar_w - 1).max(1),
+                            bh,
+                            col,
+                        );
+                    }
+                }
+                cy += chart_h + s(14.0);
+
+                // Runs list
+                let row_h = s(42.0);
+                for (idx, r) in st.bench_runs.iter().enumerate() {
+                    let is_sel = idx == st.selected_run;
+                    let r_rad = ModernTokens::radius_px(tok.r_input, cw, row_h, scale);
+                    fill_rounded_rect(
+                        surf,
+                        cx,
+                        cy,
+                        cw,
+                        row_h,
+                        r_rad,
+                        if is_sel { tok.accent_soft } else { tok.card },
+                    );
+                    stroke_rounded_rect(
+                        surf,
+                        cx,
+                        cy,
+                        cw,
+                        row_h,
+                        r_rad,
+                        bw,
+                        if is_sel { tok.accent } else { tok.border },
+                    );
+                    let line = format!(
+                        "{}  [{}]   •   Avg {:.1} FPS   •   1% {:.1}   •   0.1% {:.1}",
+                        r.game, r.mode, r.avg_fps, r.low1_fps, r.low01_fps
+                    );
+                    surf.draw_text(
+                        text,
+                        cx + s(14.0),
+                        cy + (row_h + a_body - d_body) / 2,
+                        cx + cw - s(14.0),
+                        &line,
+                        12.5,
+                        scale,
+                        if is_sel { FontRole::UiBold } else { FontRole::UiRegular },
+                        tok.text,
+                    );
+                    st.hits.push((
+                        HitRect {
+                            x: cx,
+                            y: cy,
+                            w: cw,
+                            h: row_h,
+                        },
+                        HitAction::SelectRun(idx),
+                    ));
+                    cy += row_h + s(6.0);
+                }
+            }
+        }
+
+        Page::Settings => {
+            let toggles: [(&str, &str, &str); 7] = [
+                (
+                    "disable_compositor",
+                    "Disable desktop compositor while gaming",
+                    "Reduces input latency and frame pacing jitter during fullscreen play.",
+                ),
+                (
+                    "cpu_performance_governor",
+                    "Prefer CPU Performance governor",
+                    "Requests peak CPU frequency while Game Mode is active.",
+                ),
+                (
+                    "osd",
+                    "Show Game Mode notifications & OSD",
+                    "Displays status popups when Game Mode turns on or off.",
+                ),
+                (
+                    "auto_on",
+                    "Auto-enable Game Mode when a game launches",
+                    "Watches for Steam / Proton / native games automatically.",
+                ),
+                (
+                    "stop_with_game",
+                    "Restore automatically when game exits",
+                    "Turns Game Mode off and thaws background apps after gaming.",
+                ),
+                (
+                    "off_on_lock",
+                    "Restore when screen locks",
+                    "Immediately turns Game Mode off if the session locks.",
+                ),
+                (
+                    "focus_assist",
+                    "Focus Assist (pause non-critical notifications)",
+                    "Suppresses desktop notification popups while gaming.",
+                ),
+            ];
+            let row_h = s(58.0);
+            for (key, title, desc) in toggles {
+                draw_card(surf, cx, cy, cw, row_h, scale, tok);
+                surf.draw_text(
+                    text,
+                    cx + s(16.0),
+                    cy + s(11.0) + a_body,
+                    cx + cw - s(90.0),
+                    title,
+                    13.0,
+                    scale,
+                    FontRole::UiBold,
+                    tok.text,
+                );
+                surf.draw_text(
+                    text,
+                    cx + s(16.0),
+                    cy + s(32.0) + a_dim,
+                    cx + cw - s(90.0),
+                    desc,
+                    11.0,
+                    scale,
+                    FontRole::UiRegular,
+                    tok.muted,
+                );
+                let on = st.settings.get(key).and_then(Value::as_bool).unwrap_or(false);
+                let sw_w = s(46.0);
+                let sw_h = s(24.0);
+                let sw_r = HitRect {
+                    x: cx + cw - s(16.0) - sw_w,
+                    y: cy + (row_h - sw_h) / 2,
+                    w: sw_w,
+                    h: sw_h,
+                };
+                draw_toggle_switch(surf, sw_r.x, sw_r.y, sw_r.w, sw_r.h, on, tok);
+                st.hits.push((sw_r, HitAction::ToggleSetting(key)));
+                cy += row_h + s(8.0);
+            }
+
+            // Cycle settings: Process Priority / Nice + MangoHud Preset
+            let nice_val = st
+                .settings
+                .get("process_nice")
+                .and_then(Value::as_i64)
+                .unwrap_or(-10);
+            let mh_val = st
+                .settings
+                .get("mangohud_preset")
+                .and_then(Value::as_str)
+                .unwrap_or("compact");
+            let cycles = [
+                (
+                    "process_nice",
+                    "Game Process Priority (nice)",
+                    "Lower nice value gives game threads higher scheduler priority.",
+                    format!("nice {nice_val}"),
+                ),
+                (
+                    "mangohud_preset",
+                    "MangoHud Overlay Preset",
+                    "Default HUD detail preset for Game Mode launches.",
+                    mh_val.to_string(),
+                ),
+            ];
+            for (key, title, desc, val_lbl) in cycles {
+                draw_card(surf, cx, cy, cw, row_h, scale, tok);
+                surf.draw_text(
+                    text,
+                    cx + s(16.0),
+                    cy + s(11.0) + a_body,
+                    cx + cw - s(140.0),
+                    title,
+                    13.0,
+                    scale,
+                    FontRole::UiBold,
+                    tok.text,
+                );
+                surf.draw_text(
+                    text,
+                    cx + s(16.0),
+                    cy + s(32.0) + a_dim,
+                    cx + cw - s(140.0),
+                    desc,
+                    11.0,
+                    scale,
+                    FontRole::UiRegular,
+                    tok.muted,
+                );
+                let btn_r = HitRect {
+                    x: cx + cw - s(16.0) - s(110.0),
+                    y: cy + (row_h - s(30.0)) / 2,
+                    w: s(110.0),
+                    h: s(30.0),
+                };
+                draw_button(
+                    surf,
+                    text,
+                    btn_r,
+                    &val_lbl,
+                    false,
+                    st.hovered == Some(HitAction::CycleSetting(key)),
+                    tok,
+                    scale,
+                );
+                st.hits.push((btn_r, HitAction::CycleSetting(key)));
+                cy += row_h + s(8.0);
+            }
+        }
+    }
+
+    let content_end = cy + scroll + s(24.0);
+    st.max_scroll[st.page as usize] = (content_end - h).max(0);
+    let sy_cur = &mut st.scroll_y[st.page as usize];
+    *sy_cur = (*sy_cur).clamp(0, st.max_scroll[st.page as usize]);
+    let cur_sy = *sy_cur;
+    let sb_w = s(6.0).max(4);
+    let sb_pad = s(6.0);
+    st.vscroll = VScrollbar::compute(
+        w - sb_w - s(4.0),
+        sb_pad,
+        sb_w,
+        (h - sb_pad * 2).max(1),
+        h,
+        content_end,
+        cur_sy,
+        s(28.0).max(16),
+        (14.0 * scale).round() as i32,
+    );
+    if let Some(sb) = st.vscroll {
+        let dragging = st.sb_drag_grab.is_some();
+        if dragging || st.sb_hovered {
+            let tr_col = mix_rgb(tok.canvas, tok.border_strong, 0.25);
+            fill_rounded_rect(surf, sb.track_x, sb.track_y, sb.track_w, sb.track_h, sb.track_w / 2, tr_col);
+        }
+        let col = if dragging {
+            tok.accent
+        } else if st.sb_hovered {
+            mix_rgb(tok.border_strong, tok.accent, 0.5)
+        } else {
+            tok.border_strong
+        };
+        fill_rounded_rect(surf, sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, sb.track_w / 2, col);
+    }
+
+    // Toast banner at bottom-right
+    if let Some(until) = st.toast_until {
+        if Instant::now() < until && !st.toast.is_empty() {
+            let tw = text
+                .layout_line(&st.toast, 12.0, scale, FontRole::UiBold)
+                .width_phys;
+            let bw_t = (tw + s(28.0)).min(cw);
+            let bh_t = s(32.0);
+            let tx = w - s(24.0) - bw_t;
+            let ty = h - s(20.0) - bh_t;
+            let tr = ModernTokens::radius_px(tok.r_input, bw_t, bh_t, scale);
+            fill_rounded_rect(surf, tx, ty, bw_t, bh_t, tr, tok.card2);
+            stroke_rounded_rect(surf, tx, ty, bw_t, bh_t, tr, bw, tok.accent);
+            surf.draw_text(
+                text,
+                tx + s(14.0),
+                ty + (bh_t + a_body - d_body) / 2,
+                tx + bw_t - s(8.0),
+                &st.toast,
+                12.0,
+                scale,
+                FontRole::UiBold,
+                tok.text,
+            );
+        }
+    }
+    let _ = lh_body;
+}
+
+/// Launch the native C6 — Titanium Neon Game Mode desktop window.
+pub fn run_gui() -> i32 {
+    shm_surface::configure_glibc_allocator();
+    let (conn, screen_num) = match RustConnection::connect(None) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{}: cannot open X11 display: {e}", core::APP);
+            return 1;
+        }
+    };
+    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let mut text_eng = match TextEngine::new(None) {
+        Some(t) => t,
+        None => {
+            eprintln!("{}: no system font found", core::APP);
+            return 1;
+        }
+    };
+    let snap = theme::current_theme();
+    text_eng.set_mode(match snap.font_smoothing {
+        FontSmoothing::Off => TextMode::HardPixel,
+        FontSmoothing::On => TextMode::Smooth,
+    });
+    let tok = ModernTokens::current(ThemeTarget::Apps);
+
+    let min_w = (MIN_W * scale).round() as u32;
+    let min_h = (MIN_H * scale).round() as u32;
+    let def_w = (DEFAULT_W * scale).round() as u32;
+    let def_h = (DEFAULT_H * scale).round() as u32;
+
+    let geom_store = WindowGeomStore::for_app(core::APP).ok();
+    let saved = geom_store
+        .as_ref()
+        .and_then(|gs| gs.load("main", scale))
+        .unwrap_or(SavedGeom {
+            x: 120,
+            y: 80,
+            w: def_w,
+            h: def_h,
+            maximized: false,
+            scale,
+        });
+    let (wx, wy, ww, wh) = window_geom::clamp_to_workarea(
+        &conn, screen_num, saved.x, saved.y, saved.w, saved.h, min_w, min_h,
+    );
+
+    let Ok(win) = window_geom::create_zero_flicker_window(
+        &conn,
+        screen_num,
+        wx,
+        wy,
+        ww,
+        wh,
+        min_w,
+        min_h,
+        None,
+        EventMask::EXPOSURE
+            | EventMask::STRUCTURE_NOTIFY
+            | EventMask::KEY_PRESS
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION
+            | EventMask::LEAVE_WINDOW,
+    ) else {
+        eprintln!("{}: cannot create window", core::APP);
+        return 1;
+    };
+    window_geom::set_window_title(&conn, win.window, TITLE);
+    window_geom::set_wm_class(&conn, win.window, CLASS, CLASS);
+
+    let wm_delete = conn
+        .intern_atom(false, b"WM_DELETE_WINDOW")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom)
+        .unwrap_or(0);
+    let wm_protocols = conn
+        .intern_atom(false, b"WM_PROTOCOLS")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom)
+        .unwrap_or(0);
+    if wm_delete != 0 && wm_protocols != 0 {
+        let bytes = wm_delete.to_ne_bytes();
+        let _ = conn.change_property(
+            x11rb::protocol::xproto::PropMode::REPLACE,
+            win.window,
+            wm_protocols,
+            x11rb::protocol::xproto::AtomEnum::ATOM,
+            32,
+            1,
+            &bytes,
+        );
+    }
+
+    let mut surf = ShmSurface::new(&conn);
+    surf.ensure_size(&conn, ww, wh);
+    let mut state = GuiState::load();
+    let mut cursors = CursorManager::new(&conn, screen_num, scale);
+    let pkeys = PhysicalKeys::from_connection(&conn);
+
+    render_gui(&mut surf, &mut text_eng, &mut state, &tok, scale);
+    let _ = conn.map_window(win.window);
+    let _ = surf.present(&conn, win.window, win.gc, win.depth);
+    let _ = conn.flush();
+
+    let mut cur_w = ww;
+    let mut cur_h = wh;
+    let mut cur_x = wx;
+    let mut cur_y = wy;
+    let mut pressed: Option<HitAction> = None;
+    let xfd = conn.stream().as_raw_fd();
+    let mut last_refresh = Instant::now();
+
+    'evloop: loop {
+        let mut dirty = false;
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            match ev {
+                Event::Expose(_) => {
+                    let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                }
+                Event::ConfigureNotify(cfg) => {
+                    let nw = (cfg.width as u32).max(1);
+                    let nh = (cfg.height as u32).max(1);
+                    cur_x = i32::from(cfg.x);
+                    cur_y = i32::from(cfg.y);
+                    if nw != cur_w || nh != cur_h {
+                        cur_w = nw;
+                        cur_h = nh;
+                        surf.ensure_size(&conn, cur_w, cur_h);
+                        dirty = true;
+                    }
+                }
+                Event::ClientMessage(cm) => {
+                    if cm.type_ == wm_protocols && cm.data.as_data32()[0] == wm_delete {
+                        break 'evloop;
+                    }
+                }
+                Event::MotionNotify(m) => {
+                    let (mx, my) = (i32::from(m.event_x), i32::from(m.event_y));
+                    if let Some(grab) = state.sb_drag_grab {
+                        if let Some(sb) = state.vscroll {
+                            let idx = state.page as usize;
+                            let ns = sb.drag_scroll(my, grab);
+                            if ns != state.scroll_y[idx] {
+                                state.scroll_y[idx] = ns;
+                                dirty = true;
+                            }
+                        }
+                    } else {
+                        let nsb = state.vscroll.is_some_and(|sb| sb.hit_track(mx, my));
+                        let nh = if nsb { None } else { state.hit_test(mx, my) };
+                        if nh != state.hovered || nsb != state.sb_hovered {
+                            state.hovered = nh;
+                            state.sb_hovered = nsb;
+                            cursors.set(
+                                &conn,
+                                win.window,
+                                if state.hovered.is_some() {
+                                    CursorKind::Pointer
+                                } else {
+                                    CursorKind::Arrow
+                                },
+                            );
+                            dirty = true;
+                        }
+                    }
+                }
+                Event::LeaveNotify(_) => {
+                    cursors.set(&conn, win.window, CursorKind::Arrow);
+                    if state.sb_drag_grab.is_none() && (state.hovered.is_some() || state.sb_hovered) {
+                        state.hovered = None;
+                        state.sb_hovered = false;
+                        dirty = true;
+                    }
+                }
+                Event::ButtonPress(bp) => {
+                    if bp.detail == 4 || bp.detail == 5 {
+                        let step = (48.0 * scale).round() as i32;
+                        let idx = state.page as usize;
+                        let ms = state.max_scroll[idx];
+                        if bp.detail == 4 {
+                            state.scroll_y[idx] = (state.scroll_y[idx] - step).max(0);
+                        } else {
+                            state.scroll_y[idx] = (state.scroll_y[idx] + step).min(ms);
+                        }
+                        dirty = true;
+                    } else if bp.detail == 1 {
+                        let (mx, my) = (i32::from(bp.event_x), i32::from(bp.event_y));
+                        if let Some(sb) = state.vscroll {
+                            if let Some((grab, jumped)) = sb.on_press(mx, my) {
+                                state.sb_drag_grab = Some(grab);
+                                state.sb_hovered = true;
+                                if let Some(ns) = jumped {
+                                    let idx = state.page as usize;
+                                    state.scroll_y[idx] = ns;
+                                }
+                                dirty = true;
+                                continue;
+                            }
+                        }
+                        pressed = state.hit_test(mx, my);
+                    }
+                }
+                Event::ButtonRelease(br) if br.detail == 1 => {
+                    if state.sb_drag_grab.take().is_some() {
+                        dirty = true;
+                        pressed = None;
+                        continue;
+                    }
+                    let rel = state.hit_test(i32::from(br.event_x), i32::from(br.event_y));
+                    if rel.is_some() && rel == pressed {
+                        if let Some(act) = rel {
+                            state.handle_action(act);
+                            dirty = true;
+                        }
+                    }
+                    pressed = None;
+                }
+                Event::KeyPress(kp) => {
+                    let ks = pkeys.group0_keysym(kp.detail);
+                    if ks == XK_ESCAPE {
+                        break 'evloop;
+                    } else if ks == XK_RETURN && state.page == Page::Overview {
+                        state.handle_action(HitAction::ToggleMaster);
+                        dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Expire toast or refresh telemetry every 3 seconds
+        if let Some(until) = state.toast_until {
+            if Instant::now() >= until {
+                state.toast_until = None;
+                state.toast.clear();
+                dirty = true;
+            }
+        }
+        if last_refresh.elapsed() >= Duration::from_secs(3) {
+            last_refresh = Instant::now();
+            state.refresh();
+            dirty = true;
+        }
+
+        if dirty {
+            render_gui(&mut surf, &mut text_eng, &mut state, &tok, scale);
+            let _ = surf.present(&conn, win.window, win.gc, win.depth);
+            let _ = conn.flush();
+        }
+
+        let mut pfd = libc::pollfd {
+            fd: xfd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe {
+            libc::poll(&mut pfd, 1, 250);
+        }
+    }
+
+    if let Some(gs) = geom_store {
+        let _ = gs.save(
+            "main",
+            SavedGeom {
+                x: cur_x,
+                y: cur_y,
+                w: cur_w,
+                h: cur_h,
+                maximized: false,
+                scale,
+            },
+        );
+    }
+    surf.release(&conn);
+    cursors.release(&conn);
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_steam_manifest_and_cpu_detection() {
+        let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"730\"\n\t\"name\"\t\t\"Counter-Strike 2\"\n}\n";
+        let (id, name) = parse_steam_manifest(acf).expect("manifest parse");
+        assert_eq!(id, "730");
+        assert_eq!(name, "Counter-Strike 2");
+
+        let ncpu = detect_cpu_count();
+        assert!(ncpu >= 1);
+        let phys = detect_physical_cores(ncpu);
+        assert!(!phys.is_empty());
+    }
+
+    #[test]
+    fn test_render_all_five_c6_pages_offscreen() {
+        let mut surf = ShmSurface::new_offscreen(1920, 1320);
+        let mut eng = TextEngine::new(None).expect("text engine");
+        let tok = ModernTokens::from_mode_accent(false, "#3898ff");
+        let mut st = GuiState::load();
+        st.bench_runs.push(BenchRunView {
+            file: PathBuf::from("/tmp/sample.csv"),
+            game: "sample_game".into(),
+            mode: "game".into(),
+            avg_fps: 240.0,
+            low1_fps: 185.0,
+            low01_fps: 142.0,
+            worst_ms: 9.2,
+            stutters: 1,
+            frames: vec![4.1, 4.2, 4.0, 6.5, 4.1, 4.3, 4.2, 4.0],
+        });
+
+        for page in Page::ALL {
+            st.page = page;
+            render_gui(&mut surf, &mut eng, &mut st, &tok, 2.0);
+            assert!(
+                !st.hits.is_empty(),
+                "page {:?} must register interactive hit regions",
+                page
+            );
+        }
+
+        // Verify preset transitions update game_cores cleanly
+        st.ncpu = 16;
+        st.apply_cpu_preset("half");
+        assert_eq!(st.game_cores.len(), 8);
+        st.apply_cpu_preset("all");
+        assert_eq!(st.game_cores.len(), 16);
+    }
+}

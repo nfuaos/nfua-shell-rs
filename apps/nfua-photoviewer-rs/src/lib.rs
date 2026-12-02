@@ -1,0 +1,3685 @@
+//! `nfua-photoviewer-rs`: 1:1 pixel-faithful & behavior-faithful native Rust Photo Viewer
+//! on uncomposited 160 Hz X11.
+//!
+//! - Exact Dark/Light theme & 200% HiDPI hand-hinted Arial UI matching `nfua-photoviewer`.
+//! - Zero-flicker MIT-SHM rendering (`BackPixmap::NONE`, `NorthWestGravity`, `graphics_exposures(0)`,
+//!   atomic `ShmSurface::present()`, coalesced drag-pan).
+//! - 3x wheel-burst coalescing (`WHEEL_BURST_MS = 45 ms`), cursor-anchored zoom,
+//!   exact 1:1 pixel blit, crisp nearest-neighbor > 100%, mipmapped bilinear < 100%.
+//! - Full features: PNG/JPEG/WebP/BMP/GIF (+ animated GIF playback)/SVG/ICO/TIFF/TGA/QOI/PNM,
+//!   EXIF metadata & GPS, lossless JPEG rotation + atomic lossless save, Flip H/V, X11 CLIPBOARD,
+//!   Info panel + RGB/Luminance histogram, Filmstrip, Fullscreen (`F11`) + Slideshow (`F5`),
+//!   Delete to Recycle Bin with confirmation + `Ctrl+Z` Undo, Properties (`Alt+Enter`),
+//!   Help/About (`F1`), `--standalone`, CLI hooks (`--status/--get/--set/--keys/--quit`),
+//!   exact window geometry save & restore, and HiDPI themed Xcursors only.
+
+mod icons;
+mod loader;
+mod media;
+mod theme;
+mod ui;
+mod video;
+mod x11_util;
+
+use std::env;
+use std::fs;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use nfua_common_rs::cli;
+use nfua_common_rs::config::{self, FileSig};
+use nfua_common_rs::context_menu::{
+    show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem, MenuOutcome,
+};
+use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::ipc::{self, AskResult, LineServer};
+use nfua_common_rs::paths;
+use nfua_common_rs::shm_surface::{
+    self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE,
+    XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_SPACE, XK_UP,
+};
+use nfua_common_rs::text::{TextEngine, TextMode};
+use nfua_common_rs::theme::{self as shell_theme, FontSmoothing, ThemeMode, ThemeTarget};
+use nfua_common_rs::x11 as common_x11;
+use nfua_common_rs::xdnd::XdndSource;
+use serde_json::{json, Map, Value};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    AtomEnum, BackPixmap, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux,
+    EventMask, Gravity, KeyButMask, PropMode, StackMode, Window, WindowClass,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
+
+use crate::icons::GlyphCache;
+use crate::loader::{LoaderEvent, MediaLoader};
+use crate::media::{
+    collect_target_folders, copy_file_to_dir, decode_image_file, discover_open_with_apps,
+    expand_desktop_exec, is_video_path, list_folder_images, move_file_to_dir, move_to_trash,
+    read_camera_info, restore_from_trash, save_rotated_image, CameraInfo, DecodedImage,
+    OpenWithApp, ThumbCache, TrashedEntry, VideoInfo,
+};
+use crate::theme::{
+    config_path, format_pct, key_table, socket_path, Palette, ViewerConfig, APP_NAME,
+    WINDOW_TITLE_BASE,
+};
+use crate::ui::{
+    build_canvas_context_menu, build_file_menu, build_open_menu, build_slideshow_menu,
+    build_view_menu, build_zoom_menu, compute_canvas_rect, compute_video_viewport, dp,
+    image_origin, render_frame, HitAction, LayoutInfo, ModalState, Rect, ViewSnapshot,
+};
+use crate::video::MpvPlayer;
+use crate::x11_util::{
+    advertise_xdnd_aware, query_wm_state, send_net_wm_state, set_net_wm_icon, set_window_title,
+    set_wm_class, set_wm_normal_hints, window_client_origin, window_outer_origin,
+    ClipboardPayload, CursorKind, ThemedCursors, X11Atoms, XdndReceiver,
+};
+
+// X11 KeySyms (group 0, physical keycode safe across US + Ukrainian layouts)
+const XK_PAGE_UP: u32 = 0xff55;
+const XK_PAGE_DOWN: u32 = 0xff56;
+const XK_F1: u32 = 0xffbe;
+const XK_F5: u32 = 0xffc2;
+const XK_F11: u32 = 0xffc8;
+const XK_KP_ENTER: u32 = 0xff8d;
+const XK_PLUS: u32 = 0x002b;
+const XK_EQUAL: u32 = 0x003d;
+const XK_MINUS: u32 = 0x002d;
+const XK_COMMA: u32 = 0x002c;
+const XK_PERIOD: u32 = 0x002e;
+const XK_0: u32 = 0x0030;
+const XK_1: u32 = 0x0031;
+const XK_9: u32 = 0x0039;
+const XK_C: u32 = 0x0063;
+const XK_E: u32 = 0x0065;
+const XK_F: u32 = 0x0066;
+const XK_H: u32 = 0x0068;
+const XK_I: u32 = 0x0069;
+const XK_L: u32 = 0x006c;
+const XK_M: u32 = 0x006d;
+const XK_O: u32 = 0x006f;
+const XK_Q: u32 = 0x0071;
+const XK_R: u32 = 0x0072;
+const XK_S: u32 = 0x0073;
+const XK_V: u32 = 0x0076;
+const XK_W: u32 = 0x0077;
+const XK_Z: u32 = 0x007a;
+
+/// Coalesce rapid 3x Button4/Button5 wheel bursts into 1 clean zoom step per physical notch.
+const WHEEL_BURST_MS: u128 = 45;
+const DOUBLE_CLICK_MS: u128 = 350;
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_signals() {
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            on_signal as *const () as usize as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            on_signal as *const () as usize as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGHUP,
+            on_signal as *const () as usize as libc::sighandler_t,
+        );
+    }
+}
+
+struct LaunchOpts {
+    open_path: Option<PathBuf>,
+    standalone: bool,
+    background: bool,
+    bench_json: bool,
+    hold_ms: Option<u64>,
+    theme_override: Option<ThemeMode>,
+    geometry_override: Option<(i32, i32, Option<(i32, i32)>)>,
+    force_info: Option<bool>,
+    force_filmstrip: Option<bool>,
+}
+
+fn parse_file_arg(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("file://") {
+        let stripped = rest
+            .strip_prefix("localhost")
+            .unwrap_or(rest);
+        return PathBuf::from(percent_decode(stripped));
+    }
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        p
+    } else {
+        env::current_dir().map(|d| d.join(&p)).unwrap_or(p)
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn parse_geometry(s: &str) -> Option<(i32, i32, Option<(i32, i32)>)> {
+    let (wh, pos) = match s.split_once('+') {
+        Some((a, b)) => (a, Some(b)),
+        None => (s, None),
+    };
+    let (ws, hs) = wh.split_once('x').or_else(|| wh.split_once('X'))?;
+    let w: i32 = ws.parse().ok()?;
+    let h: i32 = hs.parse().ok()?;
+    if w < 320 || h < 240 {
+        return None;
+    }
+    let xy = pos.and_then(|p| {
+        let (xs, ys) = p.split_once('+')?;
+        Some((xs.parse().ok()?, ys.parse().ok()?))
+    });
+    Some((w, h, xy))
+}
+
+fn parse_launch_opts(args: &[String]) -> LaunchOpts {
+    let mut opts = LaunchOpts {
+        open_path: None,
+        standalone: false,
+        background: false,
+        bench_json: false,
+        hold_ms: None,
+        theme_override: None,
+        geometry_override: None,
+        force_info: None,
+        force_filmstrip: None,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--standalone" => opts.standalone = true,
+            "--background" => opts.background = true,
+            "--restart" => {}
+            "--bench-json" => opts.bench_json = true,
+            "--info" => opts.force_info = Some(true),
+            "--no-info" => opts.force_info = Some(false),
+            "--filmstrip" => opts.force_filmstrip = Some(true),
+            "--no-filmstrip" => opts.force_filmstrip = Some(false),
+            "--hold-ms" if i + 1 < args.len() => {
+                opts.hold_ms = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--theme" if i + 1 < args.len() => {
+                opts.theme_override = ThemeMode::from_str_opt(&args[i + 1]);
+                i += 1;
+            }
+            "--geometry" if i + 1 < args.len() => {
+                opts.geometry_override = parse_geometry(&args[i + 1]);
+                i += 1;
+            }
+            _ if !a.starts_with('-') => {
+                if opts.open_path.is_none() {
+                    opts.open_path = Some(parse_file_arg(a));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    opts
+}
+
+fn find_paint_command() -> Option<Vec<String>> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in ["nfua-paint", "nfua-paint-rs"] {
+                let sibling = dir.join(name);
+                if sibling.is_file() {
+                    return Some(vec![sibling.to_string_lossy().to_string()]);
+                }
+            }
+        }
+    }
+    for cand in ["nfua-paint", "nfua-paint-rs"] {
+        if let Ok(st) = Command::new("which")
+            .arg(cand)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            if st.success() {
+                return Some(vec![cand.to_string()]);
+            }
+        }
+    }
+    None
+}
+
+fn spawn_detached(cmd: &[String]) {
+    if cmd.is_empty() {
+        return;
+    }
+    let _ = paths::spawn_reaped(
+        Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Core Viewer Application
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum UndoAction {
+    Trash(TrashedEntry),
+    Move { orig_path: PathBuf, moved_path: PathBuf },
+}
+
+struct ViewerApp {
+    conn: RustConnection,
+    screen_num: usize,
+    root: Window,
+    depth: u8,
+    scale: f32,
+    win: Window,
+    gc: u32,
+    atoms: X11Atoms,
+    cursors: ThemedCursors,
+    clipboard: ClipboardPayload,
+    xdnd: XdndReceiver,
+    xdnd_source: Option<XdndSource>,
+    drag_out_pending: Option<(i32, i32)>,
+    dragging_out: bool,
+    surface: ShmSurface,
+    text: TextEngine,
+    glyphs: GlyphCache,
+    menu_icons: IconLoader,
+    thumbs: ThumbCache,
+    loader: MediaLoader,
+    decode_gen: u64,
+    loading_path: Option<(PathBuf, Instant)>,
+    pkeys: PhysicalKeys,
+    server: Option<LineServer>,
+    keys_table: nfua_common_rs::cli::KeyTable,
+
+    cfg_path: PathBuf,
+    cfg: ViewerConfig,
+    pal: Palette,
+    dark_pal: Palette,
+    theme_override: Option<ThemeMode>,
+    theme_sig: Option<FileSig>,
+    fonts_sig: Option<FileSig>,
+
+    win_w: i32,
+    win_h: i32,
+    last_normal_geo: [i32; 4], // logical [x, y, w, h]
+    maximized: bool,
+    fullscreen: bool,
+    was_maximized_before_full: bool,
+    slideshow: bool,
+    slide_paused: bool,
+    next_slide_at: Option<Instant>,
+    show_overlay: bool,
+    last_activity: Instant,
+
+    dir: Option<PathBuf>,
+    files: Vec<PathBuf>,
+    index: usize,
+    current_path: Option<PathBuf>,
+    image: Option<DecodedImage>,
+    camera: CameraInfo,
+    video_player: Option<MpvPlayer>,
+    video_info: Option<VideoInfo>,
+    video_volume: i32,
+    video_muted: bool,
+    error_msg: Option<(String, String)>,
+    undo_stack: Vec<UndoAction>,
+    recent_folders: Vec<PathBuf>,
+    folder_targets_cache: Vec<(String, PathBuf)>,
+    open_with_cache: Vec<OpenWithApp>,
+
+    zoom: Option<f32>, // None = fit to window
+    cx: f32,
+    cy: f32,
+    kept_view: Option<(f32, f32, f32)>,
+
+    hover_action: Option<HitAction>,
+    press_action: Option<HitAction>,
+    mouse_pos: (i32, i32),
+    dragging_pan: bool,
+    drag_last: (i32, i32),
+    dragging_nav: bool,
+    dragging_zoom_slider: bool,
+    dragging_video_seek: bool,
+    dragging_video_vol: bool,
+    zoom_popup_open: bool,
+    strip_offset_dp: f32,
+    info_scroll_px: i32,
+    modal: ModalState,
+    layout: LayoutInfo,
+
+    toast: Option<(String, Instant)>,
+    nav_until: Option<Instant>,
+    anim_paused: bool,
+    next_anim_at: Option<Instant>,
+    last_wheel_at: Instant,
+    last_wheel_dir: i32,
+    last_click_at: Instant,
+    last_click_pos: (i32, i32),
+    last_theme_poll: Instant,
+
+    can_paint: bool,
+    decode_ms: f64,
+    first_paint_ms: f64,
+    running: bool,
+}
+
+impl ViewerApp {
+    fn open(opts: &LaunchOpts) -> Result<Self, String> {
+        let t_start = Instant::now();
+        shm_surface::configure_glibc_allocator();
+        let (conn, screen_num) = RustConnection::connect(None).map_err(|e| format!("X11: {e}"))?;
+        let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
+        let depth = screen.root_depth;
+        let scale = detect_scale_strict(Some(&conn), screen_num);
+        let atoms = X11Atoms::intern(&conn)?;
+        let cursors = ThemedCursors::new(&conn, root, scale);
+        let pkeys = PhysicalKeys::from_connection(&conn);
+
+        let cfg_path = config_path();
+        let mut cfg = ViewerConfig::load(&cfg_path);
+        if let Some(info) = opts.force_info {
+            cfg.info_panel = info;
+        }
+        if let Some(strip) = opts.force_filmstrip {
+            cfg.filmstrip = strip;
+        }
+
+        let pal = Palette::from_shell(opts.theme_override);
+        let dark_pal = Palette::dark(Some(pal.accent));
+        let theme_sig = config::signature(&shell_theme::theme_file());
+        let fonts_sig = config::signature(&shell_theme::fonts_file());
+
+        let mut text = TextEngine::new(None).ok_or("FreeType TextEngine init failed")?;
+        text.set_mode(match shell_theme::font_smoothing() {
+            FontSmoothing::Off => TextMode::HardPixel,
+            FontSmoothing::On => TextMode::Smooth,
+        });
+
+        // Compute initial logical geometry (matching `viewer.py` `place()` + exact saved geometry!)
+        let sw = screen.width_in_pixels as i32;
+        let sh = screen.height_in_pixels as i32;
+        let wa = common_x11::workarea(
+            &conn,
+            root,
+            common_x11::Rect {
+                x: 0,
+                y: 0,
+                width: sw,
+                height: sh,
+            },
+        );
+        let wa_lx = (wa.x as f32 / scale).round() as i32;
+        let wa_ly = (wa.y as f32 / scale).round() as i32;
+        let wa_lw = (wa.width as f32 / scale).round() as i32;
+        let wa_lh = (wa.height as f32 / scale).round() as i32;
+
+        let (lx, ly, lw, lh, explicit_pos) = if let Some((gw, gh, gxy)) = opts.geometry_override {
+            let (gx, gy, ep) = match gxy {
+                Some((x, y)) => (x, y, true),
+                None => (wa_lx + (wa_lw - gw).max(0) / 2, wa_ly + (wa_lh - gh).max(0) / 2, true),
+            };
+            (gx, gy, gw, gh, ep)
+        } else if let Some(g) = cfg.geometry {
+            let gw = g[2].clamp(420, wa_lw.max(420));
+            let gh = g[3].clamp(300, wa_lh.max(300));
+            let gx = g[0].clamp(wa_lx, (wa_lx + wa_lw - gw).max(wa_lx));
+            let gy = g[1].clamp(wa_ly, (wa_ly + wa_lh - gh).max(wa_ly));
+            (gx, gy, gw, gh, true)
+        } else {
+            let dw = ((wa_lw as f32 * 0.62).round() as i32).clamp(420, wa_lw.max(420));
+            let dh = ((wa_lh as f32 * 0.72).round() as i32).clamp(300, wa_lh.max(300));
+            let dx = wa_lx + (wa_lw - dw).max(0) / 2;
+            let dy = wa_ly + (wa_lh - dh).max(0) / 2;
+            (dx, dy, dw, dh, true)
+        };
+
+        let wx = (lx as f32 * scale).round() as i32;
+        let wy = (ly as f32 * scale).round() as i32;
+        let win_w = ((lw as f32 * scale).round() as i32).clamp(dp(420, scale), sw.max(420));
+        let win_h = ((lh as f32 * scale).round() as i32).clamp(dp(300, scale), sh.max(300));
+
+        // Create window with ZERO-FLICKER uncomposited X11 hygiene:
+        // BackPixmap::NONE, NorthWestGravity, graphics_exposures(0)!
+        let win = conn.generate_id().map_err(|e| e.to_string())?;
+        let aux = CreateWindowAux::new()
+            .background_pixmap(BackPixmap::NONE)
+            .bit_gravity(Gravity::NORTH_WEST)
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::STRUCTURE_NOTIFY
+                    | EventMask::PROPERTY_CHANGE
+                    | EventMask::KEY_PRESS
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::POINTER_MOTION
+                    | EventMask::LEAVE_WINDOW
+                    | EventMask::FOCUS_CHANGE,
+            );
+        conn.create_window(
+            depth,
+            win,
+            root,
+            wx as i16,
+            wy as i16,
+            win_w as u16,
+            win_h as u16,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &aux,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let gc = conn.generate_id().map_err(|e| e.to_string())?;
+        conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0))
+            .map_err(|e| e.to_string())?;
+
+        set_wm_class(&conn, win, APP_NAME, APP_NAME);
+        set_window_title(&conn, win, &atoms, WINDOW_TITLE_BASE);
+        set_net_wm_icon(&conn, win, &atoms);
+        // Advertise XDND v5 drop target BEFORE mapping the window!
+        advertise_xdnd_aware(&conn, win, &atoms);
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            atoms.wm_protocols,
+            AtomEnum::ATOM,
+            &[atoms.wm_delete_window],
+        );
+
+        // Configure (x, y, w, h) + WM_NORMAL_HINTS BEFORE map_window (zero ghost flash / drift!)
+        set_wm_normal_hints(
+            &conn,
+            win,
+            wx,
+            wy,
+            win_w as u32,
+            win_h as u32,
+            dp(420, scale) as u32,
+            dp(300, scale) as u32,
+            explicit_pos,
+        );
+        let _ = conn.configure_window(
+            win,
+            &ConfigureWindowAux::new()
+                .x(wx)
+                .y(wy)
+                .width(win_w as u32)
+                .height(win_h as u32),
+        );
+
+        let mut surface = ShmSurface::new(&conn);
+        surface.ensure_size(&conn, win_w as u32, win_h as u32);
+
+        let server = if !opts.standalone {
+            LineServer::bind(&socket_path()).ok().flatten()
+        } else {
+            None
+        };
+
+        let now = Instant::now();
+        let can_paint = find_paint_command().is_some();
+        let xdnd_source = XdndSource::new(&conn).ok();
+        let mut app = Self {
+            conn,
+            screen_num,
+            root,
+            depth,
+            scale,
+            win,
+            gc,
+            atoms,
+            cursors,
+            clipboard: ClipboardPayload::default(),
+            xdnd: XdndReceiver::default(),
+            xdnd_source,
+            drag_out_pending: None,
+            dragging_out: false,
+            surface,
+            text,
+            glyphs: GlyphCache::new(),
+            menu_icons: IconLoader::new(),
+            thumbs: ThumbCache::new(400),
+            loader: MediaLoader::new(),
+            decode_gen: 0,
+            loading_path: None,
+            pkeys,
+            server,
+            keys_table: key_table(),
+            cfg_path,
+            cfg,
+            pal,
+            dark_pal,
+            theme_override: opts.theme_override,
+            theme_sig,
+            fonts_sig,
+            win_w,
+            win_h,
+            last_normal_geo: [lx, ly, lw, lh],
+            maximized: false,
+            fullscreen: false,
+            was_maximized_before_full: false,
+            slideshow: false,
+            slide_paused: false,
+            next_slide_at: None,
+            show_overlay: false,
+            last_activity: now,
+            dir: None,
+            files: Vec::new(),
+            index: 0,
+            current_path: None,
+            image: None,
+            camera: CameraInfo::default(),
+            video_player: None,
+            video_info: None,
+            video_volume: 100,
+            video_muted: false,
+            error_msg: None,
+            undo_stack: Vec::new(),
+            recent_folders: Vec::new(),
+            folder_targets_cache: Vec::new(),
+            open_with_cache: Vec::new(),
+            zoom: None,
+            cx: 0.0,
+            cy: 0.0,
+            kept_view: None,
+            hover_action: None,
+            press_action: None,
+            mouse_pos: (0, 0),
+            dragging_pan: false,
+            drag_last: (0, 0),
+            dragging_nav: false,
+            dragging_zoom_slider: false,
+            dragging_video_seek: false,
+            dragging_video_vol: false,
+            zoom_popup_open: false,
+            strip_offset_dp: 0.0,
+            info_scroll_px: 0,
+            modal: ModalState::None,
+            layout: LayoutInfo {
+                canvas_rect: Rect { x: 0, y: 0, w: win_w, h: win_h },
+                info_rect: None,
+                strip_rect: None,
+                zoom_popup_rect: None,
+                zoom_track_rect: None,
+                nav_rect: None,
+                video_seek_rect: None,
+                video_vol_rect: None,
+                missing_thumbs: Vec::new(),
+                hits: Vec::new(),
+            },
+            toast: None,
+            nav_until: None,
+            anim_paused: false,
+            next_anim_at: None,
+            last_wheel_at: now - Duration::from_secs(1),
+            last_wheel_dir: 0,
+            last_click_at: now - Duration::from_secs(1),
+            last_click_pos: (0, 0),
+            last_theme_poll: now,
+            can_paint,
+            decode_ms: 0.0,
+            first_paint_ms: 0.0,
+            running: true,
+        };
+
+        if let Some(ref p) = opts.open_path {
+            app.open_path_impl(p, true);
+        } else {
+            app.error_msg = Some((
+                "Open a picture with File > Open (Ctrl+O), or drop one here.".into(),
+                String::new(),
+            ));
+        }
+
+        // Paint initial frame BEFORE map_window -> ZERO ghost flash on uncomposited X11!
+        app.paint_buffer_only();
+        if !opts.background {
+            let _ = app.conn.map_window(app.win);
+            if app.cfg.maximized && opts.geometry_override.is_none() {
+                send_net_wm_state(
+                    &app.conn,
+                    app.root,
+                    app.win,
+                    &app.atoms,
+                    true,
+                    app.atoms.net_wm_state_max_h,
+                    app.atoms.net_wm_state_max_v,
+                );
+            }
+            let _ = app.conn.configure_window(
+                app.win,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            );
+            let _ = app.surface.present(&app.conn, app.win, app.gc, app.depth);
+            app.sync_video_window();
+            app.enqueue_missing_thumbs();
+        }
+        app.first_paint_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+
+        if let Ok(rf) = env::var("NFUA_PHOTOVIEWER_READY_FILE") {
+            if !rf.is_empty() {
+                let _ = fs::write(&rf, format!("{}\n", app.first_paint_ms));
+            }
+        }
+        Ok(app)
+    }
+
+    // -----------------------------------------------------------------------
+    // Geometry & Zoom Mathematics (matching `canvas.py`)
+    // -----------------------------------------------------------------------
+
+    fn canvas_rect(&self) -> Rect {
+        compute_canvas_rect(
+            self.win_w,
+            self.win_h,
+            self.scale,
+            self.fullscreen,
+            self.cfg.info_panel,
+            self.cfg.filmstrip,
+        )
+    }
+
+    fn fit_scale(&self) -> f32 {
+        let Some(ref img) = self.image else {
+            return 1.0;
+        };
+        let cr = self.canvas_rect();
+        ((cr.w as f32 / img.w.max(1) as f32)
+            .min(cr.h as f32 / img.h.max(1) as f32)
+            .min(1.0))
+        .max(0.01)
+    }
+
+    fn eff_zoom(&self) -> f32 {
+        self.zoom.unwrap_or_else(|| self.fit_scale())
+    }
+
+    fn min_zoom(&self) -> f32 {
+        self.fit_scale().min(1.0)
+    }
+
+    fn max_zoom(&self) -> f32 {
+        let Some(ref img) = self.image else {
+            return 32.0;
+        };
+        let cr = self.canvas_rect();
+        let fill = (cr.w as f32 / img.w.max(1) as f32).min(cr.h as f32 / img.h.max(1) as f32);
+        32.0f32.max(fill * 2.0)
+    }
+
+    fn pannable(&self) -> bool {
+        let (Some(ref img), Some(z)) = (&self.image, self.zoom) else {
+            return false;
+        };
+        let cr = self.canvas_rect();
+        img.w as f32 * z > cr.w as f32 + 0.5 || img.h as f32 * z > cr.h as f32 + 0.5
+    }
+
+    fn clamp_pan(&mut self) {
+        let (Some(ref img), Some(z)) = (&self.image, self.zoom) else {
+            return;
+        };
+        let cr = self.canvas_rect();
+        let vw = cr.w as f32;
+        let vh = cr.h as f32;
+        let w = img.w as f32;
+        let h = img.h as f32;
+        if w * z <= vw {
+            self.cx = w * 0.5;
+        } else {
+            let half = vw / (2.0 * z);
+            self.cx = self.cx.clamp(half, w - half);
+        }
+        if h * z <= vh {
+            self.cy = h * 0.5;
+        } else {
+            let half = vh / (2.0 * z);
+            self.cy = self.cy.clamp(half, h - half);
+        }
+    }
+
+    fn set_zoom(&mut self, target_z: f32, anchor: Option<(f32, f32)>, show_toast: bool) {
+        let Some(ref img) = self.image else {
+            return;
+        };
+        let (iw, ih) = (img.w, img.h);
+        let z = target_z.clamp(self.min_zoom(), self.max_zoom());
+        let cr = self.canvas_rect();
+        let (ox, oy) = image_origin(cr, iw, ih, self.zoom.is_none(), self.eff_zoom(), self.cx, self.cy);
+        let z_old = self.eff_zoom();
+        let (ax, ay) = anchor.unwrap_or((cr.w as f32 * 0.5, cr.h as f32 * 0.5));
+        let px = (ax - ox) / z_old;
+        let py = (ay - oy) / z_old;
+        let fit = self.fit_scale();
+        if (z - fit).abs() / fit.max(0.01) < 0.012 {
+            self.zoom = None;
+            self.cx = iw as f32 * 0.5;
+            self.cy = ih as f32 * 0.5;
+        } else {
+            self.zoom = Some(z);
+            let nx0 = ax - px * z;
+            let ny0 = ay - py * z;
+            self.cx = (cr.w as f32 * 0.5 - nx0) / z;
+            self.cy = (cr.h as f32 * 0.5 - ny0) / z;
+            self.clamp_pan();
+        }
+        self.nav_until = Some(Instant::now() + Duration::from_millis(1600));
+        if show_toast {
+            self.flash(format_pct(self.eff_zoom()), 900);
+        }
+    }
+
+    fn zoom_by(&mut self, factor: f32, anchor: Option<(f32, f32)>) {
+        if self.image.is_none() {
+            return;
+        }
+        let base = self.eff_zoom();
+        let mut target = (base * factor).clamp(self.min_zoom(), self.max_zoom());
+        // Rest cleanly at 100% or fit when crossing across them
+        for stop in [1.0f32, self.fit_scale()] {
+            if (base - stop).abs() / stop.max(0.01) > 0.01
+                && base.min(target) < stop
+                && stop < base.max(target)
+            {
+                target = stop;
+                break;
+            }
+        }
+        self.set_zoom(target, anchor, true);
+    }
+
+    fn pan_by(&mut self, dx_dev: f32, dy_dev: f32) -> bool {
+        if !self.pannable() {
+            return false;
+        }
+        let Some(z) = self.zoom else {
+            return false;
+        };
+        let (ox, oy) = (self.cx, self.cy);
+        self.cx += dx_dev / z;
+        self.cy += dy_dev / z;
+        self.clamp_pan();
+        if (self.cx - ox).abs() > 1e-3 || (self.cy - oy).abs() > 1e-3 {
+            self.nav_until = Some(Instant::now() + Duration::from_millis(1600));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn flash(&mut self, text: impl Into<String>, ms: u64) {
+        self.toast = Some((text.into(), Instant::now() + Duration::from_millis(ms)));
+    }
+
+    // -----------------------------------------------------------------------
+    // Opening, Async Decode + Prefetch, Embedded Video, & Folder Navigation
+    // -----------------------------------------------------------------------
+
+    fn stop_video(&mut self) {
+        if let Some(vp) = self.video_player.take() {
+            self.video_volume = vp.volume;
+            self.video_muted = vp.muted;
+            vp.stop_and_destroy(&self.conn);
+        }
+        self.video_info = None;
+        self.dragging_video_seek = false;
+        self.dragging_video_vol = false;
+    }
+
+    fn sync_video_window(&mut self) {
+        let show_bar = !self.fullscreen || self.show_overlay;
+        let visible = self.modal == ModalState::None;
+        let rect = compute_video_viewport(self.canvas_rect(), self.scale, show_bar);
+        if let Some(ref mut vp) = self.video_player {
+            vp.set_visible(&self.conn, visible);
+            if visible {
+                vp.set_viewport(&self.conn, rect);
+            }
+        }
+    }
+
+    fn open_path(&mut self, path: &Path) {
+        self.open_path_impl(path, false);
+    }
+
+    fn open_path_impl(&mut self, path: &Path, sync_initial: bool) {
+        self.stop_video();
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf())
+        };
+        if abs.is_dir() {
+            let items = list_folder_images(&abs, None, self.cfg.show_videos);
+            self.dir = Some(abs.clone());
+            if items.is_empty() {
+                self.files.clear();
+                self.index = 0;
+                self.current_path = None;
+                self.image = None;
+                self.loading_path = None;
+                self.camera = CameraInfo::default();
+                self.error_msg = Some((
+                    "There are no pictures in this folder.".into(),
+                    abs.to_string_lossy().to_string(),
+                ));
+                set_window_title(&self.conn, self.win, &self.atoms, WINDOW_TITLE_BASE);
+                return;
+            }
+            self.files = items;
+            self.index = 0;
+            self.load_current_impl(false, sync_initial);
+            return;
+        }
+
+        let parent = abs.parent().map(Path::to_path_buf);
+        if let Some(ref d) = parent {
+            self.dir = Some(d.clone());
+            self.files = list_folder_images(d, Some(&abs), self.cfg.show_videos);
+            let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+            self.index = self
+                .files
+                .iter()
+                .position(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon)
+                .unwrap_or(0);
+            if self.files.is_empty() {
+                self.files.push(abs);
+                self.index = 0;
+            }
+        } else {
+            self.files = vec![abs];
+            self.index = 0;
+        }
+        self.load_current_impl(false, sync_initial);
+    }
+
+    fn relist_folder(&mut self) {
+        let Some(ref d) = self.dir.clone() else {
+            return;
+        };
+        let prev = self.current_path.clone();
+        let items = list_folder_images(d, None, self.cfg.show_videos);
+        if items.is_empty() {
+            self.stop_video();
+            self.files.clear();
+            self.index = 0;
+            self.current_path = None;
+            self.image = None;
+            self.loading_path = None;
+            self.camera = CameraInfo::default();
+            self.error_msg = Some((
+                "There are no pictures in this folder.".into(),
+                d.to_string_lossy().to_string(),
+            ));
+            set_window_title(&self.conn, self.win, &self.atoms, WINDOW_TITLE_BASE);
+            return;
+        }
+        self.files = items;
+        if let Some(ref cur) = prev {
+            if let Some(pos) = self.files.iter().position(|p| p == cur) {
+                self.index = pos;
+                self.strip_offset_dp = -(self.index as f32 * 92.0 + 46.0);
+                self.schedule_prefetch();
+                return;
+            }
+        }
+        self.index = 0;
+        self.load_current(false);
+    }
+
+    fn apply_decoded_image(
+        &mut self,
+        img: DecodedImage,
+        camera: CameraInfo,
+        decode_ms: f64,
+        keep_same_view: bool,
+    ) {
+        self.decode_ms = decode_ms;
+        self.camera = camera;
+        let anim_delay = if img.frames.len() > 1 {
+            Some(img.frames[0].delay_ms)
+        } else {
+            None
+        };
+        let (iw, ih) = (img.w, img.h);
+        self.image = Some(img);
+        self.error_msg = None;
+        self.loading_path = None;
+        self.anim_paused = false;
+        self.next_anim_at = anim_delay.map(|ms| Instant::now() + Duration::from_millis(ms as u64));
+
+        if !keep_same_view {
+            if self.cfg.keep_zoom {
+                if let Some((kz, rx, ry)) = self.kept_view {
+                    self.zoom = Some(kz.clamp(self.min_zoom(), self.max_zoom()));
+                    self.cx = rx * iw as f32;
+                    self.cy = ry * ih as f32;
+                    self.clamp_pan();
+                } else {
+                    self.zoom = None;
+                    self.cx = iw as f32 * 0.5;
+                    self.cy = ih as f32 * 0.5;
+                }
+            } else {
+                self.zoom = None;
+                self.cx = iw as f32 * 0.5;
+                self.cy = ih as f32 * 0.5;
+            }
+        } else {
+            self.cx = iw as f32 * 0.5;
+            self.cy = ih as f32 * 0.5;
+            self.clamp_pan();
+        }
+    }
+
+    fn schedule_prefetch(&self) {
+        let n = self.files.len();
+        if n <= 1 {
+            return;
+        }
+        let mut paths = Vec::with_capacity(4);
+        for offset in [1isize, -1, 2, -2] {
+            let idx = (self.index as isize + offset).rem_euclid(n as isize) as usize;
+            if idx != self.index {
+                let p = &self.files[idx];
+                if !paths.contains(p) {
+                    paths.push(p.clone());
+                }
+            }
+        }
+        if !paths.is_empty() {
+            self.loader.request_prefetch(self.decode_gen, paths);
+        }
+    }
+
+    fn enqueue_missing_thumbs(&self) {
+        if !self.cfg.filmstrip || self.layout.missing_thumbs.is_empty() {
+            return;
+        }
+        let bw = dp(84, self.scale).max(16) as u32;
+        let bh = dp(64, self.scale).max(16) as u32;
+        for p in &self.layout.missing_thumbs {
+            self.loader.request_thumb(p.clone(), bw, bh);
+        }
+    }
+
+    fn poll_loader(&mut self) -> bool {
+        let events = self.loader.poll_results();
+        if events.is_empty() {
+            return false;
+        }
+        let mut dirty = false;
+        for ev in events {
+            match ev {
+                LoaderEvent::CurrentReady { gen, path, result } => {
+                    if gen == self.decode_gen && self.current_path.as_deref() == Some(path.as_path()) {
+                        self.loading_path = None;
+                        match result {
+                            Ok((img, cam, ms)) => {
+                                self.apply_decoded_image(img, cam, ms, false);
+                            }
+                            Err(e) => {
+                                self.image = None;
+                                self.camera = CameraInfo::default();
+                                self.next_anim_at = None;
+                                self.error_msg = Some((
+                                    "Photo Viewer can't open this picture because the file appears to be damaged, corrupted, or unsupported.".into(),
+                                    e,
+                                ));
+                            }
+                        }
+                        dirty = true;
+                    }
+                }
+                LoaderEvent::VideoInfoReady { gen, path, info } => {
+                    if gen == self.decode_gen && self.current_path.as_deref() == Some(path.as_path()) {
+                        if let Some(ref vi) = info {
+                            if let Some(ref mut vp) = self.video_player {
+                                if vp.duration_secs <= 0.0 && vi.duration_secs > 0.0 {
+                                    vp.duration_secs = vi.duration_secs;
+                                }
+                            }
+                        }
+                        self.video_info = info;
+                        dirty = true;
+                    }
+                }
+                LoaderEvent::ThumbReady { path, thumb } => {
+                    self.thumbs.insert(path, thumb);
+                    if self.cfg.filmstrip {
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        dirty
+    }
+
+    fn load_current(&mut self, keep_same_view: bool) {
+        self.load_current_impl(keep_same_view, false);
+    }
+
+    fn load_current_impl(&mut self, keep_same_view: bool, sync_initial: bool) {
+        self.stop_video();
+        if !keep_same_view {
+            if let (Some(ref img), Some(z)) = (&self.image, self.zoom) {
+                self.kept_view = Some((z, self.cx / img.w.max(1) as f32, self.cy / img.h.max(1) as f32));
+            } else {
+                self.kept_view = None;
+            }
+        }
+        self.decode_gen = self.decode_gen.wrapping_add(1);
+        let gen = self.decode_gen;
+        self.loader.set_latest_gen(gen);
+
+        let Some(path) = self.files.get(self.index).cloned() else {
+            self.current_path = None;
+            self.image = None;
+            self.loading_path = None;
+            self.camera = CameraInfo::default();
+            self.error_msg = Some(("There are no more pictures in this folder.".into(), String::new()));
+            set_window_title(&self.conn, self.win, &self.atoms, WINDOW_TITLE_BASE);
+            return;
+        };
+
+        self.current_path = Some(path.clone());
+        let fname = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        set_window_title(
+            &self.conn,
+            self.win,
+            &self.atoms,
+            &format!("{fname} - {WINDOW_TITLE_BASE}"),
+        );
+
+        // Center filmstrip on selected item immediately (even before async decode finishes!)
+        self.strip_offset_dp = -(self.index as f32 * 92.0 + 46.0);
+        self.info_scroll_px = 0;
+
+        // Video file: launch embedded `mpv --wid` cleanly in child viewport window!
+        if is_video_path(&path) {
+            self.image = None;
+            self.camera = CameraInfo::default();
+            self.loading_path = None;
+            self.error_msg = None;
+            self.next_anim_at = None;
+            self.zoom = None;
+            self.zoom_popup_open = false;
+            let show_bar = !self.fullscreen || self.show_overlay;
+            let vp_rect = compute_video_viewport(self.canvas_rect(), self.scale, show_bar);
+            match MpvPlayer::spawn(
+                &self.conn,
+                self.screen_num,
+                self.win,
+                vp_rect,
+                &path,
+                self.video_volume,
+                self.video_muted,
+            ) {
+                Ok(vp) => {
+                    self.video_player = Some(vp);
+                }
+                Err(e) => {
+                    self.error_msg = Some(("Could not start embedded video player (mpv).".into(), e));
+                }
+            }
+            self.loader.request_video_info(gen, path);
+            self.schedule_prefetch();
+            return;
+        }
+
+        // Image file: check LRU cache first for instant < 0.05 ms flip!
+        if let Some((img, cam)) = self.loader.cache_get(&path) {
+            self.apply_decoded_image(img, cam, 0.0, keep_same_view);
+            self.schedule_prefetch();
+            return;
+        }
+
+        if sync_initial {
+            let t0 = Instant::now();
+            match decode_image_file(&path) {
+                Ok(img) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let cam = read_camera_info(&path);
+                    self.loader.cache_put(path, img.clone(), cam.clone());
+                    self.apply_decoded_image(img, cam, ms, keep_same_view);
+                }
+                Err(e) => {
+                    self.image = None;
+                    self.camera = CameraInfo::default();
+                    self.loading_path = None;
+                    self.next_anim_at = None;
+                    self.error_msg = Some((
+                        "Photo Viewer can't open this picture because the file appears to be damaged, corrupted, or unsupported.".into(),
+                        e,
+                    ));
+                }
+            }
+            self.schedule_prefetch();
+            return;
+        }
+
+        // Non-blocking background decode on Lane A!
+        if !keep_same_view && !self.cfg.keep_zoom {
+            self.zoom = None;
+        }
+        self.loading_path = Some((path.clone(), Instant::now()));
+        self.error_msg = None;
+        self.next_anim_at = None;
+        self.loader.request_current(gen, path);
+        self.schedule_prefetch();
+    }
+
+    fn navigate(&mut self, delta: isize) {
+        if self.files.is_empty() || delta == 0 {
+            return;
+        }
+        let n = self.files.len() as isize;
+        if self.slideshow && self.cfg.shuffle && n > 2 {
+            let mut seed = (Instant::now().elapsed().subsec_nanos() as usize)
+                ^ (self.index.wrapping_mul(2654435761));
+            seed = seed.wrapping_add(1);
+            let mut next = seed % (n as usize);
+            if next == self.index {
+                next = (next + 1) % (n as usize);
+            }
+            self.index = next;
+        } else {
+            let next = self.index as isize + delta;
+            if next < 0 || next >= n {
+                if self.slideshow && !self.cfg.loop_show {
+                    self.leave_fullscreen();
+                    return;
+                }
+                self.index = next.rem_euclid(n) as usize;
+            } else {
+                self.index = next as usize;
+            }
+        }
+        self.load_current(false);
+        if self.slideshow && !self.slide_paused {
+            self.next_slide_at = Some(Instant::now() + Duration::from_millis(self.cfg.slideshow_speed as u64));
+        }
+    }
+
+    fn go_to(&mut self, idx: usize) {
+        if self.files.is_empty() {
+            return;
+        }
+        self.index = idx.min(self.files.len() - 1);
+        self.load_current(false);
+    }
+
+    // -----------------------------------------------------------------------
+    // Transform, Clipboard, Delete/Undo, External Actions
+    // -----------------------------------------------------------------------
+
+    fn rotate(&mut self, quarter_turns: i32) {
+        // Ensure any just-completed async decode is applied before rotating!
+        self.poll_loader();
+        let Some(ref mut img) = self.image else {
+            return;
+        };
+        let cw = quarter_turns.rem_euclid(4) == 1;
+        if cw {
+            img.rotate_cw();
+        } else {
+            img.rotate_ccw();
+        }
+        let (iw, ih) = (img.w, img.h);
+        let save_res = if let Some(ref path) = self.current_path {
+            save_rotated_image(path, img, quarter_turns)
+        } else {
+            Ok(false)
+        };
+        if let Some(ref p) = self.current_path {
+            self.thumbs.forget(p);
+            self.loader.cache_put(p.clone(), img.clone(), self.camera.clone());
+        }
+        self.cx = iw as f32 * 0.5;
+        self.cy = ih as f32 * 0.5;
+        self.clamp_pan();
+        match save_res {
+            Ok(true) => {}
+            Ok(false) => self.flash("Turned on screen only", 1800),
+            Err(e) => self.flash(format!("Turned on screen only: {e}"), 2200),
+        }
+    }
+
+    fn flip(&mut self, horizontal: bool) {
+        let Some(ref mut img) = self.image else {
+            return;
+        };
+        if horizontal {
+            img.flip_h();
+            self.flash("Flipped horizontally", 900);
+        } else {
+            img.flip_v();
+            self.flash("Flipped vertically", 900);
+        }
+    }
+
+    fn copy_image(&mut self) {
+        let (Some(ref path), Some(ref img)) = (&self.current_path, &self.image) else {
+            return;
+        };
+        if let Ok(png) = img.to_png_bytes() {
+            self.clipboard
+                .set_image(&self.conn, self.win, &self.atoms, path, png);
+            self.flash("Copied", 900);
+        }
+    }
+
+    fn copy_path(&mut self) {
+        if let Some(ref p) = self.current_path {
+            self.clipboard.set_text(
+                &self.conn,
+                self.win,
+                &self.atoms,
+                p.to_string_lossy().to_string(),
+            );
+            self.flash("Path copied", 900);
+        }
+    }
+
+    fn request_delete(&mut self) {
+        let Some(ref p) = self.current_path else {
+            return;
+        };
+        let fname = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "this picture".into());
+        self.modal = ModalState::DeleteConfirm { filename: fname };
+    }
+
+    fn execute_delete(&mut self) {
+        self.modal = ModalState::None;
+        let Some(path) = self.current_path.clone() else {
+            return;
+        };
+        self.stop_video();
+        match move_to_trash(&path) {
+            Ok(entry) => {
+                self.undo_stack.push(UndoAction::Trash(entry));
+                if self.undo_stack.len() > 20 {
+                    self.undo_stack.remove(0);
+                }
+                self.thumbs.forget(&path);
+                self.loader.cache_invalidate(&path);
+                if let Some(pos) = self.files.iter().position(|p| p == &path) {
+                    self.files.remove(pos);
+                    if self.files.is_empty() {
+                        self.index = 0;
+                        self.current_path = None;
+                        self.image = None;
+                        self.loading_path = None;
+                        self.error_msg = Some((
+                            "There are no more pictures in this folder.".into(),
+                            "Ctrl+Z puts the deleted picture back.".into(),
+                        ));
+                        set_window_title(&self.conn, self.win, &self.atoms, WINDOW_TITLE_BASE);
+                    } else {
+                        self.index = pos.min(self.files.len() - 1);
+                        self.load_current(false);
+                    }
+                }
+                self.flash("Moved to the Recycle Bin — Ctrl+Z to undo", 1800);
+            }
+            Err(e) => {
+                self.flash(format!("Could not delete: {e}"), 2200);
+            }
+        }
+    }
+
+    fn undo_delete(&mut self) {
+        let Some(action) = self.undo_stack.pop() else {
+            return;
+        };
+        match action {
+            UndoAction::Trash(entry) => match restore_from_trash(&entry) {
+                Ok(()) => {
+                    self.open_path(&entry.orig_path);
+                    self.flash("Restored from Recycle Bin", 1100);
+                }
+                Err(e) => {
+                    self.flash(format!("Could not restore: {e}"), 2000);
+                }
+            },
+            UndoAction::Move { orig_path, moved_path } => {
+                let res = fs::rename(&moved_path, &orig_path).or_else(|_| {
+                    fs::copy(&moved_path, &orig_path)?;
+                    fs::remove_file(&moved_path)
+                });
+                match res {
+                    Ok(()) => {
+                        self.open_path(&orig_path);
+                        self.flash("Move undone", 1200);
+                    }
+                    Err(e) => {
+                        self.flash(format!("Could not undo move: {e}"), 2000);
+                    }
+                }
+            }
+        }
+    }
+
+    fn remember_target_folder(&mut self, dir: &Path) {
+        self.recent_folders.retain(|d| d != dir);
+        self.recent_folders.insert(0, dir.to_path_buf());
+        self.recent_folders.truncate(8);
+    }
+
+    fn execute_move_to_dir(&mut self, dst_dir: &Path) {
+        let Some(path) = self.current_path.clone() else {
+            return;
+        };
+        self.stop_video();
+        match move_file_to_dir(&path, dst_dir) {
+            Ok(dest) => {
+                self.remember_target_folder(dst_dir);
+                self.undo_stack.push(UndoAction::Move {
+                    orig_path: path.clone(),
+                    moved_path: dest,
+                });
+                if self.undo_stack.len() > 20 {
+                    self.undo_stack.remove(0);
+                }
+                self.thumbs.forget(&path);
+                self.loader.cache_invalidate(&path);
+                if let Some(pos) = self.files.iter().position(|p| p == &path) {
+                    self.files.remove(pos);
+                    if self.files.is_empty() {
+                        self.index = 0;
+                        self.current_path = None;
+                        self.image = None;
+                        self.loading_path = None;
+                        self.error_msg = Some((
+                            "There are no more pictures in this folder.".into(),
+                            "Ctrl+Z moves the picture back.".into(),
+                        ));
+                        set_window_title(&self.conn, self.win, &self.atoms, WINDOW_TITLE_BASE);
+                    } else {
+                        self.index = pos.min(self.files.len() - 1);
+                        self.load_current(false);
+                    }
+                }
+                let folder_name = dst_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("folder");
+                self.flash(format!("Moved to {folder_name} — Ctrl+Z to undo"), 1800);
+            }
+            Err(e) => self.flash(format!("Move failed: {e}"), 2200),
+        }
+    }
+
+    fn execute_copy_to_dir(&mut self, dst_dir: &Path) {
+        let Some(path) = self.current_path.clone() else {
+            return;
+        };
+        match copy_file_to_dir(&path, dst_dir) {
+            Ok(_) => {
+                self.remember_target_folder(dst_dir);
+                let folder_name = dst_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("folder");
+                self.flash(format!("Copied to {folder_name}"), 1400);
+            }
+            Err(e) => self.flash(format!("Copy failed: {e}"), 2200),
+        }
+    }
+
+    fn pick_folder_dialog(&self) -> Option<PathBuf> {
+        let start = self
+            .dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| env::var("HOME").unwrap_or_else(|_| "/".into()));
+        let out = Command::new("zenity")
+            .args(["--file-selection", "--directory", "--filename", &format!("{start}/")])
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .or_else(|| {
+                Command::new("kdialog")
+                    .args(["--getexistingdirectory", &start])
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+            })?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() { None } else { Some(PathBuf::from(s)) }
+    }
+
+    fn edit_in_paint(&mut self) {
+        let Some(ref path) = self.current_path else {
+            return;
+        };
+        if let Some(mut cmd) = find_paint_command() {
+            cmd.push(path.to_string_lossy().to_string());
+            spawn_detached(&cmd);
+            self.flash("Opening in Paint", 1200);
+        }
+    }
+
+    fn show_in_folder(&mut self) {
+        let Some(ref path) = self.current_path else {
+            return;
+        };
+        let pstr = path.to_string_lossy().to_string();
+        if Command::new("which")
+            .arg("nfua-explorer")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            spawn_detached(&["nfua-explorer".into(), "--select".into(), pstr]);
+        } else if let Some(parent) = path.parent() {
+            spawn_detached(&["xdg-open".into(), parent.to_string_lossy().to_string()]);
+        }
+    }
+
+    fn open_file_dialog(&mut self) {
+        let start = self
+            .dir
+            .as_ref()
+            .map(|d| d.to_string_lossy().to_string())
+            .unwrap_or_else(|| env::var("HOME").unwrap_or_else(|_| "/".into()));
+        if let Ok(out) = Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=Open",
+                &format!("--filename={start}/"),
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    self.open_path(Path::new(&s));
+                }
+            }
+        }
+    }
+
+    fn make_copy_dialog(&mut self) {
+        let Some(ref path) = self.current_path else {
+            return;
+        };
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("png");
+        let suggested = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("{stem} - Copy.{ext}"));
+        if let Ok(out) = Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                "--title=Make a copy",
+                &format!("--filename={}", suggested.display()),
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let dst = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+                if !dst.as_os_str().is_empty() && dst != *path {
+                    match fs::copy(path, &dst) {
+                        Ok(_) => self.flash("Copy saved", 1200),
+                        Err(e) => self.flash(format!("Copy failed: {e}"), 2000),
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Fullscreen & Slideshow
+    // -----------------------------------------------------------------------
+
+    fn enter_fullscreen(&mut self) {
+        if self.fullscreen {
+            return;
+        }
+        self.save_geometry_snapshot();
+        self.was_maximized_before_full = self.maximized;
+        self.fullscreen = true;
+        self.zoom_popup_open = false;
+        self.show_overlay = true;
+        self.last_activity = Instant::now();
+        send_net_wm_state(
+            &self.conn,
+            self.root,
+            self.win,
+            &self.atoms,
+            true,
+            self.atoms.net_wm_state_fullscreen,
+            0,
+        );
+    }
+
+    fn leave_fullscreen(&mut self) {
+        self.slideshow = false;
+        self.slide_paused = false;
+        self.next_slide_at = None;
+        if !self.fullscreen {
+            return;
+        }
+        self.fullscreen = false;
+        self.show_overlay = false;
+        self.cursors.set(&self.conn, self.win, CursorKind::Default);
+        send_net_wm_state(
+            &self.conn,
+            self.root,
+            self.win,
+            &self.atoms,
+            false,
+            self.atoms.net_wm_state_fullscreen,
+            0,
+        );
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        if self.fullscreen || self.slideshow {
+            self.leave_fullscreen();
+        } else {
+            self.enter_fullscreen();
+        }
+    }
+
+    fn start_slideshow(&mut self) {
+        if self.files.is_empty() {
+            return;
+        }
+        self.enter_fullscreen();
+        self.slideshow = true;
+        self.slide_paused = false;
+        self.zoom = None;
+        self.next_slide_at = Some(Instant::now() + Duration::from_millis(self.cfg.slideshow_speed as u64));
+        self.flash("Slide show — Esc to stop, Space to pause", 1600);
+    }
+
+    fn toggle_slideshow_pause(&mut self) {
+        if !self.slideshow {
+            self.start_slideshow();
+            return;
+        }
+        self.slide_paused = !self.slide_paused;
+        if self.slide_paused {
+            self.next_slide_at = None;
+            self.flash("Paused", 900);
+        } else {
+            self.next_slide_at = Some(Instant::now() + Duration::from_millis(self.cfg.slideshow_speed as u64));
+            self.flash("Playing", 900);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Window Geometry Save (Exact Outer Origin minus `_NET_FRAME_EXTENTS`)
+    // -----------------------------------------------------------------------
+
+    fn save_geometry_snapshot(&mut self) {
+        if self.fullscreen {
+            return;
+        }
+        let (_, is_max) = query_wm_state(&self.conn, self.win, &self.atoms);
+        self.maximized = is_max;
+        if !is_max && self.win_w >= 200 && self.win_h >= 150 {
+            let (ox, oy) = window_outer_origin(&self.conn, self.win, self.root, &self.atoms);
+            let lx = (ox as f32 / self.scale).round() as i32;
+            let ly = (oy as f32 / self.scale).round() as i32;
+            let lw = (self.win_w as f32 / self.scale).round() as i32;
+            let lh = (self.win_h as f32 / self.scale).round() as i32;
+            self.last_normal_geo = [lx, ly, lw, lh];
+        }
+    }
+
+    fn persist_geometry(&mut self) {
+        self.save_geometry_snapshot();
+        self.cfg.geometry = Some(self.last_normal_geo);
+        self.cfg.maximized = self.maximized;
+        self.cfg.save_keys(&self.cfg_path, &["geometry", "maximized"]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Rendering
+    // -----------------------------------------------------------------------
+
+    fn paint_buffer_only(&mut self) {
+        self.surface
+            .ensure_size(&self.conn, self.win_w.max(1) as u32, self.win_h.max(1) as u32);
+        let now = Instant::now();
+        let toast = self
+            .toast
+            .as_ref()
+            .and_then(|(s, until)| if now < *until { Some(s.as_str()) } else { None });
+        let show_nav = self.nav_until.is_some_and(|u| now < u) || self.dragging_nav;
+        let err = self
+            .error_msg
+            .as_ref()
+            .map(|(t, d)| (t.as_str(), d.as_str()));
+        let show_loading = self
+            .loading_path
+            .as_ref()
+            .is_some_and(|(_, started)| now.duration_since(*started) >= Duration::from_millis(120));
+        let video_hud = self.video_player.as_ref().map(|vp| vp.hud_state());
+        let snap = ViewSnapshot {
+            win_w: self.win_w,
+            win_h: self.win_h,
+            scale: self.scale,
+            pal: &self.pal,
+            dark_pal: &self.dark_pal,
+            cfg: &self.cfg,
+            files: &self.files,
+            index: self.index,
+            current_path: self.current_path.as_deref(),
+            image: self.image.as_ref(),
+            camera: &self.camera,
+            video_hud,
+            video_info: self.video_info.as_ref(),
+            loading: show_loading,
+            error_msg: err,
+            is_fit: self.zoom.is_none(),
+            eff_zoom: self.eff_zoom(),
+            fit_scale: self.fit_scale(),
+            min_zoom: self.min_zoom(),
+            max_zoom: self.max_zoom(),
+            cx: self.cx,
+            cy: self.cy,
+            fullscreen: self.fullscreen,
+            slideshow: self.slideshow,
+            slide_paused: self.slide_paused,
+            show_overlay: self.show_overlay,
+            show_nav,
+            zoom_popup_open: self.zoom_popup_open,
+            toast,
+            hover_action: self.hover_action,
+            press_action: self.press_action,
+            strip_offset_dp: self.strip_offset_dp,
+            info_scroll_px: self.info_scroll_px,
+            modal: &self.modal,
+            can_paint: self.can_paint && self.current_path.is_some() && self.video_player.is_none(),
+        };
+        self.layout = render_frame(
+            &mut self.surface,
+            &mut self.text,
+            &mut self.glyphs,
+            &self.thumbs,
+            &snap,
+        );
+    }
+
+    fn paint(&mut self) {
+        self.paint_buffer_only();
+        let _ = self.surface.present(&self.conn, self.win, self.gc, self.depth);
+        let _ = self.conn.flush();
+        self.sync_video_window();
+        self.enqueue_missing_thumbs();
+    }
+
+    // -----------------------------------------------------------------------
+    // Menus & Actions (Seamless Menubar Flyover + Zero-Ghost Submenus)
+    // -----------------------------------------------------------------------
+
+    fn refresh_dynamic_menus(&mut self) {
+        self.folder_targets_cache =
+            collect_target_folders(&self.recent_folders, self.dir.as_deref());
+        self.open_with_cache = self
+            .current_path
+            .as_ref()
+            .map(|p| discover_open_with_apps(p))
+            .unwrap_or_default();
+    }
+
+    fn build_menubar_items(&mut self, midx: usize) -> Vec<MenuItem> {
+        let have = self.current_path.is_some();
+        let can_paint = self.can_paint && have && self.video_player.is_none();
+        match midx {
+            0 => {
+                self.folder_targets_cache =
+                    collect_target_folders(&self.recent_folders, self.dir.as_deref());
+                let undo_lbl = self.undo_stack.last().map(|u| match u {
+                    UndoAction::Trash(t) => {
+                        let n = t
+                            .orig_path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        format!("Undo delete of {n}")
+                    }
+                    UndoAction::Move { orig_path, .. } => {
+                        let n = orig_path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        format!("Undo move of {n}")
+                    }
+                });
+                build_file_menu(have, can_paint, undo_lbl.as_deref(), &self.folder_targets_cache)
+            }
+            1 => {
+                self.open_with_cache = self
+                    .current_path
+                    .as_ref()
+                    .map(|p| discover_open_with_apps(p))
+                    .unwrap_or_default();
+                build_open_menu(have, can_paint, &self.open_with_cache)
+            }
+            _ => build_view_menu(&self.cfg, self.fullscreen, !self.files.is_empty()),
+        }
+    }
+
+    fn open_menubar_loop(&mut self, initial_idx: usize) {
+        let (wx, wy) = window_client_origin(&self.conn, self.win, self.root);
+        let actions = [HitAction::MenuFile, HitAction::MenuOpen, HitAction::MenuView];
+        let mut menubar_rects: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(3);
+        for act in actions {
+            if let Some(h) = self.layout.hits.iter().find(|h| h.action == act) {
+                menubar_rects.push((wx + h.rect.x, wy + h.rect.y, h.rect.w, h.rect.h));
+            } else {
+                menubar_rects.push((wx, wy, 0, 0));
+            }
+        }
+
+        let mut midx = initial_idx.min(2);
+        let light_override = Some(!self.pal.dark);
+        let win = self.win;
+        let gc = self.gc;
+        let depth = self.depth;
+
+        loop {
+            self.press_action = Some(actions[midx]);
+            self.paint();
+
+            let items = self.build_menubar_items(midx);
+            let (ax, ay, _, ah) = menubar_rects[midx];
+            let surf_ptr = &self.surface as *const ShmSurface;
+            let conn_ref = &self.conn;
+            let mut on_expose = || {
+                // Re-present host buffer immediately on uncomposited X11 when submenus close/switch
+                let surf = unsafe { &*surf_ptr };
+                let _ = surf.present(conn_ref, win, gc, depth);
+                let _ = conn_ref.flush();
+            };
+            match show_menubar_menu_with_expose(
+                &self.conn,
+                self.screen_num,
+                &mut self.text,
+                &mut self.menu_icons,
+                &items,
+                ax,
+                ay + ah,
+                self.scale,
+                None,
+                light_override,
+                Some(&mut on_expose),
+                &menubar_rects,
+                midx,
+            ) {
+                MenuOutcome::SwitchMenu(next) if next < 3 => {
+                    midx = next;
+                }
+                MenuOutcome::Picked(id) => {
+                    self.press_action = None;
+                    self.dispatch_menu_id(&id);
+                    break;
+                }
+                _ => {
+                    self.press_action = None;
+                    break;
+                }
+            }
+        }
+        self.paint();
+    }
+
+    fn open_popup_menu(&mut self, items: Vec<MenuItem>, root_x: i32, root_y: i32) {
+        let light_override = Some(!self.pal.dark);
+        let win = self.win;
+        let gc = self.gc;
+        let depth = self.depth;
+        let surf_ptr = &self.surface as *const ShmSurface;
+        let conn_ref = &self.conn;
+        let mut on_expose = || {
+            // Re-present host buffer immediately on uncomposited X11 when submenus close
+            let surf = unsafe { &*surf_ptr };
+            let _ = surf.present(conn_ref, win, gc, depth);
+            let _ = conn_ref.flush();
+        };
+        let chosen = show_context_menu_with_expose(
+            &self.conn,
+            self.screen_num,
+            &mut self.text,
+            &mut self.menu_icons,
+            &items,
+            root_x,
+            root_y,
+            self.scale,
+            None,
+            light_override,
+            Some(&mut on_expose),
+        );
+        self.press_action = None;
+        if let Some(id) = chosen {
+            self.dispatch_menu_id(&id);
+        }
+        self.paint();
+    }
+
+    fn dispatch_menu_id(&mut self, id: &str) {
+        match id {
+            "open_dialog" => self.open_file_dialog(),
+            "make_copy" => self.make_copy_dialog(),
+            "copy" => self.copy_image(),
+            "copy_path" => self.copy_path(),
+            "show_folder" => self.show_in_folder(),
+            "edit_paint" => self.edit_in_paint(),
+            "open_default_ext" => {
+                if let Some(ref p) = self.current_path {
+                    spawn_detached(&["xdg-open".into(), p.to_string_lossy().to_string()]);
+                }
+            }
+            "delete" => self.request_delete(),
+            "undo" => self.undo_delete(),
+            "properties" => {
+                if self.current_path.is_some() {
+                    self.modal = ModalState::Properties { scroll_px: 0 };
+                }
+            }
+            "exit" => self.running = false,
+            "toggle_info" => {
+                self.cfg.info_panel = !self.cfg.info_panel;
+                self.cfg.save_keys(&self.cfg_path, &["info_panel"]);
+                self.clamp_pan();
+            }
+            "toggle_filmstrip" => {
+                self.cfg.filmstrip = !self.cfg.filmstrip;
+                self.cfg.save_keys(&self.cfg_path, &["filmstrip"]);
+                self.clamp_pan();
+            }
+            "toggle_videos" => {
+                self.cfg.show_videos = !self.cfg.show_videos;
+                self.cfg.save_keys(&self.cfg_path, &["show_videos"]);
+                self.relist_folder();
+            }
+            "toggle_full" => self.toggle_fullscreen(),
+            "exit_full" => self.leave_fullscreen(),
+            "start_slideshow" => self.start_slideshow(),
+            "slide_toggle" => self.toggle_slideshow_pause(),
+            "nav_next" => self.navigate(1),
+            "nav_prev" => self.navigate(-1),
+            "toggle_shuffle" => {
+                self.cfg.shuffle = !self.cfg.shuffle;
+                self.cfg.save_keys(&self.cfg_path, &["shuffle"]);
+            }
+            "toggle_loop" => {
+                self.cfg.loop_show = !self.cfg.loop_show;
+                self.cfg.save_keys(&self.cfg_path, &["loop"]);
+            }
+            "speed_7000" => self.set_slideshow_speed(7000),
+            "speed_4000" => self.set_slideshow_speed(4000),
+            "speed_2000" => self.set_slideshow_speed(2000),
+            "trans_checker" => self.set_transparency("checker"),
+            "trans_dark" => self.set_transparency("dark"),
+            "trans_light" => self.set_transparency("light"),
+            "rot_cw" => self.rotate(1),
+            "rot_ccw" => self.rotate(-1),
+            "flip_h" => self.flip(true),
+            "flip_v" => self.flip(false),
+            "zoom_fit" => {
+                self.zoom = None;
+                self.flash(format_pct(self.eff_zoom()), 900);
+            }
+            "zoom_actual" => self.set_zoom(1.0, None, true),
+            "zoom_fill" => {
+                if let Some(ref img) = self.image {
+                    let cr = self.canvas_rect();
+                    let z = (cr.w as f32 / img.w.max(1) as f32).max(cr.h as f32 / img.h.max(1) as f32);
+                    self.set_zoom(z, None, true);
+                }
+            }
+            "zoom_toggle" => self.toggle_fit_actual(None),
+            "toggle_keep_zoom" => {
+                self.cfg.keep_zoom = !self.cfg.keep_zoom;
+                self.cfg.save_keys(&self.cfg_path, &["keep_zoom"]);
+            }
+            "toggle_smooth_zoom" => {
+                self.cfg.smooth_zoom = !self.cfg.smooth_zoom;
+                self.cfg.save_keys(&self.cfg_path, &["smooth_zoom"]);
+            }
+            "toggle_anim_pause" => {
+                self.anim_paused = !self.anim_paused;
+                self.flash(if self.anim_paused { "Paused" } else { "Playing" }, 900);
+            }
+            "help_about" => {
+                self.modal = ModalState::HelpAbout;
+            }
+            "move_to_browse" => {
+                if let Some(d) = self.pick_folder_dialog() {
+                    self.execute_move_to_dir(&d);
+                }
+            }
+            "copy_to_browse" => {
+                if let Some(d) = self.pick_folder_dialog() {
+                    self.execute_copy_to_dir(&d);
+                }
+            }
+            other if other.starts_with("move_to_dir_") => {
+                if let Ok(idx) = other["move_to_dir_".len()..].parse::<usize>() {
+                    if let Some((_, dir)) = self.folder_targets_cache.get(idx).cloned() {
+                        self.execute_move_to_dir(&dir);
+                    }
+                }
+            }
+            other if other.starts_with("copy_to_dir_") => {
+                if let Ok(idx) = other["copy_to_dir_".len()..].parse::<usize>() {
+                    if let Some((_, dir)) = self.folder_targets_cache.get(idx).cloned() {
+                        self.execute_copy_to_dir(&dir);
+                    }
+                }
+            }
+            other if other.starts_with("open_app_") => {
+                if let Ok(idx) = other["open_app_".len()..].parse::<usize>() {
+                    if let (Some(app), Some(path)) =
+                        (self.open_with_cache.get(idx).cloned(), self.current_path.clone())
+                    {
+                        if let Some(argv) = expand_desktop_exec(&app.exec, &path) {
+                            spawn_detached(&argv);
+                            self.flash(format!("Opening in {}", app.name), 1200);
+                        }
+                    }
+                }
+            }
+            other if other.starts_with("zoom_pct_") => {
+                if let Ok(p) = other["zoom_pct_".len()..].parse::<u32>() {
+                    self.set_zoom(p as f32 / 100.0, None, true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_slideshow_speed(&mut self, ms: i64) {
+        self.cfg.slideshow_speed = ms;
+        self.cfg.save_keys(&self.cfg_path, &["slideshow_speed"]);
+        if self.slideshow && !self.slide_paused {
+            self.next_slide_at = Some(Instant::now() + Duration::from_millis(ms as u64));
+        }
+    }
+
+    fn set_transparency(&mut self, key: &str) {
+        self.cfg.transparency = key.to_string();
+        self.cfg.save_keys(&self.cfg_path, &["transparency"]);
+    }
+
+    fn toggle_fit_actual(&mut self, anchor: Option<(f32, f32)>) {
+        if self.image.is_none() {
+            return;
+        }
+        if self.zoom.is_none() && (self.fit_scale() - 1.0).abs() > 1e-4 {
+            self.set_zoom(1.0, anchor, true);
+        } else {
+            self.zoom = None;
+            self.flash(format_pct(self.eff_zoom()), 900);
+        }
+    }
+
+    fn trigger_hit(&mut self, act: HitAction, rect: Rect) {
+        let (wx, wy) = window_client_origin(&self.conn, self.win, self.root);
+        match act {
+            HitAction::MenuFile => self.open_menubar_loop(0),
+            HitAction::MenuOpen => self.open_menubar_loop(1),
+            HitAction::MenuView => self.open_menubar_loop(2),
+            HitAction::PercentMenu => {
+                let items = build_zoom_menu(
+                    self.zoom.is_none(),
+                    self.eff_zoom(),
+                    self.min_zoom(),
+                    self.max_zoom(),
+                    &self.cfg,
+                );
+                let mh = dp(26 * 10 + 30, self.scale);
+                self.open_popup_menu(items, wx + rect.x, (wy + rect.y - mh).max(4));
+            }
+            HitAction::ZoomSliderToggle => {
+                self.zoom_popup_open = !self.zoom_popup_open;
+            }
+            HitAction::ToggleActualFit => self.toggle_fit_actual(None),
+            HitAction::Prev | HitAction::OverlayPrev => self.navigate(-1),
+            HitAction::Next | HitAction::OverlayNext => self.navigate(1),
+            HitAction::PlaySlideshow => {
+                if let Some(ref mut vp) = self.video_player {
+                    vp.toggle_pause();
+                    let paused = vp.paused;
+                    self.flash(if paused { "Paused" } else { "Playing" }, 800);
+                } else {
+                    self.start_slideshow();
+                }
+            }
+            HitAction::VideoPlayPause => {
+                if let Some(ref mut vp) = self.video_player {
+                    vp.toggle_pause();
+                    let paused = vp.paused;
+                    self.flash(if paused { "Paused" } else { "Playing" }, 800);
+                }
+            }
+            HitAction::VideoMute => {
+                if let Some(ref mut vp) = self.video_player {
+                    vp.toggle_mute();
+                    self.video_muted = vp.muted;
+                    self.flash(if self.video_muted { "Muted" } else { "Unmuted" }, 800);
+                }
+            }
+            HitAction::OverlayPlay => self.toggle_slideshow_pause(),
+            HitAction::OverlayExitFull => self.leave_fullscreen(),
+            HitAction::RotateLeft => self.rotate(-1),
+            HitAction::RotateRight => self.rotate(1),
+            HitAction::EditInPaint => self.edit_in_paint(),
+            HitAction::Delete => self.request_delete(),
+            HitAction::PagePrev => self.step_anim_frame(-1),
+            HitAction::PageNext => self.step_anim_frame(1),
+            HitAction::FilmstripItem(i) => self.go_to(i),
+            HitAction::InfoMapLink => {
+                if let Some((lat, lon, _)) = self.camera.gps {
+                    let url = format!(
+                        "https://www.openstreetmap.org/?mlat={lat:.6}&mlon={lon:.6}#map=16/{lat:.6}/{lon:.6}"
+                    );
+                    spawn_detached(&["xdg-open".into(), url]);
+                }
+            }
+            HitAction::ModalOk | HitAction::ModalCancel => {
+                self.modal = ModalState::None;
+            }
+            HitAction::ModalDeleteConfirm => {
+                self.execute_delete();
+            }
+        }
+    }
+
+    fn update_video_seek_from_x(&mut self, px: i32) {
+        let Some(sr) = self.layout.video_seek_rect else {
+            return;
+        };
+        let frac = ((px - sr.x) as f64 / sr.w.max(1) as f64).clamp(0.0, 1.0);
+        if let Some(ref mut vp) = self.video_player {
+            if vp.duration_secs > 0.05 {
+                vp.seek_absolute(frac * vp.duration_secs);
+            }
+        }
+    }
+
+    fn update_video_vol_from_x(&mut self, px: i32) {
+        let Some(vr) = self.layout.video_vol_rect else {
+            return;
+        };
+        let frac = ((px - vr.x) as f32 / vr.w.max(1) as f32).clamp(0.0, 1.0);
+        let vol = (frac * 100.0).round() as i32;
+        if let Some(ref mut vp) = self.video_player {
+            vp.set_volume(vol);
+            self.video_volume = vp.volume;
+            self.video_muted = vp.muted;
+        }
+    }
+
+    fn step_anim_frame(&mut self, delta: isize) {
+        if let Some(ref mut img) = self.image {
+            if img.frames.len() > 1 {
+                self.anim_paused = true;
+                let n = img.frames.len() as isize;
+                img.cur_frame = (img.cur_frame as isize + delta).rem_euclid(n) as usize;
+                img.rgba = img.frames[img.cur_frame].rgba.clone();
+            }
+        }
+    }
+
+    fn update_zoom_from_slider_y(&mut self, py: i32) {
+        let Some(tr) = self.layout.zoom_track_rect else {
+            return;
+        };
+        let pos01 = (1.0 - (py - tr.y) as f32 / tr.h.max(1) as f32).clamp(0.0, 1.0);
+        let lo = self.min_zoom().max(0.01);
+        let hi = self.max_zoom().max(lo + 0.01);
+        let z = lo * (hi / lo).powf(pos01);
+        self.set_zoom(z, None, false);
+    }
+
+    fn update_pan_from_nav(&mut self, px: i32, py: i32) {
+        let (Some(nr), Some(ref img)) = (self.layout.nav_rect, &self.image) else {
+            return;
+        };
+        let k = img.w as f32 / nr.w.max(1) as f32;
+        self.cx = (px - nr.x) as f32 * k;
+        self.cy = (py - nr.y) as f32 * k;
+        self.clamp_pan();
+        self.nav_until = Some(Instant::now() + Duration::from_millis(1600));
+    }
+
+    // -----------------------------------------------------------------------
+    // IPC Status / Hook State
+    // -----------------------------------------------------------------------
+
+    fn ipc_state_map(&mut self) -> Map<String, Value> {
+        let mut st = shell_theme::status_fields(ThemeTarget::Apps);
+        st.insert("windows".into(), json!(1));
+        st.insert("visible".into(), json!(true));
+        st.insert("index".into(), json!(self.index));
+        st.insert("total".into(), json!(self.files.len()));
+        st.insert(
+            "file".into(),
+            json!(self.current_path.as_ref().map(|p| p.to_string_lossy().to_string())),
+        );
+        st.insert("zoom".into(), json!((self.eff_zoom() * 1000.0).round() / 1000.0));
+        st.insert("is_fit".into(), json!(self.zoom.is_none()));
+        st.insert("cx".into(), json!(self.cx.round()));
+        st.insert("cy".into(), json!(self.cy.round()));
+        st.insert(
+            "image_size".into(),
+            json!(self.image.as_ref().map(|i| [i.w, i.h])),
+        );
+        st.insert("loading".into(), json!(self.loading_path.is_some()));
+        let is_video = self
+            .current_path
+            .as_deref()
+            .is_some_and(is_video_path);
+        st.insert("is_video".into(), json!(is_video));
+        let (mpv_pid, mpv_wid, mpv_alive, vp_paused, vp_muted, vp_vol, vp_pos, vp_dur) =
+            if let Some(ref mut vp) = self.video_player {
+                (
+                    Some(vp.pid()),
+                    Some(vp.wid()),
+                    vp.is_alive(),
+                    vp.paused,
+                    vp.muted,
+                    vp.volume,
+                    (vp.pos_secs * 100.0).round() / 100.0,
+                    (vp.duration_secs * 100.0).round() / 100.0,
+                )
+            } else {
+                (None, None, false, false, self.video_muted, self.video_volume, 0.0, 0.0)
+            };
+        st.insert("mpv_pid".into(), json!(mpv_pid));
+        st.insert("mpv_wid".into(), json!(mpv_wid));
+        st.insert("mpv_alive".into(), json!(mpv_alive));
+        st.insert("video_paused".into(), json!(vp_paused));
+        st.insert("video_muted".into(), json!(vp_muted));
+        st.insert("video_volume".into(), json!(vp_vol));
+        st.insert("video_pos".into(), json!(vp_pos));
+        st.insert("video_duration".into(), json!(vp_dur));
+        st.insert("info_panel".into(), json!(self.cfg.info_panel));
+        st.insert("filmstrip".into(), json!(self.cfg.filmstrip));
+        st.insert("fullscreen".into(), json!(self.fullscreen));
+        st.insert("slideshow".into(), json!(self.slideshow));
+        st.insert("geometry".into(), json!(self.last_normal_geo));
+        st.insert(
+            "modal".into(),
+            json!(match &self.modal {
+                ModalState::None => "none",
+                ModalState::Properties { .. } => "properties",
+                ModalState::DeleteConfirm { .. } => "delete_confirm",
+                ModalState::HelpAbout => "help_about",
+            }),
+        );
+        st
+    }
+
+    fn poll_ipc(&mut self) -> bool {
+        let mut server = match self.server.take() {
+            Some(s) => s,
+            None => return false,
+        };
+        let mut open_req: Option<PathBuf> = None;
+        let mut quit_req = false;
+        let mut need_repaint = false;
+
+        let st_map = self.ipc_state_map();
+        let settings_map = self.cfg.to_settings_map();
+        let keys_table = &self.keys_table;
+        let mut applied_list: Vec<(String, Value)> = Vec::new();
+
+        server.poll_once(|line, _pid| {
+            let trimmed = line.trim();
+            if trimmed == "PING" {
+                return Some("OK".into());
+            }
+            if trimmed == "QUIT" {
+                quit_req = true;
+                return Some("OK".into());
+            }
+            if let Some(rest) = trimmed.strip_prefix("OPEN\t") {
+                let p = rest.split('\t').next().unwrap_or("");
+                if !p.is_empty() {
+                    open_req = Some(parse_file_arg(p));
+                }
+                return Some("OK".into());
+            }
+            cli::serve_hook(
+                trimmed,
+                keys_table,
+                || settings_map.clone(),
+                |k, v| {
+                    applied_list.push((k.to_string(), v));
+                    Ok(())
+                },
+                || st_map.clone(),
+            )
+        });
+        self.server = Some(server);
+
+        for (k, v) in applied_list {
+            if self.cfg.set_key(&k, &v).is_ok() {
+                self.cfg.save_keys(&self.cfg_path, &[k.as_str()]);
+                if k == "show_videos" {
+                    self.relist_folder();
+                }
+                need_repaint = true;
+            }
+        }
+
+        if let Some(p) = open_req {
+            self.open_path(&p);
+            let _ = self.conn.map_window(self.win);
+            nfua_common_rs::window_geom::raise_and_activate(&self.conn, self.root, self.win);
+            let _ = self.conn.flush();
+            need_repaint = true;
+        }
+        if quit_req {
+            self.running = false;
+        }
+        need_repaint
+    }
+
+    fn poll_theme_reload(&mut self) -> bool {
+        let now = Instant::now();
+        if now.duration_since(self.last_theme_poll) < Duration::from_millis(500) {
+            return false;
+        }
+        self.last_theme_poll = now;
+        let mut changed = false;
+        let ts = config::signature(&shell_theme::theme_file());
+        if ts != self.theme_sig {
+            self.theme_sig = ts;
+            self.pal = Palette::from_shell(self.theme_override);
+            self.dark_pal = Palette::dark(Some(self.pal.accent));
+            changed = true;
+        }
+        let fs = config::signature(&shell_theme::fonts_file());
+        if fs != self.fonts_sig {
+            self.fonts_sig = fs;
+            self.text.set_mode(match shell_theme::font_smoothing() {
+                FontSmoothing::Off => TextMode::HardPixel,
+                FontSmoothing::On => TextMode::Smooth,
+            });
+            changed = true;
+        }
+        changed
+    }
+
+    // -----------------------------------------------------------------------
+    // Event Loop (Zero-Flicker Coalesced Motion + 45 ms Wheel Coalescing)
+    // -----------------------------------------------------------------------
+
+    fn run_event_loop(&mut self, max_ms: Option<u64>) {
+        let start = Instant::now();
+        while self.running && !STOP_REQUESTED.load(Ordering::SeqCst) {
+            if let Some(lim) = max_ms {
+                if start.elapsed().as_millis() as u64 >= lim {
+                    break;
+                }
+            }
+
+            // Compute next wakeup timeout for animations / slideshow / toast / fullscreen idle
+            let mut timeout_ms = 50i32;
+            let now = Instant::now();
+            if let Some(t) = self.next_anim_at {
+                if !self.anim_paused {
+                    let rem = t.saturating_duration_since(now).as_millis() as i32;
+                    timeout_ms = timeout_ms.min(rem.max(4));
+                }
+            }
+            if let Some(t) = self.next_slide_at {
+                let rem = t.saturating_duration_since(now).as_millis() as i32;
+                timeout_ms = timeout_ms.min(rem.max(8));
+            }
+
+            let mut pfds = Vec::with_capacity(6);
+            pfds.push(libc::pollfd {
+                fd: self.conn.stream().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            let wake_fd = self.loader.wakeup_fd();
+            if wake_fd >= 0 {
+                pfds.push(libc::pollfd {
+                    fd: wake_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            if let Some(ref srv) = self.server {
+                pfds.push(libc::pollfd {
+                    fd: srv.listener_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                for cfd in srv.client_fds() {
+                    pfds.push(libc::pollfd {
+                        fd: cfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                }
+            }
+            unsafe {
+                libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+            }
+
+            let mut dirty = self.poll_loader();
+            if self.poll_ipc() {
+                dirty = true;
+            }
+            if self.poll_theme_reload() {
+                dirty = true;
+            }
+
+            // Collect and coalesce X11 events (including fast held Left/Right auto-repeat!)
+            let mut latest_motion: Option<(i32, i32)> = None;
+            let mut pending_nav_delta: isize = 0;
+            while let Ok(Some(ev)) = self.conn.poll_for_event() {
+                match ev {
+                    Event::Expose(ex) => {
+                        if ex.count == 0 {
+                            dirty = true;
+                        }
+                    }
+                    Event::ConfigureNotify(cn) => {
+                        if cn.window == self.win {
+                            let nw = cn.width as i32;
+                            let nh = cn.height as i32;
+                            if nw != self.win_w || nh != self.win_h {
+                                self.win_w = nw;
+                                self.win_h = nh;
+                                self.clamp_pan();
+                                self.sync_video_window();
+                                dirty = true;
+                            }
+                            if !self.fullscreen {
+                                self.save_geometry_snapshot();
+                            }
+                        }
+                    }
+                    Event::PropertyNotify(pn) => {
+                        if pn.window == self.win && pn.atom == self.atoms.net_wm_state {
+                            let (fs, max) = query_wm_state(&self.conn, self.win, &self.atoms);
+                            self.maximized = max;
+                            if fs != self.fullscreen {
+                                self.fullscreen = fs;
+                                if !fs {
+                                    self.slideshow = false;
+                                    self.next_slide_at = None;
+                                    self.show_overlay = false;
+                                }
+                                self.sync_video_window();
+                                dirty = true;
+                            }
+                        }
+                    }
+                    Event::ClientMessage(cm) => {
+                        if let Some(ref mut src) = self.xdnd_source {
+                            if src.handle_client_message(&cm) {
+                                continue;
+                            }
+                        }
+                        if self.xdnd.handle_client_message(&self.conn, self.win, &self.atoms, &cm) {
+                            continue;
+                        }
+                        if cm.type_ == self.atoms.wm_protocols
+                            && cm.data.as_data32()[0] == self.atoms.wm_delete_window
+                        {
+                            self.running = false;
+                        }
+                    }
+                    Event::SelectionRequest(req) => {
+                        let handled = self
+                            .xdnd_source
+                            .as_ref()
+                            .is_some_and(|src| src.handle_selection_request(&self.conn, &req));
+                        if !handled {
+                            self.clipboard.handle_request(&self.conn, &self.atoms, &req);
+                        }
+                    }
+                    Event::SelectionNotify(sn) => {
+                        if let Some(dropped_path) =
+                            self.xdnd.handle_selection_notify(&self.conn, self.win, &self.atoms, &sn)
+                        {
+                            pending_nav_delta = 0;
+                            self.open_path(&dropped_path);
+                            dirty = true;
+                        }
+                    }
+                    Event::LeaveNotify(_) => {
+                        if self.hover_action.is_some() {
+                            self.hover_action = None;
+                            dirty = true;
+                        }
+                    }
+                    Event::MotionNotify(mn) => {
+                        latest_motion = Some((mn.event_x as i32, mn.event_y as i32));
+                    }
+                    Event::ButtonPress(bp) => {
+                        if pending_nav_delta != 0 {
+                            self.navigate(pending_nav_delta);
+                            pending_nav_delta = 0;
+                            dirty = true;
+                        }
+                        if let Some(mp) = latest_motion.take() {
+                            if self.handle_motion(mp.0, mp.1) {
+                                dirty = true;
+                            }
+                        }
+                        if self.handle_button_press(bp.detail, bp.event_x as i32, bp.event_y as i32, bp.state) {
+                            dirty = true;
+                        }
+                    }
+                    Event::ButtonRelease(br) => {
+                        if pending_nav_delta != 0 {
+                            self.navigate(pending_nav_delta);
+                            pending_nav_delta = 0;
+                            dirty = true;
+                        }
+                        if let Some(mp) = latest_motion.take() {
+                            if self.handle_motion(mp.0, mp.1) {
+                                dirty = true;
+                            }
+                        }
+                        if self.handle_button_release(br.detail, br.event_x as i32, br.event_y as i32) {
+                            dirty = true;
+                        }
+                    }
+                    Event::KeyPress(kp) => {
+                        // Coalesce rapid held Left/Right/PgUp/PgDn auto-repeat presses into a
+                        // single jump per frame so holding an arrow key NEVER freezes or lags!
+                        let no_mods = !kp.state.contains(KeyButMask::CONTROL)
+                            && !kp.state.contains(KeyButMask::MOD1);
+                        let nav_step = if no_mods
+                            && self.modal == ModalState::None
+                            && (self.slideshow || !self.pannable())
+                        {
+                            if self.pkeys.is_keycode(kp.detail, XK_LEFT)
+                                || self.pkeys.is_keycode(kp.detail, XK_PAGE_UP)
+                            {
+                                Some(-1isize)
+                            } else if self.pkeys.is_keycode(kp.detail, XK_RIGHT)
+                                || self.pkeys.is_keycode(kp.detail, XK_PAGE_DOWN)
+                            {
+                                Some(1isize)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(d) = nav_step {
+                            pending_nav_delta += d;
+                        } else {
+                            if pending_nav_delta != 0 {
+                                self.navigate(pending_nav_delta);
+                                pending_nav_delta = 0;
+                                dirty = true;
+                            }
+                            if self.handle_key_press(kp.detail, kp.state) {
+                                dirty = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if pending_nav_delta != 0 {
+                self.navigate(pending_nav_delta);
+                dirty = true;
+            }
+            if let Some((mx, my)) = latest_motion {
+                if self.handle_motion(mx, my) {
+                    dirty = true;
+                }
+            }
+            if self.poll_loader() {
+                dirty = true;
+            }
+            if let Some(ref mut vp) = self.video_player {
+                if vp.poll_ipc_state() {
+                    dirty = true;
+                }
+            }
+
+            // Timers: animated GIF, slideshow, toast expiry, minimap hide, fullscreen idle
+            let now = Instant::now();
+            if let Some((_, started)) = self.loading_path {
+                if now.duration_since(started) >= Duration::from_millis(120) && self.image.is_none() {
+                    dirty = true;
+                }
+            }
+            if !self.anim_paused {
+                if let Some(t) = self.next_anim_at {
+                    if now >= t {
+                        if let Some(ref mut img) = self.image {
+                            if img.frames.len() > 1 {
+                                img.cur_frame = (img.cur_frame + 1) % img.frames.len();
+                                img.rgba = img.frames[img.cur_frame].rgba.clone();
+                                let delay = img.frames[img.cur_frame].delay_ms as u64;
+                                self.next_anim_at = Some(now + Duration::from_millis(delay.max(20)));
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if self.slideshow && !self.slide_paused {
+                if let Some(t) = self.next_slide_at {
+                    if now >= t {
+                        self.navigate(1);
+                        dirty = true;
+                    }
+                }
+            }
+            if let Some((_, until)) = &self.toast {
+                if now >= *until {
+                    self.toast = None;
+                    dirty = true;
+                }
+            }
+            if let Some(until) = self.nav_until {
+                if now >= until && !self.dragging_nav {
+                    self.nav_until = None;
+                    dirty = true;
+                }
+            }
+            if self.fullscreen && self.show_overlay && now.duration_since(self.last_activity) >= Duration::from_millis(2500) {
+                self.show_overlay = false;
+                self.cursors.set(&self.conn, self.win, CursorKind::Blank);
+                dirty = true;
+            }
+
+            if dirty && self.running {
+                self.paint();
+            }
+        }
+
+        // Stop & reap any active embedded mpv process cleanly BEFORE exiting!
+        self.stop_video();
+        // Persist exact outer window geometry before exiting!
+        self.persist_geometry();
+        self.cursors.release(&self.conn);
+        self.surface.release(&self.conn);
+        let _ = self.conn.free_gc(self.gc);
+        let _ = self.conn.destroy_window(self.win);
+        let _ = self.conn.flush();
+    }
+
+    fn handle_motion(&mut self, mx: i32, my: i32) -> bool {
+        self.mouse_pos = (mx, my);
+        let mut dirty = false;
+
+        if self.fullscreen {
+            self.last_activity = Instant::now();
+            if !self.show_overlay {
+                self.show_overlay = true;
+                dirty = true;
+            }
+        }
+
+        if self.dragging_video_seek {
+            self.update_video_seek_from_x(mx);
+            return true;
+        }
+        if self.dragging_video_vol {
+            self.update_video_vol_from_x(mx);
+            return true;
+        }
+        if self.dragging_zoom_slider {
+            self.update_zoom_from_slider_y(my);
+            return true;
+        }
+        if self.dragging_nav {
+            self.update_pan_from_nav(mx, my);
+            return true;
+        }
+        if self.dragging_out {
+            if let Some(ref mut src) = self.xdnd_source {
+                let (wx, wy) = window_client_origin(&self.conn, self.win, self.root);
+                let _ = src.update_motion(&self.conn, self.root, self.win, wx + mx, wy + my, x11rb::CURRENT_TIME);
+            }
+            return false;
+        }
+        if let Some((sx, sy)) = self.drag_out_pending {
+            let dist = (mx - sx).abs() + (my - sy).abs();
+            if dist >= dp(8, self.scale) {
+                self.drag_out_pending = None;
+                if let (Some(ref mut src), Some(ref path)) = (&mut self.xdnd_source, &self.current_path) {
+                    src.begin(&self.conn, self.win, &[path.clone()], vec![self.win], x11rb::CURRENT_TIME);
+                    let (wx, wy) = window_client_origin(&self.conn, self.win, self.root);
+                    let _ = src.update_motion(&self.conn, self.root, self.win, wx + mx, wy + my, x11rb::CURRENT_TIME);
+                    self.dragging_out = true;
+                    self.cursors.set(&self.conn, self.win, CursorKind::ClosedHand);
+                }
+                return false;
+            }
+        }
+        if self.dragging_pan {
+            let dx = (mx - self.drag_last.0) as f32;
+            let dy = (my - self.drag_last.1) as f32;
+            self.drag_last = (mx, my);
+            if self.pan_by(-dx, -dy) {
+                dirty = true;
+            }
+            return dirty;
+        }
+
+        let new_hover = self
+            .layout
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.enabled && h.rect.contains(mx, my))
+            .map(|h| h.action);
+        if new_hover != self.hover_action {
+            self.hover_action = new_hover;
+            dirty = true;
+        }
+
+        // Update HiDPI themed cursor cleanly (ZERO legacy 16x16 cursors!)
+        let cur = if self.modal != ModalState::None {
+            CursorKind::Default
+        } else if matches!(new_hover, Some(HitAction::InfoMapLink)) {
+            CursorKind::Pointer
+        } else if new_hover.is_some() {
+            CursorKind::Default
+        } else if self.layout.canvas_rect.contains(mx, my) && self.pannable() && !self.slideshow {
+            CursorKind::OpenHand
+        } else {
+            CursorKind::Default
+        };
+        self.cursors.set(&self.conn, self.win, cur);
+        dirty
+    }
+
+    fn handle_button_press(&mut self, detail: u8, mx: i32, my: i32, state: KeyButMask) -> bool {
+        self.mouse_pos = (mx, my);
+        if self.fullscreen {
+            self.last_activity = Instant::now();
+            self.show_overlay = true;
+        }
+
+        // Wheel events (Button4 = up, Button5 = down, Button6/7 = tilt sideways)
+        if matches!(detail, 4 | 5 | 6 | 7) {
+            return self.handle_wheel(detail, mx, my, state);
+        }
+
+        // Mouse Back (8) / Forward (9)
+        if detail == 8 {
+            self.navigate(-1);
+            return true;
+        }
+        if detail == 9 {
+            self.navigate(1);
+            return true;
+        }
+
+        // Middle click: toggle Fit <-> 100% around cursor
+        if detail == 2 && self.modal == ModalState::None && self.layout.canvas_rect.contains(mx, my) && !self.slideshow {
+            let anchor = (
+                (mx - self.layout.canvas_rect.x) as f32,
+                (my - self.layout.canvas_rect.y) as f32,
+            );
+            self.toggle_fit_actual(Some(anchor));
+            return true;
+        }
+
+        // Right click: Canvas / Slideshow context menu
+        if detail == 3 && self.modal == ModalState::None {
+            self.zoom_popup_open = false;
+            if self.layout.canvas_rect.contains(mx, my) {
+                let (wx, wy) = window_client_origin(&self.conn, self.win, self.root);
+                let items = if self.slideshow {
+                    build_slideshow_menu(self.slide_paused, &self.cfg)
+                } else {
+                    self.refresh_dynamic_menus();
+                    let animated = self.image.as_ref().is_some_and(|i| i.frames.len() > 1);
+                    build_canvas_context_menu(
+                        self.current_path.is_some(),
+                        self.image.is_some(),
+                        self.can_paint && self.current_path.is_some(),
+                        self.fullscreen,
+                        !self.files.is_empty(),
+                        animated,
+                        self.anim_paused,
+                        &self.cfg,
+                        &self.folder_targets_cache,
+                        &self.open_with_cache,
+                    )
+                };
+                self.open_popup_menu(items, wx + mx, wy + my);
+                return true;
+            }
+            return false;
+        }
+
+        if detail != 1 {
+            return false;
+        }
+
+        // If zoom slider popup is open, check clicks inside it first
+        if self.zoom_popup_open {
+            if let Some(pr) = self.layout.zoom_popup_rect {
+                if pr.contains(mx, my) {
+                    self.dragging_zoom_slider = true;
+                    self.update_zoom_from_slider_y(my);
+                    return true;
+                }
+            }
+            self.zoom_popup_open = false;
+            // Don't swallow click if clicking another button; fall through
+        }
+
+        // Check hit targets (buttons, modals, filmstrip, info link)
+        if let Some(hit) = self
+            .layout
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.enabled && h.rect.contains(mx, my))
+            .copied()
+        {
+            // Dropdown menu buttons trigger on press (like Qt menu buttons)
+            if matches!(
+                hit.action,
+                HitAction::MenuFile | HitAction::MenuOpen | HitAction::MenuView | HitAction::PercentMenu
+            ) {
+                self.press_action = Some(hit.action);
+                self.paint();
+                self.trigger_hit(hit.action, hit.rect);
+                return true;
+            }
+            self.press_action = Some(hit.action);
+            return true;
+        }
+
+        if self.modal != ModalState::None {
+            return true;
+        }
+
+        // Check video seek bar & volume bar clicks/drags
+        if self.video_player.is_some() {
+            if let Some(sr) = self.layout.video_seek_rect {
+                if sr.contains(mx, my) {
+                    self.dragging_video_seek = true;
+                    self.update_video_seek_from_x(mx);
+                    return true;
+                }
+            }
+            if let Some(vr) = self.layout.video_vol_rect {
+                if vr.contains(mx, my) {
+                    self.dragging_video_vol = true;
+                    self.update_video_vol_from_x(mx);
+                    return true;
+                }
+            }
+        }
+
+        // Check mini-map click/drag
+        if let Some(nr) = self.layout.nav_rect {
+            if nr.contains(mx, my) {
+                self.dragging_nav = true;
+                self.update_pan_from_nav(mx, my);
+                return true;
+            }
+        }
+
+        // Canvas click: double-click toggles fullscreen, drag pans when zoomed
+        if self.layout.canvas_rect.contains(mx, my) {
+            let now = Instant::now();
+            let dist = (mx - self.last_click_pos.0).abs() + (my - self.last_click_pos.1).abs();
+            if now.duration_since(self.last_click_at).as_millis() < DOUBLE_CLICK_MS && dist < dp(12, self.scale) {
+                self.last_click_at = now - Duration::from_secs(1);
+                self.toggle_fullscreen();
+                return true;
+            }
+            self.last_click_at = now;
+            self.last_click_pos = (mx, my);
+            if self.pannable() && !self.slideshow && !state.contains(KeyButMask::MOD1) {
+                self.dragging_pan = true;
+                self.drag_last = (mx, my);
+                self.cursors.set(&self.conn, self.win, CursorKind::ClosedHand);
+            } else if self.current_path.is_some() && !self.slideshow {
+                self.drag_out_pending = Some((mx, my));
+            }
+            return true;
+        }
+        false
+    }
+
+    fn handle_button_release(&mut self, detail: u8, mx: i32, my: i32) -> bool {
+        if detail != 1 {
+            return false;
+        }
+        let mut dirty = false;
+        if self.dragging_video_seek {
+            self.dragging_video_seek = false;
+            dirty = true;
+        }
+        if self.dragging_video_vol {
+            self.dragging_video_vol = false;
+            dirty = true;
+        }
+        if self.dragging_zoom_slider {
+            self.dragging_zoom_slider = false;
+            dirty = true;
+        }
+        if self.dragging_nav {
+            self.dragging_nav = false;
+            self.nav_until = Some(Instant::now() + Duration::from_millis(1600));
+            dirty = true;
+        }
+        self.drag_out_pending = None;
+        if self.dragging_out {
+            self.dragging_out = false;
+            if let Some(ref mut src) = self.xdnd_source {
+                let _ = src.finish_drop(&self.conn, self.win, x11rb::CURRENT_TIME);
+            }
+            self.cursors.set(&self.conn, self.win, CursorKind::Default);
+            dirty = true;
+        }
+        if self.dragging_pan {
+            self.dragging_pan = false;
+            let cur = if self.pannable() && self.layout.canvas_rect.contains(mx, my) {
+                CursorKind::OpenHand
+            } else {
+                CursorKind::Default
+            };
+            self.cursors.set(&self.conn, self.win, cur);
+            dirty = true;
+        }
+        if let Some(pressed) = self.press_action.take() {
+            if let Some(hit) = self
+                .layout
+                .hits
+                .iter()
+                .rev()
+                .find(|h| h.enabled && h.action == pressed && h.rect.contains(mx, my))
+                .copied()
+            {
+                self.trigger_hit(hit.action, hit.rect);
+            }
+            dirty = true;
+        }
+        dirty
+    }
+
+    /// Wheel handler with strict 1x-per-notch burst coalescing (`WHEEL_BURST_MS = 45 ms`).
+    fn handle_wheel(&mut self, detail: u8, mx: i32, my: i32, state: KeyButMask) -> bool {
+        let dir = match detail {
+            4 | 6 => 1i32,
+            5 | 7 => -1i32,
+            _ => return false,
+        };
+        let now = Instant::now();
+        let is_burst =
+            now.duration_since(self.last_wheel_at).as_millis() < WHEEL_BURST_MS && dir == self.last_wheel_dir;
+        if is_burst {
+            return false;
+        }
+        self.last_wheel_at = now;
+        self.last_wheel_dir = dir;
+
+        // Properties modal scroll
+        if let ModalState::Properties { ref mut scroll_px } = self.modal {
+            *scroll_px = (*scroll_px - dir * dp(32, self.scale)).max(0);
+            return true;
+        }
+        if self.modal != ModalState::None {
+            return false;
+        }
+
+        // Info panel scroll
+        if let Some(ir) = self.layout.info_rect {
+            if ir.contains(mx, my) {
+                self.info_scroll_px = (self.info_scroll_px - dir * dp(36, self.scale)).clamp(0, dp(600, self.scale));
+                return true;
+            }
+        }
+
+        // Filmstrip scroll
+        if let Some(sr) = self.layout.strip_rect {
+            if sr.contains(mx, my) {
+                let lo = -(self.files.len() as f32 * 92.0);
+                self.strip_offset_dp = (self.strip_offset_dp + dir as f32 * 92.0 * 2.0).clamp(lo, 0.0);
+                return true;
+            }
+        }
+
+        // Zoom slider wheel
+        if self.zoom_popup_open {
+            if let Some(pr) = self.layout.zoom_popup_rect {
+                if pr.contains(mx, my) {
+                    let factor = if dir > 0 { 1.25 } else { 0.8 };
+                    self.zoom_by(factor, None);
+                    return true;
+                }
+            }
+        }
+
+        // Slideshow wheel flips pictures
+        if self.slideshow {
+            self.navigate(if dir > 0 { -1 } else { 1 });
+            return true;
+        }
+
+        // Shift+wheel or horizontal tilt pans sideways
+        let shift = state.contains(KeyButMask::SHIFT);
+        if shift || matches!(detail, 6 | 7) {
+            let step = 0.15 * self.layout.canvas_rect.w as f32;
+            return self.pan_by(-dir as f32 * step, 0.0);
+        }
+
+        // Cursor-anchored 1-notch zoom (x1.25 or /1.25)
+        let cr = self.layout.canvas_rect;
+        let anchor = if cr.contains(mx, my) {
+            Some(((mx - cr.x) as f32, (my - cr.y) as f32))
+        } else {
+            None
+        };
+        let factor = if dir > 0 { 1.25 } else { 0.8 };
+        self.zoom_by(factor, anchor);
+        true
+    }
+
+    fn handle_key_press(&mut self, kc: u8, state: KeyButMask) -> bool {
+        let ctrl = state.contains(KeyButMask::CONTROL);
+        let shift = state.contains(KeyButMask::SHIFT);
+        let alt = state.contains(KeyButMask::MOD1);
+        let is = |sym: u32| self.pkeys.is_keycode(kc, sym);
+
+        // Modal key handling
+        if self.modal != ModalState::None {
+            if is(XK_ESCAPE) {
+                self.modal = ModalState::None;
+                return true;
+            }
+            if is(XK_RETURN) || is(XK_KP_ENTER) {
+                match self.modal {
+                    ModalState::DeleteConfirm { .. } => self.execute_delete(),
+                    _ => self.modal = ModalState::None,
+                }
+                return true;
+            }
+            return false;
+        }
+
+        if is(XK_ESCAPE) {
+            if self.zoom_popup_open {
+                self.zoom_popup_open = false;
+                return true;
+            }
+            if self.fullscreen || self.slideshow {
+                self.leave_fullscreen();
+                return true;
+            }
+            self.running = false;
+            return false;
+        }
+
+        if is(XK_F1) {
+            self.modal = ModalState::HelpAbout;
+            return true;
+        }
+        if is(XK_F11) {
+            self.toggle_fullscreen();
+            return true;
+        }
+        if is(XK_F5) {
+            self.start_slideshow();
+            return true;
+        }
+        if alt && (is(XK_RETURN) || is(XK_KP_ENTER)) {
+            if self.current_path.is_some() {
+                self.modal = ModalState::Properties { scroll_px: 0 };
+            }
+            return true;
+        }
+        if is(XK_SPACE) {
+            if let Some(ref mut vp) = self.video_player {
+                vp.toggle_pause();
+                let paused = vp.paused;
+                self.flash(if paused { "Paused" } else { "Playing" }, 900);
+            } else if self.slideshow {
+                self.toggle_slideshow_pause();
+            } else if self.image.as_ref().is_some_and(|i| i.frames.len() > 1) {
+                self.anim_paused = !self.anim_paused;
+                self.flash(if self.anim_paused { "Paused" } else { "Playing" }, 900);
+            }
+            return true;
+        }
+
+        // Ctrl combinations
+        if ctrl {
+            if is(XK_Q) || is(XK_W) {
+                self.running = false;
+                return false;
+            }
+            if is(XK_O) {
+                self.open_file_dialog();
+                return true;
+            }
+            if is(XK_S) {
+                self.make_copy_dialog();
+                return true;
+            }
+            if is(XK_C) {
+                if shift {
+                    self.copy_path();
+                } else {
+                    self.copy_image();
+                }
+                return true;
+            }
+            if is(XK_E) {
+                self.show_in_folder();
+                return true;
+            }
+            if is(XK_Z) {
+                self.undo_delete();
+                return true;
+            }
+            if is(XK_0) {
+                if alt {
+                    self.set_zoom(1.0, None, true);
+                } else {
+                    self.zoom = None;
+                    self.flash(format_pct(self.eff_zoom()), 900);
+                }
+                return true;
+            }
+            if is(XK_1) {
+                self.set_zoom(1.0, None, true);
+                return true;
+            }
+            if is(XK_9) {
+                self.dispatch_menu_id("zoom_fill");
+                return true;
+            }
+            if is(XK_PLUS) || is(XK_EQUAL) {
+                self.zoom_by(1.25, None);
+                return true;
+            }
+            if is(XK_MINUS) {
+                self.zoom_by(0.8, None);
+                return true;
+            }
+            if is(XK_PERIOD) || (is(XK_R) && !shift) {
+                self.rotate(1);
+                return true;
+            }
+            if is(XK_COMMA) || is(XK_L) || (is(XK_R) && shift) {
+                self.rotate(-1);
+                return true;
+            }
+            if is(XK_PAGE_UP) {
+                self.step_anim_frame(-1);
+                return true;
+            }
+            if is(XK_PAGE_DOWN) {
+                self.step_anim_frame(1);
+                return true;
+            }
+            return false;
+        }
+
+        // Unmodified shortcuts
+        if is(XK_LEFT) || is(XK_RIGHT) || is(XK_UP) || is(XK_DOWN) {
+            if !self.slideshow && self.pannable() {
+                let cr = self.canvas_rect();
+                let step = 0.12 * cr.w.max(cr.h) as f32;
+                let (dx, dy) = if is(XK_LEFT) {
+                    (-step, 0.0)
+                } else if is(XK_RIGHT) {
+                    (step, 0.0)
+                } else if is(XK_UP) {
+                    (0.0, -step)
+                } else {
+                    (0.0, step)
+                };
+                return self.pan_by(dx, dy);
+            } else if is(XK_LEFT) {
+                self.navigate(-1);
+                return true;
+            } else if is(XK_RIGHT) {
+                self.navigate(1);
+                return true;
+            } else if is(XK_UP) {
+                if let Some(ref mut vp) = self.video_player {
+                    vp.adjust_volume(5);
+                    self.video_volume = vp.volume;
+                    self.video_muted = vp.muted;
+                    self.flash(format!("Volume {}%", self.video_volume), 800);
+                } else {
+                    self.step_anim_frame(-1);
+                }
+                return true;
+            } else if is(XK_DOWN) {
+                if let Some(ref mut vp) = self.video_player {
+                    vp.adjust_volume(-5);
+                    self.video_volume = vp.volume;
+                    self.video_muted = vp.muted;
+                    self.flash(format!("Volume {}%", self.video_volume), 800);
+                } else {
+                    self.step_anim_frame(1);
+                }
+                return true;
+            }
+        }
+        if is(XK_M) {
+            if let Some(ref mut vp) = self.video_player {
+                vp.toggle_mute();
+                self.video_muted = vp.muted;
+                self.flash(if self.video_muted { "Muted" } else { "Unmuted" }, 800);
+                return true;
+            }
+        }
+        if is(XK_PAGE_UP) {
+            self.navigate(-1);
+            return true;
+        }
+        if is(XK_PAGE_DOWN) {
+            self.navigate(1);
+            return true;
+        }
+        if is(XK_HOME) {
+            self.go_to(0);
+            return true;
+        }
+        if is(XK_END) && !self.files.is_empty() {
+            self.go_to(self.files.len() - 1);
+            return true;
+        }
+        if is(XK_PLUS) || is(XK_EQUAL) {
+            self.zoom_by(1.25, None);
+            return true;
+        }
+        if is(XK_MINUS) {
+            self.zoom_by(0.8, None);
+            return true;
+        }
+        if is(XK_0) {
+            self.zoom = None;
+            self.flash(format_pct(self.eff_zoom()), 900);
+            return true;
+        }
+        if is(XK_1) {
+            self.set_zoom(1.0, None, true);
+            return true;
+        }
+        if is(XK_Z) {
+            self.toggle_fit_actual(None);
+            return true;
+        }
+        if is(XK_I) {
+            self.cfg.info_panel = !self.cfg.info_panel;
+            self.cfg.save_keys(&self.cfg_path, &["info_panel"]);
+            self.clamp_pan();
+            return true;
+        }
+        if is(XK_F) {
+            self.cfg.filmstrip = !self.cfg.filmstrip;
+            self.cfg.save_keys(&self.cfg_path, &["filmstrip"]);
+            self.clamp_pan();
+            return true;
+        }
+        if is(XK_R) {
+            self.rotate(if shift { -1 } else { 1 });
+            return true;
+        }
+        if is(XK_L) {
+            self.rotate(-1);
+            return true;
+        }
+        if is(XK_H) {
+            self.flip(true);
+            return true;
+        }
+        if is(XK_V) {
+            self.flip(false);
+            return true;
+        }
+        if is(XK_E) {
+            self.edit_in_paint();
+            return true;
+        }
+        if is(XK_DELETE) {
+            self.request_delete();
+            return true;
+        }
+        false
+    }
+}
+
+pub fn __nfua_applet_main() -> std::process::ExitCode {
+    std::process::Termination::report(__nfua_orig_main())
+}
+
+fn __nfua_orig_main() {
+    install_signals();
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "usage: nfua-photoviewer-rs [IMAGE|FOLDER] [--standalone] [--background] [--quit] [--restart]\n\
+             \x20      nfua-photoviewer-rs --status | --get KEY | --set KEY VALUE | --keys [--json]\n\
+             \x20      [--geometry WxH[+X+Y]] [--theme dark|light] [--info] [--filmstrip] [--bench-json] [--hold-ms N]"
+        );
+        return;
+    }
+
+    let sock = socket_path();
+    let cfg = config_path();
+    let keys = key_table();
+
+    if args.iter().any(|a| a == "--quit") {
+        let _ = ipc::hand_over(
+            &sock,
+            "QUIT",
+            Duration::from_millis(1500),
+            Duration::from_millis(500),
+        );
+        return;
+    }
+
+    if args.iter().any(|a| a == "--restart") {
+        let _ = ipc::hand_over(
+            &sock,
+            "QUIT",
+            Duration::from_millis(1500),
+            Duration::from_millis(500),
+        );
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    // CLI hooks (`--status`, `--get`, `--set`, `--keys`, `--version`)
+    let mut out = io::stdout();
+    let mut err = io::stderr();
+    if let Some(rc) = cli::run_hooks(
+        &args,
+        APP_NAME,
+        &keys,
+        Some(&sock),
+        &cfg,
+        true,
+        || {
+            let mut st = shell_theme::status_fields(ThemeTarget::Apps);
+            st.insert("windows".into(), json!(0));
+            st.insert("visible".into(), json!(false));
+            st
+        },
+        || None,
+        &mut out,
+        &mut err,
+    ) {
+        std::process::exit(rc);
+    }
+
+    let opts = parse_launch_opts(&args);
+
+    // If not standalone and an instance is already running, hand over the file path cleanly
+    if !opts.standalone && !opts.bench_json {
+        if opts.background {
+            if matches!(ipc::ask(&sock, "PING", Duration::from_millis(300)), AskResult::Reply(_)) {
+                return;
+            }
+        } else if let Some(ref p) = opts.open_path {
+            let msg = format!("OPEN\t{}\t0", p.to_string_lossy());
+            if matches!(ipc::ask(&sock, &msg, Duration::from_millis(500)), AskResult::Reply(_)) {
+                return;
+            }
+        }
+    }
+
+    match ViewerApp::open(&opts) {
+        Ok(mut app) => {
+            if opts.bench_json {
+                let (w, h, fmt) = app
+                    .image
+                    .as_ref()
+                    .map(|i| (i.w, i.h, i.format_name.as_str()))
+                    .unwrap_or((0, 0, ""));
+                println!(
+                    "{}",
+                    json!({
+                        "width": w,
+                        "height": h,
+                        "format": fmt,
+                        "decode_ms": (app.decode_ms * 100.0).round() / 100.0,
+                        "first_paint_ms": (app.first_paint_ms * 100.0).round() / 100.0,
+                        "rect": [0, 0, app.win_w, app.win_h],
+                        "pid": std::process::id(),
+                    })
+                );
+            }
+            app.run_event_loop(opts.hold_ms);
+        }
+        Err(e) => {
+            eprintln!("{APP_NAME}: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::{natural_cmp, read_exif_orientation, turned_orientation};
+    use crate::theme::{format_int_sep, format_pct, format_size};
+
+    #[test]
+    fn test_decode_svg_and_rotate_flip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nfua-rust-lab-test-pv-{}.svg",
+            std::process::id()
+        ));
+        fs::write(
+            &tmp,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#0078d7"/></svg>"##,
+        )
+        .unwrap();
+        let mut img = decode_image_file(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert!(img.is_svg);
+        assert!(img.w > img.h);
+        let (ow, oh) = (img.w, img.h);
+        img.rotate_cw();
+        assert_eq!((img.w, img.h), (oh, ow));
+        img.rotate_ccw();
+        assert_eq!((img.w, img.h), (ow, oh));
+        img.flip_h();
+        img.flip_v();
+        assert_eq!((img.w, img.h), (ow, oh));
+    }
+
+    #[test]
+    fn test_exif_orientation_and_turned_math() {
+        let mut buf = vec![0xff, 0xd8, 0xff, 0xe1, 0x00, 0x20];
+        buf.extend_from_slice(b"Exif\0\0");
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&0x0112u16.to_le_bytes());
+        buf.extend_from_slice(&3u16.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&6u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(read_exif_orientation(&buf), 6);
+        assert_eq!(turned_orientation(1, 1), 6);
+        assert_eq!(turned_orientation(6, 1), 3);
+        assert_eq!(turned_orientation(3, 1), 8);
+        assert_eq!(turned_orientation(8, 1), 1);
+        assert_eq!(turned_orientation(1, -1), 8);
+    }
+
+    #[test]
+    fn test_natural_sort_and_formatting() {
+        let mut names = vec!["img10.png", "img2.png", "img1.png", "IMG20.png"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, vec!["img1.png", "img2.png", "img10.png", "IMG20.png"]);
+        assert_eq!(format_pct(1.0), "100%");
+        assert_eq!(format_pct(0.055), "5.5%");
+        assert_eq!(format_int_sep(3840), "3,840");
+        assert_eq!(format_size(512), "512 bytes");
+        assert_eq!(format_size(4608), "4.50 KB");
+    }
+
+    #[test]
+    fn test_key_table_contract() {
+        let kt = key_table();
+        for k in [
+            "transparency",
+            "keep_zoom",
+            "smooth_zoom",
+            "info_panel",
+            "filmstrip",
+            "show_videos",
+            "shuffle",
+            "loop",
+            "ask_lossy",
+            "resident",
+            "slideshow_speed",
+            "targets",
+        ] {
+            assert!(kt.get(k).is_some(), "missing key {k}");
+        }
+        // geometry & maximized must NOT be exposed
+        assert!(kt.get("geometry").is_none());
+        assert!(kt.get("maximized").is_none());
+    }
+
+    #[test]
+    fn test_media_extension_parity_with_python() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfua-rust-lab-test-pv-exts-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let img_files = [
+            "01.png", "02.jpg", "03.jpeg", "04.gif", "05.webp", "06.svg", "07.bmp", "08.tif",
+            "09.avif", "10.heic", "11.jxl", "12.psd", "13.cr2", "14.dng",
+        ];
+        let vid_files = [
+            "15.mov", "16.mp4", "17.mkv", "18.webm", "19.avi", "20.m4v", "21.wmv", "22.flv",
+            "23.ts", "24.ogv",
+        ];
+        let ignored = ["readme.txt", "notes.md", "main.rs"];
+        for f in img_files.iter().chain(vid_files.iter()).chain(ignored.iter()) {
+            fs::write(dir.join(f), b"stub").unwrap();
+        }
+
+        let all = list_folder_images(&dir, None, true);
+        let imgs_only = list_folder_images(&dir, None, false);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(all.len(), 24, "expected all 24 media files (images + videos)");
+        assert_eq!(imgs_only.len(), 14, "expected 14 images when show_videos=false");
+        for ext in crate::media::VIDEO_EXTS {
+            assert!(is_video_path(Path::new(&format!("clip.{ext}"))));
+        }
+        assert!(!is_video_path(Path::new("photo.png")));
+        assert!(!is_video_path(Path::new("photo.heic")));
+    }
+
+    #[test]
+    fn test_xdnd_uri_list_parsing_and_percent_decoding() {
+        let payload = concat!(
+            "# comment line\r\n",
+            "file:///tmp/My%20Photos/%D0%A4%D0%BE%D1%82%D0%BE%201.png\r\n",
+            "file://localhost/tmp/video%20clip.mov\r\n",
+            "/tmp/fallback_plain.jpg\n",
+        );
+        let paths = crate::x11_util::parse_xdnd_uri_list(payload.as_bytes());
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/tmp/My Photos/Фото 1.png"),
+                PathBuf::from("/tmp/video clip.mov"),
+                PathBuf::from("/tmp/fallback_plain.jpg"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_format_duration() {
+        assert_eq!(crate::media::format_duration(0.0), "0:00");
+        assert_eq!(crate::media::format_duration(9.4), "0:09");
+        assert_eq!(crate::media::format_duration(65.0), "1:05");
+        assert_eq!(crate::media::format_duration(3661.0), "1:01:01");
+    }
+
+    #[test]
+    fn test_video_probe_and_thumbnail_real_mov() {
+        let mov = std::env::temp_dir().join(format!(
+            "nfua-rust-lab-test-pv-{}.mov",
+            std::process::id()
+        ));
+        let ok = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x180:d=1",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&mov)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            let _ = fs::remove_file(&mov);
+            return;
+        }
+        let info = crate::media::probe_video_info(&mov).expect("ffprobe must parse real .mov");
+        assert_eq!(info.width, 320);
+        assert_eq!(info.height, 180);
+        assert!(info.duration_secs >= 0.8);
+        assert!(info.video_codec.is_some());
+
+        let thumb = crate::media::make_thumbnail(&mov, 168, 128).expect("ffmpeg video thumbnail");
+        assert!(thumb.w > 0 && thumb.h > 0 && thumb.w <= 168 && thumb.h <= 128);
+        let _ = fs::remove_file(&mov);
+    }
+
+    #[test]
+    fn test_lossless_tiff_exif_rotation_in_place_and_insert() {
+        let dir = env::temp_dir().join(format!("nfua-pv-tiff-ut-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        // 1. Minimal little-endian TIFF with existing Orientation = 1
+        let mut tiff_with = Vec::new();
+        tiff_with.extend_from_slice(b"II");
+        tiff_with.extend_from_slice(&42u16.to_le_bytes());
+        tiff_with.extend_from_slice(&8u32.to_le_bytes());
+        tiff_with.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD entry
+        tiff_with.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+        tiff_with.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff_with.extend_from_slice(&1u32.to_le_bytes());
+        tiff_with.extend_from_slice(&1u16.to_le_bytes());
+        tiff_with.extend_from_slice(&0u16.to_le_bytes());
+        tiff_with.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+
+        let p1 = dir.join("with_orient.tif");
+        fs::write(&p1, &tiff_with).unwrap();
+        let o1 = crate::media::rotate_tiff_exif(&p1, 1).unwrap();
+        assert_eq!(o1, 6);
+        assert_eq!(crate::media::read_exif_orientation(&fs::read(&p1).unwrap()), 6);
+        let o2 = crate::media::rotate_tiff_exif(&p1, 1).unwrap();
+        assert_eq!(o2, 3);
+        assert_eq!(crate::media::read_exif_orientation(&fs::read(&p1).unwrap()), 3);
+
+        // 2. Minimal big-endian TIFF WITHOUT Orientation tag -> appended cleanly
+        let mut tiff_no = Vec::new();
+        tiff_no.extend_from_slice(b"MM");
+        tiff_no.extend_from_slice(&42u16.to_be_bytes());
+        tiff_no.extend_from_slice(&8u32.to_be_bytes());
+        tiff_no.extend_from_slice(&1u16.to_be_bytes()); // 1 entry: ImageWidth
+        tiff_no.extend_from_slice(&0x0100u16.to_be_bytes());
+        tiff_no.extend_from_slice(&3u16.to_be_bytes());
+        tiff_no.extend_from_slice(&1u32.to_be_bytes());
+        tiff_no.extend_from_slice(&64u16.to_be_bytes());
+        tiff_no.extend_from_slice(&0u16.to_be_bytes());
+        tiff_no.extend_from_slice(&0u32.to_be_bytes());
+
+        let p2 = dir.join("no_orient.tif");
+        fs::write(&p2, &tiff_no).unwrap();
+        let o3 = crate::media::rotate_tiff_exif(&p2, -1).unwrap();
+        assert_eq!(o3, 8);
+        assert_eq!(crate::media::read_exif_orientation(&fs::read(&p2).unwrap()), 8);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_move_copy_and_open_with_exec_expansion() {
+        let dir = env::temp_dir().join(format!("nfua-pv-mv-ut-{}", std::process::id()));
+        let sub = dir.join("dest");
+        let _ = fs::create_dir_all(&sub);
+        let src = dir.join("photo.png");
+        fs::write(&src, b"PNGDATA").unwrap();
+
+        let copied = copy_file_to_dir(&src, &sub).unwrap();
+        assert!(copied.is_file());
+        assert!(src.is_file());
+
+        // Moving into same dest auto-deduplicates filename to `photo (2).png`
+        let moved = move_file_to_dir(&src, &sub).unwrap();
+        assert!(moved.is_file());
+        assert!(!src.exists());
+        assert!(moved.file_name().unwrap().to_str().unwrap().contains("(2)"));
+
+        // Exec expansion strips %u/%f cleanly
+        let argv = expand_desktop_exec("gimp-2.10 %U --no-splash", &moved).unwrap();
+        assert_eq!(argv[0], "gimp-2.10");
+        assert!(argv[1].starts_with("file://"));
+        assert_eq!(argv[2], "--no-splash");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

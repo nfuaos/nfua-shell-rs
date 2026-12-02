@@ -1,0 +1,578 @@
+//! Integration & live X11 `xtest` tests for `nfua-search-ui-rs`.
+//!
+//! Strictly isolated on private `Xvfb :295..:299` with `HOME`, `XDG_CONFIG_HOME`,
+//! `XDG_RUNTIME_DIR`, and `NFUA_SEARCH_*` overrides. Never touches `:0` or live configs.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nfua_common_rs::ipc::{self, AskResult};
+use serde_json::{json, Value};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::ConnectionExt;
+use x11rb::protocol::xtest::ConnectionExt as XtestExt;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperExt;
+
+struct ProcGuard(Option<Child>);
+impl Drop for ProcGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            unsafe {
+                libc::kill(c.id() as libc::pid_t, libc::SIGTERM);
+            }
+            let dl = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < dl {
+                if c.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn spawn_xvfb_in_slice() -> (u32, String, ProcGuard) {
+    for d in 295..=299 {
+        if PathBuf::from(format!("/tmp/.X{d}-lock")).exists()
+            || PathBuf::from(format!("/tmp/.X11-unix/X{d}")).exists()
+        {
+            continue;
+        }
+        let disp = format!(":{d}");
+        if let Ok(mut ch) = Command::new("Xvfb")
+            .args([&disp, "-screen", "0", "3840x2160x24", "-dpi", "96", "-nolisten", "tcp"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let xsock = PathBuf::from(format!("/tmp/.X11-unix/X{d}"));
+            let t0 = Instant::now();
+            while !xsock.exists() && t0.elapsed() < Duration::from_secs(4) {
+                if ch.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if xsock.exists() {
+                return (d, disp, ProcGuard(Some(ch)));
+            }
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
+    panic!("no free Xvfb display in :295..:299");
+}
+
+fn wait_pong(sock: &Path) {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(5) {
+        if matches!(ipc::ask(sock, "PING", Duration::from_millis(200)), AskResult::Reply(ref r) if r == "PONG")
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("daemon never replied PONG on {}", sock.display());
+}
+
+fn ask_stats(sock: &Path) -> Value {
+    let AskResult::Reply(r) = ipc::ask(sock, "STATS", Duration::from_secs(2)) else {
+        panic!("STATS failed");
+    };
+    let json_str = r.strip_prefix("OK ").unwrap_or(&r);
+    serde_json::from_str(json_str).expect("valid STATS JSON")
+}
+
+fn keycode_for_keysym(conn: &RustConnection, target: u32) -> u8 {
+    let min_kc = conn.setup().min_keycode;
+    let max_kc = conn.setup().max_keycode;
+    let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+    let rep = conn.get_keyboard_mapping(min_kc, count).unwrap().reply().unwrap();
+    let per = rep.keysyms_per_keycode as usize;
+    for i in 0..count as usize {
+        if rep.keysyms.get(i * per).copied() == Some(target) {
+            return min_kc + i as u8;
+        }
+    }
+    panic!("keysym 0x{target:x} not found in keymap");
+}
+
+fn send_key(conn: &RustConnection, keysym: u32) {
+    let kc = keycode_for_keysym(conn, keysym);
+    conn.xtest_fake_input(x11rb::protocol::xproto::KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)
+        .unwrap();
+    conn.xtest_fake_input(x11rb::protocol::xproto::KEY_RELEASE_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)
+        .unwrap();
+    conn.sync().unwrap();
+}
+
+fn send_click(conn: &RustConnection, root_x: i16, root_y: i16, button: u8) {
+    conn.xtest_fake_input(x11rb::protocol::xproto::MOTION_NOTIFY_EVENT, 0, 0, x11rb::NONE, root_x, root_y, 0)
+        .unwrap();
+    conn.xtest_fake_input(x11rb::protocol::xproto::BUTTON_PRESS_EVENT, button, 0, x11rb::NONE, 0, 0, 0)
+        .unwrap();
+    conn.xtest_fake_input(x11rb::protocol::xproto::BUTTON_RELEASE_EVENT, button, 0, x11rb::NONE, 0, 0, 0)
+        .unwrap();
+    conn.sync().unwrap();
+}
+
+#[test]
+fn test_search_ui_calc_query_shot_and_shm_drop() {
+    let (_d, disp, _xvfb) = spawn_xvfb_in_slice();
+    let tmp = std::env::temp_dir().join(format!("nfua-rust-lab-sui-a-{}", std::process::id()));
+    let rt = tmp.join("rt");
+    let cfg = tmp.join("cfg");
+    fs::create_dir_all(&rt).unwrap();
+    fs::create_dir_all(cfg.join("nfua/shell")).unwrap();
+    fs::write(
+        cfg.join("nfua/shell/theme.json"),
+        r##"{"shell":"dark","apps":"dark","accent":"#0078d7"}"##,
+    )
+    .unwrap();
+    fs::write(cfg.join("nfua/shell/fonts.json"), r#"{"smoothing":"off"}"#).unwrap();
+
+    let sock = rt.join("search-ui.sock");
+    let shot = tmp.join("search-ui.png");
+    let bin = env!("CARGO_BIN_EXE_nfua-search-ui-rs");
+    let mut daemon = ProcGuard(Some(
+        Command::new(bin)
+            .arg("--daemon")
+            .env("DISPLAY", &disp)
+            .env("HOME", &tmp)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_RUNTIME_DIR", &rt)
+            .env("QT_SCREEN_SCALE_FACTORS", "2")
+            .env("NFUA_SEARCH_FLYOUT_SOCKET", &sock)
+            .env("NFUA_SEARCH_SOCKET", rt.join("offline-searchd.sock"))
+            .env("NFUA_SEARCH_UI_TEST", "1")
+            .env("NFUA_SEARCH_DRYRUN", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn search-ui daemon"),
+    ));
+
+    wait_pong(&sock);
+
+    // Startup hidden SHM = 0
+    let j0 = ask_stats(&sock);
+    assert_eq!(j0["visible"], false);
+    assert_eq!(j0["shm_bytes"], 0);
+
+    // Math query opens panel & evaluates live even when searchd is offline
+    assert!(matches!(
+        ipc::ask(&sock, "QUERY 240*16", Duration::from_secs(2)),
+        AskResult::Reply(ref r) if r == "OK"
+    ));
+    std::thread::sleep(Duration::from_millis(60));
+    let j1 = ask_stats(&sock);
+    assert_eq!(j1["visible"], true);
+    assert_eq!(j1["selected_name"], "= 3840");
+    assert!(j1["hits"].as_u64().unwrap_or(0) >= 1);
+    assert!(j1["shm_bytes"].as_u64().unwrap_or(0) > 0);
+
+    assert!(matches!(
+        ipc::ask(&sock, &format!("SHOT {}", shot.display()), Duration::from_secs(2)),
+        AskResult::Reply(ref r) if r == "OK"
+    ));
+    assert!(shot.is_file() && fs::metadata(&shot).unwrap().len() > 2000);
+
+    // Hide drops SHM back to 0!
+    assert!(matches!(
+        ipc::ask(&sock, "HIDE", Duration::from_secs(2)),
+        AskResult::Reply(ref r) if r == "OK"
+    ));
+    let j2 = ask_stats(&sock);
+    assert_eq!(j2["visible"], false);
+    assert_eq!(j2["shm_bytes"], 0);
+
+    let _ = ipc::ask(&sock, "QUIT", Duration::from_secs(2));
+    if let Some(mut c) = daemon.0.take() {
+        let _ = c.wait();
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_search_ui_live_xtest_searchd_typing_navigation_click_and_escape() {
+    let (_d, disp, _xvfb) = spawn_xvfb_in_slice();
+    let tmp = std::env::temp_dir().join(format!("nfua-rust-lab-sui-b-{}", std::process::id()));
+    let rt = tmp.join("rt");
+    let cfg = tmp.join("cfg");
+    let docs = tmp.join("Documents");
+    fs::create_dir_all(rt.join("nfua/taskbar")).unwrap();
+    fs::create_dir_all(cfg.join("nfua/shell")).unwrap();
+    fs::create_dir_all(&docs).unwrap();
+
+    let f1 = docs.join("Project Plan.txt");
+    fs::write(&f1, "NFUA OS roadmap\n").unwrap();
+    let f1_str = f1.to_string_lossy().into_owned();
+    let docs_str = docs.to_string_lossy().into_owned();
+
+    // Taskbar geometry at bottom of 3840x2160 @ 200%
+    fs::write(
+        rt.join("nfua/taskbar/geometry.json"),
+        r#"{"version":1,"edge":"bottom","scale":2.0,"monitor":[0,0,3840,2160],"rect":[0,2080,3840,80],"parts":{"start":[0,2080,96,80],"search":[96,2080,96,80]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        cfg.join("nfua/shell/theme.json"),
+        r##"{"shell":"dark","apps":"dark","accent":"#0078d7"}"##,
+    )
+    .unwrap();
+    fs::write(cfg.join("nfua/shell/fonts.json"), r#"{"smoothing":"off"}"#).unwrap();
+
+    // Spawn mock searchd speaking exact searchd.py / nfua-searchd-rs JSON-lines protocol
+    let ssock = rt.join("mock-searchd.sock");
+    let listener = UnixListener::bind(&ssock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop_srv);
+    let f1_clone = f1_str.clone();
+    let docs_clone = docs_str.clone();
+    let srv_thread = std::thread::spawn(move || {
+        while !stop_clone.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    while !stop_clone.load(Ordering::SeqCst) {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
+                                let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                                let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+                                let resp = match op {
+                                    "home" => json!({
+                                        "id": id, "ok": true,
+                                        "apps": [
+                                            {"type": "app", "key": "app:nfua-explorer", "name": "File Explorer", "icon": "nfua-explorer", "argv": ["nfua-explorer"]},
+                                            {"type": "app", "key": "app:nfua-calc", "name": "Calculator", "icon": "nfua-calc", "argv": ["nfua-calc"]}
+                                        ],
+                                        "recent": [
+                                            {"type": "file", "key": format!("file:{f1_clone}"), "name": "Project Plan.txt", "path": f1_clone, "dir": docs_clone, "kind": "doc", "cat": "documents", "size": 16, "mtime": 1796169600}
+                                        ],
+                                        "searches": ["plan"]
+                                    }),
+                                    "status" => json!({
+                                        "id": id, "ok": true,
+                                        "indexer": {"state": "idle", "entries": 1234, "manual_pause": false},
+                                        "stats": {"entries": 1234}
+                                    }),
+                                    "search" => {
+                                        let q = req.get("q").and_then(Value::as_str).unwrap_or("");
+                                        let cat = req.get("cat").and_then(Value::as_str).unwrap_or("all");
+                                        let doc_item = json!({
+                                            "type": "file", "key": format!("file:{f1_clone}"), "name": "Project Plan.txt",
+                                            "path": f1_clone, "dir": docs_clone, "kind": "doc", "cat": "documents",
+                                            "size": 16, "mtime": 1796169600, "content": true
+                                        });
+                                        let app_item = json!({
+                                            "type": "app", "key": "app:nfua-notepad", "name": "Notepad",
+                                            "icon": "nfua-notepad", "argv": ["nfua-notepad"]
+                                        });
+                                        if cat == "all" {
+                                            json!({
+                                                "id": id, "ok": true, "q": q, "cat": cat,
+                                                "best": doc_item,
+                                                "groups": [
+                                                    {"cat": "apps", "title": "Apps", "items": [app_item], "more": 0}
+                                                ],
+                                                "items": [], "took_ms": 0.25, "state": "idle"
+                                            })
+                                        } else {
+                                            json!({
+                                                "id": id, "ok": true, "q": q, "cat": cat,
+                                                "best": doc_item,
+                                                "groups": [],
+                                                "items": [doc_item],
+                                                "took_ms": 0.21, "state": "idle"
+                                            })
+                                        }
+                                    }
+                                    "snippet" => json!({
+                                        "id": id, "ok": true,
+                                        "lines": ["NFUA OS roadmap"]
+                                    }),
+                                    _ => json!({"id": id, "ok": true}),
+                                };
+                                let _ = writeln!(stream, "{resp}");
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+
+    let fsock = rt.join("flyout.sock");
+    let bin = env!("CARGO_BIN_EXE_nfua-search-ui-rs");
+    let mut daemon = ProcGuard(Some(
+        Command::new(bin)
+            .arg("--daemon")
+            .env("DISPLAY", &disp)
+            .env("HOME", &tmp)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_RUNTIME_DIR", &rt)
+            .env("QT_SCREEN_SCALE_FACTORS", "2")
+            .env("NFUA_SEARCH_FLYOUT_SOCKET", &fsock)
+            .env("NFUA_SEARCH_SOCKET", &ssock)
+            .env("NFUA_TASKBAR_GEOMETRY_FILE", rt.join("nfua/taskbar/geometry.json"))
+            .env("NFUA_SEARCH_UI_TEST", "1")
+            .env("NFUA_SEARCH_DRYRUN", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn search-ui daemon"),
+    ));
+
+    wait_pong(&fsock);
+
+    // 1. SHOW -> anchored cleanly above bottom taskbar (x=96, y=2080-1292=788, 790x646)
+    assert!(matches!(ipc::ask(&fsock, "SHOW", Duration::from_secs(2)), AskResult::Reply(ref r) if r == "OK"));
+    std::thread::sleep(Duration::from_millis(80));
+    let st = ask_stats(&fsock);
+    assert_eq!(st["visible"], true);
+    assert_eq!(st["online"], true);
+    assert_eq!(st["geometry"], json!([96, 788, 790, 646]));
+    assert_eq!(st["selected_name"], "File Explorer");
+
+    // 2. Real X11 XTEST typing: "plan"
+    let (conn, _) = RustConnection::connect(Some(&disp)).unwrap();
+    for ks in [0x0070u32, 0x006c, 0x0061, 0x006e] {
+        send_key(&conn, ks);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    let st = ask_stats(&fsock);
+    assert_eq!(st["text"], "plan");
+    assert_eq!(st["selected_name"], "Project Plan.txt");
+    assert_eq!(st["actions"], json!(["open", "location", "copy"]));
+
+    // 3. Real X11 Down arrow moves selection to Notepad
+    send_key(&conn, 0xff54);
+    std::thread::sleep(Duration::from_millis(40));
+    let st = ask_stats(&fsock);
+    assert_eq!(st["selected_name"], "Notepad");
+
+    // 4. Real X11 Tab switches category tab from All -> Apps
+    send_key(&conn, 0xff09);
+    std::thread::sleep(Duration::from_millis(60));
+    let st = ask_stats(&fsock);
+    assert_eq!(st["tab"], "apps");
+
+    // 5. Real X11 Right arrow enters right preview pane focus, Left exits
+    send_key(&conn, 0xff53);
+    std::thread::sleep(Duration::from_millis(40));
+    let st = ask_stats(&fsock);
+    assert_eq!(st["pane_focus"], true);
+    send_key(&conn, 0xff51);
+    std::thread::sleep(Duration::from_millis(40));
+    let st = ask_stats(&fsock);
+    assert_eq!(st["pane_focus"], false);
+
+    // 6. Real X11 mouse click on "Documents" tab (window at x=96, y=788; Documents tab around logical x=140, y=23 -> root px (96 + 280, 788 + 46))
+    send_click(&conn, 96 + 280, 788 + 46, 1);
+    std::thread::sleep(Duration::from_millis(60));
+    let st = ask_stats(&fsock);
+    assert_eq!(st["tab"], "documents");
+
+    // 7. Real X11 Escape key closes flyout and drops SHM back to 0!
+    send_key(&conn, 0xff1b);
+    std::thread::sleep(Duration::from_millis(60));
+    let st = ask_stats(&fsock);
+    assert_eq!(st["visible"], false);
+    assert_eq!(st["shm_bytes"], 0);
+
+    // 8. Protocol P1 BOX mode works end-to-end
+    assert!(matches!(ipc::ask(&fsock, "BOX 96 2080 480 80", Duration::from_secs(2)), AskResult::Reply(ref r) if r == "OK"));
+    assert!(matches!(ipc::ask(&fsock, "BOXTEXT 12*12", Duration::from_secs(2)), AskResult::Reply(ref r) if r == "OK"));
+    std::thread::sleep(Duration::from_millis(60));
+    let st = ask_stats(&fsock);
+    assert_eq!(st["visible"], true);
+    assert_eq!(st["text"], "12*12");
+    assert!(matches!(ipc::ask(&fsock, "BOXCLOSE", Duration::from_secs(2)), AskResult::Reply(ref r) if r == "OK"));
+    let st = ask_stats(&fsock);
+    assert_eq!(st["visible"], false);
+    assert_eq!(st["shm_bytes"], 0);
+
+    let _ = ipc::ask(&fsock, "QUIT", Duration::from_secs(2));
+    if let Some(mut c) = daemon.0.take() {
+        let _ = c.wait();
+    }
+    stop_srv.store(true, Ordering::SeqCst);
+    let _ = srv_thread.join();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_search_ui_cli_hooks_and_usage_error() {
+    let tmp = std::env::temp_dir().join(format!("nfua-rust-lab-sui-c-{}", std::process::id()));
+    let cfg = tmp.join("cfg");
+    let rt = tmp.join("rt");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::create_dir_all(&rt).unwrap();
+    let bin = env!("CARGO_BIN_EXE_nfua-search-ui-rs");
+
+    // Unknown flag exits 2 cleanly (never triggers TOGGLE)
+    let bad = Command::new(bin)
+        .arg("--nonexistent-flag")
+        .env("HOME", &tmp)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("XDG_RUNTIME_DIR", &rt)
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
+    // --keys --json
+    let keys = Command::new(bin)
+        .args(["--keys", "--json"])
+        .env("HOME", &tmp)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("XDG_RUNTIME_DIR", &rt)
+        .output()
+        .unwrap();
+    assert!(keys.status.success());
+    let kj: Value = serde_json::from_slice(&keys.stdout).unwrap();
+    assert!(kj.get("memory_cap").is_some());
+    assert!(kj.get("flyout.layout").is_some());
+
+    // --set and --get
+    let set = Command::new(bin)
+        .args(["--set", "flyout.layout=compact"])
+        .env("HOME", &tmp)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("XDG_RUNTIME_DIR", &rt)
+        .output()
+        .unwrap();
+    assert!(set.status.success());
+
+    let get = Command::new(bin)
+        .args(["--get", "flyout.layout"])
+        .env("HOME", &tmp)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("XDG_RUNTIME_DIR", &rt)
+        .output()
+        .unwrap();
+    assert!(get.status.success());
+    let gv: Value = serde_json::from_slice(&get.stdout).unwrap();
+    assert_eq!(gv, json!("compact"));
+
+    // --status JSON
+    let st = Command::new(bin)
+        .arg("--status")
+        .env("HOME", &tmp)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("XDG_RUNTIME_DIR", &rt)
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let sj: Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(sj["settings"]["flyout.layout"], "compact");
+    assert_eq!(sj["running"], false);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_search_ui_xtest_clipboard_roundtrip_and_click_outside_dismiss() {
+    let (_d, disp, _xvfb) = spawn_xvfb_in_slice();
+    let tmp = std::env::temp_dir().join(format!("nfua-rust-lab-sui-d-{}", std::process::id()));
+    let rt = tmp.join("rt");
+    let cfg = tmp.join("cfg");
+    fs::create_dir_all(&rt).unwrap();
+    fs::create_dir_all(cfg.join("nfua/shell")).unwrap();
+    fs::write(
+        cfg.join("nfua/shell/theme.json"),
+        r##"{"shell":"dark","apps":"dark","accent":"#0078d7"}"##,
+    )
+    .unwrap();
+    fs::write(cfg.join("nfua/shell/fonts.json"), r#"{"smoothing":"off"}"#).unwrap();
+
+    let fsock = rt.join("flyout-clip.sock");
+    let bin = env!("CARGO_BIN_EXE_nfua-search-ui-rs");
+    let mut daemon = ProcGuard(Some(
+        Command::new(bin)
+            .arg("--daemon")
+            .env("DISPLAY", &disp)
+            .env("HOME", &tmp)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_RUNTIME_DIR", &rt)
+            .env("QT_SCREEN_SCALE_FACTORS", "2")
+            .env("NFUA_SEARCH_FLYOUT_SOCKET", &fsock)
+            .env("NFUA_SEARCH_SOCKET", rt.join("offline-searchd.sock"))
+            .env("NFUA_SEARCH_UI_TEST", "1")
+            .env("NFUA_SEARCH_DRYRUN", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn search-ui daemon"),
+    ));
+
+    wait_pong(&fsock);
+
+    // Open with "abc"
+    assert!(matches!(ipc::ask(&fsock, "QUERY abc", Duration::from_secs(2)), AskResult::Reply(ref r) if r == "OK"));
+    std::thread::sleep(Duration::from_millis(60));
+    let (conn, _) = RustConnection::connect(Some(&disp)).unwrap();
+
+    let ctrl_kc = keycode_for_keysym(&conn, 0xffe3); // Control_L
+    let a_kc = keycode_for_keysym(&conn, 0x0061);
+    let c_kc = keycode_for_keysym(&conn, 0x0063);
+    let v_kc = keycode_for_keysym(&conn, 0x0076);
+    let bs_kc = keycode_for_keysym(&conn, 0xff08);
+
+    // Ctrl+A, Ctrl+C
+    for &k in &[a_kc, c_kc] {
+        conn.xtest_fake_input(x11rb::protocol::xproto::KEY_PRESS_EVENT, ctrl_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+        conn.xtest_fake_input(x11rb::protocol::xproto::KEY_PRESS_EVENT, k, 0, x11rb::NONE, 0, 0, 0).unwrap();
+        conn.xtest_fake_input(x11rb::protocol::xproto::KEY_RELEASE_EVENT, k, 0, x11rb::NONE, 0, 0, 0).unwrap();
+        conn.xtest_fake_input(x11rb::protocol::xproto::KEY_RELEASE_EVENT, ctrl_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+        conn.sync().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Backspace clears selected text
+    conn.xtest_fake_input(x11rb::protocol::xproto::KEY_PRESS_EVENT, bs_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    conn.xtest_fake_input(x11rb::protocol::xproto::KEY_RELEASE_EVENT, bs_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(ask_stats(&fsock)["text"], "");
+
+    // Ctrl+V pastes "abc" back from ClipboardManager!
+    conn.xtest_fake_input(x11rb::protocol::xproto::KEY_PRESS_EVENT, ctrl_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    conn.xtest_fake_input(x11rb::protocol::xproto::KEY_PRESS_EVENT, v_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    conn.xtest_fake_input(x11rb::protocol::xproto::KEY_RELEASE_EVENT, v_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    conn.xtest_fake_input(x11rb::protocol::xproto::KEY_RELEASE_EVENT, ctrl_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(ask_stats(&fsock)["text"], "abc");
+
+    // Click outside window (at 3000, 100 on 3840x2160 screen) -> popup closes cleanly!
+    send_click(&conn, 3000, 100, 1);
+    std::thread::sleep(Duration::from_millis(60));
+    let st = ask_stats(&fsock);
+    assert_eq!(st["visible"], false);
+    assert_eq!(st["shm_bytes"], 0);
+
+    let _ = ipc::ask(&fsock, "QUIT", Duration::from_secs(2));
+    if let Some(mut c) = daemon.0.take() {
+        let _ = c.wait();
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}

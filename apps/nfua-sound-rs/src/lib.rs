@@ -1,0 +1,3791 @@
+//! `nfua-sound-rs`: Modern native Rust Audio Center for NFUA OS (PipeWire / PulseAudio).
+//!
+//! Features:
+//! - Modern Audio Center layout with top segmented pill navigation (`Output`, `Input`,
+//!   `Apps & Mixer`, `Profiles & Cards`, `Sounds`), inline device volume sliders + peak VU meters,
+//!   1-click Default / Test / Listen / Profile switching, per-app stream mixer & routing, and a
+//!   full multi-tab `Properties` sub-dialog (`General`, `Levels` + `Balance`, `Advanced`, `Listen`)
+//!   at 100%-200%+ HiDPI (Dark + Light themes, crisp vector device icons).
+//! - Real `pactl -f json`, `pactl subscribe`, passive `parec` live meters, and `paplay`
+//!   with `NFUA_SOUND_PACTL` & sandbox isolation so tests NEVER mutate live audio.
+//! - Zero-flicker 160 Hz uncomposited X11 (`BackPixmap::NONE`, `NorthWestGravity`,
+//!   `graphics_exposures(0)`, atomic `ShmSurface::present()`, `show_context_menu_with_expose`).
+//! - `WHEEL_BURST_MS = 45 ms` 1x wheel burst coalescing, HiDPI themed Xcursors, exact window
+//!   geometry save/restore (`windows.json`, zero drift, zero flash), and `F1` Help/About modal.
+
+mod icons;
+mod pa;
+mod sounds;
+mod theme;
+mod ui;
+mod x11_util;
+
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::io::RawFd;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use nfua_common_rs::cli::{self, KeySpec, KeyTable};
+use nfua_common_rs::config;
+use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
+use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::ipc::{self, InstanceLock};
+use nfua_common_rs::shm_surface::{
+    self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_SPACE,
+    XK_TAB, XK_UP,
+};
+use nfua_common_rs::text::{TextEngine, TextMode};
+use nfua_common_rs::theme::{self as shell_theme, FontSmoothing};
+use serde_json::{json, Map, Value};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{ConnectionExt, KeyButMask, Window};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
+
+use crate::icons::SoundIconCache;
+use crate::pa::{Direction, Snapshot};
+use crate::sounds::{SchemeModel, SoundSettings};
+use crate::theme::{resolve_light, Palette};
+use crate::ui::{
+    render_main_dialog, render_props_dialog, shown_devices, slider_value_from_x, HitRect, MainHit,
+    MainLayout, MainTab, MainViewState, PropsHit, PropsLayout, PropsState, PropsTab,
+    MAIN_DEFAULT_H, MAIN_DEFAULT_W, MAIN_MIN_H, MAIN_MIN_W, PROPS_DEFAULT_H, PROPS_DEFAULT_W,
+    PROPS_MIN_H, PROPS_MIN_W,
+};
+use crate::x11_util::{
+    create_managed_window, is_window_iconic, load_saved_geom, query_outer_geom, raise_window,
+    save_geom, set_window_title, window_root_origin, CursorKind, ThemedCursors, X11Atoms,
+};
+
+const APP: &str = "nfua-sound";
+const TITLE: &str = "Sound — Audio Center";
+const WHEEL_BURST_MS: u128 = 45;
+const XK_BACKSPACE: u32 = 0xff08;
+const XK_F1: u32 = 0xffbe;
+const XK_F5: u32 = 0xffc2;
+const XK_KP_ENTER: u32 = 0xff8d;
+const GONE_MSG: &str = "This device is gone (unplugged or switched off elsewhere): nothing here can be changed until it is back.";
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sig(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+// ---------------------------------------------------------------------------
+// Self-pipe wake helper (instantaneous poll wakeup at 0% idle CPU)
+// ---------------------------------------------------------------------------
+
+struct WakePipe {
+    read_fd: RawFd,
+    write_fd: RawFd,
+}
+
+impl WakePipe {
+    fn new() -> Result<Self, String> {
+        let mut fds = [0 as RawFd; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err("pipe() failed".to_string());
+        }
+        for &fd in &fds {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                let cflags = libc::fcntl(fd, libc::F_GETFD);
+                libc::fcntl(fd, libc::F_SETFD, cflags | libc::FD_CLOEXEC);
+            }
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn waker(&self) -> Waker {
+        Waker { fd: self.write_fd }
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Waker {
+    fd: RawFd,
+}
+
+impl Waker {
+    fn wake(&self) {
+        let b = 1u8;
+        unsafe {
+            let _ = libc::write(self.fd, (&b as *const u8).cast(), 1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async worker queue + subscribe + passive parec meters
+// ---------------------------------------------------------------------------
+
+enum BgEvent {
+    ReadDone(Result<Snapshot, String>),
+    ActionDone {
+        props_key: Option<String>,
+        what: String,
+        res: Result<(), String>,
+    },
+    SubscribeEvent,
+    SubscribeEnded,
+    MeterLevel {
+        key: String,
+        level: f32,
+    },
+}
+
+struct JobRequest {
+    tag: Option<String>,
+    task: Box<dyn FnOnce() -> BgEvent + Send>,
+}
+
+struct JobWorker {
+    queue: Arc<Mutex<Vec<JobRequest>>>,
+    busy: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    cond: Arc<std::sync::Condvar>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl JobWorker {
+    fn new(tx: Sender<BgEvent>, waker: Waker) -> Self {
+        let queue: Arc<Mutex<Vec<JobRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let busy = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let cond = Arc::new(std::sync::Condvar::new());
+
+        let q2 = Arc::clone(&queue);
+        let b2 = Arc::clone(&busy);
+        let s2 = Arc::clone(&stop);
+        let c2 = Arc::clone(&cond);
+        let handle = thread::Builder::new()
+            .name("nfua-sound-job".to_string())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let mut guard = q2.lock().unwrap();
+                        while guard.is_empty() && !s2.load(Ordering::SeqCst) {
+                            guard = c2.wait(guard).unwrap();
+                        }
+                        if s2.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        b2.store(true, Ordering::SeqCst);
+                        guard.remove(0)
+                    };
+                    let ev = (job.task)();
+                    {
+                        let guard = q2.lock().unwrap();
+                        if guard.is_empty() {
+                            b2.store(false, Ordering::SeqCst);
+                        }
+                    }
+                    let _ = tx.send(ev);
+                    waker.wake();
+                }
+            })
+            .ok();
+
+        Self {
+            queue,
+            busy,
+            stop,
+            cond,
+            handle,
+        }
+    }
+
+    fn add<F>(&self, tag: Option<String>, task: F)
+    where
+        F: FnOnce() -> BgEvent + Send + 'static,
+    {
+        let mut guard = self.queue.lock().unwrap();
+        if let Some(ref t) = tag {
+            guard.retain(|j| j.tag.as_deref() != Some(t.as_str()));
+        }
+        guard.push(JobRequest {
+            tag,
+            task: Box::new(task),
+        });
+        self.busy.store(true, Ordering::SeqCst);
+        self.cond.notify_one();
+    }
+
+    fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.cond.notify_all();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for JobWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct ChildWatcher {
+    stop: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ChildWatcher {
+    fn kill_and_join(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(pid) = *self.child_pid.lock().unwrap() {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ChildWatcher {
+    fn drop(&mut self) {
+        self.kill_and_join();
+    }
+}
+
+fn spawn_subscribe(tx: Sender<BgEvent>, waker: Waker) -> Option<ChildWatcher> {
+    let (exe, args) = pa::subscribe_cmd()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let child_pid = Arc::new(Mutex::new(None));
+    let s2 = Arc::clone(&stop);
+    let p2 = Arc::clone(&child_pid);
+
+    let handle = thread::Builder::new()
+        .name("nfua-sound-sub".to_string())
+        .spawn(move || {
+            let Ok(mut ch) = Command::new(&exe)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                let _ = tx.send(BgEvent::SubscribeEnded);
+                waker.wake();
+                return;
+            };
+            *p2.lock().unwrap() = Some(ch.id());
+            if let Some(out) = ch.stdout.take() {
+                let reader = BufReader::new(out);
+                for line in reader.lines() {
+                    if s2.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(l) = line else {
+                        break;
+                    };
+                    if pa::concerns(&l) {
+                        let _ = tx.send(BgEvent::SubscribeEvent);
+                        waker.wake();
+                    }
+                }
+            }
+            let _ = ch.kill();
+            let _ = ch.wait();
+            *p2.lock().unwrap() = None;
+            if !s2.load(Ordering::SeqCst) {
+                let _ = tx.send(BgEvent::SubscribeEnded);
+                waker.wake();
+            }
+        })
+        .ok()?;
+
+    Some(ChildWatcher {
+        stop,
+        child_pid,
+        handle: Some(handle),
+    })
+}
+
+struct MeterHandle {
+    args: Vec<String>,
+    watcher: ChildWatcher,
+}
+
+fn spawn_meter(key: String, exe: PathBuf, args: Vec<String>, tx: Sender<BgEvent>, waker: Waker) -> Option<MeterHandle> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let child_pid = Arc::new(Mutex::new(None));
+    let s2 = Arc::clone(&stop);
+    let p2 = Arc::clone(&child_pid);
+    let args_clone = args.clone();
+
+    let handle = thread::Builder::new()
+        .name("nfua-sound-meter".to_string())
+        .spawn(move || {
+            let Ok(mut ch) = Command::new(&exe)
+                .args(&args_clone)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+            *p2.lock().unwrap() = Some(ch.id());
+            if let Some(mut out) = ch.stdout.take() {
+                let mut buf = [0u8; 800];
+                let mut old = 0.0f32;
+                loop {
+                    if s2.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match out.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let v_raw = pa::peak_s16le(&buf[..n]);
+                            let v = v_raw.max(old * 0.6);
+                            if (v - old).abs() >= 0.02 || (v > 0.0) != (old > 0.0) {
+                                old = v;
+                                let _ = tx.send(BgEvent::MeterLevel {
+                                    key: key.clone(),
+                                    level: v,
+                                });
+                                waker.wake();
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = ch.kill();
+            let _ = ch.wait();
+            *p2.lock().unwrap() = None;
+        })
+        .ok()?;
+
+    Some(MeterHandle {
+        args,
+        watcher: ChildWatcher {
+            stop,
+            child_pid,
+            handle: Some(handle),
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Properties sub-window record
+// ---------------------------------------------------------------------------
+
+struct PropsWin {
+    win: Window,
+    gc: u32,
+    surf: ShmSurface,
+    cursors: ThemedCursors,
+    state: PropsState,
+    layout: PropsLayout,
+    vol_debounce: Option<Instant>,
+    dirty_paint: bool,
+    w: u32,
+    h: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Launch options & CLI contract
+// ---------------------------------------------------------------------------
+
+fn build_keys() -> KeyTable {
+    let mut keys = KeyTable::new();
+    keys.insert(
+        "theme",
+        KeySpec::word(
+            "follow",
+            &["follow", "dark", "light"],
+            "look: follow the shell's app mode, or pin dark / light",
+        ),
+    );
+    keys.insert(
+        "show_disabled",
+        KeySpec::bool(true, "list disabled devices (Show Disabled Devices)"),
+    );
+    keys.insert(
+        "show_disconnected",
+        KeySpec::bool(
+            true,
+            "list devices whose jacks are unplugged (Show Disconnected Devices)",
+        ),
+    );
+    keys.insert(
+        "enable_event_sounds",
+        KeySpec::bool(true, "play desktop event sounds (Enable event sounds)"),
+    );
+    keys.insert(
+        "sound_scheme",
+        KeySpec::text(sounds::DEFAULT_SCHEME, 128, false, "event sound scheme"),
+    );
+    keys
+}
+
+fn socket_path() -> PathBuf {
+    if let Some(ov) = env::var_os("NFUA_SOUND_SERVER").filter(|v| !v.is_empty()) {
+        return PathBuf::from(ov);
+    }
+    ipc::socket_path(APP, false)
+}
+
+fn ask_open_instance(line: &str, timeout: Duration) -> Option<String> {
+    match ipc::ask(&socket_path(), line, timeout) {
+        ipc::AskResult::Reply(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn stopped_status_extra() -> Map<String, Value> {
+    let mut extra = Map::new();
+    let cfg = config::read(&sounds::cfg_path());
+    let theme_set = cfg
+        .get("theme")
+        .and_then(Value::as_str)
+        .unwrap_or("follow");
+    extra.insert("visible".to_string(), json!(false));
+    let st = shell_theme::current_theme();
+    let light = resolve_light(theme_set, &st);
+    extra.insert("theme_setting".to_string(), json!(theme_set));
+    extra.insert("theme".to_string(), json!(if light { "light" } else { "dark" }));
+    extra.insert("has_light".to_string(), json!(true));
+    extra.insert("accent".to_string(), json!(st.accent));
+    match pa::read() {
+        Ok(snap) => {
+            for (k, v) in snap.counts_json() {
+                extra.insert(k, v);
+            }
+            extra.insert("default_playback".to_string(), json!(snap.default_playback));
+            extra.insert("default_recording".to_string(), json!(snap.default_recording));
+            extra.insert("server".to_string(), json!(snap.server));
+        }
+        Err(e) => {
+            extra.insert("error".to_string(), json!(e));
+        }
+    }
+    extra
+}
+
+fn run_list(as_json: bool) -> i32 {
+    let snap = match pa::read() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{APP}: {e}");
+            return 1;
+        }
+    };
+    if as_json {
+        let map_dir = |dir: Direction| -> Vec<Value> {
+            snap.devices(dir)
+                .iter()
+                .map(|d| {
+                    json!({
+                        "name": d.name,
+                        "key": d.key(),
+                        "direction": dir.as_str(),
+                        "title": d.title(&snap.cards),
+                        "controller": d.controller(&snap.cards),
+                        "status": d.status(),
+                        "default": d.default,
+                        "disabled": d.disabled,
+                        "unplugged": d.unplugged(),
+                        "volume": d.volume(),
+                        "mute": d.mute,
+                        "port": d.active_port,
+                        "card": d.card_name,
+                        "profile": d.card_name.as_ref().and_then(|c| snap.cards.get(c)).map(|c| c.active_profile.clone()),
+                    })
+                })
+                .collect()
+        };
+        println!(
+            "{}",
+            json!({
+                "server": snap.server,
+                "default_playback": snap.default_playback,
+                "default_recording": snap.default_recording,
+                "playback": map_dir(Direction::Playback),
+                "recording": map_dir(Direction::Recording),
+            })
+        );
+        return 0;
+    }
+    println!("{}", snap.server);
+    for (label, dir) in [("Playback", Direction::Playback), ("Recording", Direction::Recording)] {
+        println!("  {label}");
+        for d in snap.devices(dir) {
+            let id = if d.name.is_empty() { d.key() } else { d.name.clone() };
+            println!(
+                "    {:<24} {:<40} {:<15} {}",
+                d.title(&snap.cards),
+                d.controller(&snap.cards),
+                d.status(),
+                id
+            );
+        }
+    }
+    0
+}
+
+fn find_devmgr_bin() -> Option<PathBuf> {
+    let home = env::var_os("HOME").map(PathBuf::from)?;
+    let cand = home.join(".local/bin/nfua-devmgr");
+    if cand.is_file() {
+        return Some(cand);
+    }
+    None
+}
+
+struct LaunchOpts {
+    tab: Option<MainTab>,
+    device: Option<String>,
+    standalone: bool,
+    theme_override: Option<String>,
+    shot: Option<PathBuf>,
+    props_tab: Option<PropsTab>,
+    balance: bool,
+    ready_file: Option<PathBuf>,
+}
+
+fn parse_launch_opts(args: &[String]) -> Result<LaunchOpts, (String, i32)> {
+    let mut opts = LaunchOpts {
+        tab: None,
+        device: None,
+        standalone: false,
+        theme_override: None,
+        shot: None,
+        props_tab: None,
+        balance: false,
+        ready_file: env::var_os("NFUA_SOUND_READY_FILE").map(PathBuf::from),
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--standalone" => opts.standalone = true,
+            "--balance" => opts.balance = true,
+            "--tab" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err((
+                        format!("{APP}: --tab needs one of playback, recording, mixer, profiles, sounds, communications"),
+                        2,
+                    ));
+                };
+                let Some(t) = MainTab::from_str_opt(val) else {
+                    return Err((
+                        format!("{APP}: --tab needs one of playback, recording, mixer, profiles, sounds, communications"),
+                        2,
+                    ));
+                };
+                opts.tab = Some(t);
+                i += 1;
+            }
+            "--device" => {
+                if i + 1 >= args.len() {
+                    return Err((format!("{APP}: --device needs a device name"), 2));
+                }
+                // Consume remaining non-flag tokens (or next token) matching run.py
+                let mut parts = Vec::new();
+                i += 1;
+                while i < args.len() && !args[i].starts_with("--") {
+                    parts.push(args[i].as_str());
+                    i += 1;
+                }
+                opts.device = Some(parts.join(" "));
+                continue;
+            }
+            "--theme" => {
+                if let Some(v) = args.get(i + 1) {
+                    opts.theme_override = Some(v.to_ascii_lowercase());
+                    i += 1;
+                }
+            }
+            "--shot" => {
+                if let Some(v) = args.get(i + 1) {
+                    opts.shot = Some(PathBuf::from(v));
+                    i += 1;
+                }
+            }
+            "--props-tab" => {
+                if let Some(v) = args.get(i + 1) {
+                    opts.props_tab = match v.to_ascii_lowercase().as_str() {
+                        "general" => Some(PropsTab::General),
+                        "levels" => Some(PropsTab::Levels),
+                        "advanced" => Some(PropsTab::Advanced),
+                        "listen" => Some(PropsTab::Listen),
+                        _ => None,
+                    };
+                    i += 1;
+                }
+            }
+            "--ready-file" => {
+                if let Some(v) = args.get(i + 1) {
+                    opts.ready_file = Some(PathBuf::from(v));
+                    i += 1;
+                }
+            }
+            _ => match a.to_ascii_lowercase().as_str() {
+                "sound" => {}
+                "playback" | "output" => opts.tab = Some(MainTab::Playback),
+                "recording" | "input" => opts.tab = Some(MainTab::Recording),
+                "mixer" | "apps" => opts.tab = Some(MainTab::Mixer),
+                "profiles" | "cards" => opts.tab = Some(MainTab::Profiles),
+                "sounds" => opts.tab = Some(MainTab::Sounds),
+                "communications" => opts.tab = Some(MainTab::Communications),
+                _ => {
+                    return Err((format!("{APP}: unknown argument {a} (see --help)"), 2));
+                }
+            },
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
+
+// ---------------------------------------------------------------------------
+// Main GUI application
+// ---------------------------------------------------------------------------
+
+enum MainVolTarget {
+    Device(String, i32),
+    Stream(i64, i32),
+}
+
+struct AppRuntime {
+    conn: RustConnection,
+    screen_num: usize,
+    root: Window,
+    root_depth: u8,
+    atoms: X11Atoms,
+    scale: f32,
+    pkeys: PhysicalKeys,
+    text: TextEngine,
+    icons: SoundIconCache,
+    ctx_icons: IconLoader,
+    settings: SoundSettings,
+    theme_override: Option<String>,
+    pal: Palette,
+    scheme_model: SchemeModel,
+    snap: Option<Snapshot>,
+    reads: usize,
+    reading: bool,
+    want_read: bool,
+    main_win: Window,
+    main_gc: u32,
+    main_surf: ShmSurface,
+    main_cursors: ThemedCursors,
+    main_state: MainViewState,
+    main_layout: MainLayout,
+    main_w: u32,
+    main_h: u32,
+    main_dirty: bool,
+    props_wins: Vec<PropsWin>,
+    waiting_devices: Vec<String>,
+    worker: JobWorker,
+    bg_rx: Receiver<BgEvent>,
+    bg_tx: Sender<BgEvent>,
+    waker: Waker,
+    sub: Option<ChildWatcher>,
+    meters: HashMap<String, MeterHandle>,
+    players: Vec<Child>,
+    debounce_at: Option<Instant>,
+    retry_at: Option<Instant>,
+    main_vol_debounce: Option<(Instant, MainVolTarget)>,
+    debounce_ms: u64,
+    retry_ms: u64,
+    last_click_time: Instant,
+    last_click_row: Option<(Direction, usize)>,
+    last_ev_click_time: Instant,
+    last_ev_click_row: Option<usize>,
+    last_wheel_time: Instant,
+    last_wheel_dir: i32,
+    drag_dev_scroll: Option<(Direction, i32)>,
+    drag_mixer_scroll: Option<i32>,
+    drag_profiles_scroll: Option<i32>,
+    drag_ev_scroll: Option<i32>,
+    devmgr_bin: Option<PathBuf>,
+    running: bool,
+    painted_once: bool,
+}
+
+impl AppRuntime {
+    fn refresh_palette(&mut self) {
+        let st = shell_theme::current_theme();
+        let setting = self
+            .theme_override
+            .as_deref()
+            .unwrap_or(&self.settings.theme);
+        let light = resolve_light(setting, &st);
+        self.pal = Palette::for_mode(light, &st.accent);
+        self.text.set_mode(match shell_theme::font_smoothing() {
+            FontSmoothing::Off => TextMode::HardPixel,
+            FontSmoothing::On => TextMode::Smooth,
+        });
+    }
+
+    fn request_read(&mut self) {
+        if self.reading {
+            self.want_read = true;
+            return;
+        }
+        self.reading = true;
+        self.worker.add(Some("read".to_string()), || BgEvent::ReadDone(pa::read()));
+    }
+
+    fn sync_meters(&mut self) {
+        let mut want: HashMap<String, (PathBuf, Vec<String>)> = HashMap::new();
+        let iconic = is_window_iconic(&self.conn, self.main_win, &self.atoms);
+        if !iconic && self.running {
+            if let (Some(sn), Some(dir)) = (self.snap.as_ref(), self.main_state.tab.direction()) {
+                for d in shown_devices(sn, dir, &self.settings) {
+                    if let Some((exe, args)) = pa::meter_cmd(d) {
+                        want.insert(d.key(), (exe, args));
+                    }
+                }
+            }
+        }
+        let existing: Vec<String> = self.meters.keys().cloned().collect();
+        for k in existing {
+            let keep = want
+                .get(&k)
+                .is_some_and(|(_, a)| self.meters.get(&k).is_some_and(|m| m.args == *a));
+            if !keep {
+                if let Some(mut mh) = self.meters.remove(&k) {
+                    mh.watcher.kill_and_join();
+                }
+                self.main_state.levels.remove(&k);
+            }
+        }
+        for (k, (exe, args)) in want {
+            if self.meters.contains_key(&k) {
+                continue;
+            }
+            if let Some(mh) = spawn_meter(k.clone(), exe, args, self.bg_tx.clone(), self.waker) {
+                self.meters.insert(k, mh);
+            }
+        }
+    }
+
+    fn stop_all_children(&mut self) {
+        self.debounce_at = None;
+        self.retry_at = None;
+        if let Some(mut s) = self.sub.take() {
+            s.kill_and_join();
+        }
+        for (_, mut mh) in self.meters.drain() {
+            mh.watcher.kill_and_join();
+        }
+        for ch in &mut self.players {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+        self.players.clear();
+    }
+
+    fn reap_finished_players(&mut self) {
+        self.players.retain_mut(|ch| ch.try_wait().ok().flatten().is_none());
+    }
+
+    fn play_sound(&mut self, path: Option<&str>, sink: Option<&str>) {
+        let Some(p) = path.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Some((exe, args)) = pa::play_cmd(p, sink, None) else {
+            self.main_state.message = "Cannot play: paplay is not installed.".to_string();
+            self.main_dirty = true;
+            return;
+        };
+        if let Ok(ch) = Command::new(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            self.players.push(ch);
+        }
+    }
+
+    fn apply_setting(&mut self, key: &str, val: Value) -> Result<(), String> {
+        let mut patch = Map::new();
+        match key {
+            "theme" => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| "theme must be follow, dark, or light".to_string())?;
+                if !matches!(s, "follow" | "dark" | "light") {
+                    return Err("theme must be follow, dark, or light".to_string());
+                }
+                self.settings.theme = s.to_string();
+                self.theme_override = None;
+                patch.insert("theme".to_string(), json!(s));
+                sounds::save_setting_patch(&patch);
+                self.refresh_palette();
+                self.main_dirty = true;
+                for pw in &mut self.props_wins {
+                    pw.dirty_paint = true;
+                }
+            }
+            "show_disabled" => {
+                let b = val.as_bool().ok_or_else(|| "bool required".to_string())?;
+                self.settings.show_disabled = b;
+                patch.insert("show_disabled".to_string(), json!(b));
+                sounds::save_setting_patch(&patch);
+                self.sync_meters();
+                self.main_dirty = true;
+            }
+            "show_disconnected" => {
+                let b = val.as_bool().ok_or_else(|| "bool required".to_string())?;
+                self.settings.show_disconnected = b;
+                patch.insert("show_disconnected".to_string(), json!(b));
+                sounds::save_setting_patch(&patch);
+                self.sync_meters();
+                self.main_dirty = true;
+            }
+            "enable_event_sounds" => {
+                let b = val.as_bool().ok_or_else(|| "bool required".to_string())?;
+                self.settings.enable_event_sounds = b;
+                patch.insert("enable_event_sounds".to_string(), json!(b));
+                sounds::save_setting_patch(&patch);
+                sounds::sync_xfconf(Some(b), None);
+                self.scheme_model = sounds::read_scheme(&self.settings);
+                self.main_dirty = true;
+            }
+            "sound_scheme" => {
+                let raw = val.as_str().ok_or_else(|| "string required".to_string())?;
+                let parsed = sounds::parse_scheme(raw)?;
+                if parsed != "none" && parsed != "custom" {
+                    self.settings.sound_base = parsed.clone();
+                    self.settings.sound_overrides.clear();
+                    patch.insert("sound_base".to_string(), json!(parsed));
+                    patch.insert("sound_overrides".to_string(), json!({}));
+                }
+                self.settings.sound_scheme = parsed.clone();
+                patch.insert("sound_scheme".to_string(), json!(parsed));
+                sounds::save_setting_patch(&patch);
+                sounds::sync_xfconf(None, Some(&self.settings.sound_scheme));
+                self.scheme_model = sounds::read_scheme(&self.settings);
+                self.main_dirty = true;
+            }
+            _ => return Err(format!("unknown key {key}")),
+        }
+        Ok(())
+    }
+
+    fn set_event_override(&mut self, eid: &str, path: &str) {
+        if self.settings.sound_scheme != "custom" {
+            self.settings.sound_base = self.settings.sound_scheme.clone();
+        }
+        self.settings
+            .sound_overrides
+            .insert(eid.to_string(), path.to_string());
+        self.settings.sound_scheme = "custom".to_string();
+        let mut patch = Map::new();
+        patch.insert("sound_base".to_string(), json!(self.settings.sound_base));
+        patch.insert(
+            "sound_overrides".to_string(),
+            json!(self.settings.sound_overrides),
+        );
+        patch.insert("sound_scheme".to_string(), json!("custom"));
+        sounds::save_setting_patch(&patch);
+        self.scheme_model = sounds::read_scheme(&self.settings);
+        self.main_dirty = true;
+    }
+
+    fn render_main(&mut self) {
+        self.main_surf
+            .ensure_size(&self.conn, self.main_w, self.main_h);
+        self.main_layout = render_main_dialog(
+            &mut self.main_surf,
+            &mut self.text,
+            &mut self.icons,
+            &self.main_state,
+            self.snap.as_ref(),
+            &self.settings,
+            &self.scheme_model,
+            self.devmgr_bin.is_some(),
+            &self.pal,
+            self.scale,
+        );
+        let _ = self
+            .main_surf
+            .present(&self.conn, self.main_win, self.main_gc, self.root_depth);
+        let _ = self.conn.flush();
+        self.main_dirty = false;
+        self.painted_once = true;
+    }
+
+    fn render_props_at(&mut self, idx: usize) {
+        if idx >= self.props_wins.len() {
+            return;
+        }
+        let dev = self
+            .snap
+            .as_ref()
+            .and_then(|sn| sn.device_by_key(&self.props_wins[idx].state.device_key));
+        let dm_ok = self.devmgr_bin.is_some();
+        let pw = &mut self.props_wins[idx];
+        pw.surf.ensure_size(&self.conn, pw.w, pw.h);
+        pw.layout = render_props_dialog(
+            &mut pw.surf,
+            &mut self.text,
+            &mut self.icons,
+            &pw.state,
+            dev,
+            self.snap.as_ref(),
+            dm_ok,
+            &self.pal,
+            self.scale,
+        );
+        let _ = pw.surf.present(&self.conn, pw.win, pw.gc, self.root_depth);
+        let _ = self.conn.flush();
+        pw.dirty_paint = false;
+    }
+
+    fn repaint_host_for_menu(&mut self, host_win: Window) {
+        if host_win == self.main_win {
+            self.render_main();
+        } else if let Some(idx) = self.props_wins.iter().position(|p| p.win == host_win) {
+            self.render_props_at(idx);
+        }
+    }
+
+    fn open_props_by_key(&mut self, key: &str, init_tab: Option<PropsTab>, open_balance: bool) -> bool {
+        if let Some(idx) = self.props_wins.iter().position(|p| p.state.device_key == key) {
+            if let Some(t) = init_tab {
+                self.props_wins[idx].state.tab = t;
+            }
+            if open_balance {
+                self.props_wins[idx].state.balance_open = true;
+            }
+            self.props_wins[idx].dirty_paint = true;
+            let w = self.props_wins[idx].win;
+            raise_window(&self.conn, self.root, w, &self.atoms);
+            return true;
+        }
+        let Some(sn) = self.snap.as_ref() else {
+            return false;
+        };
+        let Some(dev) = sn.device_by_key(key) else {
+            return false;
+        };
+        let mut ps = PropsState::from_device(dev, sn);
+        if let Some(t) = init_tab {
+            let vis = ps.visible_tabs(Some(dev));
+            if vis.contains(&t) {
+                ps.tab = t;
+            }
+        }
+        if open_balance {
+            ps.balance_open = true;
+        }
+        let title = format!("{} Properties", ps.title);
+        let def_w = ((PROPS_DEFAULT_W as f32) * self.scale).round() as u32;
+        let def_h = ((PROPS_DEFAULT_H as f32) * self.scale).round() as u32;
+        let min_w = ((PROPS_MIN_W as f32) * self.scale).round() as u32;
+        let min_h = ((PROPS_MIN_H as f32) * self.scale).round() as u32;
+        let geom = load_saved_geom(&self.conn, self.screen_num, "properties", def_w, def_h, min_w, min_h);
+        let Ok((win, gc)) = create_managed_window(
+            &self.conn,
+            self.screen_num,
+            &self.atoms,
+            geom,
+            min_w,
+            min_h,
+            &title,
+            Some(self.main_win),
+        ) else {
+            return false;
+        };
+        let mut surf = ShmSurface::new(&self.conn);
+        surf.ensure_size(&self.conn, geom.w, geom.h);
+        let dm_ok = self.devmgr_bin.is_some();
+        let layout = render_props_dialog(
+            &mut surf,
+            &mut self.text,
+            &mut self.icons,
+            &ps,
+            Some(dev),
+            self.snap.as_ref(),
+            dm_ok,
+            &self.pal,
+            self.scale,
+        );
+        // Zero-flash: present initial pixels BEFORE map_window!
+        let _ = surf.present(&self.conn, win, gc, self.root_depth);
+        let _ = self.conn.map_window(win);
+        let _ = surf.present(&self.conn, win, gc, self.root_depth);
+        let _ = self.conn.flush();
+        raise_window(&self.conn, self.root, win, &self.atoms);
+
+        let cursors = ThemedCursors::load(&self.conn, self.screen_num, self.scale);
+        self.props_wins.push(PropsWin {
+            win,
+            gc,
+            surf,
+            cursors,
+            state: ps,
+            layout,
+            vol_debounce: None,
+            dirty_paint: false,
+            w: geom.w,
+            h: geom.h,
+        });
+        true
+    }
+
+    fn close_props_at(&mut self, idx: usize) {
+        if idx >= self.props_wins.len() {
+            return;
+        }
+        let mut pw = self.props_wins.remove(idx);
+        if let Some(g) = query_outer_geom(&self.conn, pw.win, self.root, &self.atoms, pw.w, pw.h) {
+            save_geom("properties", g);
+        }
+        pw.cursors.release(&self.conn);
+        pw.surf.release(&self.conn);
+        let _ = self.conn.free_gc(pw.gc);
+        let _ = self.conn.destroy_window(pw.win);
+        let _ = self.conn.flush();
+        self.main_dirty = true;
+    }
+
+    fn open_device_by_name(&mut self, name: &str, init_tab: Option<PropsTab>, open_balance: bool) -> Result<(), String> {
+        let Some(sn) = self.snap.as_ref() else {
+            return Err("the devices are not read yet".to_string());
+        };
+        let Some(dev) = sn.find(name) else {
+            return Err(format!("no sound device matches {name:?}"));
+        };
+        let key = dev.key();
+        let dir = dev.direction;
+        let is_dis = dev.disabled;
+        let is_unp = dev.unplugged();
+        if is_dis && !self.settings.show_disabled {
+            let _ = self.apply_setting("show_disabled", json!(true));
+        }
+        if is_unp && !self.settings.show_disconnected {
+            let _ = self.apply_setting("show_disconnected", json!(true));
+        }
+        self.main_state.tab = match dir {
+            Direction::Playback => MainTab::Playback,
+            Direction::Recording => MainTab::Recording,
+        };
+        self.main_state.set_selected_key(dir, Some(key.clone()));
+        self.sync_meters();
+        self.main_dirty = true;
+        self.open_props_by_key(&key, init_tab, open_balance);
+        Ok(())
+    }
+
+    fn update_props_from_snap(&mut self) {
+        let Some(sn) = self.snap.as_ref() else {
+            for pw in &mut self.props_wins {
+                pw.state.gone = true;
+                pw.state.dirty.clear();
+                pw.state.dragging_master = false;
+                pw.state.dragging_chan = None;
+                pw.vol_debounce = None;
+                pw.state.message = GONE_MSG.to_string();
+                pw.dirty_paint = true;
+            }
+            return;
+        };
+        for pw in &mut self.props_wins {
+            let mut found = sn.device_by_key(&pw.state.device_key);
+            if found.is_none() {
+                if let Some(ref cn) = pw.state.card_name {
+                    found = sn
+                        .devices(pw.state.direction)
+                        .iter()
+                        .find(|d| d.card_name.as_deref() == Some(cn.as_str()));
+                }
+            }
+            let Some(dev) = found else {
+                pw.state.gone = true;
+                pw.state.dirty.clear();
+                pw.state.dragging_master = false;
+                pw.state.dragging_chan = None;
+                pw.vol_debounce = None;
+                pw.state.message = GONE_MSG.to_string();
+                pw.dirty_paint = true;
+                continue;
+            };
+            if pw.state.gone {
+                pw.state.gone = false;
+                if pw.state.message == GONE_MSG {
+                    pw.state.message.clear();
+                }
+            }
+            pw.state.device_key = dev.key();
+            pw.state.title = dev.title(&sn.cards);
+            set_window_title(
+                &self.conn,
+                pw.win,
+                &self.atoms,
+                &format!("{} Properties", pw.state.title),
+            );
+            if !pw.state.dirty.contains("port") {
+                pw.state.selected_port = dev.active_port.clone();
+            }
+            if !pw.state.dirty.contains("profile") {
+                if let Some(ref cn) = dev.card_name {
+                    if let Some(c) = sn.cards.get(cn) {
+                        pw.state.selected_profile = c.active_profile.clone();
+                        pw.state.usage_enabled = c.has(dev.direction, Some(&c.active_profile));
+                    }
+                }
+            }
+            if !pw.state.dragging_master
+                && pw.state.dragging_chan.is_none()
+                && pw.vol_debounce.is_none()
+            {
+                let v = dev.volume();
+                pw.state.slider_val = v.clamp(0, 100);
+                if !pw.state.vol_focused {
+                    pw.state.vol_text = v.to_string();
+                }
+                pw.state.real_levels = if dev.channels.is_empty() {
+                    vec![v]
+                } else {
+                    dev.channels.iter().map(|(_, val)| *val).collect()
+                };
+            }
+            pw.state.muted = dev.mute;
+            if dev.direction == Direction::Recording && !pw.state.dirty.contains("listen") {
+                let lb = sn.loopback(&dev.name);
+                pw.state.listen_checked = lb.is_some();
+                pw.state.through_sink = lb
+                    .and_then(|m| pa::arg_value(&m.argument, "sink"))
+                    .unwrap_or_default();
+            }
+            pw.dirty_paint = true;
+        }
+    }
+
+    fn set_default_by_key(&mut self, dir: Direction, key: &str) {
+        let Some(sn) = self.snap.as_ref() else {
+            return;
+        };
+        let Some(dev) = sn.device_by_key(key).cloned() else {
+            return;
+        };
+        if dev.disabled || dev.default || dev.unplugged() {
+            return;
+        }
+        let old = sn.default_name(dir).to_string();
+        self.worker.add(None, move || BgEvent::ActionDone {
+            props_key: None,
+            what: "set the default device".to_string(),
+            res: pa::set_default(&dev, &old),
+        });
+    }
+
+    fn set_default_selected(&mut self, dir: Direction) {
+        if let Some(key) = self.main_state.selected_key(dir).map(ToString::to_string) {
+            self.set_default_by_key(dir, &key);
+        }
+    }
+
+    fn send_device_volume_by_key(&mut self, key: &str, master: i32) {
+        let Some(dev) = self.snap.as_ref().and_then(|s| s.device_by_key(key)).cloned() else {
+            return;
+        };
+        if dev.disabled {
+            return;
+        }
+        let levels: Vec<i32> = if dev.channels.is_empty() {
+            vec![master]
+        } else {
+            let top = dev.volume();
+            if top <= 0 {
+                vec![master; dev.channels.len()]
+            } else {
+                dev.channels
+                    .iter()
+                    .map(|(_, x)| ((*x as f64) * (master as f64) / (top as f64)).round() as i32)
+                    .collect()
+            }
+        };
+        let tag = format!("vol:{}", dev.name);
+        self.worker.add(Some(tag), move || BgEvent::ActionDone {
+            props_key: None,
+            what: "change volume".to_string(),
+            res: pa::set_volume(&dev, &levels).map(|_| ()),
+        });
+    }
+
+    fn toggle_device_mute_by_key(&mut self, key: &str) {
+        let Some(dev) = self.snap.as_ref().and_then(|s| s.device_by_key(key)).cloned() else {
+            return;
+        };
+        if dev.disabled {
+            return;
+        }
+        let new_mute = !dev.mute;
+        self.worker.add(None, move || BgEvent::ActionDone {
+            props_key: None,
+            what: "toggle mute".to_string(),
+            res: pa::set_mute(&dev, new_mute),
+        });
+    }
+
+    fn toggle_listen_by_key(&mut self, key: &str) {
+        let Some(sn) = self.snap.as_ref().cloned() else {
+            return;
+        };
+        let Some(dev) = sn.device_by_key(key).cloned() else {
+            return;
+        };
+        if dev.direction != Direction::Recording || dev.disabled || dev.unplugged() {
+            return;
+        }
+        if sn.loopback(&dev.name).is_some() {
+            self.worker.add(None, move || BgEvent::ActionDone {
+                props_key: None,
+                what: "stop listening".to_string(),
+                res: pa::listen_off(&sn, &dev).map(|_| ()),
+            });
+        } else {
+            self.worker.add(None, move || BgEvent::ActionDone {
+                props_key: None,
+                what: "listen to device".to_string(),
+                res: pa::listen_on(&dev, None).map(|_| ()),
+            });
+        }
+    }
+
+    fn send_stream_volume(&mut self, idx: i64, val: i32) {
+        let Some(si) = self.snap.as_ref().and_then(|s| s.sink_input_by_index(idx)).cloned() else {
+            return;
+        };
+        let tag = format!("svol:{idx}");
+        self.worker.add(Some(tag), move || BgEvent::ActionDone {
+            props_key: None,
+            what: "change app volume".to_string(),
+            res: pa::set_sink_input_volume(&si, val).map(|_| ()),
+        });
+    }
+
+    fn toggle_stream_mute(&mut self, idx: i64) {
+        let Some(si) = self.snap.as_ref().and_then(|s| s.sink_input_by_index(idx)).cloned() else {
+            return;
+        };
+        let next = !si.mute;
+        self.worker.add(None, move || BgEvent::ActionDone {
+            props_key: None,
+            what: "toggle app mute".to_string(),
+            res: pa::set_sink_input_mute(&si, next),
+        });
+    }
+
+    fn switch_card_profile(&mut self, card_idx: usize, prof_idx: usize) {
+        let Some(sn) = self.snap.as_ref() else {
+            return;
+        };
+        let Some(cname) = sn.card_order.get(card_idx) else {
+            return;
+        };
+        let Some(card) = sn.cards.get(cname).cloned() else {
+            return;
+        };
+        let Some(prof) = card.profiles.get(prof_idx).cloned() else {
+            return;
+        };
+        if !prof.available || prof.name == card.active_profile {
+            return;
+        }
+        for dir in [Direction::Playback, Direction::Recording] {
+            if card.has(dir, None) && !card.has(dir, Some(&prof.name)) {
+                pa::remember_before_disable(&card.name, dir, &card.active_profile);
+            }
+        }
+        let target = prof.name;
+        self.worker.add(None, move || BgEvent::ActionDone {
+            props_key: None,
+            what: "change card profile".to_string(),
+            res: pa::set_profile(&card, &target),
+        });
+    }
+
+    fn set_device_enabled(&mut self, key: &str, enable: bool) {
+        let Some(sn) = self.snap.as_ref() else {
+            return;
+        };
+        let Some(dev) = sn.device_by_key(key).cloned() else {
+            return;
+        };
+        let Some(ref cname) = dev.card_name else {
+            return;
+        };
+        let Some(card) = sn.cards.get(cname).cloned() else {
+            return;
+        };
+        let target = if enable {
+            let mem = pa::remembered_profile(&card.name, dev.direction);
+            match pa::enable_profile(&card, dev.direction, mem.as_deref()) {
+                Some(t) => t,
+                None => {
+                    self.main_state.message = format!(
+                        "Could not enable {}: no available profile of {} has it.",
+                        dev.title(&sn.cards),
+                        card.description
+                    );
+                    self.main_dirty = true;
+                    return;
+                }
+            }
+        } else {
+            pa::remember_before_disable(&card.name, dev.direction, &card.active_profile);
+            pa::disable_profile(&card, dev.direction)
+        };
+        let what = if enable {
+            "enable the device"
+        } else {
+            "disable the device"
+        }
+        .to_string();
+        self.worker.add(None, move || BgEvent::ActionDone {
+            props_key: None,
+            what,
+            res: pa::set_profile(&card, &target),
+        });
+    }
+
+    fn send_props_volume(&mut self, idx: usize, values: Vec<i32>) {
+        if idx >= self.props_wins.len() {
+            return;
+        }
+        let pkey = self.props_wins[idx].state.device_key.clone();
+        if self.props_wins[idx].state.gone {
+            return;
+        }
+        let Some(dev) = self.snap.as_ref().and_then(|s| s.device_by_key(&pkey)).cloned() else {
+            return;
+        };
+        if dev.disabled {
+            return;
+        }
+        let tag = format!("vol:{}", dev.name);
+        self.worker.add(Some(tag), move || BgEvent::ActionDone {
+            props_key: Some(pkey),
+            what: "change volume".to_string(),
+            res: pa::set_volume(&dev, &values).map(|_| ()),
+        });
+    }
+
+    fn apply_props(&mut self, idx: usize) -> usize {
+        if idx >= self.props_wins.len() {
+            return 0;
+        }
+        if self.props_wins[idx].state.gone {
+            self.props_wins[idx].state.dirty.clear();
+            self.props_wins[idx].dirty_paint = true;
+            return 0;
+        }
+        let pkey = self.props_wins[idx].state.device_key.clone();
+        let dirty = self.props_wins[idx].state.dirty.clone();
+        let sel_port = self.props_wins[idx].state.selected_port.clone();
+        let sel_prof = self.props_wins[idx].state.selected_profile.clone();
+        let listen_on_want = self.props_wins[idx].state.listen_checked;
+        let through_sink = self.props_wins[idx].state.through_sink.clone();
+
+        let Some(sn) = self.snap.as_ref().cloned() else {
+            return 0;
+        };
+        let Some(dev) = sn.device_by_key(&pkey).cloned() else {
+            return 0;
+        };
+        let card = dev.card_name.as_ref().and_then(|cn| sn.cards.get(cn)).cloned();
+
+        let mut count = 0usize;
+        if dirty.contains("port") && !dev.disabled && !sel_port.is_empty() && sel_port != dev.active_port {
+            let d2 = dev.clone();
+            let pk = pkey.clone();
+            let pt = sel_port.clone();
+            self.worker.add(None, move || BgEvent::ActionDone {
+                props_key: Some(pk),
+                what: "change connector".to_string(),
+                res: pa::set_port(&d2, &pt),
+            });
+            count += 1;
+        }
+        if dirty.contains("profile") {
+            if let Some(c) = card {
+                if !sel_prof.is_empty() && sel_prof != c.active_profile {
+                    if c.has(dev.direction, None) && !c.has(dev.direction, Some(&sel_prof)) {
+                        pa::remember_before_disable(&c.name, dev.direction, &c.active_profile);
+                    }
+                    let pk = pkey.clone();
+                    let pr = sel_prof.clone();
+                    self.worker.add(None, move || BgEvent::ActionDone {
+                        props_key: Some(pk),
+                        what: "change profile".to_string(),
+                        res: pa::set_profile(&c, &pr),
+                    });
+                    count += 1;
+                }
+            }
+        }
+        if dirty.contains("listen") && dev.direction == Direction::Recording && !dev.disabled {
+            let cur_lb = sn.loopback(&dev.name).cloned();
+            let cur_sink = cur_lb
+                .as_ref()
+                .and_then(|m| pa::arg_value(&m.argument, "sink"))
+                .unwrap_or_default();
+            if cur_lb.is_some() && (!listen_on_want || cur_sink != through_sink) {
+                let sn2 = sn.clone();
+                let d2 = dev.clone();
+                let pk = pkey.clone();
+                self.worker.add(None, move || BgEvent::ActionDone {
+                    props_key: Some(pk),
+                    what: "stop listening".to_string(),
+                    res: pa::listen_off(&sn2, &d2).map(|_| ()),
+                });
+                count += 1;
+            }
+            if listen_on_want && (cur_lb.is_none() || cur_sink != through_sink) {
+                let d2 = dev.clone();
+                let pk = pkey.clone();
+                let sk = if through_sink.is_empty() {
+                    None
+                } else {
+                    Some(through_sink.clone())
+                };
+                self.worker.add(None, move || BgEvent::ActionDone {
+                    props_key: Some(pk),
+                    what: "listen to device".to_string(),
+                    res: pa::listen_on(&d2, sk.as_deref()).map(|_| ()),
+                });
+                count += 1;
+            }
+        }
+        self.props_wins[idx].state.dirty.clear();
+        self.props_wins[idx].state.applied += count;
+        self.props_wins[idx].dirty_paint = true;
+        count
+    }
+
+    fn show_dropdown_at(
+        &mut self,
+        host_win: Window,
+        anchor: HitRect,
+        items: Vec<MenuItem>,
+    ) -> Option<String> {
+        let (ox, oy) = window_root_origin(&self.conn, host_win, self.root);
+        let mx = ox + anchor.x;
+        let my = oy + anchor.y + anchor.h;
+        let light = self.pal.light;
+        // Borrow split cleanly by re-rendering host inside expose callback
+        let main_win = self.main_win;
+        let main_gc = self.main_gc;
+        let root_depth = self.root_depth;
+        let scale = self.scale;
+        let pal = self.pal;
+        let conn = &self.conn;
+        let screen_num = self.screen_num;
+        let text = &mut self.text;
+        let ctx_icons = &mut self.ctx_icons;
+        let main_surf = &self.main_surf;
+        let props_wins = &self.props_wins;
+
+        let mut on_expose = || {
+            if host_win == main_win {
+                let _ = main_surf.present(conn, main_win, main_gc, root_depth);
+            } else if let Some(pw) = props_wins.iter().find(|p| p.win == host_win) {
+                let _ = pw.surf.present(conn, pw.win, pw.gc, root_depth);
+            }
+            let _ = conn.flush();
+        };
+
+        let res = show_context_menu_with_expose(
+            conn,
+            screen_num,
+            text,
+            ctx_icons,
+            &items,
+            mx,
+            my,
+            scale,
+            None,
+            Some(light),
+            Some(&mut on_expose),
+        );
+        let _ = pal;
+        self.repaint_host_for_menu(host_win);
+        res
+    }
+
+    fn open_main_context_menu(&mut self, dir: Option<Direction>, row_idx: Option<usize>, rx: i32, ry: i32) {
+        let mut dev_key: Option<String> = None;
+        let mut dev_clone: Option<pa::Device> = None;
+        if let (Some(d), Some(idx), Some(sn)) = (dir, row_idx, self.snap.as_ref()) {
+            let shown = shown_devices(sn, d, &self.settings);
+            if let Some(dev) = shown.get(idx) {
+                let k = dev.key();
+                self.main_state.set_selected_key(d, Some(k.clone()));
+                dev_key = Some(k);
+                dev_clone = Some((*dev).clone());
+                self.render_main();
+            }
+        }
+
+        let mut items = Vec::new();
+        if let Some(ref dev) = dev_clone {
+            if dir == Some(Direction::Playback) && !dev.disabled && !dev.unplugged() {
+                items.push(MenuItem::action("test", "Test"));
+            }
+            if dev.card_name.is_some() {
+                if dev.disabled {
+                    items.push(MenuItem::action("enable", "Enable"));
+                } else {
+                    items.push(MenuItem::action("disable", "Disable"));
+                }
+            }
+            if !dev.disabled && !dev.unplugged() {
+                items.push(MenuItem::action("default", "Set as Default Device").with_enabled(!dev.default));
+            }
+            items.push(MenuItem::Separator);
+        }
+        items.push(
+            MenuItem::action("show_disabled", "Show Disabled Devices").with_mark(
+                if self.settings.show_disabled {
+                    MenuMark::Check
+                } else {
+                    MenuMark::None
+                },
+            ),
+        );
+        items.push(
+            MenuItem::action("show_disconnected", "Show Disconnected Devices").with_mark(
+                if self.settings.show_disconnected {
+                    MenuMark::Check
+                } else {
+                    MenuMark::None
+                },
+            ),
+        );
+        let theme_sub = vec![
+            MenuItem::action("theme:follow", "Follow the shell").with_mark(
+                if self.settings.theme == "follow" {
+                    MenuMark::Radio
+                } else {
+                    MenuMark::None
+                },
+            ),
+            MenuItem::action("theme:dark", "Dark").with_mark(if self.settings.theme == "dark" {
+                MenuMark::Radio
+            } else {
+                MenuMark::None
+            }),
+            MenuItem::action("theme:light", "Light").with_mark(if self.settings.theme == "light" {
+                MenuMark::Radio
+            } else {
+                MenuMark::None
+            }),
+        ];
+        items.push(MenuItem::submenu("Theme", theme_sub));
+        if dev_clone.is_some() {
+            items.push(MenuItem::Separator);
+            items.push(MenuItem::action("properties", "Properties"));
+        }
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::action("about", "About Sound...").with_shortcut("F1"));
+
+        let light = self.pal.light;
+        let conn = &self.conn;
+        let screen_num = self.screen_num;
+        let text = &mut self.text;
+        let ctx_icons = &mut self.ctx_icons;
+        let main_surf = &self.main_surf;
+        let main_win = self.main_win;
+        let main_gc = self.main_gc;
+        let root_depth = self.root_depth;
+        let scale = self.scale;
+
+        let mut on_expose = || {
+            let _ = main_surf.present(conn, main_win, main_gc, root_depth);
+            let _ = conn.flush();
+        };
+        let picked = show_context_menu_with_expose(
+            conn,
+            screen_num,
+            text,
+            ctx_icons,
+            &items,
+            rx,
+            ry,
+            scale,
+            None,
+            Some(light),
+            Some(&mut on_expose),
+        );
+        self.main_dirty = true;
+        let Some(act) = picked else {
+            return;
+        };
+        match act.as_str() {
+            "test" => {
+                if let Some(dev) = dev_clone {
+                    let sig = self.scheme_model.test_signal.clone();
+                    self.play_sound(sig.as_deref(), Some(&dev.name));
+                }
+            }
+            "enable" => {
+                if let Some(k) = dev_key {
+                    self.set_device_enabled(&k, true);
+                }
+            }
+            "disable" => {
+                if let Some(k) = dev_key {
+                    self.set_device_enabled(&k, false);
+                }
+            }
+            "default" => {
+                if let Some(d) = dir {
+                    self.set_default_selected(d);
+                }
+            }
+            "show_disabled" => {
+                let next = !self.settings.show_disabled;
+                let _ = self.apply_setting("show_disabled", json!(next));
+            }
+            "show_disconnected" => {
+                let next = !self.settings.show_disconnected;
+                let _ = self.apply_setting("show_disconnected", json!(next));
+            }
+            "theme:follow" => {
+                let _ = self.apply_setting("theme", json!("follow"));
+            }
+            "theme:dark" => {
+                let _ = self.apply_setting("theme", json!("dark"));
+            }
+            "theme:light" => {
+                let _ = self.apply_setting("theme", json!("light"));
+            }
+            "properties" => {
+                if let Some(k) = dev_key {
+                    self.open_props_by_key(&k, None, false);
+                }
+            }
+            "about" => {
+                self.main_state.show_about = true;
+                self.main_dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn status_json(&self) -> Map<String, Value> {
+        let mut st = Map::new();
+        st.insert("visible".to_string(), json!(true));
+        st.insert("painted".to_string(), json!(self.painted_once));
+        st.insert("tab".to_string(), json!(self.main_state.tab.as_str()));
+        st.insert("reads".to_string(), json!(self.reads));
+        st.insert("error".to_string(), json!(self.main_state.error));
+        st.insert("subscribed".to_string(), json!(self.sub.is_some()));
+        let mut mkeys: Vec<String> = self.meters.keys().cloned().collect();
+        mkeys.sort();
+        st.insert("meters".to_string(), json!(mkeys));
+        let mut pkeys: Vec<String> = self
+            .props_wins
+            .iter()
+            .map(|p| p.state.device_key.clone())
+            .collect();
+        pkeys.sort();
+        st.insert("props_open".to_string(), json!(pkeys));
+        st.insert("busy".to_string(), json!(self.worker.is_busy()));
+        st.insert("last_message".to_string(), json!(self.main_state.message));
+        if let Some(ref sn) = self.snap {
+            for (k, v) in sn.counts_json() {
+                st.insert(k, v);
+            }
+            st.insert("default_playback".to_string(), json!(sn.default_playback));
+            st.insert("default_recording".to_string(), json!(sn.default_recording));
+            let pb_shown: Vec<String> = shown_devices(sn, Direction::Playback, &self.settings)
+                .into_iter()
+                .map(pa::Device::key)
+                .collect();
+            let rec_shown: Vec<String> = shown_devices(sn, Direction::Recording, &self.settings)
+                .into_iter()
+                .map(pa::Device::key)
+                .collect();
+            st.insert(
+                "shown".to_string(),
+                json!({"playback": pb_shown, "recording": rec_shown}),
+            );
+        }
+        st.insert("theme_setting".to_string(), json!(self.settings.theme));
+        st.insert(
+            "theme".to_string(),
+            json!(if self.pal.light { "light" } else { "dark" }),
+        );
+        st.insert("has_light".to_string(), json!(true));
+        st
+    }
+
+    fn handle_ipc_line(&mut self, line: &str, keys: &KeyTable) -> String {
+        let trimmed = line.trim();
+        let mut settings_map = Map::new();
+        settings_map.insert("theme".to_string(), json!(self.settings.theme));
+        settings_map.insert("show_disabled".to_string(), json!(self.settings.show_disabled));
+        settings_map.insert(
+            "show_disconnected".to_string(),
+            json!(self.settings.show_disconnected),
+        );
+        settings_map.insert(
+            "enable_event_sounds".to_string(),
+            json!(self.settings.enable_event_sounds),
+        );
+        settings_map.insert("sound_scheme".to_string(), json!(self.settings.sound_scheme));
+
+        // Handle SET explicitly so we run apply_setting()
+        if let Some(rest) = trimmed.strip_prefix("SET ") {
+            if let Some((k, v)) = rest.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                let parsed = match k {
+                    "theme" => Value::String(v.to_string()),
+                    "show_disabled" | "show_disconnected" | "enable_event_sounds" => {
+                        match v.to_ascii_lowercase().as_str() {
+                            "1" | "true" | "yes" | "on" => Value::Bool(true),
+                            "0" | "false" | "no" | "off" => Value::Bool(false),
+                            _ => return format!("ERR invalid bool for {k}"),
+                        }
+                    }
+                    "sound_scheme" => Value::String(v.to_string()),
+                    _ => return format!("ERR unknown key {k}"),
+                };
+                return match self.apply_setting(k, parsed) {
+                    Ok(()) => "OK".to_string(),
+                    Err(e) => format!("ERR {e}"),
+                };
+            }
+        }
+
+        let status_snapshot = self.status_json();
+        if let Some(reply) = cli::serve_hook(
+            trimmed,
+            keys,
+            || settings_map.clone(),
+            |k, v| self.apply_setting(k, v),
+            || status_snapshot.clone(),
+        ) {
+            return reply;
+        }
+        if trimmed == "PING" {
+            return "OK".to_string();
+        }
+        if trimmed == "SHOW" {
+            raise_window(&self.conn, self.root, self.main_win, &self.atoms);
+            return "OK".to_string();
+        }
+        if let Some(t) = trimmed.strip_prefix("TAB\t") {
+            if let Some(tab) = MainTab::from_str_opt(t) {
+                self.main_state.tab = tab;
+                self.sync_meters();
+                self.main_dirty = true;
+                raise_window(&self.conn, self.root, self.main_win, &self.atoms);
+                return "OK".to_string();
+            }
+            return format!("ERR no tab {t:?}");
+        }
+        if let Some(name) = trimmed.strip_prefix("DEVICE\t") {
+            raise_window(&self.conn, self.root, self.main_win, &self.atoms);
+            if self.snap.is_none() {
+                self.waiting_devices.push(name.to_string());
+                return "OK".to_string();
+            }
+            return match self.open_device_by_name(name, None, false) {
+                Ok(()) => "OK".to_string(),
+                Err(e) => format!("ERR {e}"),
+            };
+        }
+        if trimmed == "QUIT" {
+            self.running = false;
+            return "OK".to_string();
+        }
+        "ERR unknown command".to_string()
+    }
+
+    fn handle_bg_events(&mut self) {
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            match ev {
+                BgEvent::ReadDone(res) => {
+                    self.reading = false;
+                    self.reads += 1;
+                    match res {
+                        Ok(sn) => {
+                            self.main_state.error = None;
+                            self.snap = Some(sn);
+                            if self.sub.is_none() && self.running {
+                                self.sub = spawn_subscribe(self.bg_tx.clone(), self.waker);
+                            }
+                        }
+                        Err(e) => {
+                            self.main_state.error = Some(e);
+                            self.snap = None;
+                            if self.running {
+                                self.retry_at =
+                                    Some(Instant::now() + Duration::from_millis(self.retry_ms));
+                            }
+                        }
+                    }
+                    self.update_props_from_snap();
+                    self.sync_meters();
+                    self.main_dirty = true;
+                    let waiting: Vec<String> = self.waiting_devices.drain(..).collect();
+                    for name in waiting {
+                        let _ = self.open_device_by_name(&name, None, false);
+                    }
+                    if self.want_read {
+                        self.want_read = false;
+                        self.request_read();
+                    }
+                }
+                BgEvent::ActionDone {
+                    props_key,
+                    what,
+                    res,
+                } => {
+                    if let Err(e) = res {
+                        if let Some(pk) = props_key {
+                            if let Some(pw) = self.props_wins.iter_mut().find(|p| p.state.device_key == pk) {
+                                pw.state.message = format!("Could not change it: {e}");
+                                pw.dirty_paint = true;
+                            }
+                        } else {
+                            self.main_state.message = format!("Could not {what}: {e}");
+                            self.main_dirty = true;
+                        }
+                    } else if props_key.is_none() {
+                        self.main_state.message.clear();
+                        self.main_dirty = true;
+                    }
+                    self.request_read();
+                }
+                BgEvent::SubscribeEvent => {
+                    self.debounce_at =
+                        Some(Instant::now() + Duration::from_millis(self.debounce_ms));
+                }
+                BgEvent::SubscribeEnded => {
+                    self.sub = None;
+                    if self.running {
+                        self.request_read();
+                    }
+                }
+                BgEvent::MeterLevel { key, level } => {
+                    self.main_state.levels.insert(key, level);
+                    if self.main_state.tab.direction().is_some() {
+                        self.main_dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_main_event(&mut self, ev: Event) {
+        match ev {
+            Event::Expose(e) if e.count == 0 => {
+                self.main_dirty = true;
+            }
+            Event::ConfigureNotify(e) => {
+                let nw = (e.width as u32).max(1);
+                let nh = (e.height as u32).max(1);
+                if nw != self.main_w || nh != self.main_h {
+                    self.main_w = nw;
+                    self.main_h = nh;
+                    self.main_dirty = true;
+                }
+            }
+            Event::PropertyNotify(e) => {
+                if e.atom == self.atoms.wm_state {
+                    self.sync_meters();
+                }
+            }
+            Event::ClientMessage(cm) => {
+                if cm.type_ == self.atoms.wm_protocols
+                    && cm.data.as_data32()[0] == self.atoms.wm_delete_window
+                {
+                    self.running = false;
+                }
+            }
+            Event::LeaveNotify(_) => {
+                if self.main_state.hover_hit.is_some() {
+                    self.main_state.hover_hit = None;
+                    self.main_dirty = true;
+                }
+                self.main_cursors.apply(&self.conn, self.main_win, CursorKind::Default);
+            }
+            Event::MotionNotify(m) => {
+                let (px, py) = (m.event_x as i32, m.event_y as i32);
+                if let Some((ref key, prev_v)) = self.main_state.dragging_device_vol.clone() {
+                    if let Some((_, r)) = self
+                        .main_layout
+                        .device_slider_rects
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .cloned()
+                    {
+                        let nv = slider_value_from_x(r, px, self.scale);
+                        if nv != prev_v {
+                            self.main_state.dragging_device_vol = Some((key.clone(), nv));
+                            self.main_vol_debounce = Some((
+                                Instant::now() + Duration::from_millis(40),
+                                MainVolTarget::Device(key.clone(), nv),
+                            ));
+                            self.main_dirty = true;
+                        }
+                    }
+                    return;
+                }
+                if let Some((si_idx, prev_v)) = self.main_state.dragging_stream_vol {
+                    if let Some((_, r)) = self
+                        .main_layout
+                        .stream_slider_rects
+                        .iter()
+                        .find(|(id, _)| *id == si_idx)
+                        .copied()
+                    {
+                        let nv = slider_value_from_x(r, px, self.scale);
+                        if nv != prev_v {
+                            self.main_state.dragging_stream_vol = Some((si_idx, nv));
+                            self.main_vol_debounce = Some((
+                                Instant::now() + Duration::from_millis(40),
+                                MainVolTarget::Stream(si_idx, nv),
+                            ));
+                            self.main_dirty = true;
+                        }
+                    }
+                    return;
+                }
+                if let Some((dir, grab)) = self.drag_dev_scroll {
+                    if let Some(sb) = self.main_layout.device_scroll_thumb {
+                        *self.main_state.scroll_mut(dir) = sb.drag_scroll(py, grab);
+                        self.main_dirty = true;
+                    }
+                    return;
+                }
+                if let Some(grab) = self.drag_mixer_scroll {
+                    if let Some(sb) = self.main_layout.mixer_scroll_thumb {
+                        self.main_state.scroll_mixer = sb.drag_scroll(py, grab);
+                        self.main_dirty = true;
+                    }
+                    return;
+                }
+                if let Some(grab) = self.drag_profiles_scroll {
+                    if let Some(sb) = self.main_layout.profiles_scroll_thumb {
+                        self.main_state.scroll_profiles = sb.drag_scroll(py, grab);
+                        self.main_dirty = true;
+                    }
+                    return;
+                }
+                if let Some(grab) = self.drag_ev_scroll {
+                    if let Some(sb) = self.main_layout.events_scroll_thumb {
+                        self.main_state.scroll_events = sb.drag_scroll(py, grab);
+                        self.main_dirty = true;
+                    }
+                    return;
+                }
+                let hit = self.main_layout.hit_test(px, py);
+                if hit != self.main_state.hover_hit {
+                    self.main_state.hover_hit = hit;
+                    self.main_dirty = true;
+                }
+                self.main_cursors.apply(&self.conn, self.main_win, CursorKind::Default);
+            }
+            Event::ButtonPress(bp) => {
+                let (px, py) = (bp.event_x as i32, bp.event_y as i32);
+                // Wheel (buttons 4/5): burst-coalesce volume sliders only; never throttle list scrolling
+                if bp.detail == 4 || bp.detail == 5 {
+                    let dir = if bp.detail == 4 { -1 } else { 1 };
+                    let hit = self.main_layout.hit_test(px, py);
+                    if let Some(MainHit::DeviceSlider(d, idx)) = hit {
+                        let now = Instant::now();
+                        if now.duration_since(self.last_wheel_time).as_millis() < WHEEL_BURST_MS
+                            && dir == self.last_wheel_dir
+                        {
+                            return;
+                        }
+                        self.last_wheel_time = now;
+                        self.last_wheel_dir = dir;
+                        let key_and_vol = self.snap.as_ref().and_then(|sn| {
+                            shown_devices(sn, d, &self.settings)
+                                .get(idx)
+                                .map(|dev| (dev.key(), dev.volume()))
+                        });
+                        if let Some((k, cur)) = key_and_vol {
+                            let nv = (cur - dir * 5).clamp(0, 100);
+                            self.send_device_volume_by_key(&k, nv);
+                        }
+                        return;
+                    }
+                    if let Some(MainHit::StreamSlider(si_idx)) = hit {
+                        let now = Instant::now();
+                        if now.duration_since(self.last_wheel_time).as_millis() < WHEEL_BURST_MS
+                            && dir == self.last_wheel_dir
+                        {
+                            return;
+                        }
+                        self.last_wheel_time = now;
+                        self.last_wheel_dir = dir;
+                        if let Some(cur) = self
+                            .snap
+                            .as_ref()
+                            .and_then(|sn| sn.sink_input_by_index(si_idx))
+                            .map(pa::SinkInput::volume)
+                        {
+                            let nv = (cur - dir * 5).clamp(0, 100);
+                            self.send_stream_volume(si_idx, nv);
+                        }
+                        return;
+                    }
+                    let step = ((44.0 * self.scale).round() as i32).max(16);
+                    if let Some(r) = self.main_layout.device_list_rect {
+                        if r.contains(px, py) {
+                            if let Some(d) = self.main_state.tab.direction() {
+                                let max_s = self.main_layout.device_scroll_max;
+                                let sc = self.main_state.scroll_mut(d);
+                                *sc = (*sc + dir * step).clamp(0, max_s);
+                                self.main_dirty = true;
+                            }
+                            return;
+                        }
+                    }
+                    if let Some(r) = self.main_layout.mixer_list_rect {
+                        if r.contains(px, py) {
+                            let max_s = self.main_layout.mixer_scroll_max;
+                            self.main_state.scroll_mixer =
+                                (self.main_state.scroll_mixer + dir * step).clamp(0, max_s);
+                            self.main_dirty = true;
+                            return;
+                        }
+                    }
+                    if let Some(r) = self.main_layout.profiles_list_rect {
+                        if r.contains(px, py) {
+                            let max_s = self.main_layout.profiles_scroll_max;
+                            self.main_state.scroll_profiles =
+                                (self.main_state.scroll_profiles + dir * step).clamp(0, max_s);
+                            self.main_dirty = true;
+                            return;
+                        }
+                    }
+                    if let Some(r) = self.main_layout.events_list_rect {
+                        if r.contains(px, py) {
+                            let max_s = self.main_layout.events_scroll_max;
+                            self.main_state.scroll_events =
+                                (self.main_state.scroll_events + dir * step).clamp(0, max_s);
+                            self.main_dirty = true;
+                        }
+                    }
+                    return;
+                }
+
+                // Right-click context menu
+                if bp.detail == 3 && !self.main_state.show_about {
+                    let hit = self.main_layout.hit_test(px, py);
+                    match hit {
+                        Some(
+                            MainHit::DeviceCard(d, idx)
+                            | MainHit::DeviceSlider(d, idx)
+                            | MainHit::DeviceMute(d, idx)
+                            | MainHit::CardSetDefault(d, idx)
+                            | MainHit::CardProperties(d, idx)
+                            | MainHit::CardToggleEnable(d, idx),
+                        ) => {
+                            self.open_main_context_menu(Some(d), Some(idx), bp.root_x as i32, bp.root_y as i32);
+                        }
+                        Some(MainHit::CardTest(idx)) => {
+                            self.open_main_context_menu(
+                                Some(Direction::Playback),
+                                Some(idx),
+                                bp.root_x as i32,
+                                bp.root_y as i32,
+                            );
+                        }
+                        Some(MainHit::CardListenToggle(idx)) => {
+                            self.open_main_context_menu(
+                                Some(Direction::Recording),
+                                Some(idx),
+                                bp.root_x as i32,
+                                bp.root_y as i32,
+                            );
+                        }
+                        Some(MainHit::DeviceListBg(d)) => {
+                            self.open_main_context_menu(Some(d), None, bp.root_x as i32, bp.root_y as i32);
+                        }
+                        Some(MainHit::Tab(_)) | Some(MainHit::TabBarBg) => {
+                            self.open_main_context_menu(None, None, bp.root_x as i32, bp.root_y as i32);
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+
+                if bp.detail != 1 {
+                    return;
+                }
+                let hit = self.main_layout.hit_test(px, py);
+                self.main_state.pressed_hit = hit;
+                self.main_dirty = true;
+                match hit {
+                    Some(MainHit::AboutOk) => {
+                        self.main_state.show_about = false;
+                    }
+                    Some(MainHit::Tab(t)) => {
+                        if self.main_state.tab != t {
+                            self.main_state.tab = t;
+                            self.sync_meters();
+                        }
+                    }
+                    Some(MainHit::ToggleShowDisabled) => {
+                        let next = !self.settings.show_disabled;
+                        let _ = self.apply_setting("show_disabled", json!(next));
+                    }
+                    Some(MainHit::ToggleShowDisconnected) => {
+                        let next = !self.settings.show_disconnected;
+                        let _ = self.apply_setting("show_disconnected", json!(next));
+                    }
+                    Some(MainHit::DeviceCard(dir, idx)) => {
+                        let key = self.snap.as_ref().and_then(|sn| {
+                            shown_devices(sn, dir, &self.settings)
+                                .get(idx)
+                                .map(|d| d.key())
+                        });
+                        if let Some(k) = key {
+                            self.main_state.set_selected_key(dir, Some(k.clone()));
+                            let now = Instant::now();
+                            let dbl = self.last_click_row == Some((dir, idx))
+                                && now.duration_since(self.last_click_time).as_millis() < 420;
+                            self.last_click_time = now;
+                            self.last_click_row = Some((dir, idx));
+                            if dbl {
+                                self.open_props_by_key(&k, None, false);
+                            }
+                        }
+                    }
+                    Some(MainHit::DeviceSlider(dir, idx)) => {
+                        let key = self.snap.as_ref().and_then(|sn| {
+                            shown_devices(sn, dir, &self.settings)
+                                .get(idx)
+                                .map(|d| d.key())
+                        });
+                        if let Some(k) = key {
+                            self.main_state.set_selected_key(dir, Some(k.clone()));
+                            if let Some((_, r)) = self
+                                .main_layout
+                                .device_slider_rects
+                                .iter()
+                                .find(|(dk, _)| dk == &k)
+                                .cloned()
+                            {
+                                let nv = slider_value_from_x(r, px, self.scale);
+                                self.main_state.dragging_device_vol = Some((k.clone(), nv));
+                                self.main_vol_debounce = Some((
+                                    Instant::now() + Duration::from_millis(40),
+                                    MainVolTarget::Device(k, nv),
+                                ));
+                            }
+                        }
+                    }
+                    Some(MainHit::DeviceMute(dir, idx)) => {
+                        let key = self.snap.as_ref().and_then(|sn| {
+                            shown_devices(sn, dir, &self.settings)
+                                .get(idx)
+                                .map(|d| d.key())
+                        });
+                        if let Some(k) = key {
+                            self.main_state.set_selected_key(dir, Some(k.clone()));
+                            self.toggle_device_mute_by_key(&k);
+                        }
+                    }
+                    Some(MainHit::CardSetDefault(dir, idx)) => {
+                        let key = self.snap.as_ref().and_then(|sn| {
+                            shown_devices(sn, dir, &self.settings)
+                                .get(idx)
+                                .map(|d| d.key())
+                        });
+                        if let Some(k) = key {
+                            self.main_state.set_selected_key(dir, Some(k.clone()));
+                            self.set_default_by_key(dir, &k);
+                        }
+                    }
+                    Some(MainHit::CardProperties(dir, idx)) => {
+                        let key = self.snap.as_ref().and_then(|sn| {
+                            shown_devices(sn, dir, &self.settings)
+                                .get(idx)
+                                .map(|d| d.key())
+                        });
+                        if let Some(k) = key {
+                            self.main_state.set_selected_key(dir, Some(k.clone()));
+                            self.open_props_by_key(&k, None, false);
+                        }
+                    }
+                    Some(MainHit::CardTest(idx)) => {
+                        let dev_name = self.snap.as_ref().and_then(|sn| {
+                            shown_devices(sn, Direction::Playback, &self.settings)
+                                .get(idx)
+                                .filter(|d| !d.disabled && !d.unplugged())
+                                .map(|d| d.name.clone())
+                        });
+                        if let Some(name) = dev_name {
+                            let sig = self.scheme_model.test_signal.clone();
+                            self.play_sound(sig.as_deref(), Some(&name));
+                        }
+                    }
+                    Some(MainHit::CardListenToggle(idx)) => {
+                        let key = self.snap.as_ref().and_then(|sn| {
+                            shown_devices(sn, Direction::Recording, &self.settings)
+                                .get(idx)
+                                .map(|d| d.key())
+                        });
+                        if let Some(k) = key {
+                            self.toggle_listen_by_key(&k);
+                        }
+                    }
+                    Some(MainHit::CardToggleEnable(dir, idx)) => {
+                        let item = self.snap.as_ref().and_then(|sn| {
+                            shown_devices(sn, dir, &self.settings)
+                                .get(idx)
+                                .map(|d| (d.key(), d.disabled))
+                        });
+                        if let Some((k, is_dis)) = item {
+                            self.set_device_enabled(&k, is_dis);
+                        }
+                    }
+                    Some(MainHit::DeviceScroll(dir)) => {
+                        if let Some(sb) = self.main_layout.device_scroll_thumb {
+                            if let Some((grab, jump)) = sb.on_press(px, py) {
+                                self.drag_dev_scroll = Some((dir, grab));
+                                if let Some(ns) = jump {
+                                    *self.main_state.scroll_mut(dir) = ns;
+                                }
+                            }
+                        }
+                    }
+                    Some(MainHit::MixerScroll) => {
+                        if let Some(sb) = self.main_layout.mixer_scroll_thumb {
+                            if let Some((grab, jump)) = sb.on_press(px, py) {
+                                self.drag_mixer_scroll = Some(grab);
+                                if let Some(ns) = jump {
+                                    self.main_state.scroll_mixer = ns;
+                                }
+                            }
+                        }
+                    }
+                    Some(MainHit::StreamSlider(si_idx)) => {
+                        if let Some((_, r)) = self
+                            .main_layout
+                            .stream_slider_rects
+                            .iter()
+                            .find(|(id, _)| *id == si_idx)
+                            .copied()
+                        {
+                            let nv = slider_value_from_x(r, px, self.scale);
+                            self.main_state.dragging_stream_vol = Some((si_idx, nv));
+                            self.main_vol_debounce = Some((
+                                Instant::now() + Duration::from_millis(40),
+                                MainVolTarget::Stream(si_idx, nv),
+                            ));
+                        }
+                    }
+                    Some(MainHit::StreamMute(si_idx)) => {
+                        self.toggle_stream_mute(si_idx);
+                    }
+                    Some(MainHit::StreamOutputCombo(si_idx)) => {
+                        let anchor = self
+                            .main_layout
+                            .stream_combo_rects
+                            .iter()
+                            .find(|(id, _)| *id == si_idx)
+                            .map(|(_, r)| *r);
+                        let si = self
+                            .snap
+                            .as_ref()
+                            .and_then(|sn| sn.sink_input_by_index(si_idx))
+                            .cloned();
+                        let items: Vec<MenuItem> = if let (Some(ref si_ref), Some(sn)) = (&si, self.snap.as_ref()) {
+                            sn.playback
+                                .iter()
+                                .filter(|d| !d.disabled)
+                                .map(|d| {
+                                    let lbl = format!("{} ({})", d.title(&sn.cards), d.controller(&sn.cards));
+                                    let mark = if si_ref.sink_index.is_some() && d.index == si_ref.sink_index {
+                                        MenuMark::Check
+                                    } else {
+                                        MenuMark::None
+                                    };
+                                    MenuItem::action(d.name.clone(), lbl).with_mark(mark)
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if let (Some(anchor), Some(si)) = (anchor, si) {
+                            if !items.is_empty() {
+                                if let Some(picked) = self.show_dropdown_at(self.main_win, anchor, items) {
+                                    self.worker.add(None, move || BgEvent::ActionDone {
+                                        props_key: None,
+                                        what: "route audio stream".to_string(),
+                                        res: pa::move_sink_input(&si, &picked),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Some(MainHit::ProfilesScroll) => {
+                        if let Some(sb) = self.main_layout.profiles_scroll_thumb {
+                            if let Some((grab, jump)) = sb.on_press(px, py) {
+                                self.drag_profiles_scroll = Some(grab);
+                                if let Some(ns) = jump {
+                                    self.main_state.scroll_profiles = ns;
+                                }
+                            }
+                        }
+                    }
+                    Some(MainHit::CardProfilePill(ci, pi)) => {
+                        self.switch_card_profile(ci, pi);
+                    }
+                    Some(MainHit::CardDevMgr(ci)) => {
+                        if let (Some(exe), Some(sn)) = (self.devmgr_bin.as_ref(), self.snap.as_ref()) {
+                            if let Some(sysfs) = sn
+                                .card_order
+                                .get(ci)
+                                .and_then(|cn| sn.cards.get(cn))
+                                .and_then(|c| c.sysfs_path.as_ref())
+                            {
+                                let _ = Command::new(exe)
+                                    .args(["--device", sysfs])
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .spawn();
+                            }
+                        }
+                    }
+                    Some(MainHit::EnableEventSounds) => {
+                        let next = !self.settings.enable_event_sounds;
+                        let _ = self.apply_setting("enable_event_sounds", json!(next));
+                    }
+                    Some(MainHit::SchemeCombo) => {
+                        if let Some(anchor) = self.main_layout.scheme_combo_rect {
+                            let schemes = sounds::available_schemes();
+                            let items: Vec<MenuItem> = schemes
+                                .iter()
+                                .map(|(sid, title)| {
+                                    MenuItem::action(sid.clone(), title.clone()).with_mark(
+                                        if sid == &self.scheme_model.scheme {
+                                            MenuMark::Check
+                                        } else {
+                                            MenuMark::None
+                                        },
+                                    )
+                                })
+                                .collect();
+                            if let Some(picked) = self.show_dropdown_at(self.main_win, anchor, items) {
+                                let _ = self.apply_setting("sound_scheme", json!(picked));
+                            }
+                        }
+                    }
+                    Some(MainHit::EventRow(idx)) => {
+                        self.main_state.selected_event = Some(idx);
+                        let now = Instant::now();
+                        let dbl = self.last_ev_click_row == Some(idx)
+                            && now.duration_since(self.last_ev_click_time).as_millis() < 420;
+                        self.last_ev_click_time = now;
+                        self.last_ev_click_row = Some(idx);
+                        if dbl {
+                            if let Some(p) = self
+                                .scheme_model
+                                .events
+                                .get(idx)
+                                .and_then(|e| e.path.clone())
+                            {
+                                self.play_sound(Some(&p), None);
+                            }
+                        }
+                    }
+                    Some(MainHit::EventScroll) => {
+                        if let Some(sb) = self.main_layout.events_scroll_thumb {
+                            if let Some((grab, jump)) = sb.on_press(px, py) {
+                                self.drag_ev_scroll = Some(grab);
+                                if let Some(ns) = jump {
+                                    self.main_state.scroll_events = ns;
+                                }
+                            }
+                        }
+                    }
+                    Some(MainHit::TestEvent) => {
+                        if let Some(idx) = self.main_state.selected_event {
+                            if let Some(p) = self
+                                .scheme_model
+                                .events
+                                .get(idx)
+                                .and_then(|e| e.path.clone())
+                            {
+                                self.play_sound(Some(&p), None);
+                            }
+                        }
+                    }
+                    Some(MainHit::NoneEvent) => {
+                        if let Some(idx) = self.main_state.selected_event {
+                            if let Some(ev) = self.scheme_model.events.get(idx).cloned() {
+                                if ev.path.is_some() {
+                                    self.set_event_override(&ev.id, "");
+                                }
+                            }
+                        }
+                    }
+                    Some(MainHit::BrowseEvent) => {
+                        if let Some(idx) = self.main_state.selected_event {
+                            if let Some(ev) = self.scheme_model.events.get(idx).cloned() {
+                                if pa::sandbox_dir().is_none()
+                                    && env::var_os("NFUA_SOUND_PACTL").is_none()
+                                {
+                                    if let Ok(out) = Command::new("zenity")
+                                        .args([
+                                            "--file-selection",
+                                            "--title=Choose Sound File",
+                                            "--file-filter=Sound Files | *.wav *.oga *.ogg *.flac",
+                                        ])
+                                        .output()
+                                    {
+                                        if out.status.success() {
+                                            let chosen =
+                                                String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                            if !chosen.is_empty() && Path::new(&chosen).is_file() {
+                                                self.set_event_override(&ev.id, &chosen);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(MainHit::OpenCommunications) => {
+                        self.main_state.tab = MainTab::Communications;
+                        self.sync_meters();
+                    }
+                    Some(MainHit::BackToSounds) => {
+                        self.main_state.tab = MainTab::Sounds;
+                        self.sync_meters();
+                    }
+                    Some(MainHit::RefreshBtn) => {
+                        self.request_read();
+                    }
+                    Some(MainHit::CloseBtn) => {
+                        self.running = false;
+                    }
+                    _ => {}
+                }
+            }
+            Event::ButtonRelease(_) => {
+                if let Some((k, v)) = self.main_state.dragging_device_vol.take() {
+                    self.main_vol_debounce = None;
+                    self.send_device_volume_by_key(&k, v);
+                    self.main_dirty = true;
+                }
+                if let Some((si_idx, v)) = self.main_state.dragging_stream_vol.take() {
+                    self.main_vol_debounce = None;
+                    self.send_stream_volume(si_idx, v);
+                    self.main_dirty = true;
+                }
+                let was_scroll_drag = self.drag_dev_scroll.take().is_some()
+                    || self.drag_mixer_scroll.take().is_some()
+                    || self.drag_profiles_scroll.take().is_some()
+                    || self.drag_ev_scroll.take().is_some();
+                if was_scroll_drag {
+                    self.main_dirty = true;
+                }
+                if self.main_state.pressed_hit.is_some() {
+                    self.main_state.pressed_hit = None;
+                    self.main_dirty = true;
+                }
+            }
+            Event::KeyPress(kp) => {
+                let ks = self.pkeys.group0_keysym(kp.detail);
+                let ctrl = kp.state.contains(KeyButMask::CONTROL);
+                let shift = kp.state.contains(KeyButMask::SHIFT);
+                if self.main_state.show_about {
+                    if ks == XK_ESCAPE || ks == XK_RETURN || ks == XK_F1 {
+                        self.main_state.show_about = false;
+                        self.main_dirty = true;
+                    }
+                    return;
+                }
+                if ks == XK_ESCAPE {
+                    self.running = false;
+                } else if ks == XK_F1 {
+                    self.main_state.show_about = true;
+                    self.main_dirty = true;
+                } else if ks == XK_F5 {
+                    self.request_read();
+                } else if ks == XK_TAB && ctrl {
+                    let cur = MainTab::PRIMARY
+                        .iter()
+                        .position(|&t| t == self.main_state.tab)
+                        .unwrap_or(0);
+                    let next = if shift {
+                        (cur + MainTab::PRIMARY.len() - 1) % MainTab::PRIMARY.len()
+                    } else {
+                        (cur + 1) % MainTab::PRIMARY.len()
+                    };
+                    self.main_state.tab = MainTab::PRIMARY[next];
+                    self.sync_meters();
+                    self.main_dirty = true;
+                } else if !ctrl && (b'1' as u32..=b'5' as u32).contains(&ks) {
+                    let idx = (ks - b'1' as u32) as usize;
+                    self.main_state.tab = MainTab::PRIMARY[idx];
+                    self.sync_meters();
+                    self.main_dirty = true;
+                } else if ks == XK_UP || ks == XK_DOWN {
+                    let delta: isize = if ks == XK_UP { -1 } else { 1 };
+                    if let Some(dir) = self.main_state.tab.direction() {
+                        if let Some(sn) = self.snap.as_ref() {
+                            let shown = shown_devices(sn, dir, &self.settings);
+                            if !shown.is_empty() {
+                                let cur = self
+                                    .main_state
+                                    .selected_key(dir)
+                                    .and_then(|k| shown.iter().position(|d| d.key() == k));
+                                let next = match cur {
+                                    None => 0,
+                                    Some(i) => (i as isize + delta)
+                                        .clamp(0, shown.len() as isize - 1) as usize,
+                                };
+                                let nk = shown[next].key();
+                                self.main_state.set_selected_key(dir, Some(nk));
+                                self.main_dirty = true;
+                            }
+                        }
+                    } else if self.main_state.tab == MainTab::Sounds && !self.scheme_model.events.is_empty() {
+                        let len = self.scheme_model.events.len() as isize;
+                        let next = match self.main_state.selected_event {
+                            None => 0,
+                            Some(i) => (i as isize + delta).clamp(0, len - 1) as usize,
+                        };
+                        self.main_state.selected_event = Some(next);
+                        self.main_dirty = true;
+                    }
+                } else if ks == XK_RETURN || ks == XK_KP_ENTER {
+                    if let Some(dir) = self.main_state.tab.direction() {
+                        if let Some(k) = self.main_state.selected_key(dir).map(ToString::to_string) {
+                            self.open_props_by_key(&k, None, false);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_props_event(&mut self, idx: usize, ev: Event) {
+        if idx >= self.props_wins.len() {
+            return;
+        }
+        let win = self.props_wins[idx].win;
+        match ev {
+            Event::Expose(e) if e.count == 0 => {
+                self.props_wins[idx].dirty_paint = true;
+            }
+            Event::ConfigureNotify(e) => {
+                let nw = (e.width as u32).max(1);
+                let nh = (e.height as u32).max(1);
+                if nw != self.props_wins[idx].w || nh != self.props_wins[idx].h {
+                    self.props_wins[idx].w = nw;
+                    self.props_wins[idx].h = nh;
+                    self.props_wins[idx].dirty_paint = true;
+                }
+            }
+            Event::ClientMessage(cm) => {
+                if cm.type_ == self.atoms.wm_protocols
+                    && cm.data.as_data32()[0] == self.atoms.wm_delete_window
+                {
+                    self.close_props_at(idx);
+                }
+            }
+            Event::LeaveNotify(_) => {
+                if self.props_wins[idx].state.hover_hit.is_some() {
+                    self.props_wins[idx].state.hover_hit = None;
+                    self.props_wins[idx].dirty_paint = true;
+                }
+                self.props_wins[idx]
+                    .cursors
+                    .apply(&self.conn, win, CursorKind::Default);
+            }
+            Event::MotionNotify(m) => {
+                let (px, py) = (m.event_x as i32, m.event_y as i32);
+                if self.props_wins[idx].state.dragging_master {
+                    if let Some(r) = self.props_wins[idx].layout.master_slider_rect {
+                        let nv = slider_value_from_x(r, px, self.scale);
+                        if nv != self.props_wins[idx].state.slider_val {
+                            let bal = self.props_wins[idx].state.balanced_for_master(nv);
+                            self.props_wins[idx].state.slider_val = nv;
+                            self.props_wins[idx].state.vol_text = nv.to_string();
+                            self.props_wins[idx].state.real_levels = bal;
+                            self.props_wins[idx].vol_debounce =
+                                Some(Instant::now() + Duration::from_millis(40));
+                            self.props_wins[idx].dirty_paint = true;
+                        }
+                    }
+                    return;
+                }
+                if let Some(ci) = self.props_wins[idx].state.dragging_chan {
+                    if let Some((_, r)) = self.props_wins[idx]
+                        .layout
+                        .chan_slider_rects
+                        .iter()
+                        .find(|(c, _)| *c == ci)
+                        .copied()
+                    {
+                        let nv = slider_value_from_x(r, px, self.scale);
+                        if let Some(slot) = self.props_wins[idx].state.real_levels.get_mut(ci) {
+                            if *slot != nv {
+                                *slot = nv;
+                                let top = self.props_wins[idx]
+                                    .state
+                                    .real_levels
+                                    .iter()
+                                    .copied()
+                                    .max()
+                                    .unwrap_or(0);
+                                self.props_wins[idx].state.slider_val = top.clamp(0, 100);
+                                self.props_wins[idx].state.vol_text = top.to_string();
+                                self.props_wins[idx].vol_debounce =
+                                    Some(Instant::now() + Duration::from_millis(40));
+                                self.props_wins[idx].dirty_paint = true;
+                            }
+                        }
+                    }
+                    return;
+                }
+                let hit = self.props_wins[idx].layout.hit_test(px, py);
+                if hit != self.props_wins[idx].state.hover_hit {
+                    self.props_wins[idx].state.hover_hit = hit;
+                    self.props_wins[idx].dirty_paint = true;
+                }
+                let ck = if hit == Some(PropsHit::VolEdit) {
+                    CursorKind::IBeam
+                } else {
+                    CursorKind::Default
+                };
+                self.props_wins[idx].cursors.apply(&self.conn, win, ck);
+            }
+            Event::ButtonPress(bp) => {
+                let (px, py) = (bp.event_x as i32, bp.event_y as i32);
+                // Wheel on sliders with 45 ms burst coalescing (1 notch = +/- 5%)
+                if bp.detail == 4 || bp.detail == 5 {
+                    let dir = if bp.detail == 4 { 1 } else { -1 };
+                    let now = Instant::now();
+                    if now.duration_since(self.last_wheel_time).as_millis() < WHEEL_BURST_MS
+                        && dir == self.last_wheel_dir
+                    {
+                        return;
+                    }
+                    self.last_wheel_time = now;
+                    self.last_wheel_dir = dir;
+                    if self.props_wins[idx].state.gone {
+                        return;
+                    }
+                    let hit = self.props_wins[idx].layout.hit_test(px, py);
+                    if hit == Some(PropsHit::MasterSlider) {
+                        let nv = (self.props_wins[idx].state.slider_val + dir * 5).clamp(0, 100);
+                        let bal = self.props_wins[idx].state.balanced_for_master(nv);
+                        self.props_wins[idx].state.slider_val = nv;
+                        self.props_wins[idx].state.vol_text = nv.to_string();
+                        self.props_wins[idx].state.real_levels = bal.clone();
+                        self.props_wins[idx].dirty_paint = true;
+                        self.send_props_volume(idx, bal);
+                    } else if let Some(PropsHit::BalanceSlider(ci)) = hit {
+                        if let Some(slot) = self.props_wins[idx].state.real_levels.get_mut(ci) {
+                            *slot = (*slot + dir * 5).clamp(0, 100);
+                            let vals = self.props_wins[idx].state.real_levels.clone();
+                            let top = vals.iter().copied().max().unwrap_or(0);
+                            self.props_wins[idx].state.slider_val = top.clamp(0, 100);
+                            self.props_wins[idx].state.vol_text = top.to_string();
+                            self.props_wins[idx].dirty_paint = true;
+                            self.send_props_volume(idx, vals);
+                        }
+                    }
+                    return;
+                }
+                if bp.detail != 1 {
+                    return;
+                }
+                let hit = self.props_wins[idx].layout.hit_test(px, py);
+                self.props_wins[idx].state.vol_focused = hit == Some(PropsHit::VolEdit);
+                self.props_wins[idx].state.pressed_hit = hit;
+                self.props_wins[idx].dirty_paint = true;
+
+                let gone = self.props_wins[idx].state.gone;
+                match hit {
+                    Some(PropsHit::Tab(t)) => {
+                        self.props_wins[idx].state.tab = t;
+                    }
+                    Some(PropsHit::CancelBtn) => {
+                        self.close_props_at(idx);
+                    }
+                    Some(PropsHit::ApplyBtn) if !gone => {
+                        self.apply_props(idx);
+                    }
+                    Some(PropsHit::OkBtn) => {
+                        self.apply_props(idx);
+                        self.close_props_at(idx);
+                    }
+                    Some(PropsHit::DevMgrProps) if !gone => {
+                        let pkey = self.props_wins[idx].state.device_key.clone();
+                        if let (Some(exe), Some(sn)) = (self.devmgr_bin.as_ref(), self.snap.as_ref()) {
+                            if let Some(sysfs) = sn
+                                .device_by_key(&pkey)
+                                .and_then(|d| d.card_name.as_ref())
+                                .and_then(|cn| sn.cards.get(cn))
+                                .and_then(|c| c.sysfs_path.as_ref())
+                            {
+                                let _ = Command::new(exe)
+                                    .args(["--device", sysfs])
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .spawn();
+                            }
+                        }
+                    }
+                    Some(PropsHit::PortCombo) if !gone => {
+                        let anchor = self.props_wins[idx].layout.port_combo_rect;
+                        let pkey = self.props_wins[idx].state.device_key.clone();
+                        let cur = self.props_wins[idx].state.selected_port.clone();
+                        if let (Some(anchor), Some(dev)) = (
+                            anchor,
+                            self.snap.as_ref().and_then(|s| s.device_by_key(&pkey)).cloned(),
+                        ) {
+                            let items: Vec<MenuItem> = dev
+                                .ports
+                                .iter()
+                                .map(|p| {
+                                    let lbl = if p.availability == "not available" {
+                                        format!("{} (unplugged)", p.description)
+                                    } else {
+                                        p.description.clone()
+                                    };
+                                    MenuItem::action(p.name.clone(), lbl).with_mark(
+                                        if p.name == cur {
+                                            MenuMark::Check
+                                        } else {
+                                            MenuMark::None
+                                        },
+                                    )
+                                })
+                                .collect();
+                            if let Some(picked) = self.show_dropdown_at(win, anchor, items) {
+                                if idx < self.props_wins.len() {
+                                    self.props_wins[idx].state.selected_port = picked;
+                                    self.props_wins[idx].state.dirty.insert("port");
+                                    self.props_wins[idx].dirty_paint = true;
+                                }
+                            }
+                        }
+                    }
+                    Some(PropsHit::ProfileCombo) if !gone => {
+                        let anchor = self.props_wins[idx].layout.profile_combo_rect;
+                        let pkey = self.props_wins[idx].state.device_key.clone();
+                        let cur = self.props_wins[idx].state.selected_profile.clone();
+                        let dir = self.props_wins[idx].state.direction;
+                        let card = self
+                            .snap
+                            .as_ref()
+                            .and_then(|s| s.device_by_key(&pkey))
+                            .and_then(|d| d.card_name.as_ref())
+                            .and_then(|cn| self.snap.as_ref().and_then(|s| s.cards.get(cn)))
+                            .cloned();
+                        if let (Some(anchor), Some(c)) = (anchor, card) {
+                            let items: Vec<MenuItem> = c
+                                .profiles
+                                .iter()
+                                .map(|p| {
+                                    let lbl = if !p.available {
+                                        format!("{} (unavailable)", p.description)
+                                    } else {
+                                        p.description.clone()
+                                    };
+                                    MenuItem::action(p.name.clone(), lbl)
+                                        .with_enabled(p.available)
+                                        .with_mark(if p.name == cur {
+                                            MenuMark::Check
+                                        } else {
+                                            MenuMark::None
+                                        })
+                                })
+                                .collect();
+                            if let Some(picked) = self.show_dropdown_at(win, anchor, items) {
+                                if idx < self.props_wins.len() {
+                                    self.props_wins[idx].state.usage_enabled =
+                                        c.has(dir, Some(&picked));
+                                    self.props_wins[idx].state.selected_profile = picked;
+                                    self.props_wins[idx].state.dirty.insert("profile");
+                                    self.props_wins[idx].dirty_paint = true;
+                                }
+                            }
+                        }
+                    }
+                    Some(PropsHit::UsageCombo) if !gone => {
+                        let anchor = self.props_wins[idx].layout.usage_combo_rect;
+                        let pkey = self.props_wins[idx].state.device_key.clone();
+                        let cur_on = self.props_wins[idx].state.usage_enabled;
+                        let dir = self.props_wins[idx].state.direction;
+                        let card = self
+                            .snap
+                            .as_ref()
+                            .and_then(|s| s.device_by_key(&pkey))
+                            .and_then(|d| d.card_name.as_ref())
+                            .and_then(|cn| self.snap.as_ref().and_then(|s| s.cards.get(cn)))
+                            .cloned();
+                        if let (Some(anchor), Some(c)) = (anchor, card) {
+                            let items = vec![
+                                MenuItem::action("on", "Use this device (enable)").with_mark(
+                                    if cur_on {
+                                        MenuMark::Check
+                                    } else {
+                                        MenuMark::None
+                                    },
+                                ),
+                                MenuItem::action("off", "Don't use this device (disable)")
+                                    .with_mark(if !cur_on {
+                                        MenuMark::Check
+                                    } else {
+                                        MenuMark::None
+                                    }),
+                            ];
+                            if let Some(picked) = self.show_dropdown_at(win, anchor, items) {
+                                if idx < self.props_wins.len() {
+                                    let want = picked == "on";
+                                    if want != cur_on {
+                                        let target = if want {
+                                            let mem = pa::remembered_profile(&c.name, dir);
+                                            pa::enable_profile(&c, dir, mem.as_deref())
+                                        } else {
+                                            Some(pa::disable_profile(&c, dir))
+                                        };
+                                        if let Some(t) = target {
+                                            self.props_wins[idx].state.selected_profile = t.clone();
+                                            self.props_wins[idx].state.usage_enabled =
+                                                c.has(dir, Some(&t));
+                                            self.props_wins[idx].state.dirty.insert("profile");
+                                            self.props_wins[idx].dirty_paint = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(PropsHit::MasterSlider) if !gone => {
+                        if let Some(r) = self.props_wins[idx].layout.master_slider_rect {
+                            let nv = slider_value_from_x(r, px, self.scale);
+                            let bal = self.props_wins[idx].state.balanced_for_master(nv);
+                            self.props_wins[idx].state.dragging_master = true;
+                            self.props_wins[idx].state.slider_val = nv;
+                            self.props_wins[idx].state.vol_text = nv.to_string();
+                            self.props_wins[idx].state.real_levels = bal;
+                            self.props_wins[idx].vol_debounce =
+                                Some(Instant::now() + Duration::from_millis(40));
+                            self.props_wins[idx].dirty_paint = true;
+                        }
+                    }
+                    Some(PropsHit::BalanceSlider(ci)) if !gone => {
+                        if let Some((_, r)) = self.props_wins[idx]
+                            .layout
+                            .chan_slider_rects
+                            .iter()
+                            .find(|(c, _)| *c == ci)
+                            .copied()
+                        {
+                            let nv = slider_value_from_x(r, px, self.scale);
+                            self.props_wins[idx].state.dragging_chan = Some(ci);
+                            if let Some(slot) = self.props_wins[idx].state.real_levels.get_mut(ci) {
+                                *slot = nv;
+                            }
+                            let top = self.props_wins[idx]
+                                .state
+                                .real_levels
+                                .iter()
+                                .copied()
+                                .max()
+                                .unwrap_or(0);
+                            self.props_wins[idx].state.slider_val = top.clamp(0, 100);
+                            self.props_wins[idx].state.vol_text = top.to_string();
+                            self.props_wins[idx].vol_debounce =
+                                Some(Instant::now() + Duration::from_millis(40));
+                            self.props_wins[idx].dirty_paint = true;
+                        }
+                    }
+                    Some(PropsHit::MuteBtn) if !gone => {
+                        let new_mute = !self.props_wins[idx].state.muted;
+                        self.props_wins[idx].state.muted = new_mute;
+                        self.props_wins[idx].dirty_paint = true;
+                        let pkey = self.props_wins[idx].state.device_key.clone();
+                        if let Some(dev) =
+                            self.snap.as_ref().and_then(|s| s.device_by_key(&pkey)).cloned()
+                        {
+                            self.worker.add(None, move || BgEvent::ActionDone {
+                                props_key: Some(pkey),
+                                what: "toggle mute".to_string(),
+                                res: pa::set_mute(&dev, new_mute),
+                            });
+                        }
+                    }
+                    Some(PropsHit::BalanceBtn) if !gone => {
+                        self.props_wins[idx].state.balance_open =
+                            !self.props_wins[idx].state.balance_open;
+                        self.props_wins[idx].dirty_paint = true;
+                    }
+                    Some(PropsHit::AdvTestBtn) if !gone => {
+                        let pkey = self.props_wins[idx].state.device_key.clone();
+                        if let Some(dev) =
+                            self.snap.as_ref().and_then(|s| s.device_by_key(&pkey)).cloned()
+                        {
+                            if !dev.unplugged() {
+                                let sig = self.scheme_model.test_signal.clone();
+                                self.play_sound(sig.as_deref(), Some(&dev.name));
+                            }
+                        }
+                    }
+                    Some(PropsHit::ListenCheck) if !gone => {
+                        self.props_wins[idx].state.listen_checked =
+                            !self.props_wins[idx].state.listen_checked;
+                        self.props_wins[idx].state.dirty.insert("listen");
+                        self.props_wins[idx].dirty_paint = true;
+                    }
+                    Some(PropsHit::ThroughCombo) if !gone && self.props_wins[idx].state.listen_checked => {
+                        let anchor = self.props_wins[idx].layout.through_combo_rect;
+                        let cur = self.props_wins[idx].state.through_sink.clone();
+                        if let Some(anchor) = anchor {
+                            let mut items = vec![MenuItem::action("", "Default Playback Device")
+                                .with_mark(if cur.is_empty() {
+                                    MenuMark::Check
+                                } else {
+                                    MenuMark::None
+                                })];
+                            if let Some(ref sn) = self.snap {
+                                for d in &sn.playback {
+                                    if d.disabled {
+                                        continue;
+                                    }
+                                    let lbl = format!("{} ({})", d.title(&sn.cards), d.controller(&sn.cards));
+                                    items.push(MenuItem::action(d.name.clone(), lbl).with_mark(
+                                        if d.name == cur {
+                                            MenuMark::Check
+                                        } else {
+                                            MenuMark::None
+                                        },
+                                    ));
+                                }
+                            }
+                            if let Some(picked) = self.show_dropdown_at(win, anchor, items) {
+                                if idx < self.props_wins.len() {
+                                    self.props_wins[idx].state.through_sink = picked;
+                                    self.props_wins[idx].state.dirty.insert("listen");
+                                    self.props_wins[idx].dirty_paint = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::ButtonRelease(_) => {
+                let was_master = self.props_wins[idx].state.dragging_master;
+                let was_chan = self.props_wins[idx].state.dragging_chan.is_some();
+                self.props_wins[idx].state.dragging_master = false;
+                self.props_wins[idx].state.dragging_chan = None;
+                self.props_wins[idx].state.pressed_hit = None;
+                if was_master || was_chan {
+                    self.props_wins[idx].vol_debounce = None;
+                    let vals = self.props_wins[idx].state.real_levels.clone();
+                    self.send_props_volume(idx, vals);
+                }
+                self.props_wins[idx].dirty_paint = true;
+            }
+            Event::KeyPress(kp) => {
+                let ks = self.pkeys.group0_keysym(kp.detail);
+                if ks == XK_ESCAPE {
+                    self.close_props_at(idx);
+                    return;
+                }
+                if self.props_wins[idx].state.vol_focused && !self.props_wins[idx].state.gone {
+                    if ks == XK_BACKSPACE {
+                        self.props_wins[idx].state.vol_text.pop();
+                        self.props_wins[idx].dirty_paint = true;
+                    } else if ks == XK_RETURN || ks == XK_KP_ENTER {
+                        if let Ok(v) = self.props_wins[idx].state.vol_text.trim().parse::<i32>() {
+                            let clamped = v.clamp(0, 100);
+                            let bal = self.props_wins[idx].state.balanced_for_master(clamped);
+                            self.props_wins[idx].state.slider_val = clamped;
+                            self.props_wins[idx].state.vol_text = clamped.to_string();
+                            self.props_wins[idx].state.real_levels = bal.clone();
+                            self.props_wins[idx].dirty_paint = true;
+                            self.send_props_volume(idx, bal);
+                        } else {
+                            self.props_wins[idx].state.vol_text =
+                                self.props_wins[idx].state.slider_val.to_string();
+                            self.props_wins[idx].dirty_paint = true;
+                        }
+                    } else if (b'0' as u32..=b'9' as u32).contains(&ks) {
+                        if self.props_wins[idx].state.vol_text.len() < 3 {
+                            self.props_wins[idx]
+                                .state
+                                .vol_text
+                                .push((ks as u8) as char);
+                            self.props_wins[idx].dirty_paint = true;
+                        }
+                    }
+                    return;
+                }
+                if ks == XK_SPACE && self.props_wins[idx].state.tab == PropsTab::Listen && !self.props_wins[idx].state.gone {
+                    self.props_wins[idx].state.listen_checked =
+                        !self.props_wins[idx].state.listen_checked;
+                    self.props_wins[idx].state.dirty.insert("listen");
+                    self.props_wins[idx].dirty_paint = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn event_window(ev: &Event) -> Option<Window> {
+        match ev {
+            Event::Expose(e) => Some(e.window),
+            Event::ConfigureNotify(e) => Some(e.window),
+            Event::PropertyNotify(e) => Some(e.window),
+            Event::ClientMessage(e) => Some(e.window),
+            Event::ButtonPress(e) => Some(e.event),
+            Event::ButtonRelease(e) => Some(e.event),
+            Event::MotionNotify(e) => Some(e.event),
+            Event::KeyPress(e) => Some(e.event),
+            Event::LeaveNotify(e) => Some(e.event),
+            Event::FocusIn(e) => Some(e.event),
+            Event::FocusOut(e) => Some(e.event),
+            _ => None,
+        }
+    }
+}
+
+fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
+    shm_surface::configure_glibc_allocator();
+    unsafe {
+        libc::signal(libc::SIGTERM, on_sig as *const () as usize as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_sig as *const () as usize as libc::sighandler_t);
+    }
+
+    // Single-instance check unless --standalone or --shot
+    let _inst_lock: Option<InstanceLock> = if !opts.standalone && opts.shot.is_none() {
+        let hand_line = if let Some(ref dev) = opts.device {
+            format!("DEVICE\t{dev}")
+        } else if let Some(tab) = opts.tab {
+            format!("TAB\t{}", tab.as_str())
+        } else {
+            "SHOW".to_string()
+        };
+        if let Some(reply) = ask_open_instance(&hand_line, Duration::from_secs(3)) {
+            if let Some(err) = reply.strip_prefix("ERR ") {
+                eprintln!("{APP}: {err}");
+                return 1;
+            }
+            return 0;
+        }
+        match InstanceLock::acquire_app(APP) {
+            Ok(Some(lk)) => Some(lk),
+            Ok(None) => {
+                // Another instance holds the lock; hand over once its socket is ready
+                let dl = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < dl {
+                    if let Some(reply) = ask_open_instance(&hand_line, Duration::from_millis(500)) {
+                        return if reply.starts_with("ERR") { 1 } else { 0 };
+                    }
+                    thread::sleep(Duration::from_millis(30));
+                }
+                return 1;
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let (conn, screen_num) = match RustConnection::connect(None) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{APP}: X11 connect failed: {e}");
+            return 1;
+        }
+    };
+    let atoms = match X11Atoms::intern(&conn) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{APP}: X11 atoms failed: {e}");
+            return 1;
+        }
+    };
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let root_depth = screen.root_depth;
+    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let pkeys = PhysicalKeys::from_connection(&conn);
+
+    let mut text = match TextEngine::new(None) {
+        Some(t) => t,
+        None => {
+            eprintln!("{APP}: TextEngine init failed");
+            return 1;
+        }
+    };
+    text.set_mode(match shell_theme::font_smoothing() {
+        FontSmoothing::Off => TextMode::HardPixel,
+        FontSmoothing::On => TextMode::Smooth,
+    });
+
+    let settings = sounds::load_settings();
+    let st_snap = shell_theme::current_theme();
+    let light = resolve_light(
+        opts.theme_override.as_deref().unwrap_or(&settings.theme),
+        &st_snap,
+    );
+    let pal = Palette::for_mode(light, &st_snap.accent);
+    let scheme_model = sounds::read_scheme(&settings);
+
+    let def_w = ((MAIN_DEFAULT_W as f32) * scale).round() as u32;
+    let def_h = ((MAIN_DEFAULT_H as f32) * scale).round() as u32;
+    let min_w = ((MAIN_MIN_W as f32) * scale).round() as u32;
+    let min_h = ((MAIN_MIN_H as f32) * scale).round() as u32;
+    let geom = load_saved_geom(&conn, screen_num, "main", def_w, def_h, min_w, min_h);
+
+    let (main_win, main_gc) = match create_managed_window(
+        &conn, screen_num, &atoms, geom, min_w, min_h, TITLE, None,
+    ) {
+        Ok(wg) => wg,
+        Err(e) => {
+            eprintln!("{APP}: create_window failed: {e}");
+            return 1;
+        }
+    };
+
+    let wake = match WakePipe::new() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{APP}: {e}");
+            return 1;
+        }
+    };
+    let waker = wake.waker();
+    let (bg_tx, bg_rx) = mpsc::channel();
+    let worker = JobWorker::new(bg_tx.clone(), waker);
+
+    let mut main_surf = ShmSurface::new(&conn);
+    main_surf.ensure_size(&conn, geom.w, geom.h);
+    let main_cursors = ThemedCursors::load(&conn, screen_num, scale);
+
+    let mut main_state = MainViewState::default();
+    if let Some(t) = opts.tab {
+        main_state.tab = t;
+    }
+
+    // Bind Unix socket unless --standalone / --shot
+    let sock_path = socket_path();
+    let sock_listener: Option<UnixListener> = if !opts.standalone && opts.shot.is_none() {
+        let _ = fs::remove_file(&sock_path);
+        if let Some(p) = sock_path.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        UnixListener::bind(&sock_path).ok().map(|l| {
+            let _ = l.set_nonblocking(true);
+            l
+        })
+    } else {
+        None
+    };
+
+    let debounce_ms = env::var("NFUA_SOUND_DEBOUNCE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120u64);
+    let retry_ms = env::var("NFUA_SOUND_RETRY_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3000u64);
+
+    let mut app = AppRuntime {
+        conn,
+        screen_num,
+        root,
+        root_depth,
+        atoms,
+        scale,
+        pkeys,
+        text,
+        icons: SoundIconCache::new(),
+        ctx_icons: IconLoader::new(),
+        settings,
+        theme_override: opts.theme_override,
+        pal,
+        scheme_model,
+        snap: None,
+        reads: 0,
+        reading: false,
+        want_read: false,
+        main_win,
+        main_gc,
+        main_surf,
+        main_cursors,
+        main_state,
+        main_layout: MainLayout::default(),
+        main_w: geom.w,
+        main_h: geom.h,
+        main_dirty: true,
+        props_wins: Vec::new(),
+        waiting_devices: Vec::new(),
+        worker,
+        bg_rx,
+        bg_tx,
+        waker,
+        sub: None,
+        meters: HashMap::new(),
+        players: Vec::new(),
+        debounce_at: None,
+        retry_at: None,
+        main_vol_debounce: None,
+        debounce_ms,
+        retry_ms,
+        last_click_time: Instant::now() - Duration::from_secs(10),
+        last_click_row: None,
+        last_ev_click_time: Instant::now() - Duration::from_secs(10),
+        last_ev_click_row: None,
+        last_wheel_time: Instant::now() - Duration::from_secs(10),
+        last_wheel_dir: 0,
+        drag_dev_scroll: None,
+        drag_mixer_scroll: None,
+        drag_profiles_scroll: None,
+        drag_ev_scroll: None,
+        devmgr_bin: find_devmgr_bin(),
+        running: true,
+        painted_once: false,
+    };
+
+    // Deterministic --shot mode reads synchronously for instant complete frame capture
+    if let Some(ref shot_path) = opts.shot {
+        match pa::read() {
+            Ok(sn) => {
+                app.snap = Some(sn);
+                app.reads = 1;
+            }
+            Err(e) => {
+                app.main_state.error = Some(e);
+                app.reads = 1;
+            }
+        }
+        if let Some(ref dev_name) = opts.device {
+            if let Some(sn) = app.snap.as_ref() {
+                if let Some(dev) = sn.find(dev_name) {
+                    let mut ps = PropsState::from_device(dev, sn);
+                    if let Some(pt) = opts.props_tab {
+                        if ps.visible_tabs(Some(dev)).contains(&pt) {
+                            ps.tab = pt;
+                        }
+                    }
+                    if opts.balance {
+                        ps.balance_open = true;
+                    }
+                    let mut psurf = ShmSurface::new(&app.conn);
+                    let pdef_w = ((PROPS_DEFAULT_W as f32) * app.scale).round() as u32;
+                    let pdef_h = ((PROPS_DEFAULT_H as f32) * app.scale).round() as u32;
+                    psurf.ensure_size(&app.conn, pdef_w, pdef_h);
+                    render_props_dialog(
+                        &mut psurf,
+                        &mut app.text,
+                        &mut app.icons,
+                        &ps,
+                        Some(dev),
+                        Some(sn),
+                        app.devmgr_bin.is_some(),
+                        &app.pal,
+                        app.scale,
+                    );
+                    let _ = psurf.save_png(shot_path);
+                    psurf.release(&app.conn);
+                    app.main_surf.release(&app.conn);
+                    return 0;
+                }
+            }
+        }
+        app.render_main();
+        let _ = app.main_surf.save_png(shot_path);
+        app.main_surf.release(&app.conn);
+        return 0;
+    }
+
+    // Paint initial frame BEFORE map_window (zero ghost flash!) and launch parallel async pa::read()
+    if let Some(ref dev_name) = opts.device {
+        app.waiting_devices.push(dev_name.clone());
+    }
+    app.request_read();
+    app.render_main();
+    let _ = app.conn.map_window(app.main_win);
+    app.render_main();
+    let _ = app.conn.sync();
+    app.sub = spawn_subscribe(app.bg_tx.clone(), app.waker);
+
+    if let Some(ref rf) = opts.ready_file {
+        let _ = fs::write(rf, format!("{}\n", std::process::id()));
+    }
+
+    let xfd = app.conn.stream().as_raw_fd();
+    let wfd = wake.read_fd;
+    let sfd = sock_listener.as_ref().map(|l| l.as_raw_fd()).unwrap_or(-1);
+
+    while app.running && !STOP.load(Ordering::SeqCst) {
+        // 1. Drain X11 events (coalesce MotionNotify for 160 Hz smoothness!)
+        let mut pending_motion: Option<(Window, Event)> = None;
+        while let Ok(Some(ev)) = app.conn.poll_for_event() {
+            if let Event::MotionNotify(m) = ev {
+                pending_motion = Some((m.event, Event::MotionNotify(m)));
+                continue;
+            }
+            if let Some((mw, mev)) = pending_motion.take() {
+                if mw == app.main_win {
+                    app.handle_main_event(mev);
+                } else if let Some(pi) = app.props_wins.iter().position(|p| p.win == mw) {
+                    app.handle_props_event(pi, mev);
+                }
+            }
+            if let Some(w) = AppRuntime::event_window(&ev) {
+                if w == app.main_win {
+                    app.handle_main_event(ev);
+                } else if let Some(pi) = app.props_wins.iter().position(|p| p.win == w) {
+                    app.handle_props_event(pi, ev);
+                }
+            }
+            if !app.running {
+                break;
+            }
+        }
+        if let Some((mw, mev)) = pending_motion.take() {
+            if mw == app.main_win {
+                app.handle_main_event(mev);
+            } else if let Some(pi) = app.props_wins.iter().position(|p| p.win == mw) {
+                app.handle_props_event(pi, mev);
+            }
+        }
+
+        // 2. Drain background worker / subscribe / meter events
+        wake.drain();
+        app.handle_bg_events();
+
+        // 3. Accept Unix IPC socket commands
+        if let Some(ref listener) = sock_listener {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() && !line.is_empty() {
+                    let reply = app.handle_ipc_line(&line, keys);
+                    let _ = writeln!(&mut stream, "{reply}");
+                    let _ = stream.flush();
+                }
+            }
+        }
+
+        // 4. Timers (subscribe debounce, server retry, slider volume debounce, player reap)
+        let now = Instant::now();
+        if let Some(at) = app.debounce_at {
+            if now >= at {
+                app.debounce_at = None;
+                app.request_read();
+            }
+        }
+        if let Some(at) = app.retry_at {
+            if now >= at {
+                app.retry_at = None;
+                app.request_read();
+            }
+        }
+        let main_vol_due = app
+            .main_vol_debounce
+            .as_ref()
+            .is_some_and(|(at, _)| now >= *at);
+        if main_vol_due {
+            if let Some((_, target)) = app.main_vol_debounce.take() {
+                match target {
+                    MainVolTarget::Device(k, v) => app.send_device_volume_by_key(&k, v),
+                    MainVolTarget::Stream(id, v) => app.send_stream_volume(id, v),
+                }
+            }
+        }
+        let mut due_vols = Vec::new();
+        for (pi, pw) in app.props_wins.iter_mut().enumerate() {
+            if let Some(at) = pw.vol_debounce {
+                if now >= at {
+                    pw.vol_debounce = None;
+                    due_vols.push((pi, pw.state.real_levels.clone()));
+                }
+            }
+        }
+        for (pi, vals) in due_vols {
+            app.send_props_volume(pi, vals);
+        }
+        app.reap_finished_players();
+
+        // 5. Repaint dirty windows atomically
+        if app.running {
+            if app.main_dirty {
+                app.render_main();
+            }
+            for pi in 0..app.props_wins.len() {
+                if app.props_wins[pi].dirty_paint {
+                    app.render_props_at(pi);
+                }
+            }
+        }
+        if !app.running {
+            break;
+        }
+
+        // 6. Compute next timeout and poll(2) cleanly
+        let mut timeout_ms: i32 = 250;
+        for at in [
+            app.debounce_at,
+            app.retry_at,
+            app.main_vol_debounce.as_ref().map(|(t, _)| *t),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(app.props_wins.iter().filter_map(|p| p.vol_debounce))
+        {
+            let rem = at.saturating_duration_since(Instant::now()).as_millis() as i32;
+            timeout_ms = timeout_ms.min(rem.max(5));
+        }
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: xfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: sfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if sfd >= 0 { 3 } else { 2 };
+        unsafe {
+            libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms);
+        }
+    }
+
+    // Clean shutdown: save window geometries, reap all children, free X11 resources, remove socket
+    if let Some(g) = query_outer_geom(&app.conn, app.main_win, app.root, &app.atoms, app.main_w, app.main_h) {
+        save_geom("main", g);
+    }
+    while !app.props_wins.is_empty() {
+        app.close_props_at(0);
+    }
+    app.stop_all_children();
+    app.worker.shutdown();
+    app.main_cursors.release(&app.conn);
+    app.main_surf.release(&app.conn);
+    let _ = app.conn.free_gc(app.main_gc);
+    let _ = app.conn.destroy_window(app.main_win);
+    let _ = app.conn.flush();
+    if sock_listener.is_some() {
+        let _ = fs::remove_file(&sock_path);
+    }
+    0
+}
+
+fn print_help() {
+    println!(
+        "\
+NFUA OS Audio Center for PipeWire / PulseAudio.
+
+    nfua-sound                         open Audio Center, or bring the open window to front
+    nfua-sound --tab playback|recording|mixer|profiles|sounds|communications
+                                       open (or switch the open window to) that tab
+    nfua-sound --device NAME           open the Properties of a device (sink/source name,
+                                       title such as \"Speakers\" / \"MON27Q\", or card name)
+    nfua-sound --play EVENT [--wait]   play an enabled desktop event sound
+    nfua-sound --list [--json]         print the devices as Audio Center sees them (no window)
+    nfua-sound --status [--json]       JSON: running/stopped, counts, defaults, theme, settings
+    nfua-sound --get KEY / --set KEY=VALUE / --keys
+                                       theme, show_disabled, show_disconnected,
+                                       enable_event_sounds, sound_scheme
+    nfua-sound --quit                  close the open window
+    nfua-sound --standalone            open an isolated instance without IPC hand-over"
+    );
+}
+
+pub fn __nfua_applet_main() -> std::process::ExitCode {
+    std::process::Termination::report(__nfua_orig_main())
+}
+
+fn __nfua_orig_main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("nfua-sound-rs 0.1.0");
+        return;
+    }
+    if args.first().is_some_and(|a| a == "--help" || a == "-h") {
+        print_help();
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--play") {
+        let blocking = args.iter().any(|a| a == "--wait");
+        let rest: Vec<&String> = args[1..].iter().filter(|a| a.as_str() != "--wait").collect();
+        if rest.len() != 1 || rest[0].trim().is_empty() {
+            eprintln!("{APP}: --play needs an event name");
+            std::process::exit(2);
+        }
+        let st = sounds::load_settings();
+        sounds::play_event(rest[0], None, &st, blocking);
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--list") {
+        let as_json = args.iter().any(|a| a == "--json");
+        std::process::exit(run_list(as_json));
+    }
+    if args.first().map(String::as_str) == Some("--quit") {
+        let _ = ask_open_instance("QUIT", Duration::from_secs(3));
+        return;
+    }
+
+    let keys = build_keys();
+    let cfg = sounds::cfg_path();
+    let sock = socket_path();
+    if args.first().is_some_and(|a| {
+        matches!(
+            a.as_str(),
+            "--status" | "--get" | "--set" | "--keys"
+        )
+    }) {
+        // Custom --set validation for sound_scheme & xfconf sync
+        if args[0] == "--set" {
+            let mut pairs = Vec::new();
+            for item in &args[1..] {
+                let Some((k, v)) = item.split_once('=') else {
+                    eprintln!("{APP}: --set expects KEY=VALUE");
+                    std::process::exit(2);
+                };
+                if k == "sound_scheme" {
+                    if let Err(e) = sounds::parse_scheme(v) {
+                        eprintln!("{APP}: {e}");
+                        std::process::exit(2);
+                    }
+                }
+                pairs.push((k.to_string(), v.to_string()));
+            }
+            if let Some(code) = cli::try_offline_hooks(&args, &sock, &cfg, &keys) {
+                if code == 0 {
+                    let mut patch = Map::new();
+                    let mut sync_en = None;
+                    let mut sync_th = None;
+                    for (k, v) in pairs {
+                        if k == "sound_scheme" {
+                            if let Ok(parsed) = sounds::parse_scheme(&v) {
+                                patch.insert("sound_scheme".to_string(), json!(parsed));
+                                if parsed != "none" && parsed != "custom" {
+                                    patch.insert("sound_base".to_string(), json!(parsed));
+                                    patch.insert("sound_overrides".to_string(), json!({}));
+                                }
+                                sync_th = Some(parsed);
+                            }
+                        } else if k == "enable_event_sounds" {
+                            sync_en = Some(matches!(
+                                v.to_ascii_lowercase().as_str(),
+                                "1" | "true" | "yes" | "on"
+                            ));
+                        }
+                    }
+                    if !patch.is_empty() {
+                        sounds::save_setting_patch(&patch);
+                    }
+                    if sync_en.is_some() || sync_th.is_some() {
+                        sounds::sync_xfconf(sync_en, sync_th.as_deref());
+                    }
+                }
+                std::process::exit(code);
+            }
+        }
+        if args[0] == "--status" {
+            if let Some(reply) = ask_open_instance("STATUS", Duration::from_secs(2)) {
+                println!("{reply}");
+                return;
+            }
+            let cur = config::read(&cfg);
+            let mut out = Map::new();
+            out.insert("app".to_string(), json!(APP));
+            out.insert("running".to_string(), json!(false));
+            out.insert("settings".to_string(), Value::Object(keys.effective(&cur)));
+            for (k, v) in stopped_status_extra() {
+                out.insert(k, v);
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&Value::Object(out)).unwrap_or_default()
+            );
+            return;
+        }
+        if let Some(code) = cli::try_offline_hooks(&args, &sock, &cfg, &keys) {
+            std::process::exit(code);
+        }
+    }
+
+    let opts = match parse_launch_opts(&args) {
+        Ok(o) => o,
+        Err((msg, code)) => {
+            eprintln!("{msg}");
+            std::process::exit(code);
+        }
+    };
+    std::process::exit(run_gui(opts, &keys));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_text_classic_wording() {
+        assert_eq!(
+            pa::format_text("s32le 2ch 48000Hz"),
+            "2 channel, 32 bit, 48000 Hz (Studio Quality)"
+        );
+        assert_eq!(
+            pa::format_text("s16le 2ch 48000Hz"),
+            "2 channel, 16 bit, 48000 Hz (DVD Quality)"
+        );
+        assert_eq!(
+            pa::format_text("s16le 2ch 44100Hz"),
+            "2 channel, 16 bit, 44100 Hz (CD Quality)"
+        );
+        assert_eq!(
+            pa::format_text("float32le 2ch 48000Hz"),
+            "2 channel, 32 bit, 48000 Hz (Studio Quality)"
+        );
+    }
+
+    #[test]
+    fn test_peak_s16le_and_concerns() {
+        let samples: Vec<u8> = [0i16, 16384, -32767, 100]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        assert!((pa::peak_s16le(&samples) - 1.0).abs() < 1e-4);
+        assert!(pa::concerns("Event 'change' on sink #57"));
+        assert!(pa::concerns("Event 'change' on server #0"));
+        assert!(!pa::concerns("Event 'new' on client #12"));
+    }
+
+    #[test]
+    fn test_canonical_events_and_schemes() {
+        assert_eq!(sounds::canonical_event("Device Connect"), "device-added");
+        assert_eq!(sounds::canonical_event("empty_trash"), "trash-empty");
+        assert_eq!(sounds::canonical_event("Default Beep"), "bell");
+        assert_eq!(sounds::parse_scheme("NFUA Default").unwrap(), "nfua-default");
+        assert_eq!(sounds::parse_scheme("No Sounds").unwrap(), "none");
+        assert_eq!(sounds::parse_scheme("custom").unwrap(), "custom");
+    }
+
+    #[test]
+    fn test_module_loopback_tag_guard() {
+        let ours = pa::ModuleInfo {
+            index: 10,
+            name: "module-loopback".to_string(),
+            argument: "source=mic1 sink_input_properties=nfua-sound.listen=mic1".to_string(),
+        };
+        let foreign = pa::ModuleInfo {
+            index: 11,
+            name: "module-loopback".to_string(),
+            argument: "source=mic1 sink=other".to_string(),
+        };
+        assert!(pa::is_ours(&ours));
+        assert!(!pa::is_ours(&foreign));
+        assert_eq!(pa::arg_value(&ours.argument, "source").as_deref(), Some("mic1"));
+    }
+
+    #[test]
+    fn test_slider_value_mapping() {
+        let r = HitRect::new(100, 50, 200, 48);
+        assert_eq!(slider_value_from_x(r, 100, 2.0), 0);
+        assert_eq!(slider_value_from_x(r, 300, 2.0), 100);
+        let mid = slider_value_from_x(r, 200, 2.0);
+        assert!((mid - 50).abs() <= 1);
+    }
+
+    #[test]
+    fn test_main_tab_aliases_and_sink_input() {
+        assert_eq!(MainTab::from_str_opt("playback"), Some(MainTab::Playback));
+        assert_eq!(MainTab::from_str_opt("output"), Some(MainTab::Playback));
+        assert_eq!(MainTab::from_str_opt("recording"), Some(MainTab::Recording));
+        assert_eq!(MainTab::from_str_opt("input"), Some(MainTab::Recording));
+        assert_eq!(MainTab::from_str_opt("mixer"), Some(MainTab::Mixer));
+        assert_eq!(MainTab::from_str_opt("profiles"), Some(MainTab::Profiles));
+        assert_eq!(MainTab::from_str_opt("sounds"), Some(MainTab::Sounds));
+        assert_eq!(MainTab::from_str_opt("communications"), Some(MainTab::Communications));
+        assert!(pa::concerns("Event 'change' on sink-input #42"));
+        let si = pa::SinkInput {
+            index: 7,
+            sink_index: Some(58),
+            app_name: "Media Player".to_string(),
+            media_name: "Track 1".to_string(),
+            binary: "player".to_string(),
+            mute: false,
+            corked: false,
+            channels: vec![("front-left".to_string(), 75), ("front-right".to_string(), 80)],
+        };
+        assert_eq!(si.volume(), 80);
+        assert_eq!(si.display_title(), "Media Player");
+    }
+}

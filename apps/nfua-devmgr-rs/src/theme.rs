@@ -1,0 +1,213 @@
+//! Exact 1:1 Dark & Light color palettes matching `nfua-devmgr/look.py` and `nfua_common/theme.py`.
+
+use nfua_common_rs::theme::{contrast_ink, ensure_visible_on_bg, hex_to_rgb, ThemeMode};
+
+pub type Rgb = (u8, u8, u8);
+
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub light: bool,
+    pub window: Rgb,
+    pub tree: Rgb,
+    pub tree_text: Rgb,
+    pub tree_sel: Rgb,
+    pub tree_sel_text: Rgb,
+    pub text: Rgb,
+    pub text_dim: Rgb,
+    pub text_faint: Rgb,
+    pub disabled_text: Rgb,
+    pub hover: Rgb,
+    pub hover_list: Rgb,
+    pub selected: Rgb,
+    pub selected_inactive: Rgb,
+    pub pressed: Rgb,
+    pub border: Rgb,
+    pub line: Rgb,
+    pub header_line: Rgb,
+    pub accent: Rgb,
+    pub accent_text: Rgb,
+    pub tb_hover_border: Rgb,
+    pub scroll_track: Rgb,
+    pub scroll_handle: Rgb,
+    pub scroll_handle_hover: Rgb,
+    pub button: Rgb,
+    pub button_hover: Rgb,
+    pub button_hover_dialog: Rgb,
+    pub button_border: Rgb,
+    pub button_border_hover: Rgb,
+    pub button_border_disabled: Rgb,
+    pub button_default_border: Rgb,
+    pub dialog: Rgb,
+    pub dialog_strip: Rgb,
+    pub field: Rgb,
+    pub field_border: Rgb,
+    pub field_border_focus: Rgb,
+    pub field_text: Rgb,
+    pub list: Rgb,
+    pub list_border: Rgb,
+    pub chevron: Rgb,
+    pub glyph: Rgb,
+    pub glyph_off: Rgb,
+    pub glyph_blue: Rgb,
+    pub glyph_blue_off: Rgb,
+    pub glyph_paper: Rgb,
+    pub glyph_paper_off: Rgb,
+    pub glyph_box: Rgb,
+    pub glyph_green: Rgb,
+    pub glyph_red: Rgb,
+    pub glyph_grey: Rgb,
+    pub glyph_grey_off: Rgb,
+    pub glyph_mark: Rgb,
+    pub warn_red: Rgb,
+    pub usb_ink: Rgb,
+    pub box_border: Rgb,
+    pub box_bg: Rgb,
+}
+
+impl Palette {
+    pub fn for_mode(mode: ThemeMode, accent_hex: &str) -> Self {
+        let raw = hex_to_rgb(accent_hex).unwrap_or((0x00, 0x78, 0xd7));
+        let window = match mode {
+            ThemeMode::Dark => (0x20, 0x20, 0x20),
+            ThemeMode::Light => (0xf0, 0xf0, 0xf0),
+        };
+        let accent = ensure_visible_on_bg(raw, window, 3.5);
+        let on_accent = contrast_ink(accent);
+        match mode {
+            ThemeMode::Dark => Self {
+                light: false,
+                window: (0x20, 0x20, 0x20),
+                tree: (0x19, 0x19, 0x19),
+                tree_text: (0xff, 0xff, 0xff),
+                tree_sel: accent,
+                tree_sel_text: on_accent,
+                text: (0xff, 0xff, 0xff),
+                text_dim: (0xa6, 0xa6, 0xa6),
+                text_faint: (0x7a, 0x7a, 0x7a),
+                disabled_text: (0x6d, 0x6d, 0x6d),
+                hover: (0x41, 0x41, 0x41),
+                hover_list: (0x4d, 0x4d, 0x4d),
+                selected: (0x77, 0x77, 0x77),
+                selected_inactive: (0x33, 0x33, 0x33),
+                pressed: (0x66, 0x66, 0x66),
+                border: (0x53, 0x53, 0x53),
+                line: (0x3c, 0x3c, 0x3c),
+                header_line: (0x63, 0x63, 0x63),
+                accent,
+                accent_text: on_accent,
+                tb_hover_border: (0x5a, 0x5a, 0x5a),
+                scroll_track: (0x17, 0x17, 0x17),
+                scroll_handle: (0x4d, 0x4d, 0x4d),
+                scroll_handle_hover: (0x7a, 0x7a, 0x7a),
+                button: (0x33, 0x33, 0x33),
+                button_hover: (0x3d, 0x3d, 0x3d),
+                button_hover_dialog: (0x45, 0x45, 0x45),
+                button_border: (0x9b, 0x9b, 0x9b),
+                button_border_hover: (0xd6, 0xd6, 0xd6),
+                button_border_disabled: (0x55, 0x55, 0x55),
+                button_default_border: accent,
+                dialog: (0x20, 0x20, 0x20),
+                dialog_strip: (0x2b, 0x2b, 0x2b),
+                field: (0x19, 0x19, 0x19),
+                field_border: (0x9b, 0x9b, 0x9b),
+                field_border_focus: accent,
+                field_text: (0xff, 0xff, 0xff),
+                list: (0x2b, 0x2b, 0x2b),
+                list_border: (0x76, 0x76, 0x76),
+                chevron: (0xb8, 0xb8, 0xb8),
+                glyph: (0xe6, 0xe6, 0xe6),
+                glyph_off: (0x6d, 0x6d, 0x6d),
+                glyph_blue: (0x4c, 0xc2, 0xff),
+                glyph_blue_off: (0x5a, 0x5a, 0x5a),
+                glyph_paper: (0x2b, 0x2b, 0x2b),
+                glyph_paper_off: (0x20, 0x20, 0x20),
+                glyph_box: (0x3a, 0x3f, 0x45),
+                glyph_green: (0x3f, 0xae, 0x49),
+                glyph_red: (0xe8, 0x11, 0x23),
+                glyph_grey: (0x9a, 0x9a, 0x9a),
+                glyph_grey_off: (0x4a, 0x4a, 0x4a),
+                glyph_mark: (0x20, 0x20, 0x20),
+                warn_red: (0xff, 0x7a, 0x7a),
+                usb_ink: (0xc5, 0xca, 0xd1),
+                box_border: (0xc8, 0xc8, 0xc8),
+                box_bg: (0x1a, 0x1a, 0x1a),
+            },
+            ThemeMode::Light => Self {
+                light: true,
+                window: (0xf0, 0xf0, 0xf0),
+                tree: (0xff, 0xff, 0xff),
+                tree_text: (0x00, 0x00, 0x00),
+                tree_sel: (0xcc, 0xe8, 0xff),
+                tree_sel_text: (0x00, 0x00, 0x00),
+                text: (0x00, 0x00, 0x00),
+                text_dim: (0x57, 0x57, 0x57),
+                text_faint: (0x83, 0x83, 0x83),
+                disabled_text: (0x6d, 0x6d, 0x6d),
+                hover: (0x91, 0xc9, 0xf7),
+                hover_list: (0xe5, 0xf3, 0xff),
+                selected: (0xcc, 0xe8, 0xff),
+                selected_inactive: (0xe6, 0xe6, 0xe6),
+                pressed: (0xcc, 0xe4, 0xf7),
+                border: (0xad, 0xad, 0xad),
+                line: (0xd7, 0xd7, 0xd7),
+                header_line: (0xd7, 0xd7, 0xd7),
+                accent,
+                accent_text: on_accent,
+                tb_hover_border: (0x99, 0xd1, 0xff),
+                scroll_track: (0xf0, 0xf0, 0xf0),
+                scroll_handle: (0xcd, 0xcd, 0xcd),
+                scroll_handle_hover: (0xa6, 0xa6, 0xa6),
+                button: (0xe1, 0xe1, 0xe1),
+                button_hover: (0xe5, 0xf1, 0xfb),
+                button_hover_dialog: (0xe5, 0xf1, 0xfb),
+                button_border: (0xad, 0xad, 0xad),
+                button_border_hover: (0x00, 0x78, 0xd7),
+                button_border_disabled: (0xbf, 0xbf, 0xbf),
+                button_default_border: accent,
+                dialog: (0xf0, 0xf0, 0xf0),
+                dialog_strip: (0xf0, 0xf0, 0xf0),
+                field: (0xff, 0xff, 0xff),
+                field_border: (0x7a, 0x7a, 0x7a),
+                field_border_focus: accent,
+                field_text: (0x00, 0x00, 0x00),
+                list: (0xff, 0xff, 0xff),
+                list_border: (0x64, 0x64, 0x64),
+                chevron: (0x5f, 0x5f, 0x5f),
+                glyph: (0x3c, 0x3c, 0x3c),
+                glyph_off: (0xa6, 0xa6, 0xa6),
+                glyph_blue: (0x00, 0x63, 0xb1),
+                glyph_blue_off: (0xb4, 0xb4, 0xb4),
+                glyph_paper: (0xff, 0xff, 0xff),
+                glyph_paper_off: (0xf4, 0xf4, 0xf4),
+                glyph_box: (0xdf, 0xe3, 0xe8),
+                glyph_green: (0x2e, 0x9a, 0x38),
+                glyph_red: (0xe8, 0x11, 0x23),
+                glyph_grey: (0x7a, 0x7a, 0x7a),
+                glyph_grey_off: (0xc8, 0xc8, 0xc8),
+                glyph_mark: (0xff, 0xff, 0xff),
+                warn_red: (0xc4, 0x2b, 0x1c),
+                usb_ink: (0x3a, 0x3f, 0x45),
+                box_border: (0x33, 0x33, 0x33),
+                box_bg: (0xff, 0xff, 0xff),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::*;
+
+    /// Pitch-black, pure-white and mid-tone accents must never blend into the window.
+    #[test]
+    fn accent_stays_visible_and_readable() {
+        for light in [false, true] {
+            for acc in ["#000000", "#ffffff", "#202020", "#f0f0f0", "#ffff00", "#0078d7"] {
+                let p = Palette::for_mode(if light { ThemeMode::Light } else { ThemeMode::Dark }, acc);
+                let r = nfua_common_rs::theme::contrast_ratio_rgb(p.accent, p.window);
+                assert!(r >= 3.5, "{acc} light={light}: {r:.2}");
+                assert_eq!(p.accent_text, nfua_common_rs::theme::contrast_ink(p.accent), "{acc} light={light}");
+            }
+        }
+    }
+}

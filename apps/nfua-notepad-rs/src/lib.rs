@@ -1,0 +1,3230 @@
+//! `nfua-notepad-rs`: 1:1 pixel-perfect native Rust Notepad for NFUA OS.
+//!
+//! Classic single-document Notepad matching `nfua-notepad` at 100%-200%+ HiDPI:
+//! - Exact Menu Bar (`File`, `Edit`, `Format`, `View`, `Help`) with native themed dropdowns
+//! - Exact Status Bar (`Ln X, Col Y | 100% | LF | UTF-8`, clickable cells)
+//! - Rich system Font Picker (`Format -> Font...`) with family search, Regular/Italic/Bold/Bold Italic,
+//!   custom sizes, and live FreeType sample preview
+//! - Native modal Unsaved Changes confirmation (`Save` / `Don't Save` / `Cancel`) on close/new/open
+//! - `Search with Google...` (`Ctrl+E`) in `Edit` menu and editor right-click menu
+//! - Complete `Help` menu (`View Help`, `Keyboard Shortcuts`, `About Notepad`)
+//! - Native HiDPI themed Xcursor loading via `libXcursor.so.1` + XRender (zero tiny legacy cursors)
+//! - Zero-ghost-blink startup via ICCCM `WM_NORMAL_HINTS` + exact `_NET_FRAME_EXTENTS` geometry persistence.
+
+mod dialogs;
+mod doc;
+mod fonts;
+mod menus;
+mod session;
+mod settings;
+mod ui;
+mod x11_util;
+
+use std::env;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use nfua_common_rs::context_menu::{
+    show_context_menu_with_expose, show_menubar_menu_with_expose, MenuOutcome,
+};
+use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::paths;
+use nfua_common_rs::shm_surface::{
+    self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE,
+    XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_TAB, XK_UP,
+};
+use nfua_common_rs::text::{TextEngine, TextMode};
+use nfua_common_rs::theme::{self, FontSmoothing};
+use nfua_common_rs::x11::{workarea, Rect as ScreenRect};
+use nfua_common_rs::xdnd::XdndTarget;
+use serde_json::{json, Map, Value};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    BackPixmap, ButtonPressEvent, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gravity, KeyButMask,
+    PropMode, Window, WindowClass, BUTTON_PRESS_EVENT,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
+
+use crate::dialogs::{
+    show_about_dialog, show_font_dialog, show_help_dialog, show_page_setup_dialog,
+    show_print_dialog, show_unsaved_dialog, DialogCtx, UnsavedChoice,
+};
+use crate::doc::{current_time_date, Document, Encoding, Eol, Pos, TypingKind};
+use crate::fonts::EditorFont;
+use crate::menus::{
+    build_editor_context_menu, build_encoding_menu, build_status_cell_menu, build_top_menu,
+    TOP_MENUS,
+};
+use crate::settings::{register_pid, try_cli, unregister_pid, NotepadSettings};
+use crate::ui::{
+    ensure_caret_visible, hit_test_editor, pos_to_xy, render_frame, visual_row_of, BarBtn,
+    BarMode, FrameLayout, HoverTarget, InputFocus, UiState,
+};
+use crate::x11_util::{
+    build_google_search_url, claim_clipboard, clamp_window_rect, clipboard_has_owner,
+    decode_keypress_char, handle_selection_request, is_maximized, launch_google_search,
+    outer_window_origin, read_clipboard, set_window_title, set_wm_class, set_wm_normal_hints,
+    CursorSet, X11Atoms,
+};
+
+const XK_BACKSPACE: u32 = 0xff08;
+const XK_PAGE_UP: u32 = 0xff55;
+const XK_PAGE_DOWN: u32 = 0xff56;
+const XK_INSERT: u32 = 0xff63;
+const XK_F1: u32 = 0xffbe;
+const XK_F3: u32 = 0xffc0;
+const XK_F5: u32 = 0xffc2;
+const XK_KP_ENTER: u32 = 0xff8d;
+const XK_KP_ADD: u32 = 0xffab;
+const XK_KP_SUBTRACT: u32 = 0xffad;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static RELOAD_SETTINGS: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_stop(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// True once SIGTERM / SIGINT / SIGHUP arrived: every modal loop closes and the main loop saves
+/// unsaved text and exits.
+pub(crate) fn stop_requested() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+
+/// Sets the flag when dropped, so the watcher below also ends if the menu code panics.
+struct MenuDone<'a>(&'a AtomicBool, std::thread::Thread);
+
+impl Drop for MenuDone<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        self.1.unpark();
+    }
+}
+
+/// Run a blocking shared-library menu, and close it as soon as `stop` is set.
+///
+/// The menu loop does not know about our stop flag, but it closes on a click outside the menu.
+/// While it runs, a small watcher thread sends this client (and nobody else) such a click.
+fn with_stoppable_menu<R>(
+    conn: &RustConnection,
+    win: Window,
+    stop: &AtomicBool,
+    menu: impl FnOnce() -> R,
+) -> R {
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst) {
+                    let _ = conn.send_event(false, win, EventMask::NO_EVENT, outside_click(win));
+                    let _ = conn.flush();
+                }
+                std::thread::park_timeout(Duration::from_millis(40));
+            }
+        });
+        let _done = MenuDone(&done, watcher.thread().clone());
+        menu()
+    })
+}
+
+/// Button press far outside every window. Button 0 does not exist, so the main window ignores
+/// it if the menu has already closed.
+fn outside_click(win: Window) -> ButtonPressEvent {
+    ButtonPressEvent {
+        response_type: BUTTON_PRESS_EVENT,
+        detail: 0,
+        sequence: 0,
+        time: x11rb::CURRENT_TIME,
+        root: x11rb::NONE,
+        event: win,
+        child: x11rb::NONE,
+        root_x: i16::MIN,
+        root_y: i16::MIN,
+        event_x: i16::MIN,
+        event_y: i16::MIN,
+        state: KeyButMask::default(),
+        same_screen: true,
+    }
+}
+
+extern "C" fn on_usr1(_: libc::c_int) {
+    RELOAD_SETTINGS.store(true, Ordering::SeqCst);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragMode {
+    None,
+    CharSelect,
+    WordSelect(Pos, Pos),
+    LineSelect(usize),
+    VScroll { grab_offset: i32 },
+    HScroll { grab_offset: i32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingDestructive {
+    None,
+    Exit,
+    New,
+    Open,
+}
+
+struct LaunchOpts {
+    files: Vec<String>,
+    standalone: bool,
+    theme_override: Option<String>,
+    shot: Option<PathBuf>,
+    shot_dialog: Option<String>,
+    shot_find: Option<String>,
+    shot_select: Option<(Pos, Pos)>,
+    test_sock: Option<PathBuf>,
+}
+
+fn parse_select_spec(s: &str) -> Option<(Pos, Pos)> {
+    let (a, b) = s.split_once('-')?;
+    let parse_p = |part: &str| -> Option<Pos> {
+        let (l, c) = part.split_once(':')?;
+        Some(Pos::new(l.parse().ok()?, c.parse().ok()?))
+    };
+    Some((parse_p(a)?, parse_p(b)?))
+}
+
+fn parse_launch_opts(args: &[String]) -> LaunchOpts {
+    let mut opts = LaunchOpts {
+        files: Vec::new(),
+        standalone: false,
+        theme_override: None,
+        shot: None,
+        shot_dialog: None,
+        shot_find: None,
+        shot_select: None,
+        test_sock: env::var("NFUA_NOTEPAD_TEST_SOCK").ok().map(PathBuf::from),
+    };
+    let mut i = 0usize;
+    let mut positional_only = false;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if positional_only {
+            opts.files.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        match a {
+            "--" => positional_only = true,
+            "--standalone" => opts.standalone = true,
+            "--theme" if i + 1 < args.len() => {
+                opts.theme_override = Some(args[i + 1].to_ascii_lowercase());
+                i += 1;
+            }
+            "--shot" if i + 1 < args.len() => {
+                opts.shot = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--shot-dialog" if i + 1 < args.len() => {
+                opts.shot_dialog = Some(args[i + 1].to_ascii_lowercase());
+                i += 1;
+            }
+            "--find" if i + 1 < args.len() => {
+                opts.shot_find = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--select" if i + 1 < args.len() => {
+                opts.shot_select = parse_select_spec(&args[i + 1]);
+                i += 1;
+            }
+            "--test-sock" if i + 1 < args.len() => {
+                opts.test_sock = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "-" => opts.files.push("-".to_string()),
+            _ if !a.starts_with('-') => opts.files.push(args[i].clone()),
+            _ => {}
+        }
+        i += 1;
+    }
+    opts
+}
+
+fn window_root_origin(conn: &RustConnection, win: Window, root: Window) -> (i32, i32) {
+    conn.translate_coordinates(win, root, 0, 0)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| (r.dst_x as i32, r.dst_y as i32))
+        .unwrap_or((0, 0))
+}
+
+enum ExternalFileChoice {
+    Picked(PathBuf),
+    Cancelled,
+    Unavailable,
+}
+
+fn try_external_file_dialog(save: bool, start_dir: &str, default_name: &str) -> ExternalFileChoice {
+    if env::var("NFUA_NOTEPAD_NO_PORTAL").as_deref() == Ok("1") {
+        return ExternalFileChoice::Unavailable;
+    }
+    let mut cmd = Command::new("zenity");
+    cmd.arg("--file-selection");
+    if save {
+        cmd.arg("--save").arg("--confirm-overwrite");
+        cmd.arg("--title=Save As");
+    } else {
+        cmd.arg("--title=Open");
+    }
+    if !start_dir.is_empty() {
+        let mut p = PathBuf::from(start_dir);
+        if save && !default_name.is_empty() {
+            p.push(default_name);
+        }
+        cmd.arg(format!("--filename={}", p.display()));
+    }
+    let Ok(out) = cmd.output() else {
+        return ExternalFileChoice::Unavailable;
+    };
+    if !out.status.success() {
+        return ExternalFileChoice::Cancelled;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        ExternalFileChoice::Cancelled
+    } else {
+        ExternalFileChoice::Picked(PathBuf::from(s))
+    }
+}
+
+fn begin_open_flow(doc: &mut Document, st: &mut NotepadSettings, ui: &mut UiState) {
+    let start_dir = doc
+        .path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| st.last_dir.clone());
+    match try_external_file_dialog(false, &start_dir, "") {
+        ExternalFileChoice::Picked(chosen) => match Document::load_file(&chosen, st.new_eol) {
+            Ok(d) => {
+                if let Some(par) = chosen.parent() {
+                    st.last_dir = par.to_string_lossy().into_owned();
+                }
+                *doc = d;
+                ui.scroll_row = 0;
+                ui.scroll_x = 0;
+                ui.focus = InputFocus::Editor;
+            }
+            Err(e) => ui.status_notice = Some(e),
+        },
+        ExternalFileChoice::Cancelled => {}
+        ExternalFileChoice::Unavailable => {
+            ui.bar_mode = BarMode::OpenPath;
+            ui.path_input = doc
+                .path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(start_dir);
+            ui.focus = InputFocus::BarPrimary;
+        }
+    }
+}
+
+fn finish_destructive(
+    action: PendingDestructive,
+    doc: &mut Document,
+    st: &mut NotepadSettings,
+    ui: &mut UiState,
+    running: &mut bool,
+) {
+    match action {
+        PendingDestructive::None => {}
+        PendingDestructive::Exit => {
+            *running = false;
+        }
+        PendingDestructive::New => {
+            *doc = Document::new_empty(st.new_eol);
+            ui.scroll_row = 0;
+            ui.scroll_x = 0;
+            ui.bar_mode = BarMode::None;
+            ui.focus = InputFocus::Editor;
+        }
+        PendingDestructive::Open => {
+            begin_open_flow(doc, st, ui);
+        }
+    }
+}
+
+fn run_notepad(opts: LaunchOpts) -> i32 {
+    let t0 = Instant::now();
+    shm_surface::configure_glibc_allocator();
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            on_stop as *const () as usize as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            on_stop as *const () as usize as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGHUP,
+            on_stop as *const () as usize as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGUSR1,
+            on_usr1 as *const () as usize as libc::sighandler_t,
+        );
+    }
+
+    let mut st = NotepadSettings::load();
+    if let Some(ref ov) = opts.theme_override {
+        if matches!(ov.as_str(), "light" | "dark" | "follow") {
+            st.theme = ov.clone();
+        }
+    }
+    let mut dark = st.effective_dark();
+
+    let (conn, screen_num) = match RustConnection::connect(None) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("nfua-notepad-rs: X11 connect failed: {e}");
+            return 1;
+        }
+    };
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let depth = screen.root_depth;
+    let full_screen = ScreenRect {
+        x: 0,
+        y: 0,
+        width: i32::from(screen.width_in_pixels),
+        height: i32::from(screen.height_in_pixels),
+    };
+    let wa = workarea(&conn, root, full_screen);
+    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let pkeys = PhysicalKeys::from_connection(&conn);
+    let atoms = match X11Atoms::intern(&conn) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("nfua-notepad-rs: X11 atoms failed: {e}");
+            return 1;
+        }
+    };
+    let mut cursors = CursorSet::new(&conn, screen_num, scale);
+
+    let th = theme::current_theme();
+    let accent = theme::hex_to_rgb(&th.accent).unwrap_or((0, 120, 215));
+    let mut text = TextEngine::new(None).expect("TextEngine init");
+    let text_mode = match theme::font_smoothing() {
+        FontSmoothing::Off => TextMode::HardPixel,
+        FontSmoothing::On => TextMode::Smooth,
+    };
+    text.set_mode(text_mode);
+    let mut ed_font = EditorFont::new(st.font_family.as_deref(), &st.font_style, text_mode)
+        .expect("EditorFont init");
+    let mut icons = IconLoader::new();
+
+    // Spawn additional windows when multiple file paths are passed on the CLI
+    if opts.files.len() > 1 && opts.shot.is_none() {
+        for extra in &opts.files[1..] {
+            let _ = paths::spawn_reaped(paths::self_command("nfua-notepad").arg(extra));
+        }
+    }
+
+    let sess_dir = session::sessions_dir();
+    let mut session_id = session::new_session_id();
+    let mut session_has_entry = false;
+    let mut restored_notice: Option<String> = None;
+
+    // Load initial document (first file argument, `-` stdin, orphaned session restore, or blank Untitled)
+    let mut doc = if let Some(first) = opts.files.first() {
+        if first == "-" {
+            let mut raw = Vec::new();
+            let _ = std::io::stdin().read_to_end(&mut raw);
+            let mut d = Document::from_bytes(&raw, None, st.new_eol);
+            d.mark_unsaved();
+            d
+        } else {
+            let p = PathBuf::from(first);
+            if p.exists() {
+                match Document::load_file(&p, st.new_eol) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("nfua-notepad-rs: {e}");
+                        Document::new_empty(st.new_eol)
+                    }
+                }
+            } else {
+                let mut d = Document::new_empty(st.new_eol);
+                d.path = Some(p);
+                d
+            }
+        }
+    } else if !opts.standalone
+        && opts.shot.is_none()
+        && opts.test_sock.is_none()
+        && st.restore_unsaved
+    {
+        let mut restored = None;
+        if let Ok(_guard) = session::ClaimGuard::acquire(&sess_dir) {
+            let mut orphans = session::find_orphans(&sess_dir);
+            if let Some(first_orphan) = orphans.first_mut() {
+                if let Ok(d) = first_orphan.into_document() {
+                    let _ = session::claim_entry(first_orphan);
+                    session_id = first_orphan.sid.clone();
+                    session_has_entry = true;
+                    restored_notice = Some("Restored unsaved text".to_string());
+                    restored = Some(d);
+                }
+            }
+        }
+        restored.unwrap_or_else(|| Document::new_empty(st.new_eol))
+    } else {
+        Document::new_empty(st.new_eol)
+    };
+
+    let mut ui = UiState {
+        find_query: st.find_what.clone(),
+        repl_query: st.find_repl.clone(),
+        match_case: st.find_case,
+        wrap_around: st.find_wrap,
+        status_notice: restored_notice,
+        ..UiState::default()
+    };
+
+    if let Some(ref fq) = opts.shot_find {
+        ui.bar_mode = BarMode::Find;
+        ui.find_query = fq.clone();
+        ui.focus = InputFocus::Editor;
+        if let Some((a, b)) = doc.find(fq, ui.match_case, true, true, Some(Pos::new(0, 0))) {
+            doc.select(a, b);
+        }
+    }
+    if let Some((a, b)) = opts.shot_select {
+        doc.select(a, b);
+    }
+
+    // Compute exact clamped target geometry BEFORE creating/mapping window (ZERO ghost blink!)
+    let raw_w = ((st.width as f32) * scale).round().max(320.0) as u32;
+    let raw_h = ((st.height as f32) * scale).round().max(240.0) as u32;
+    let raw_x = st
+        .x
+        .map(|v| ((v as f32) * scale).round() as i32)
+        .unwrap_or(wa.x + (wa.width - raw_w as i32) / 2);
+    let raw_y = st
+        .y
+        .map(|v| ((v as f32) * scale).round() as i32)
+        .unwrap_or(wa.y + (wa.height - raw_h as i32) / 2);
+    let (init_x, init_y, mut win_w, mut win_h) = clamp_window_rect(raw_x, raw_y, raw_w, raw_h, wa);
+    let min_w = (320.0 * scale).round() as u32;
+    let min_h = (240.0 * scale).round() as u32;
+
+    let win = conn.generate_id().unwrap();
+    let gc = conn.generate_id().unwrap();
+    // Zero-flicker compositor-off hygiene: background_pixmap = NONE, bit_gravity = NORTH_WEST!
+    let aux = CreateWindowAux::new()
+        .background_pixmap(BackPixmap::NONE)
+        .bit_gravity(Gravity::NORTH_WEST)
+        .event_mask(
+            EventMask::EXPOSURE
+                | EventMask::STRUCTURE_NOTIFY
+                | EventMask::KEY_PRESS
+                | EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::POINTER_MOTION
+                | EventMask::FOCUS_CHANGE
+                | EventMask::LEAVE_WINDOW,
+        );
+    let _ = conn.create_window(
+        depth,
+        win,
+        root,
+        init_x as i16,
+        init_y as i16,
+        win_w as u16,
+        win_h as u16,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &aux,
+    );
+    let _ = conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0));
+    let _ = conn.change_property32(
+        PropMode::REPLACE,
+        win,
+        atoms.wm_protocols,
+        x11rb::protocol::xproto::AtomEnum::ATOM,
+        &[atoms.wm_delete_window],
+    );
+    set_wm_class(&conn, win, "nfua-notepad", "nfua-notepad");
+    nfua_common_rs::window_icon::set_window_icon(&conn, win, "nfua-notepad");
+    let mut xdnd = XdndTarget::new(&conn).ok();
+    if let Some(ref xd) = xdnd {
+        let _ = xd.advertise(&conn, win);
+    }
+    let mut last_title = doc.window_title();
+    set_window_title(&conn, win, &atoms, &last_title);
+    // Set ICCCM WM_NORMAL_HINTS BEFORE map_window so XFWM4 maps directly at (init_x, init_y)
+    // with NorthWestGravity and ZERO ghost blink or post-map jump!
+    set_wm_normal_hints(
+        &conn, win, init_x, init_y, win_w, win_h, min_w, min_h, None, true,
+    );
+
+    let mut surf = ShmSurface::new(&conn);
+    surf.ensure_size(&conn, win_w, win_h);
+    let mut layout = render_frame(
+        &mut surf,
+        &mut text,
+        &mut ed_font,
+        &doc,
+        &st,
+        &ui,
+        scale,
+        dark,
+        accent,
+    );
+
+    // Optional dialog proof capture (`--shot PNG --shot-dialog unsaved|font|about|help|shortcuts`)
+    if let (Some(ref sp), Some(ref dlg_kind)) = (&opts.shot, &opts.shot_dialog) {
+        let mut dctx = DialogCtx {
+            conn: &conn,
+            screen_num,
+            parent_win: win,
+            parent_gc: gc,
+            parent_surf: &surf,
+            atoms: &atoms,
+            pkeys: &pkeys,
+            text: &mut text,
+            scale,
+            dark,
+            accent,
+            own_clip: "",
+            test_listener: None,
+        };
+        match dlg_kind.as_str() {
+            "unsaved" => {
+                let lbl = doc
+                    .path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Untitled".to_string());
+                let _ = show_unsaved_dialog(&mut dctx, &lbl, Some(sp));
+            }
+            "font" => {
+                let cur_mode = dctx.text.mode();
+                let _ = show_font_dialog(
+                    &mut dctx,
+                    st.font_family.as_deref(),
+                    &st.font_style,
+                    st.font_pt,
+                    cur_mode,
+                    Some(sp),
+                );
+            }
+            "about" => {
+                show_about_dialog(&mut dctx, Some(sp));
+            }
+            "help" => {
+                show_help_dialog(&mut dctx, false, Some(sp));
+            }
+            "shortcuts" => {
+                show_help_dialog(&mut dctx, true, Some(sp));
+            }
+            _ => {
+                let _ = surf.save_png(sp);
+            }
+        }
+        println!(
+            "{}",
+            json!({
+                "dialog": dlg_kind,
+                "scale": scale,
+                "dark": dark,
+                "shot": sp,
+            })
+        );
+        cursors.release(&conn);
+        surf.release(&conn);
+        return 0;
+    }
+
+    // Map AFTER painting initial ShmSurface + setting WM_NORMAL_HINTS (never configure_window after map!)
+    let _ = conn.map_window(win);
+    let _ = surf.present(&conn, win, gc, depth);
+    let _ = conn.flush();
+
+    let open_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
+
+    if let Some(ref sp) = opts.shot {
+        let _ = surf.save_png(sp);
+        println!(
+            "{}",
+            json!({
+                "open_ms": open_ms,
+                "width": win_w,
+                "height": win_h,
+                "scale": scale,
+                "dark": dark,
+                "shot": sp,
+            })
+        );
+        cursors.release(&conn);
+        surf.release(&conn);
+        return 0;
+    }
+
+    if !opts.standalone {
+        register_pid();
+    }
+
+    // Optional opt-in test control socket (for automated live X11 xtest verification)
+    let test_listener: Option<UnixListener> = opts.test_sock.as_ref().and_then(|sp| {
+        let _ = std::fs::remove_file(sp);
+        if let Some(p) = sp.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let l = UnixListener::bind(sp).ok()?;
+        let _ = l.set_nonblocking(true);
+        Some(l)
+    });
+
+    let mut own_clip = String::new();
+    let mut drag = DragMode::None;
+    let mut last_click_time = Instant::now() - Duration::from_secs(10);
+    let mut last_click_xy = (0i32, 0i32);
+    let mut click_streak = 0u8;
+    let mut last_blink = Instant::now();
+    let mut has_focus = true;
+    let mut pending_destructive = PendingDestructive::None;
+    let mut last_normal_geom: (i32, i32, u32, u32) = (init_x, init_y, win_w, win_h);
+    let mut geom_dirty_since: Option<Instant> = None;
+
+    let sync_title = |conn: &RustConnection, doc: &Document, last_title: &mut String| {
+        let t = doc.window_title();
+        if t != *last_title {
+            set_window_title(conn, win, &atoms, &t);
+            *last_title = t;
+        }
+    };
+
+    let save_window_geometry = |st: &mut NotepadSettings,
+                                geom: (i32, i32, u32, u32),
+                                maximized: bool| {
+        let (ox, oy, pw, ph) = geom;
+        let lx = ((ox as f32) / scale).round() as i32;
+        let ly = ((oy as f32) / scale).round() as i32;
+        let lw = ((pw as f32) / scale).round().clamp(320.0, 3840.0) as i32;
+        let lh = ((ph as f32) / scale).round().clamp(240.0, 2160.0) as i32;
+        st.x = Some(lx);
+        st.y = Some(ly);
+        st.width = lw;
+        st.height = lh;
+        st.maximized = maximized;
+        if !opts.standalone {
+            let mut m = Map::new();
+            m.insert("x".into(), json!(lx));
+            m.insert("y".into(), json!(ly));
+            m.insert("width".into(), json!(lw));
+            m.insert("height".into(), json!(lh));
+            m.insert("maximized".into(), Value::Bool(maximized));
+            m.insert("zoom".into(), json!(st.zoom));
+            st.save_changes(m);
+        }
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    let request_destructive = |action: PendingDestructive,
+                               doc: &mut Document,
+                               st: &mut NotepadSettings,
+                               ui: &mut UiState,
+                               dark: bool,
+                               own_clip: &str,
+                               running: &mut bool,
+                               pending_destructive: &mut PendingDestructive,
+                               text: &mut TextEngine,
+                               surf: &ShmSurface| {
+        if !doc.is_modified() {
+            finish_destructive(action, doc, st, ui, running);
+            return;
+        }
+        if action == PendingDestructive::Exit && st.restore_unsaved && st.keep_on_close {
+            let _ = session::save_snapshot(&sess_dir, &session_id, doc, true);
+            *running = false;
+            return;
+        }
+        let doc_label = doc
+            .path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_string());
+        let mut dctx = DialogCtx {
+            conn: &conn,
+            screen_num,
+            parent_win: win,
+            parent_gc: gc,
+            parent_surf: surf,
+            atoms: &atoms,
+            pkeys: &pkeys,
+            text,
+            scale,
+            dark,
+            accent,
+            own_clip,
+            test_listener: test_listener.as_ref(),
+        };
+        match show_unsaved_dialog(&mut dctx, &doc_label, None) {
+            UnsavedChoice::Cancel => {
+                *pending_destructive = PendingDestructive::None;
+                ui.focus = InputFocus::Editor;
+            }
+            UnsavedChoice::DontSave => {
+                *pending_destructive = PendingDestructive::None;
+                finish_destructive(action, doc, st, ui, running);
+            }
+            UnsavedChoice::Save => {
+                if let Some(p) = doc.path.clone() {
+                    match doc.save_to(&p) {
+                        Ok(()) => {
+                            *pending_destructive = PendingDestructive::None;
+                            finish_destructive(action, doc, st, ui, running);
+                        }
+                        Err(e) => {
+                            *pending_destructive = PendingDestructive::None;
+                            ui.status_notice = Some(format!("Save error: {e}"));
+                        }
+                    }
+                } else {
+                    let start_dir = st.last_dir.clone();
+                    match try_external_file_dialog(true, &start_dir, "Untitled.txt") {
+                        ExternalFileChoice::Picked(chosen) => match doc.save_to(&chosen) {
+                            Ok(()) => {
+                                if let Some(par) = chosen.parent() {
+                                    st.last_dir = par.to_string_lossy().into_owned();
+                                }
+                                *pending_destructive = PendingDestructive::None;
+                                finish_destructive(action, doc, st, ui, running);
+                            }
+                            Err(e) => {
+                                *pending_destructive = PendingDestructive::None;
+                                ui.status_notice = Some(format!("Save error: {e}"));
+                            }
+                        },
+                        ExternalFileChoice::Cancelled => {
+                            // User cancelled Save As -> abort close/new/open!
+                            *pending_destructive = PendingDestructive::None;
+                            ui.focus = InputFocus::Editor;
+                        }
+                        ExternalFileChoice::Unavailable => {
+                            *pending_destructive = action;
+                            ui.bar_mode = BarMode::SavePath;
+                            ui.path_input = if start_dir.is_empty() {
+                                "Untitled.txt".to_string()
+                            } else {
+                                format!("{start_dir}/Untitled.txt")
+                            };
+                            ui.focus = InputFocus::BarPrimary;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    let execute_action = |act: &str,
+                          doc: &mut Document,
+                          st: &mut NotepadSettings,
+                          ui: &mut UiState,
+                          dark: &mut bool,
+                          own_clip: &mut String,
+                          running: &mut bool,
+                          pending_destructive: &mut PendingDestructive,
+                          text: &mut TextEngine,
+                          ed_font: &mut EditorFont,
+                          surf: &ShmSurface,
+                          layout: &FrameLayout| {
+        ui.status_notice = None;
+        match act {
+            "file_new" => {
+                request_destructive(
+                    PendingDestructive::New,
+                    doc,
+                    st,
+                    ui,
+                    *dark,
+                    own_clip,
+                    running,
+                    pending_destructive,
+                    text,
+                    surf,
+                );
+            }
+            "file_new_window" => {
+                let _ = paths::spawn_reaped(
+                    paths::self_command("nfua-notepad").arg("--standalone"),
+                );
+            }
+            "file_open" => {
+                request_destructive(
+                    PendingDestructive::Open,
+                    doc,
+                    st,
+                    ui,
+                    *dark,
+                    own_clip,
+                    running,
+                    pending_destructive,
+                    text,
+                    surf,
+                );
+            }
+            "file_save" => {
+                if let Some(p) = doc.path.clone() {
+                    match doc.save_to(&p) {
+                        Ok(()) => ui.status_notice = Some("Saved".to_string()),
+                        Err(e) => ui.status_notice = Some(format!("Save error: {e}")),
+                    }
+                } else {
+                    let start_dir = st.last_dir.clone();
+                    match try_external_file_dialog(true, &start_dir, "Untitled.txt") {
+                        ExternalFileChoice::Picked(chosen) => match doc.save_to(&chosen) {
+                            Ok(()) => {
+                                if let Some(par) = chosen.parent() {
+                                    st.last_dir = par.to_string_lossy().into_owned();
+                                }
+                                ui.status_notice = Some("Saved".to_string());
+                            }
+                            Err(e) => ui.status_notice = Some(format!("Save error: {e}")),
+                        },
+                        ExternalFileChoice::Cancelled => {}
+                        ExternalFileChoice::Unavailable => {
+                            ui.bar_mode = BarMode::SavePath;
+                            ui.path_input = if start_dir.is_empty() {
+                                "Untitled.txt".to_string()
+                            } else {
+                                format!("{start_dir}/Untitled.txt")
+                            };
+                            ui.focus = InputFocus::BarPrimary;
+                        }
+                    }
+                }
+            }
+            "file_save_as" => {
+                let start_dir = doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| st.last_dir.clone());
+                let def_name = doc.title_name();
+                match try_external_file_dialog(true, &start_dir, &def_name) {
+                    ExternalFileChoice::Picked(chosen) => match doc.save_to(&chosen) {
+                        Ok(()) => {
+                            if let Some(par) = chosen.parent() {
+                                st.last_dir = par.to_string_lossy().into_owned();
+                            }
+                            ui.status_notice = Some("Saved".to_string());
+                        }
+                        Err(e) => ui.status_notice = Some(format!("Save error: {e}")),
+                    },
+                    ExternalFileChoice::Cancelled => {}
+                    ExternalFileChoice::Unavailable => {
+                        ui.bar_mode = BarMode::SavePath;
+                        ui.path_input = doc
+                            .path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Untitled.txt".to_string());
+                        ui.focus = InputFocus::BarPrimary;
+                    }
+                }
+            }
+            "file_page_setup" => {
+                let mut dctx = DialogCtx {
+                    conn: &conn,
+                    screen_num,
+                    parent_win: win,
+                    parent_gc: gc,
+                    parent_surf: surf,
+                    atoms: &atoms,
+                    pkeys: &pkeys,
+                    text,
+                    scale,
+                    dark: *dark,
+                    accent,
+                    own_clip,
+                    test_listener: test_listener.as_ref(),
+                };
+                if let Some(new_page) = show_page_setup_dialog(&mut dctx, &st.page) {
+                    st.page = new_page;
+                    if !opts.standalone {
+                        let mut m = Map::new();
+                        m.insert("page".into(), st.page.to_json());
+                        st.save_changes(m);
+                    }
+                    ui.status_notice = Some("Page Setup updated".to_string());
+                }
+            }
+            "file_print" => {
+                let mut dctx = DialogCtx {
+                    conn: &conn,
+                    screen_num,
+                    parent_win: win,
+                    parent_gc: gc,
+                    parent_surf: surf,
+                    atoms: &atoms,
+                    pkeys: &pkeys,
+                    text,
+                    scale,
+                    dark: *dark,
+                    accent,
+                    own_clip,
+                    test_listener: test_listener.as_ref(),
+                };
+                if let Some(msg) = show_print_dialog(&mut dctx, doc, &st.page, st.font_pt) {
+                    ui.status_notice = Some(msg);
+                }
+            }
+            "file_exit" => {
+                request_destructive(
+                    PendingDestructive::Exit,
+                    doc,
+                    st,
+                    ui,
+                    *dark,
+                    own_clip,
+                    running,
+                    pending_destructive,
+                    text,
+                    surf,
+                );
+            }
+            "edit_undo" => {
+                doc.undo();
+                ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
+            }
+            "edit_redo" => {
+                doc.redo();
+                ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
+            }
+            "edit_cut" => {
+                if doc.has_selection() {
+                    *own_clip = doc.selected_text_for_clipboard();
+                    claim_clipboard(&conn, win, &atoms);
+                    doc.delete_selection();
+                    ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
+                }
+            }
+            "edit_copy" => {
+                if doc.has_selection() {
+                    *own_clip = doc.selected_text_for_clipboard();
+                    claim_clipboard(&conn, win, &atoms);
+                }
+            }
+            "edit_paste" => {
+                if let Some(clip) = read_clipboard(&conn, win, &atoms, own_clip) {
+                    doc.break_typing();
+                    doc.insert_text(&clip, TypingKind::Other);
+                    doc.break_typing();
+                    ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
+                }
+            }
+            "edit_delete" => {
+                doc.delete_selection();
+                ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
+            }
+            "edit_search_google" => {
+                if let Some(url) = build_google_search_url(&doc.selected_text()) {
+                    launch_google_search(&url);
+                }
+            }
+            "edit_find" => {
+                if doc.has_selection() {
+                    let (a, b) = doc.sel_range();
+                    if a.line == b.line {
+                        ui.find_query = doc.selected_text();
+                    }
+                }
+                ui.bar_mode = BarMode::Find;
+                ui.focus = InputFocus::BarPrimary;
+            }
+            "edit_replace" => {
+                if doc.has_selection() {
+                    let (a, b) = doc.sel_range();
+                    if a.line == b.line {
+                        ui.find_query = doc.selected_text();
+                    }
+                }
+                ui.bar_mode = BarMode::Replace;
+                ui.focus = InputFocus::BarPrimary;
+            }
+            "edit_find_next" | "edit_find_prev" => {
+                let fwd = act == "edit_find_next";
+                if ui.find_query.is_empty() {
+                    ui.bar_mode = BarMode::Find;
+                    ui.focus = InputFocus::BarPrimary;
+                } else if let Some((a, b)) =
+                    doc.find(&ui.find_query, ui.match_case, fwd, ui.wrap_around, None)
+                {
+                    if fwd {
+                        doc.select(a, b);
+                    } else {
+                        doc.select(b, a);
+                    }
+                    ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
+                } else {
+                    ui.status_notice = Some(format!("Cannot find \"{}\"", ui.find_query));
+                }
+            }
+            "edit_goto" => {
+                ui.bar_mode = BarMode::GoTo;
+                ui.goto_input = (doc.cur.line + 1).to_string();
+                ui.focus = InputFocus::BarPrimary;
+            }
+            "edit_select_all" => {
+                doc.select_all();
+            }
+            "edit_time_date" => {
+                doc.break_typing();
+                doc.insert_text(&current_time_date(), TypingKind::Other);
+                doc.break_typing();
+                ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
+            }
+            "fmt_wrap" => {
+                st.wrap = !st.wrap;
+                if st.wrap {
+                    ui.scroll_x = 0;
+                }
+                if !opts.standalone {
+                    let mut m = Map::new();
+                    m.insert("wrap".into(), Value::Bool(st.wrap));
+                    st.save_changes(m);
+                }
+            }
+            "fmt_font" => {
+                let mut dctx = DialogCtx {
+                    conn: &conn,
+                    screen_num,
+                    parent_win: win,
+                    parent_gc: gc,
+                    parent_surf: surf,
+                    atoms: &atoms,
+                    pkeys: &pkeys,
+                    text,
+                    scale,
+                    dark: *dark,
+                    accent,
+                    own_clip,
+                    test_listener: test_listener.as_ref(),
+                };
+                let cur_mode = dctx.text.mode();
+                if let Some(sel) = show_font_dialog(
+                    &mut dctx,
+                    st.font_family.as_deref(),
+                    &st.font_style,
+                    st.font_pt,
+                    cur_mode,
+                    None,
+                ) {
+                    st.font_family = Some(sel.family.clone());
+                    st.font_style = sel.style.clone();
+                    st.font_pt = sel.size_pt;
+                    ed_font.set_font(st.font_family.as_deref(), &st.font_style);
+                    if !opts.standalone {
+                        let mut m = Map::new();
+                        m.insert("font_family".into(), Value::String(sel.family));
+                        m.insert("font_style".into(), Value::String(sel.style));
+                        m.insert("font_pt".into(), json!(sel.size_pt));
+                        st.save_changes(m);
+                    }
+                }
+            }
+            "zoom_in" => {
+                st.zoom = (st.zoom + 10).clamp(10, 500);
+            }
+            "zoom_out" => {
+                st.zoom = (st.zoom - 10).clamp(10, 500);
+            }
+            "zoom_reset" => {
+                st.zoom = 100;
+            }
+            s if s.starts_with("zoom_set_") => {
+                if let Ok(z) = s["zoom_set_".len()..].parse::<i32>() {
+                    st.zoom = z.clamp(10, 500);
+                }
+            }
+            "view_statusbar" => {
+                st.statusbar = !st.statusbar;
+                if !opts.standalone {
+                    let mut m = Map::new();
+                    m.insert("statusbar".into(), Value::Bool(st.statusbar));
+                    st.save_changes(m);
+                }
+            }
+            "theme_follow" | "theme_dark" | "theme_light" => {
+                let choice = &act["theme_".len()..];
+                st.theme = choice.to_string();
+                *dark = st.effective_dark();
+                if !opts.standalone {
+                    let mut m = Map::new();
+                    m.insert("theme".into(), Value::String(choice.to_string()));
+                    st.save_changes(m);
+                }
+            }
+            "view_super" => {
+                st.super_mode = !st.super_mode;
+                if !opts.standalone {
+                    let mut m = Map::new();
+                    m.insert("super".into(), Value::Bool(st.super_mode));
+                    st.save_changes(m);
+                }
+            }
+            "view_restore_unsaved" => {
+                st.restore_unsaved = !st.restore_unsaved;
+                if !st.restore_unsaved {
+                    session::remove_entry(&sess_dir, &session_id);
+                }
+                if !opts.standalone {
+                    let mut m = Map::new();
+                    m.insert("restore_unsaved".into(), Value::Bool(st.restore_unsaved));
+                    st.save_changes(m);
+                }
+            }
+            "view_keep_on_close" => {
+                st.keep_on_close = !st.keep_on_close;
+                if !opts.standalone {
+                    let mut m = Map::new();
+                    m.insert("keep_on_close".into(), Value::Bool(st.keep_on_close));
+                    st.save_changes(m);
+                }
+            }
+            "view_discard_sessions" => {
+                let removed = session::discard_orphans(&sess_dir);
+                ui.status_notice = Some(if removed == 0 {
+                    "No kept unsaved sessions to discard".to_string()
+                } else {
+                    format!("Discarded {removed} kept unsaved session(s)")
+                });
+            }
+            "eol_lf" => doc.convert_eol(Eol::Lf),
+            "eol_crlf" => doc.convert_eol(Eol::CrLf),
+            "eol_cr" => doc.convert_eol(Eol::Cr),
+            s if s.starts_with("enc_") => {
+                if let Some(enc) = Encoding::from_key(&s["enc_".len()..]) {
+                    doc.encoding = enc;
+                    ui.status_notice = Some(format!("Encoding: {}", enc.short_label()));
+                }
+            }
+            "help_view" => {
+                let mut dctx = DialogCtx {
+                    conn: &conn,
+                    screen_num,
+                    parent_win: win,
+                    parent_gc: gc,
+                    parent_surf: surf,
+                    atoms: &atoms,
+                    pkeys: &pkeys,
+                    text,
+                    scale,
+                    dark: *dark,
+                    accent,
+                    own_clip,
+                    test_listener: test_listener.as_ref(),
+                };
+                show_help_dialog(&mut dctx, false, None);
+            }
+            "help_shortcuts" => {
+                let mut dctx = DialogCtx {
+                    conn: &conn,
+                    screen_num,
+                    parent_win: win,
+                    parent_gc: gc,
+                    parent_surf: surf,
+                    atoms: &atoms,
+                    pkeys: &pkeys,
+                    text,
+                    scale,
+                    dark: *dark,
+                    accent,
+                    own_clip,
+                    test_listener: test_listener.as_ref(),
+                };
+                show_help_dialog(&mut dctx, true, None);
+            }
+            "help_about" => {
+                let mut dctx = DialogCtx {
+                    conn: &conn,
+                    screen_num,
+                    parent_win: win,
+                    parent_gc: gc,
+                    parent_surf: surf,
+                    atoms: &atoms,
+                    pkeys: &pkeys,
+                    text,
+                    scale,
+                    dark: *dark,
+                    accent,
+                    own_clip,
+                    test_listener: test_listener.as_ref(),
+                };
+                show_about_dialog(&mut dctx, None);
+            }
+            _ => {}
+        }
+    };
+
+    let xfd = conn.stream().as_raw_fd();
+    let tfd = test_listener.as_ref().map(|l| l.as_raw_fd()).unwrap_or(-1);
+    let mut running = true;
+    let mut saver = session::SessionSaver::new(
+        !opts.standalone && opts.shot.is_none() && opts.test_sock.is_none(),
+        sess_dir.clone(),
+        session_id.clone(),
+        session_has_entry,
+    );
+
+    while running && !STOP.load(Ordering::SeqCst) {
+        let mut need_repaint = false;
+
+        // Live SIGUSR1 settings reload (`nfua-notepad-rs --set ...`)
+        if RELOAD_SETTINGS.swap(false, Ordering::SeqCst) {
+            st = NotepadSettings::load();
+            dark = st.effective_dark();
+            text.reload_smoothing();
+            ed_font.set_mode(text.mode());
+            ed_font.set_font(st.font_family.as_deref(), &st.font_style);
+            need_repaint = true;
+        }
+
+        // 1. Drain ALL pending X11 events before repainting (prevents MotionNotify flood & flicker!)
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            match ev {
+                Event::Expose(e) if e.count == 0 => {
+                    need_repaint = true;
+                }
+                Event::ConfigureNotify(cf) => {
+                    let nw = (cf.width as u32).max(160);
+                    let nh = (cf.height as u32).max(120);
+                    if nw != win_w || nh != win_h {
+                        win_w = nw;
+                        win_h = nh;
+                        surf.ensure_size(&conn, win_w, win_h);
+                        need_repaint = true;
+                    }
+                    if !is_maximized(&conn, win, &atoms) {
+                        let (ox, oy) = outer_window_origin(&conn, win, root, &atoms);
+                        let new_geom = (ox, oy, win_w, win_h);
+                        if new_geom != last_normal_geom {
+                            last_normal_geom = new_geom;
+                            geom_dirty_since = Some(Instant::now());
+                        }
+                    }
+                }
+                Event::ClientMessage(cm) => {
+                    if cm.type_ == atoms.wm_protocols
+                        && cm.data.as_data32()[0] == atoms.wm_delete_window
+                    {
+                        execute_action(
+                            "file_exit",
+                            &mut doc,
+                            &mut st,
+                            &mut ui,
+                            &mut dark,
+                            &mut own_clip,
+                            &mut running,
+                            &mut pending_destructive,
+                            &mut text,
+                            &mut ed_font,
+                            &surf,
+                            &layout,
+                        );
+                        sync_title(&conn, &doc, &mut last_title);
+                        need_repaint = true;
+                    } else if let Some(ref mut xd) = xdnd {
+                        let _ = xd.handle_client_message(&conn, win, &cm);
+                    }
+                }
+                Event::SelectionNotify(sn) => {
+                    if let Some(ref mut xd) = xdnd {
+                        if let Some(paths) = xd.handle_selection_notify(&conn, win, &sn) {
+                            let valid: Vec<PathBuf> =
+                                paths.into_iter().filter(|p| p.is_file()).collect();
+                            if let Some(first) = valid.first() {
+                                let open_ok = if doc.is_modified() {
+                                    let doc_label = doc
+                                        .path
+                                        .as_ref()
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "Untitled".to_string());
+                                    let mut dctx = DialogCtx {
+                                        conn: &conn,
+                                        screen_num,
+                                        parent_win: win,
+                                        parent_gc: gc,
+                                        parent_surf: &surf,
+                                        atoms: &atoms,
+                                        pkeys: &pkeys,
+                                        text: &mut text,
+                                        scale,
+                                        dark,
+                                        accent,
+                                        own_clip: &own_clip,
+                                        test_listener: test_listener.as_ref(),
+                                    };
+                                    match show_unsaved_dialog(&mut dctx, &doc_label, None) {
+                                        UnsavedChoice::Cancel => false,
+                                        UnsavedChoice::DontSave => true,
+                                        UnsavedChoice::Save => {
+                                            if let Some(p) = doc.path.clone() {
+                                                doc.save_to(&p).is_ok()
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    true
+                                };
+                                if open_ok {
+                                    match Document::load_file(first, st.new_eol) {
+                                        Ok(d) => {
+                                            doc = d;
+                                            ui.scroll_row = 0;
+                                            ui.scroll_x = 0;
+                                            ui.focus = InputFocus::Editor;
+                                            sync_title(&conn, &doc, &mut last_title);
+                                            need_repaint = true;
+                                        }
+                                        Err(e) => {
+                                            ui.status_notice = Some(e);
+                                            need_repaint = true;
+                                        }
+                                    }
+                                }
+                                if valid.len() > 1 {
+                                    for extra in &valid[1..] {
+                                        let _ = paths::spawn_reaped(
+                                            paths::self_command("nfua-notepad").arg(extra),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Event::SelectionRequest(req) => {
+                    handle_selection_request(&conn, &atoms, &req, &own_clip);
+                }
+                Event::FocusIn(_) => {
+                    has_focus = true;
+                    ui.caret_visible = true;
+                    last_blink = Instant::now();
+                    need_repaint = true;
+                }
+                Event::FocusOut(_) => {
+                    has_focus = false;
+                    ui.caret_visible = false;
+                    need_repaint = true;
+                }
+                Event::LeaveNotify(_) => {
+                    if ui.hover != HoverTarget::None {
+                        ui.hover = HoverTarget::None;
+                        need_repaint = true;
+                    }
+                }
+                Event::MotionNotify(m) => {
+                    let (px, py) = (m.event_x as i32, m.event_y as i32);
+
+                    // Update themed HiDPI I-beam vs desktop-inherited Arrow cursor only when crossing regions
+                    let in_text = (layout.editor_rect.contains(px, py) && px >= layout.gutter_w)
+                        || layout.bar_primary_rect.is_some_and(|r| r.contains(px, py))
+                        || layout.bar_secondary_rect.is_some_and(|r| r.contains(px, py));
+                    cursors.set_ibeam(&conn, win, in_text);
+
+                    match drag {
+                        DragMode::CharSelect => {
+                            let new_pos = hit_test_editor(
+                                &mut ed_font, &doc, &st, &ui, &layout, scale, px, py,
+                            );
+                            let mut changed = false;
+                            if py < layout.editor_rect.y && ui.scroll_row > 0 {
+                                ui.scroll_row -= 1;
+                                changed = true;
+                            } else if py > layout.editor_rect.y + layout.editor_rect.h {
+                                let max_top = layout.total_rows.saturating_sub(layout.visible_rows);
+                                if ui.scroll_row < max_top {
+                                    ui.scroll_row += 1;
+                                    changed = true;
+                                }
+                            }
+                            if new_pos != doc.cur {
+                                doc.set_cursor(new_pos, true);
+                                ui.caret_visible = true;
+                                last_blink = Instant::now();
+                                changed = true;
+                            }
+                            if changed {
+                                need_repaint = true;
+                            }
+                        }
+                        DragMode::WordSelect(orig_a, orig_b) => {
+                            let pos = hit_test_editor(
+                                &mut ed_font, &doc, &st, &ui, &layout, scale, px, py,
+                            );
+                            let (wa, wb) = doc.word_at(pos);
+                            let (new_anc, new_cur) = if pos < orig_a {
+                                (orig_b, wa)
+                            } else {
+                                (orig_a, wb.max(orig_b))
+                            };
+                            if new_anc != doc.anc || new_cur != doc.cur {
+                                doc.select(new_anc, new_cur);
+                                need_repaint = true;
+                            }
+                        }
+                        DragMode::LineSelect(orig_line) => {
+                            let pos = hit_test_editor(
+                                &mut ed_font, &doc, &st, &ui, &layout, scale, px, py,
+                            );
+                            let (a, b) = if pos.line < orig_line {
+                                (
+                                    Pos::new(orig_line, doc.line_char_len(orig_line)),
+                                    Pos::new(pos.line, 0),
+                                )
+                            } else {
+                                (
+                                    Pos::new(orig_line, 0),
+                                    Pos::new(pos.line, doc.line_char_len(pos.line)),
+                                )
+                            };
+                            if a != doc.anc || b != doc.cur {
+                                doc.select(a, b);
+                                need_repaint = true;
+                            }
+                        }
+                        DragMode::VScroll { grab_offset } => {
+                            if let (Some(track), Some(thumb)) =
+                                (layout.vscroll_track, layout.vscroll_thumb)
+                            {
+                                let avail = (track.h - thumb.h).max(1);
+                                let rel = (py - track.y - grab_offset).clamp(0, avail);
+                                let max_s = layout.total_rows.saturating_sub(layout.visible_rows);
+                                let ns =
+                                    ((rel as f32 / avail as f32) * max_s as f32).round() as usize;
+                                if ns != ui.scroll_row {
+                                    ui.scroll_row = ns;
+                                    need_repaint = true;
+                                }
+                            }
+                        }
+                        DragMode::HScroll { grab_offset } => {
+                            if let (Some(track), Some(thumb)) =
+                                (layout.hscroll_track, layout.hscroll_thumb)
+                            {
+                                let avail = (track.w - thumb.w).max(1);
+                                let rel = (px - track.x - grab_offset).clamp(0, avail);
+                                let view_w = (layout.editor_rect.w - layout.gutter_w).max(1);
+                                let max_s = (layout.max_line_w - view_w).max(0);
+                                let ns =
+                                    ((rel as f32 / avail as f32) * max_s as f32).round() as i32;
+                                if ns != ui.scroll_x {
+                                    ui.scroll_x = ns;
+                                    need_repaint = true;
+                                }
+                            }
+                        }
+                        DragMode::None => {
+                            let mut new_hover = HoverTarget::None;
+                            for (i, r) in layout.menu_rects.iter().enumerate() {
+                                if r.contains(px, py) {
+                                    new_hover = HoverTarget::MenuItem(i);
+                                    break;
+                                }
+                            }
+                            if new_hover == HoverTarget::None {
+                                for &(r, btn) in &layout.bar_buttons {
+                                    if r.contains(px, py) {
+                                        new_hover = HoverTarget::BarButton(btn);
+                                        break;
+                                    }
+                                }
+                            }
+                            if new_hover == HoverTarget::None
+                                && layout.vscroll_thumb.is_some_and(|r| r.contains(px, py))
+                            {
+                                new_hover = HoverTarget::VScrollThumb;
+                            }
+                            if new_hover == HoverTarget::None
+                                && layout.hscroll_thumb.is_some_and(|r| r.contains(px, py))
+                            {
+                                new_hover = HoverTarget::HScrollThumb;
+                            }
+                            if new_hover != ui.hover {
+                                ui.hover = new_hover;
+                                need_repaint = true;
+                            }
+                        }
+                    }
+                }
+                Event::ButtonRelease(br) => {
+                    if br.detail == 1 {
+                        drag = DragMode::None;
+                    }
+                }
+                Event::ButtonPress(bp) => {
+                    let (px, py) = (bp.event_x as i32, bp.event_y as i32);
+                    let shift = bp.state.contains(KeyButMask::SHIFT);
+                    let ctrl = bp.state.contains(KeyButMask::CONTROL);
+
+                    // Mouse wheel (4 = up, 5 = down, 6 = left, 7 = right)
+                    if bp.detail == 4 || bp.detail == 5 {
+                        let dir = if bp.detail == 4 { -1i32 } else { 1i32 };
+                        if ctrl {
+                            st.zoom = (st.zoom - dir * 10).clamp(10, 500);
+                            need_repaint = true;
+                        } else if shift && !st.wrap {
+                            let step = (48.0 * scale).round() as i32;
+                            let view_w = (layout.editor_rect.w - layout.gutter_w).max(1);
+                            let max_s = (layout.max_line_w - view_w).max(0);
+                            let ns = (ui.scroll_x + dir * step).clamp(0, max_s);
+                            if ns != ui.scroll_x {
+                                ui.scroll_x = ns;
+                                need_repaint = true;
+                            }
+                        } else {
+                            let max_s = layout.total_rows.saturating_sub(layout.visible_rows);
+                            let ns = if dir < 0 {
+                                ui.scroll_row.saturating_sub(3)
+                            } else {
+                                (ui.scroll_row + 3).min(max_s)
+                            };
+                            if ns != ui.scroll_row {
+                                ui.scroll_row = ns;
+                                need_repaint = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if (bp.detail == 6 || bp.detail == 7) && !st.wrap {
+                        let dir = if bp.detail == 6 { -1 } else { 1 };
+                        let step = (48.0 * scale).round() as i32;
+                        let view_w = (layout.editor_rect.w - layout.gutter_w).max(1);
+                        let max_s = (layout.max_line_w - view_w).max(0);
+                        let ns = (ui.scroll_x + dir * step).clamp(0, max_s);
+                        if ns != ui.scroll_x {
+                            ui.scroll_x = ns;
+                            need_repaint = true;
+                        }
+                        continue;
+                    }
+
+                    // Left button click
+                    if bp.detail == 1 {
+                        // 1. Menu Bar click -> open themed dropdown popup
+                        let mut hit_menu = None;
+                        for (i, r) in layout.menu_rects.iter().enumerate() {
+                            if r.contains(px, py) {
+                                hit_menu = Some((i, *r));
+                                break;
+                            }
+                        }
+                        if let Some((mut midx, _)) = hit_menu {
+                            let (rx, ry) = window_root_origin(&conn, win, root);
+                            let has_clip = clipboard_has_owner(&conn, win, &atoms, &own_clip);
+                            let menubar_rects: Vec<(i32, i32, i32, i32)> = layout
+                                .menu_rects
+                                .iter()
+                                .map(|r| (rx + r.x, ry + r.y, r.w, r.h))
+                                .collect();
+                            let mut chosen: Option<String> = None;
+                            saver.save_now(&doc, st.restore_unsaved);
+                            while !stop_requested() {
+                                ui.active_menu = Some(midx);
+                                layout = render_frame(
+                                    &mut surf,
+                                    &mut text,
+                                    &mut ed_font,
+                                    &doc,
+                                    &st,
+                                    &ui,
+                                    scale,
+                                    dark,
+                                    accent,
+                                );
+                                let _ = surf.present(&conn, win, gc, depth);
+                                let _ = conn.flush();
+
+                                let items = build_top_menu(midx, &doc, &st, has_clip);
+                                let mx_anchor = layout
+                                    .menu_rects
+                                    .get(midx)
+                                    .map(|r| rx + r.x)
+                                    .unwrap_or(rx);
+                                let mut on_expose = || {
+                                    let _ = surf.present(&conn, win, gc, depth);
+                                    let _ = conn.flush();
+                                };
+                                let outcome = with_stoppable_menu(&conn, win, &STOP, || {
+                                    show_menubar_menu_with_expose(
+                                        &conn,
+                                        screen_num,
+                                        &mut text,
+                                        &mut icons,
+                                        &items,
+                                        mx_anchor,
+                                        ry + layout.menu_bar_rect.h,
+                                        scale,
+                                        None,
+                                        Some(!dark),
+                                        Some(&mut on_expose),
+                                        &menubar_rects,
+                                        midx,
+                                    )
+                                });
+                                match outcome {
+                                    MenuOutcome::Picked(act) => {
+                                        chosen = Some(act);
+                                        break;
+                                    }
+                                    MenuOutcome::SwitchMenu(next_idx) => {
+                                        midx = next_idx;
+                                    }
+                                    MenuOutcome::Closed => break,
+                                }
+                            }
+                            ui.active_menu = None;
+                            if let Some(act) = chosen {
+                                execute_action(
+                                    &act,
+                                    &mut doc,
+                                    &mut st,
+                                    &mut ui,
+                                    &mut dark,
+                                    &mut own_clip,
+                                    &mut running,
+                                    &mut pending_destructive,
+                                    &mut text,
+                                    &mut ed_font,
+                                    &surf,
+                                    &layout,
+                                );
+                                sync_title(&conn, &doc, &mut last_title);
+                            }
+                            need_repaint = true;
+                            continue;
+                        }
+
+                        // 2. Inline Bar clicks (inputs & buttons)
+                        if layout.bar_primary_rect.is_some_and(|r| r.contains(px, py)) {
+                            ui.focus = InputFocus::BarPrimary;
+                            ui.caret_visible = true;
+                            last_blink = Instant::now();
+                            need_repaint = true;
+                            continue;
+                        }
+                        if layout.bar_secondary_rect.is_some_and(|r| r.contains(px, py)) {
+                            ui.focus = InputFocus::BarSecondary;
+                            ui.caret_visible = true;
+                            last_blink = Instant::now();
+                            need_repaint = true;
+                            continue;
+                        }
+                        let mut hit_btn = None;
+                        for &(r, btn) in &layout.bar_buttons {
+                            if r.contains(px, py) {
+                                hit_btn = Some(btn);
+                                break;
+                            }
+                        }
+                        if let Some(btn) = hit_btn {
+                            match btn {
+                                BarBtn::FindNext => execute_action(
+                                    "edit_find_next",
+                                    &mut doc,
+                                    &mut st,
+                                    &mut ui,
+                                    &mut dark,
+                                    &mut own_clip,
+                                    &mut running,
+                                    &mut pending_destructive,
+                                    &mut text,
+                                    &mut ed_font,
+                                    &surf,
+                                    &layout,
+                                ),
+                                BarBtn::FindPrev => execute_action(
+                                    "edit_find_prev",
+                                    &mut doc,
+                                    &mut st,
+                                    &mut ui,
+                                    &mut dark,
+                                    &mut own_clip,
+                                    &mut running,
+                                    &mut pending_destructive,
+                                    &mut text,
+                                    &mut ed_font,
+                                    &surf,
+                                    &layout,
+                                ),
+                                BarBtn::ReplaceOne => {
+                                    if !doc.replace_current(
+                                        &ui.find_query,
+                                        &ui.repl_query,
+                                        ui.match_case,
+                                        ui.wrap_around,
+                                    ) {
+                                        ui.status_notice =
+                                            Some(format!("Cannot find \"{}\"", ui.find_query));
+                                    } else {
+                                        ensure_caret_visible(
+                                            &mut ed_font, &doc, &st, &mut ui, &layout, scale,
+                                        );
+                                        sync_title(&conn, &doc, &mut last_title);
+                                    }
+                                }
+                                BarBtn::ReplaceAll => {
+                                    let n = doc.replace_all(
+                                        &ui.find_query,
+                                        &ui.repl_query,
+                                        ui.match_case,
+                                    );
+                                    ui.status_notice = Some(if n == 0 {
+                                        format!("Cannot find \"{}\"", ui.find_query)
+                                    } else {
+                                        format!("Replaced {n} occurrence(s)")
+                                    });
+                                    sync_title(&conn, &doc, &mut last_title);
+                                }
+                                BarBtn::ToggleCase => ui.match_case = !ui.match_case,
+                                BarBtn::ToggleWrap => ui.wrap_around = !ui.wrap_around,
+                                BarBtn::Encoding => {
+                                    let (ox, oy) = window_root_origin(&conn, win, root);
+                                    let btn_r = layout
+                                        .bar_buttons
+                                        .iter()
+                                        .find(|(_, b)| *b == BarBtn::Encoding)
+                                        .map(|(r, _)| *r)
+                                        .unwrap_or_else(|| crate::ui::Rect::new(px, py, 1, 1));
+                                    let items = build_encoding_menu(doc.encoding);
+                                    let mut on_expose = || {
+                                        let _ = surf.present(&conn, win, gc, depth);
+                                    };
+                                    saver.save_now(&doc, st.restore_unsaved);
+                                    let picked = with_stoppable_menu(&conn, win, &STOP, || {
+                                        show_context_menu_with_expose(
+                                            &conn,
+                                            screen_num,
+                                            &mut text,
+                                            &mut icons,
+                                            &items,
+                                            ox + btn_r.x,
+                                            oy + btn_r.y + btn_r.h,
+                                            scale,
+                                            None,
+                                            Some(!dark),
+                                            Some(&mut on_expose),
+                                        )
+                                    });
+                                    if let Some(act) = picked {
+                                        execute_action(
+                                            &act,
+                                            &mut doc,
+                                            &mut st,
+                                            &mut ui,
+                                            &mut dark,
+                                            &mut own_clip,
+                                            &mut running,
+                                            &mut pending_destructive,
+                                            &mut text,
+                                            &mut ed_font,
+                                            &surf,
+                                            &layout,
+                                        );
+                                    }
+                                }
+                                BarBtn::Confirm => match ui.bar_mode {
+                                    BarMode::GoTo => {
+                                        if let Ok(n) = ui.goto_input.trim().parse::<usize>() {
+                                            if n >= 1 && n <= doc.lines.len() {
+                                                doc.set_cursor(Pos::new(n - 1, 0), false);
+                                                ensure_caret_visible(
+                                                    &mut ed_font,
+                                                    &doc,
+                                                    &st,
+                                                    &mut ui,
+                                                    &layout,
+                                                    scale,
+                                                );
+                                                ui.bar_mode = BarMode::None;
+                                                ui.focus = InputFocus::Editor;
+                                            } else {
+                                                ui.status_notice = Some(
+                                                    "Line number beyond total lines".to_string(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    BarMode::OpenPath => {
+                                        let p = PathBuf::from(ui.path_input.trim());
+                                        match Document::load_file(&p, st.new_eol) {
+                                            Ok(d) => {
+                                                doc = d;
+                                                ui.scroll_row = 0;
+                                                ui.scroll_x = 0;
+                                                ui.bar_mode = BarMode::None;
+                                                ui.focus = InputFocus::Editor;
+                                                sync_title(&conn, &doc, &mut last_title);
+                                            }
+                                            Err(e) => ui.status_notice = Some(e),
+                                        }
+                                    }
+                                    BarMode::SavePath => {
+                                        let p = PathBuf::from(ui.path_input.trim());
+                                        match doc.save_to(&p) {
+                                            Ok(()) => {
+                                                ui.bar_mode = BarMode::None;
+                                                ui.focus = InputFocus::Editor;
+                                                ui.status_notice = Some("Saved".to_string());
+                                                sync_title(&conn, &doc, &mut last_title);
+                                                let pend = pending_destructive;
+                                                pending_destructive = PendingDestructive::None;
+                                                finish_destructive(
+                                                    pend,
+                                                    &mut doc,
+                                                    &mut st,
+                                                    &mut ui,
+                                                    &mut running,
+                                                );
+                                                sync_title(&conn, &doc, &mut last_title);
+                                            }
+                                            Err(e) => ui.status_notice = Some(e),
+                                        }
+                                    }
+                                    _ => {}
+                                },
+                                BarBtn::Close => {
+                                    ui.bar_mode = BarMode::None;
+                                    ui.focus = InputFocus::Editor;
+                                    pending_destructive = PendingDestructive::None;
+                                }
+                            }
+                            need_repaint = true;
+                            continue;
+                        }
+
+                        // 3. Vertical & horizontal scrollbar click / drag
+                        if let Some(track) = layout.vscroll_track {
+                            if track.contains(px, py) {
+                                if let Some(thumb) = layout.vscroll_thumb {
+                                    if thumb.contains(px, py) {
+                                        drag = DragMode::VScroll {
+                                            grab_offset: py - thumb.y,
+                                        };
+                                    } else {
+                                        let page = layout.visible_rows.saturating_sub(1).max(1);
+                                        let max_s =
+                                            layout.total_rows.saturating_sub(layout.visible_rows);
+                                        if py < thumb.y {
+                                            ui.scroll_row = ui.scroll_row.saturating_sub(page);
+                                        } else {
+                                            ui.scroll_row = (ui.scroll_row + page).min(max_s);
+                                        }
+                                        need_repaint = true;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(track) = layout.hscroll_track {
+                            if track.contains(px, py) {
+                                if let Some(thumb) = layout.hscroll_thumb {
+                                    if thumb.contains(px, py) {
+                                        drag = DragMode::HScroll {
+                                            grab_offset: px - thumb.x,
+                                        };
+                                    } else {
+                                        let step = (layout.editor_rect.w / 2).max(40);
+                                        let view_w = (layout.editor_rect.w - layout.gutter_w).max(1);
+                                        let max_s = (layout.max_line_w - view_w).max(0);
+                                        if px < thumb.x {
+                                            ui.scroll_x = (ui.scroll_x - step).max(0);
+                                        } else {
+                                            ui.scroll_x = (ui.scroll_x + step).min(max_s);
+                                        }
+                                        need_repaint = true;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+
+                        // 4. Status Bar clickable cells
+                        let mut hit_status = None;
+                        for &(r, key) in &layout.status_cells {
+                            if r.contains(px, py) {
+                                hit_status = Some((key, r));
+                                break;
+                            }
+                        }
+                        if let Some((key, crect)) = hit_status {
+                            let items = build_status_cell_menu(key, &doc, &st);
+                            if !items.is_empty() {
+                                let (rx, ry) = window_root_origin(&conn, win, root);
+                                let est_h = (items.len() as i32) * ((30.0 * scale).round() as i32)
+                                    + (14.0 * scale).round() as i32;
+                                let pop_y = (ry + crect.y - est_h).max(2);
+                                let mut on_expose = || {
+                                    let _ = surf.present(&conn, win, gc, depth);
+                                    let _ = conn.flush();
+                                };
+                                saver.save_now(&doc, st.restore_unsaved);
+                                let picked = with_stoppable_menu(&conn, win, &STOP, || {
+                                    show_context_menu_with_expose(
+                                        &conn,
+                                        screen_num,
+                                        &mut text,
+                                        &mut icons,
+                                        &items,
+                                        rx + crect.x,
+                                        pop_y,
+                                        scale,
+                                        None,
+                                        Some(!dark),
+                                        Some(&mut on_expose),
+                                    )
+                                });
+                                if let Some(act) = picked {
+                                    execute_action(
+                                        &act,
+                                        &mut doc,
+                                        &mut st,
+                                        &mut ui,
+                                        &mut dark,
+                                        &mut own_clip,
+                                        &mut running,
+                                        &mut pending_destructive,
+                                        &mut text,
+                                        &mut ed_font,
+                                        &surf,
+                                        &layout,
+                                    );
+                                    sync_title(&conn, &doc, &mut last_title);
+                                    need_repaint = true;
+                                }
+                            }
+                            continue;
+                        }
+
+                        // 5. Editor click -> exact glyph hit-test, double-click word, triple-click line!
+                        if layout.editor_rect.contains(px, py) {
+                            ui.focus = InputFocus::Editor;
+                            ui.caret_visible = true;
+                            last_blink = Instant::now();
+                            doc.break_typing();
+
+                            let now = Instant::now();
+                            let tol = (6.0 * scale).round() as i32;
+                            let near = (px - last_click_xy.0).abs() <= tol
+                                && (py - last_click_xy.1).abs() <= tol;
+                            if now.duration_since(last_click_time) <= Duration::from_millis(400)
+                                && near
+                            {
+                                click_streak = (click_streak % 3) + 1;
+                            } else {
+                                click_streak = 1;
+                            }
+                            last_click_time = now;
+                            last_click_xy = (px, py);
+
+                            let pos = hit_test_editor(
+                                &mut ed_font, &doc, &st, &ui, &layout, scale, px, py,
+                            );
+                            match click_streak {
+                                2 => {
+                                    let (wa, wb) = doc.word_at(pos);
+                                    doc.select(wa, wb);
+                                    drag = DragMode::WordSelect(wa, wb);
+                                }
+                                3 => {
+                                    let (la, lb) = doc.line_range(pos.line);
+                                    doc.select(la, lb);
+                                    drag = DragMode::LineSelect(pos.line);
+                                }
+                                _ => {
+                                    doc.set_cursor(pos, shift);
+                                    drag = DragMode::CharSelect;
+                                }
+                            }
+                            need_repaint = true;
+                        }
+                    } else if bp.detail == 3 && layout.editor_rect.contains(px, py) {
+                        // Right-click in editor -> classic Notepad context menu (with Search with Google!)
+                        let pos = hit_test_editor(
+                            &mut ed_font, &doc, &st, &ui, &layout, scale, px, py,
+                        );
+                        let (sa, sb) = doc.sel_range();
+                        if sa == sb || pos < sa || pos > sb {
+                            doc.set_cursor(pos, false);
+                            layout = render_frame(
+                                &mut surf,
+                                &mut text,
+                                &mut ed_font,
+                                &doc,
+                                &st,
+                                &ui,
+                                scale,
+                                dark,
+                                accent,
+                            );
+                            let _ = surf.present(&conn, win, gc, depth);
+                            let _ = conn.flush();
+                        }
+                        let (rx, ry) = window_root_origin(&conn, win, root);
+                        let has_clip = clipboard_has_owner(&conn, win, &atoms, &own_clip);
+                        let items = build_editor_context_menu(&doc, has_clip);
+                        let mut on_expose = || {
+                            let _ = surf.present(&conn, win, gc, depth);
+                            let _ = conn.flush();
+                        };
+                        saver.save_now(&doc, st.restore_unsaved);
+                        let picked = with_stoppable_menu(&conn, win, &STOP, || {
+                            show_context_menu_with_expose(
+                                &conn,
+                                screen_num,
+                                &mut text,
+                                &mut icons,
+                                &items,
+                                rx + px,
+                                ry + py,
+                                scale,
+                                None,
+                                Some(!dark),
+                                Some(&mut on_expose),
+                            )
+                        });
+                        if let Some(act) = picked {
+                            execute_action(
+                                &act,
+                                &mut doc,
+                                &mut st,
+                                &mut ui,
+                                &mut dark,
+                                &mut own_clip,
+                                &mut running,
+                                &mut pending_destructive,
+                                &mut text,
+                                &mut ed_font,
+                                &surf,
+                                &layout,
+                            );
+                            sync_title(&conn, &doc, &mut last_title);
+                        }
+                        need_repaint = true;
+                    }
+                }
+                Event::KeyPress(kp) => {
+                    let ctrl = kp.state.contains(KeyButMask::CONTROL);
+                    let shift = kp.state.contains(KeyButMask::SHIFT);
+                    let alt = kp.state.contains(KeyButMask::MOD1);
+                    let ks = pkeys.group0_keysym(kp.detail);
+                    ui.caret_visible = true;
+                    last_blink = Instant::now();
+
+                    // Alt+Backspace -> Undo
+                    if alt && !ctrl && ks == XK_BACKSPACE && ui.focus == InputFocus::Editor {
+                        execute_action(
+                            "edit_undo",
+                            &mut doc,
+                            &mut st,
+                            &mut ui,
+                            &mut dark,
+                            &mut own_clip,
+                            &mut running,
+                            &mut pending_destructive,
+                            &mut text,
+                            &mut ed_font,
+                            &surf,
+                            &layout,
+                        );
+                        sync_title(&conn, &doc, &mut last_title);
+                        need_repaint = true;
+                        continue;
+                    }
+
+                    // Global window shortcuts (layout-independent physical keycode!)
+                    if ctrl && !alt {
+                        let ch_low = (ks as u8 as char).to_ascii_lowercase();
+                        let act_opt: Option<&str> = match (ch_low, shift, ks) {
+                            ('q', _, _) => Some("file_exit"),
+                            ('n', false, _) => Some("file_new"),
+                            ('n', true, _) => Some("file_new_window"),
+                            ('o', false, _) => Some("file_open"),
+                            ('s', false, _) => Some("file_save"),
+                            ('s', true, _) => Some("file_save_as"),
+                            ('p', false, _) => Some("file_print"),
+                            ('e', false, _) => Some("edit_search_google"),
+                            ('f', false, _) => Some("edit_find"),
+                            ('h', false, _) => Some("edit_replace"),
+                            ('g', false, _) => Some("edit_goto"),
+                            ('u', true, _) => Some("view_super"),
+                            ('=', _, _) | ('+', _, _) | (_, _, XK_KP_ADD) => Some("zoom_in"),
+                            ('-', _, _) | (_, _, XK_KP_SUBTRACT) => Some("zoom_out"),
+                            ('0', false, _) => Some("zoom_reset"),
+                            _ => None,
+                        };
+                        if let Some(act) = act_opt {
+                            execute_action(
+                                act,
+                                &mut doc,
+                                &mut st,
+                                &mut ui,
+                                &mut dark,
+                                &mut own_clip,
+                                &mut running,
+                                &mut pending_destructive,
+                                &mut text,
+                                &mut ed_font,
+                                &surf,
+                                &layout,
+                            );
+                            sync_title(&conn, &doc, &mut last_title);
+                            need_repaint = true;
+                            continue;
+                        }
+                    }
+
+                    if ks == XK_F1 && !ctrl && !alt {
+                        execute_action(
+                            "help_view",
+                            &mut doc,
+                            &mut st,
+                            &mut ui,
+                            &mut dark,
+                            &mut own_clip,
+                            &mut running,
+                            &mut pending_destructive,
+                            &mut text,
+                            &mut ed_font,
+                            &surf,
+                            &layout,
+                        );
+                        need_repaint = true;
+                        continue;
+                    }
+                    if ks == XK_F3 {
+                        let act = if shift { "edit_find_prev" } else { "edit_find_next" };
+                        execute_action(
+                            act,
+                            &mut doc,
+                            &mut st,
+                            &mut ui,
+                            &mut dark,
+                            &mut own_clip,
+                            &mut running,
+                            &mut pending_destructive,
+                            &mut text,
+                            &mut ed_font,
+                            &surf,
+                            &layout,
+                        );
+                        need_repaint = true;
+                        continue;
+                    }
+                    if ks == XK_F5 && ui.focus == InputFocus::Editor {
+                        execute_action(
+                            "edit_time_date",
+                            &mut doc,
+                            &mut st,
+                            &mut ui,
+                            &mut dark,
+                            &mut own_clip,
+                            &mut running,
+                            &mut pending_destructive,
+                            &mut text,
+                            &mut ed_font,
+                            &surf,
+                            &layout,
+                        );
+                        sync_title(&conn, &doc, &mut last_title);
+                        need_repaint = true;
+                        continue;
+                    }
+
+                    // Inline Bar Input Handling
+                    if ui.focus != InputFocus::Editor {
+                        let active_buf: &mut String = match (ui.bar_mode, ui.focus) {
+                            (BarMode::Find | BarMode::Replace, InputFocus::BarPrimary) => {
+                                &mut ui.find_query
+                            }
+                            (BarMode::Replace, InputFocus::BarSecondary) => &mut ui.repl_query,
+                            (BarMode::GoTo, _) => &mut ui.goto_input,
+                            (BarMode::OpenPath | BarMode::SavePath, _) => &mut ui.path_input,
+                            _ => &mut ui.find_query,
+                        };
+                        if ks == XK_ESCAPE {
+                            ui.bar_mode = BarMode::None;
+                            ui.focus = InputFocus::Editor;
+                            pending_destructive = PendingDestructive::None;
+                            need_repaint = true;
+                        } else if ks == XK_TAB && ui.bar_mode == BarMode::Replace {
+                            ui.focus = if ui.focus == InputFocus::BarPrimary {
+                                InputFocus::BarSecondary
+                            } else {
+                                InputFocus::BarPrimary
+                            };
+                            need_repaint = true;
+                        } else if ks == XK_RETURN || ks == XK_KP_ENTER {
+                            match ui.bar_mode {
+                                BarMode::Find | BarMode::Replace => {
+                                    let act = if shift {
+                                        "edit_find_prev"
+                                    } else {
+                                        "edit_find_next"
+                                    };
+                                    execute_action(
+                                        act,
+                                        &mut doc,
+                                        &mut st,
+                                        &mut ui,
+                                        &mut dark,
+                                        &mut own_clip,
+                                        &mut running,
+                                        &mut pending_destructive,
+                                        &mut text,
+                                        &mut ed_font,
+                                        &surf,
+                                        &layout,
+                                    );
+                                }
+                                BarMode::GoTo => {
+                                    if let Ok(n) = ui.goto_input.trim().parse::<usize>() {
+                                        if n >= 1 && n <= doc.lines.len() {
+                                            doc.set_cursor(Pos::new(n - 1, 0), false);
+                                            ensure_caret_visible(
+                                                &mut ed_font,
+                                                &doc,
+                                                &st,
+                                                &mut ui,
+                                                &layout,
+                                                scale,
+                                            );
+                                            ui.bar_mode = BarMode::None;
+                                            ui.focus = InputFocus::Editor;
+                                        }
+                                    }
+                                }
+                                BarMode::OpenPath => {
+                                    let p = PathBuf::from(ui.path_input.trim());
+                                    if let Ok(d) = Document::load_file(&p, st.new_eol) {
+                                        doc = d;
+                                        ui.scroll_row = 0;
+                                        ui.scroll_x = 0;
+                                        ui.bar_mode = BarMode::None;
+                                        ui.focus = InputFocus::Editor;
+                                        sync_title(&conn, &doc, &mut last_title);
+                                    }
+                                }
+                                BarMode::SavePath => {
+                                    let p = PathBuf::from(ui.path_input.trim());
+                                    if doc.save_to(&p).is_ok() {
+                                        ui.bar_mode = BarMode::None;
+                                        ui.focus = InputFocus::Editor;
+                                        ui.status_notice = Some("Saved".to_string());
+                                        sync_title(&conn, &doc, &mut last_title);
+                                        let pend = pending_destructive;
+                                        pending_destructive = PendingDestructive::None;
+                                        finish_destructive(
+                                            pend,
+                                            &mut doc,
+                                            &mut st,
+                                            &mut ui,
+                                            &mut running,
+                                        );
+                                        sync_title(&conn, &doc, &mut last_title);
+                                    }
+                                }
+                                BarMode::None => {}
+                            }
+                            need_repaint = true;
+                        } else if ks == XK_BACKSPACE {
+                            active_buf.pop();
+                            need_repaint = true;
+                        } else if ctrl && (ks as u8 as char).eq_ignore_ascii_case(&'v') {
+                            if let Some(clip) = read_clipboard(&conn, win, &atoms, &own_clip) {
+                                let first_line = clip.lines().next().unwrap_or("");
+                                active_buf.push_str(first_line);
+                                need_repaint = true;
+                            }
+                        } else if ctrl && (ks as u8 as char).eq_ignore_ascii_case(&'u') {
+                            active_buf.clear();
+                            need_repaint = true;
+                        } else if !ctrl && !alt {
+                            if let Some(ch) = decode_keypress_char(&conn, kp.detail, kp.state) {
+                                if !ch.is_control() {
+                                    active_buf.push(ch);
+                                    need_repaint = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Editor Keyboard Handling
+                    if ctrl && !alt {
+                        let ch_low = (ks as u8 as char).to_ascii_lowercase();
+                        match (ch_low, shift, ks) {
+                            ('a', false, _) => {
+                                doc.select_all();
+                                need_repaint = true;
+                                continue;
+                            }
+                            ('c', false, _) | (_, false, XK_INSERT) => {
+                                execute_action(
+                                    "edit_copy",
+                                    &mut doc,
+                                    &mut st,
+                                    &mut ui,
+                                    &mut dark,
+                                    &mut own_clip,
+                                    &mut running,
+                                    &mut pending_destructive,
+                                    &mut text,
+                                    &mut ed_font,
+                                    &surf,
+                                    &layout,
+                                );
+                                continue;
+                            }
+                            ('x', false, _) => {
+                                execute_action(
+                                    "edit_cut",
+                                    &mut doc,
+                                    &mut st,
+                                    &mut ui,
+                                    &mut dark,
+                                    &mut own_clip,
+                                    &mut running,
+                                    &mut pending_destructive,
+                                    &mut text,
+                                    &mut ed_font,
+                                    &surf,
+                                    &layout,
+                                );
+                                sync_title(&conn, &doc, &mut last_title);
+                                need_repaint = true;
+                                continue;
+                            }
+                            ('v', false, _) => {
+                                execute_action(
+                                    "edit_paste",
+                                    &mut doc,
+                                    &mut st,
+                                    &mut ui,
+                                    &mut dark,
+                                    &mut own_clip,
+                                    &mut running,
+                                    &mut pending_destructive,
+                                    &mut text,
+                                    &mut ed_font,
+                                    &surf,
+                                    &layout,
+                                );
+                                sync_title(&conn, &doc, &mut last_title);
+                                need_repaint = true;
+                                continue;
+                            }
+                            ('z', false, _) => {
+                                execute_action(
+                                    "edit_undo",
+                                    &mut doc,
+                                    &mut st,
+                                    &mut ui,
+                                    &mut dark,
+                                    &mut own_clip,
+                                    &mut running,
+                                    &mut pending_destructive,
+                                    &mut text,
+                                    &mut ed_font,
+                                    &surf,
+                                    &layout,
+                                );
+                                sync_title(&conn, &doc, &mut last_title);
+                                need_repaint = true;
+                                continue;
+                            }
+                            ('y', false, _) | ('z', true, _) => {
+                                execute_action(
+                                    "edit_redo",
+                                    &mut doc,
+                                    &mut st,
+                                    &mut ui,
+                                    &mut dark,
+                                    &mut own_clip,
+                                    &mut running,
+                                    &mut pending_destructive,
+                                    &mut text,
+                                    &mut ed_font,
+                                    &surf,
+                                    &layout,
+                                );
+                                sync_title(&conn, &doc, &mut last_title);
+                                need_repaint = true;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if shift && !ctrl && !alt && ks == XK_INSERT {
+                        execute_action(
+                            "edit_paste",
+                            &mut doc,
+                            &mut st,
+                            &mut ui,
+                            &mut dark,
+                            &mut own_clip,
+                            &mut running,
+                            &mut pending_destructive,
+                            &mut text,
+                            &mut ed_font,
+                            &surf,
+                            &layout,
+                        );
+                        sync_title(&conn, &doc, &mut last_title);
+                        need_repaint = true;
+                        continue;
+                    }
+
+                    match ks {
+                        XK_ESCAPE => {
+                            if ui.bar_mode != BarMode::None {
+                                ui.bar_mode = BarMode::None;
+                                pending_destructive = PendingDestructive::None;
+                                need_repaint = true;
+                            }
+                        }
+                        XK_LEFT => {
+                            if doc.has_selection() && !shift {
+                                let (a, _) = doc.sel_range();
+                                doc.set_cursor(a, false);
+                            } else if ctrl {
+                                let p = doc.word_left(doc.cur);
+                                doc.set_cursor(p, shift);
+                            } else {
+                                let p = doc.char_left(doc.cur);
+                                doc.set_cursor(p, shift);
+                            }
+                            doc.break_typing();
+                            ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
+                            need_repaint = true;
+                        }
+                        XK_RIGHT => {
+                            if doc.has_selection() && !shift {
+                                let (_, b) = doc.sel_range();
+                                doc.set_cursor(b, false);
+                            } else if ctrl {
+                                let p = doc.word_right(doc.cur);
+                                doc.set_cursor(p, shift);
+                            } else {
+                                let p = doc.char_right(doc.cur);
+                                doc.set_cursor(p, shift);
+                            }
+                            doc.break_typing();
+                            ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
+                            need_repaint = true;
+                        }
+                        XK_UP | XK_DOWN => {
+                            let dir = if ks == XK_UP { -1isize } else { 1isize };
+                            if ctrl {
+                                let max_s = layout.total_rows.saturating_sub(layout.visible_rows);
+                                ui.scroll_row = if dir < 0 {
+                                    ui.scroll_row.saturating_sub(1)
+                                } else {
+                                    (ui.scroll_row + 1).min(max_s)
+                                };
+                                need_repaint = true;
+                            } else if !layout.visual_rows.is_empty() {
+                                let want_x = doc.want_x.unwrap_or_else(|| {
+                                    pos_to_xy(&mut ed_font, &doc, &st, &ui, &layout, scale, doc.cur)
+                                        .0
+                                });
+                                let ridx = visual_row_of(&layout.visual_rows, doc.cur);
+                                let next_r = if dir < 0 {
+                                    ridx.saturating_sub(1)
+                                } else {
+                                    (ridx + 1).min(layout.visual_rows.len() - 1)
+                                };
+                                if next_r == ridx {
+                                    let edge = if dir < 0 {
+                                        Pos::new(0, 0)
+                                    } else {
+                                        doc.doc_end()
+                                    };
+                                    doc.set_cursor(edge, shift);
+                                } else {
+                                    let vr = layout.visual_rows[next_r];
+                                    let xs = ui::line_char_xs(
+                                        &mut ed_font,
+                                        &doc.lines[vr.line],
+                                        ui::editor_logical_px(&st),
+                                        scale,
+                                    );
+                                    let rel_x = (want_x - layout.text_x0 + ui.scroll_x).max(0)
+                                        + xs[vr.col_start];
+                                    let mut best_c = vr.col_end;
+                                    for c in vr.col_start..vr.col_end {
+                                        if rel_x < (xs[c] + xs[c + 1]) / 2 {
+                                            best_c = c;
+                                            break;
+                                        }
+                                    }
+                                    doc.set_cursor(Pos::new(vr.line, best_c), shift);
+                                    doc.want_x = Some(want_x);
+                                }
+                                doc.break_typing();
+                                ensure_caret_visible(
+                                    &mut ed_font, &doc, &st, &mut ui, &layout, scale,
+                                );
+                                need_repaint = true;
+                            }
+                        }
+                        XK_HOME => {
+                            let target = if ctrl {
+                                Pos::new(0, 0)
+                            } else {
+                                let ridx = visual_row_of(&layout.visual_rows, doc.cur);
+                                let vr = layout.visual_rows[ridx];
+                                Pos::new(vr.line, vr.col_start)
+                            };
+                            doc.set_cursor(target, shift);
+                            doc.break_typing();
+                            ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
+                            need_repaint = true;
+                        }
+                        XK_END => {
+                            let target = if ctrl {
+                                doc.doc_end()
+                            } else {
+                                let ridx = visual_row_of(&layout.visual_rows, doc.cur);
+                                let vr = layout.visual_rows[ridx];
+                                Pos::new(vr.line, vr.col_end)
+                            };
+                            doc.set_cursor(target, shift);
+                            doc.break_typing();
+                            ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
+                            need_repaint = true;
+                        }
+                        XK_PAGE_UP | XK_PAGE_DOWN => {
+                            let step = layout.visible_rows.saturating_sub(1).max(1);
+                            let ridx = visual_row_of(&layout.visual_rows, doc.cur);
+                            let next_r = if ks == XK_PAGE_UP {
+                                ridx.saturating_sub(step)
+                            } else {
+                                (ridx + step).min(layout.visual_rows.len().saturating_sub(1))
+                            };
+                            let vr = layout.visual_rows[next_r];
+                            let col = doc.cur.col.clamp(vr.col_start, vr.col_end);
+                            doc.set_cursor(Pos::new(vr.line, col), shift);
+                            doc.break_typing();
+                            ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
+                            need_repaint = true;
+                        }
+                        XK_BACKSPACE => {
+                            doc.backspace(ctrl);
+                            ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
+                            sync_title(&conn, &doc, &mut last_title);
+                            need_repaint = true;
+                        }
+                        XK_DELETE => {
+                            if shift && !ctrl {
+                                execute_action(
+                                    "edit_cut",
+                                    &mut doc,
+                                    &mut st,
+                                    &mut ui,
+                                    &mut dark,
+                                    &mut own_clip,
+                                    &mut running,
+                                    &mut pending_destructive,
+                                    &mut text,
+                                    &mut ed_font,
+                                    &surf,
+                                    &layout,
+                                );
+                            } else {
+                                doc.delete_forward(ctrl);
+                            }
+                            ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
+                            sync_title(&conn, &doc, &mut last_title);
+                            need_repaint = true;
+                        }
+                        XK_RETURN | XK_KP_ENTER => {
+                            doc.insert_text("\n", TypingKind::Other);
+                            ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
+                            sync_title(&conn, &doc, &mut last_title);
+                            need_repaint = true;
+                        }
+                        XK_TAB if !ctrl && !alt => {
+                            doc.insert_text("\t", TypingKind::Type);
+                            ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
+                            sync_title(&conn, &doc, &mut last_title);
+                            need_repaint = true;
+                        }
+                        _ if !ctrl && !alt => {
+                            if let Some(ch) = decode_keypress_char(&conn, kp.detail, kp.state) {
+                                if !ch.is_control() {
+                                    let mut buf = [0u8; 4];
+                                    let s = ch.encode_utf8(&mut buf);
+                                    doc.insert_text(s, TypingKind::Type);
+                                    ensure_caret_visible(
+                                        &mut ed_font,
+                                        &doc,
+                                        &st,
+                                        &mut ui,
+                                        &layout,
+                                        scale,
+                                    );
+                                    sync_title(&conn, &doc, &mut last_title);
+                                    need_repaint = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Debounced geometry persistence on move/resize
+        if let Some(since) = geom_dirty_since {
+            if since.elapsed() >= Duration::from_millis(500) {
+                geom_dirty_since = None;
+                let max_now = is_maximized(&conn, win, &atoms);
+                save_window_geometry(&mut st, last_normal_geom, max_now);
+            }
+        }
+
+        // 2b. Periodic crash-safe unsaved session snapshot (debounced 1.5s)
+        saver.tick(&doc, st.restore_unsaved);
+
+        // 3. Service optional opt-in test control socket (for automated live X11 xtest checks)
+        let mut did_x11_reply = false;
+        let mut deferred_actions: Vec<String> = Vec::new();
+        if let Some(ref listener) = test_listener {
+            while let Ok((stream, _)) = listener.accept() {
+                did_x11_reply = true;
+                let (changed, def_act) = handle_test_client(
+                    stream,
+                    &conn,
+                    win,
+                    root,
+                    gc,
+                    depth,
+                    &atoms,
+                    &cursors,
+                    scale,
+                    accent,
+                    &mut surf,
+                    &mut text,
+                    &mut ed_font,
+                    &mut doc,
+                    &mut st,
+                    &mut ui,
+                    &mut dark,
+                    &mut layout,
+                    &mut running,
+                );
+                if changed {
+                    need_repaint = true;
+                }
+                if let Some(act) = def_act {
+                    deferred_actions.push(act);
+                }
+            }
+        }
+        for act in deferred_actions {
+            execute_action(
+                &act,
+                &mut doc,
+                &mut st,
+                &mut ui,
+                &mut dark,
+                &mut own_clip,
+                &mut running,
+                &mut pending_destructive,
+                &mut text,
+                &mut ed_font,
+                &surf,
+                &layout,
+            );
+            sync_title(&conn, &doc, &mut last_title);
+            need_repaint = true;
+        }
+
+        // 4. Caret blink (530ms, only while focused and not dragging)
+        if has_focus && drag == DragMode::None && last_blink.elapsed() >= Duration::from_millis(530)
+        {
+            ui.caret_visible = !ui.caret_visible;
+            last_blink = Instant::now();
+            need_repaint = true;
+        }
+
+        // 5. Atomic MIT-SHM repaint + sync present (ONLY when dirty!)
+        if need_repaint && running {
+            layout = render_frame(
+                &mut surf,
+                &mut text,
+                &mut ed_font,
+                &doc,
+                &st,
+                &ui,
+                scale,
+                dark,
+                accent,
+            );
+            let _ = surf.present(&conn, win, gc, depth);
+            let _ = conn.flush();
+            continue;
+        }
+        if did_x11_reply && running {
+            continue;
+        }
+
+        // 6. Block cleanly in poll() until X11 / test socket activity or next blink tick
+        let mut pfds = [
+            libc::pollfd {
+                fd: xfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: tfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if tfd >= 0 { 2 } else { 1 };
+        let timeout_ms = if has_focus { 120 } else { 500 };
+        unsafe {
+            libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms);
+        }
+    }
+
+    // Session persistence on exit:
+    // - On signal/crash (STOP == true): flush dirty buffer so next startup recovers it.
+    // - On clean exit with keep_on_close: already saved as closed=true.
+    // - On clean exit without keep_on_close (saved or Don't Save): delete session entry.
+    if !opts.standalone && opts.shot.is_none() && opts.test_sock.is_none() {
+        if STOP.load(Ordering::SeqCst) && st.restore_unsaved && doc.is_modified() {
+            let _ = session::save_snapshot(&sess_dir, &session_id, &doc, true);
+        } else if !(st.restore_unsaved && st.keep_on_close && doc.is_modified()) {
+            if saver.has_entry {
+                session::remove_entry(&sess_dir, &session_id);
+            }
+        }
+    }
+
+    // Persist final outer window geometry cleanly on exit
+    let max_final = is_maximized(&conn, win, &atoms);
+    if !max_final {
+        let (ox, oy) = outer_window_origin(&conn, win, root, &atoms);
+        last_normal_geom = (ox, oy, win_w, win_h);
+    }
+    save_window_geometry(&mut st, last_normal_geom, max_final);
+
+    if let Some(ref sp) = opts.test_sock {
+        let _ = std::fs::remove_file(sp);
+    }
+    if !opts.standalone {
+        unregister_pid();
+    }
+    cursors.release(&conn);
+    surf.release(&conn);
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_test_client(
+    mut stream: UnixStream,
+    conn: &RustConnection,
+    win: Window,
+    root: Window,
+    gc: u32,
+    depth: u8,
+    atoms: &X11Atoms,
+    cursors: &CursorSet,
+    scale: f32,
+    accent: (u8, u8, u8),
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    ed_font: &mut EditorFont,
+    doc: &mut Document,
+    st: &mut NotepadSettings,
+    ui: &mut UiState,
+    dark: &mut bool,
+    layout: &mut FrameLayout,
+    running: &mut bool,
+) -> (bool, Option<String>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut line = String::new();
+    let mut br = BufReader::new(&stream);
+    if br.read_line(&mut line).is_err() {
+        return (false, None);
+    }
+    let cmd = line.trim();
+    let mut changed = false;
+    let mut deferred_action = None;
+
+    let reply = if cmd == "PING" {
+        "PONG".to_string()
+    } else if cmd == "QUIT" {
+        *running = false;
+        "OK".to_string()
+    } else if let Some(rest) = cmd.strip_prefix("ACTION ") {
+        deferred_action = Some(rest.trim().to_string());
+        "OK".to_string()
+    } else if cmd == "STATE" {
+        let (rx, ry) = window_root_origin(conn, win, root);
+        let (ox, oy) = outer_window_origin(conn, win, root, atoms);
+        let menu_json: Vec<Value> = layout
+            .menu_rects
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                json!({
+                    "name": TOP_MENUS[i],
+                    "x": r.x, "y": r.y, "w": r.w, "h": r.h,
+                    "root_cx": rx + r.x + r.w / 2,
+                    "root_cy": ry + r.y + r.h / 2,
+                })
+            })
+            .collect();
+        json!({
+            "cur_line": doc.cur.line + 1,
+            "cur_col": doc.cur.col + 1,
+            "anc_line": doc.anc.line + 1,
+            "anc_col": doc.anc.col + 1,
+            "selected_text": doc.selected_text(),
+            "modified": doc.is_modified(),
+            "lines": doc.lines,
+            "line_count": doc.lines.len(),
+            "scroll_row": ui.scroll_row,
+            "scroll_x": ui.scroll_x,
+            "bar_mode": format!("{:?}", ui.bar_mode),
+            "find_query": ui.find_query,
+            "find_matches": doc.count_matches(&ui.find_query, ui.match_case),
+            "dark": *dark,
+            "zoom": st.zoom,
+            "word_wrap": st.wrap,
+            "super_mode": st.super_mode,
+            "statusbar": st.statusbar,
+            "font_family": ed_font.current_family(),
+            "font_style": ed_font.current_style(),
+            "font_pt": st.font_pt,
+            "font_file": ed_font.current_file().map(|p| p.to_string_lossy().into_owned()),
+            "has_themed_ibeam": cursors.has_themed_ibeam(),
+            "cursor_size_px": cursors.loaded_size_px(),
+            "win_root_x": rx,
+            "win_root_y": ry,
+            "outer_x": ox,
+            "outer_y": oy,
+            "win_w": surf.width(),
+            "win_h": surf.height(),
+            "editor_rect": {"x": layout.editor_rect.x, "y": layout.editor_rect.y, "w": layout.editor_rect.w, "h": layout.editor_rect.h},
+            "row_h": layout.row_h,
+            "menu_rects": menu_json,
+        })
+        .to_string()
+    } else if let Some(rest) = cmd.strip_prefix("POS_XY ") {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() == 2 {
+            let l = parts[0].parse::<usize>().unwrap_or(1).saturating_sub(1);
+            let c = parts[1].parse::<usize>().unwrap_or(1).saturating_sub(1);
+            let (wx, wy) = pos_to_xy(ed_font, doc, st, ui, layout, scale, Pos::new(l, c));
+            let (rx, ry) = window_root_origin(conn, win, root);
+            json!({
+                "win_x": wx,
+                "win_y": wy + layout.row_h / 2,
+                "root_x": rx + wx,
+                "root_y": ry + wy + layout.row_h / 2,
+            })
+            .to_string()
+        } else {
+            "ERR".to_string()
+        }
+    } else if let Some(rest) = cmd.strip_prefix("THEME ") {
+        let mode = rest.trim().to_ascii_lowercase();
+        if matches!(mode.as_str(), "light" | "dark") {
+            st.theme = mode;
+            *dark = st.effective_dark();
+            changed = true;
+            "OK".to_string()
+        } else {
+            "ERR".to_string()
+        }
+    } else if let Some(rest) = cmd.strip_prefix("FIND ") {
+        ui.bar_mode = BarMode::Find;
+        ui.find_query = rest.to_string();
+        if let Some((a, b)) =
+            doc.find(&ui.find_query, ui.match_case, true, true, Some(Pos::new(0, 0)))
+        {
+            doc.select(a, b);
+        }
+        changed = true;
+        "OK".to_string()
+    } else if let Some(rest) = cmd.strip_prefix("SHOT ") {
+        *layout = render_frame(surf, text, ed_font, doc, st, ui, scale, *dark, accent);
+        let _ = surf.present(conn, win, gc, depth);
+        let _ = conn.flush();
+        match surf.save_png(Path::new(rest.trim())) {
+            Ok(()) => "OK".to_string(),
+            Err(e) => format!("ERR {e}"),
+        }
+    } else {
+        "ERR unknown".to_string()
+    };
+
+    let _ = writeln!(stream, "{reply}");
+    (changed, deferred_action)
+}
+
+pub fn __nfua_applet_main() -> std::process::ExitCode {
+    std::process::Termination::report(__nfua_orig_main())
+}
+
+fn __nfua_orig_main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("nfua-notepad-rs 1.0");
+        return;
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "Usage: nfua-notepad-rs [FILES...] [--standalone] [--theme light|dark] [--shot PNG]\n\
+             Control: --status | --keys [--json] | --get KEY | --set KEY=VALUE | --quit"
+        );
+        return;
+    }
+    if let Some(code) = try_cli(&args) {
+        std::process::exit(code);
+    }
+    let opts = parse_launch_opts(&args);
+    std::process::exit(run_notepad(opts));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::{Document, Eol, Pos, TypingKind};
+
+    #[test]
+    fn test_document_utf8_cyrillic_selection_replace_and_undo() {
+        let mut doc = Document::from_str("Line one\nПривіт Київ — є і ї ґ!\nLine three", None);
+        doc.select(Pos::new(1, 7), Pos::new(1, 11));
+        assert_eq!(doc.selected_text(), "Київ");
+        doc.insert_text("NFUA", TypingKind::Other);
+        assert_eq!(doc.lines[1], "Привіт NFUA — є і ї ґ!");
+        assert!(doc.is_modified());
+        assert!(doc.undo());
+        assert_eq!(doc.lines[1], "Привіт Київ — є і ї ґ!");
+        assert!(!doc.is_modified());
+        assert!(doc.redo());
+        assert_eq!(doc.lines[1], "Привіт NFUA — є і ї ґ!");
+    }
+
+    #[test]
+    fn test_document_word_and_line_selection() {
+        let doc = Document::from_str("hello world_123  Привіт!", None);
+        let (a, b) = doc.word_at(Pos::new(0, 8));
+        assert_eq!(doc.text_range(a, b), "world_123");
+        let (ca, cb) = doc.word_at(Pos::new(0, 19));
+        assert_eq!(doc.text_range(ca, cb), "Привіт");
+        let (la, lb) = doc.line_range(0);
+        assert_eq!(doc.text_range(la, lb), "hello world_123  Привіт!");
+    }
+
+    #[test]
+    fn test_find_and_replace_case_insensitive_cyrillic() {
+        let mut doc = Document::from_str("Alpha київ beta\nКИЇВ gamma alpha", None);
+        assert_eq!(doc.count_matches("київ", false), 2);
+        assert_eq!(doc.count_matches("київ", true), 1);
+        let hit = doc
+            .find("київ", false, true, true, Some(Pos::new(0, 0)))
+            .unwrap();
+        assert_eq!(hit, (Pos::new(0, 6), Pos::new(0, 10)));
+        let n = doc.replace_all("київ", "Україна", false);
+        assert_eq!(n, 2);
+        assert_eq!(doc.lines[0], "Alpha Україна beta");
+        assert_eq!(doc.lines[1], "Україна gamma alpha");
+    }
+
+    #[test]
+    fn test_eol_detection_and_atomic_roundtrip() {
+        let dir = env::temp_dir().join(format!("nfua-rust-lab-np-ut-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("crlf.txt");
+        std::fs::write(&file, b"one\r\ntwo\r\nthree").unwrap();
+        let mut doc = Document::load_file(&file, Eol::Lf).unwrap();
+        assert_eq!(doc.default_eol, Eol::CrLf);
+        assert_eq!(doc.lines.len(), 3);
+        doc.set_cursor(Pos::new(1, 3), false);
+        doc.insert_text("!", TypingKind::Type);
+        doc.save_to(&file).unwrap();
+        let raw = std::fs::read(&file).unwrap();
+        assert_eq!(raw, b"one\r\ntwo!\r\nthree");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_keysym_cyrillic_and_latin_decoding() {
+        assert_eq!(x11_util::keysym_to_char(0x0041), Some('A'));
+        assert_eq!(x11_util::keysym_to_char(0x06a4), Some('є'));
+        assert_eq!(x11_util::keysym_to_char(0x06a6), Some('і'));
+        assert_eq!(x11_util::keysym_to_char(0x06a7), Some('ї'));
+        assert_eq!(x11_util::keysym_to_char(0x06ad), Some('ґ'));
+        assert_eq!(x11_util::keysym_to_char(0x06e1), Some('А'));
+    }
+
+    #[test]
+    fn test_cyrillic_and_legacy_encodings_roundtrip_and_autodetect() {
+        let uk = "Привіт, Україно! Київ є вільним містом з гарною історією та культурою.";
+        let ru = "Привет, мир! Это проверка автоматического определения кириллических кодировок.";
+        let west = "Bonjour café résumé naïve über München — 2026";
+        let ce = "Příliš žluťoučký kůň úpěl ďábelské ódy";
+
+        for &enc in Encoding::ALL {
+            assert_eq!(Encoding::from_key(enc.key()), Some(enc));
+            assert!(!enc.short_label().is_empty());
+            assert!(!enc.menu_label().is_empty());
+        }
+        for (enc, sample) in [
+            (Encoding::Utf8Bom, uk),
+            (Encoding::Utf16Le, uk),
+            (Encoding::Utf16Be, uk),
+            (Encoding::Utf32Le, uk),
+            (Encoding::Utf32Be, uk),
+            (Encoding::Cp1251, uk),
+            (Encoding::Koi8U, uk),
+            (Encoding::Cp866, ru),
+            (Encoding::Cp1125, uk),
+        ] {
+            let encoded = crate::doc::encode_bytes(sample, enc);
+            let (detected, decoded) = crate::doc::decode_bytes(&encoded);
+            assert_eq!(decoded, sample, "decoded mismatch for {enc:?} (detected {detected:?})");
+            assert_eq!(detected, enc, "auto-detection mismatch for {enc:?}");
+        }
+
+        for &enc in Encoding::ALL {
+            assert_eq!(Encoding::from_key(enc.key()), Some(enc));
+            assert!(!enc.short_label().is_empty());
+            assert!(!enc.menu_label().is_empty());
+        }
+        for (enc, sample) in [
+            (Encoding::Koi8R, ru),
+            (Encoding::Iso8859_5, uk),
+            (Encoding::Cp1252, west),
+            (Encoding::Cp1250, ce),
+            (Encoding::Latin1, "café résumé"),
+        ] {
+            let encoded = crate::doc::encode_bytes(sample, enc);
+            let decoded = crate::doc::decode_with(&encoded, enc);
+            assert_eq!(decoded, sample, "roundtrip mismatch for {enc:?}");
+        }
+    }
+
+    #[test]
+    fn snapshot_before_menu_has_the_text_typed_just_now() {
+        let dir = env::temp_dir().join(format!("nfua-np-menu-ut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sid = session::new_session_id();
+        let mut saver = session::SessionSaver::new(true, dir.clone(), sid.clone(), false);
+        let saved = || {
+            session::list_entries(&dir).first().map(|e| e.load_text().unwrap())
+        };
+
+        let mut doc = Document::new_empty(Eol::Lf);
+        assert!(!saver.save_now(&doc, true), "nothing typed, nothing to save");
+        doc.lines = vec!["H".into()];
+        doc.mark_unsaved();
+        assert!(saver.save_now(&doc, true));
+        doc.lines = vec!["Hello recovery test sentence".into()];
+        // Within the 1.5 s debounce the normal tick still holds only the old text ...
+        saver.tick(&doc, true);
+        assert_eq!(saved().as_deref(), Some("H"));
+        // ... the snapshot taken before a menu opens does not wait.
+        assert!(saver.save_now(&doc, true));
+        assert!(saver.has_entry);
+        assert_eq!(saved().as_deref(), Some("Hello recovery test sentence"));
+
+        // Turned off by the user: not saved, and the entry goes away.
+        assert!(!saver.save_now(&doc, false));
+        saver.tick(&doc, false);
+        assert!(!saver.has_entry && saved().is_none());
+        let mut off = session::SessionSaver::new(false, dir.clone(), sid, false);
+        assert!(!off.save_now(&doc, true), "stand-alone windows never save");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_click_is_outside_every_menu_and_no_real_button() {
+        let ev = outside_click(7);
+        assert_eq!((ev.response_type, ev.detail, ev.event), (BUTTON_PRESS_EVENT, 0, 7));
+        assert!(ev.root_x < 0 && ev.root_y < 0);
+    }
+
+    #[test]
+    fn test_session_persistence_orphan_restore_and_discard() {
+        let dir = env::temp_dir().join(format!("nfua-np-sess-ut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut doc = Document::from_str("Unsaved draft line 1\nПривіт сесія!", None);
+        doc.set_cursor(Pos::new(1, 5), false);
+        doc.mark_unsaved();
+        let sid = session::new_session_id();
+        session::save_snapshot(&dir, &sid, &doc, true).unwrap();
+
+        let mut orphans = session::find_orphans(&dir);
+        assert_eq!(orphans.len(), 1);
+        let restored = orphans[0].into_document().unwrap();
+        assert_eq!(restored.lines, doc.lines);
+        assert_eq!(restored.cur, Pos::new(1, 5));
+        assert!(restored.is_modified());
+
+        session::claim_entry(&mut orphans[0]).unwrap();
+        assert_eq!(session::find_orphans(&dir).len(), 0);
+
+        let sid2 = session::new_session_id();
+        session::save_snapshot(&dir, &sid2, &doc, true).unwrap();
+        assert_eq!(session::discard_orphans(&dir), 1);
+        assert_eq!(session::find_orphans(&dir).len(), 0);
+
+        session::remove_entry(&dir, &sid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_page_setup_header_footer_and_paginated_pdf() {
+        let (l, c, r) = crate::settings::expand_header_footer("&l&f&cPage &p&rA&&B", "notes.txt", 3);
+        assert_eq!(l, "notes.txt");
+        assert_eq!(c, "Page 3");
+        assert_eq!(r, "A&B");
+
+        let mut text = String::new();
+        for i in 1..=90 {
+            text.push_str(&format!("Line {i}: sample printable text for pagination check.\n"));
+        }
+        let doc = Document::from_str(&text, Some(PathBuf::from("report.txt")));
+        let mut page = crate::settings::PageSetup::default();
+        page.landscape = true;
+        let (pdf, pages) = crate::dialogs::generate_document_pdf(&doc, &page, 11.0);
+        assert!(pdf.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf.ends_with(b"%%EOF\n"));
+        assert!(pages >= 2, "expected multi-page PDF, got {pages}");
+        let body = String::from_utf8_lossy(&pdf);
+        assert!(body.contains("/Count "));
+        assert!(body.contains("Page 1"));
+    }
+}

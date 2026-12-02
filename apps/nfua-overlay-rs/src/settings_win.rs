@@ -1,0 +1,1830 @@
+//! Full Multi-Page C6 — Titanium Neon Overlay Settings Window (`settingswin.py` parity)
+//! + Interactive HUD Live Preview (`hudpreview.py` parity).
+//!
+//! 6 Settings pages:
+//!   0. Capture  — Resolution, FPS, Quality, Bitrate, Encoder/Codec, Backend, Container,
+//!                 Replay Buffer Length, Capture Cursor.
+//!   1. Audio    — Desktop Audio, Microphone, Separate Tracks, Mic Gain dB, Desktop & Mic
+//!                 source selectors (via PipeWire/PulseAudio `pactl`), Replay Mic mode.
+//!   2. HUD      — Corner Position, Preset, Metrics Toggles, Font Scale, Opacity, Layout,
+//!                 Outline, Compact, and **Live Preview** button!
+//!   3. Hotkeys  — Global Hotkeys toggle + interactive click-to-rebind for every shortcut
+//!                 + Reset Defaults.
+//!   4. Storage  — Output Folder presets, Max Disk Quota (GB), Min Free Space (GB),
+//!                 Auto-Cleanup Days, Replay Mode & Replay at Sign-In.
+//!   5. Privacy  — Desktop Capture toggle, Show Cursor, Status Dot corner, Panel Corner,
+//!                 GPU Stats in Panel.
+
+use std::collections::BTreeSet;
+use std::os::fd::AsRawFd;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use nfua_common_rs::modern_ui::{
+    draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
+};
+use nfua_common_rs::scrollbar::VScrollbar;
+use nfua_common_rs::shm_surface::{
+    create_popup_window, detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE,
+};
+use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
+use nfua_common_rs::theme::{self, FontSmoothing, ThemeTarget};
+use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
+use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use serde_json::{json, Map, Value};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    ConfigureWindowAux, ConnectionExt, EventMask, StackMode,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+
+use crate::corner::{self, CornerHudState};
+use crate::gpu::{self, SysSampler};
+use crate::hotkeys::{self, keybut_to_mods};
+use crate::settings::{self, hotkey_default, hotkey_help, OverlaySettings, HOTKEY_ACTIONS};
+use crate::theme::Palette;
+
+const XK_BACKSPACE: u32 = 0xff08;
+
+const RESOLUTIONS: &[&str] = &["native", "2160", "1440", "1080", "720"];
+const FPS_OPTS: &[&str] = &["30", "60", "120"];
+const QUALITIES: &[&str] = &["low", "balanced", "high", "custom"];
+const CODECS: &[&str] = &["hevc", "h264", "av1"];
+const BACKENDS: &[&str] = &["auto", "gsr", "ffmpeg"];
+const CONTAINERS: &[&str] = &["mkv", "mp4"];
+const REPLAY_LENGTHS: &[i64] = &[30, 60, 120, 300, 600, 1200];
+const REPLAY_MIC_MODES: &[&str] = &["game", "always", "never"];
+const REPLAY_MODES: &[&str] = &["game", "always"];
+const HUD_POSITIONS: &[&str] = &[
+    "top-left",
+    "top-center",
+    "top-right",
+    "bottom-left",
+    "bottom-right",
+];
+const HUD_PRESETS: &[&str] = &["minimal", "pro", "detailed", "custom"];
+const HUD_SCALES: &[i64] = &[75, 100, 125, 150, 200];
+const HUD_LAYOUTS: &[&str] = &["vertical", "horizontal"];
+const DOT_CORNERS: &[&str] = &["top-right", "top-left", "bottom-right", "bottom-left", "off"];
+const PANEL_CORNERS: &[&str] = &["top", "left", "right"];
+const MIN_FREE_OPTS: &[i64] = &[0, 2, 5, 10, 25, 50];
+const MAX_DISK_OPTS: &[i64] = &[0, 20, 50, 100, 250, 500];
+const CLEANUP_OPTS: &[i64] = &[0, 7, 14, 30, 90];
+const FOLDER_PRESETS: &[&str] = &["", "~/Videos/Clips", "~/Videos/Captures"];
+
+const HUD_METRIC_ITEMS: &[(&str, &str)] = &[
+    ("fps", "FPS"),
+    ("avg", "Avg FPS"),
+    ("low1", "1% Low"),
+    ("low01", "0.1% Low"),
+    ("frametime", "Frametime"),
+    ("frame_graph", "Graph"),
+    ("gpu_load", "GPU Load"),
+    ("gpu_temp", "GPU Temp"),
+    ("gpu_power", "GPU Power"),
+    ("vram", "VRAM"),
+    ("throttling", "Throttle"),
+    ("cpu_load", "CPU Load"),
+    ("cpu_temp", "CPU Temp"),
+    ("ram", "RAM"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsPage {
+    Capture = 0,
+    Audio = 1,
+    Hud = 2,
+    Hotkeys = 3,
+    Storage = 4,
+    Privacy = 5,
+}
+
+impl SettingsPage {
+    pub const ALL: [Self; 6] = [
+        Self::Capture,
+        Self::Audio,
+        Self::Hud,
+        Self::Hotkeys,
+        Self::Storage,
+        Self::Privacy,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Capture => "Capture",
+            Self::Audio => "Audio",
+            Self::Hud => "HUD",
+            Self::Hotkeys => "Hotkeys",
+            Self::Storage => "Storage",
+            Self::Privacy => "Privacy",
+        }
+    }
+
+    pub fn from_name(name: Option<&str>) -> Self {
+        match name.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "audio" | "sound" | "mic" => Self::Audio,
+            "hud" | "fps" | "perf" | "performance" => Self::Hud,
+            "hotkeys" | "keys" | "shortcuts" => Self::Hotkeys,
+            "storage" | "folder" | "files" => Self::Storage,
+            "privacy" | "desktop" => Self::Privacy,
+            _ => Self::Capture,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HitRect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+impl HitRect {
+    fn contains(self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SetAction {
+    Nav(SettingsPage),
+    ToggleBool(&'static str),
+    CycleStr(&'static str, &'static [&'static str]),
+    CycleInt(&'static str, &'static [i64]),
+    StepInt(&'static str, i64, i64, i64),
+    CycleAudioSource(bool), // true = desktop, false = mic
+    ToggleHudItem(&'static str),
+    OpenHudPreview,
+    StartRebind(String),
+    ResetHotkeys,
+}
+
+fn discover_audio_sources(monitors: bool) -> Vec<String> {
+    let mut out = vec![String::new()]; // "" = system default
+    if let Ok(res) = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .output()
+    {
+        if res.status.success() {
+            let txt = String::from_utf8_lossy(&res.stdout);
+            for line in txt.lines() {
+                if let Some(name) = line.split_whitespace().nth(1) {
+                    let is_mon = name.ends_with(".monitor");
+                    if is_mon == monitors && !out.iter().any(|x| x == name) {
+                        out.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub struct SettingsWinState {
+    pub page: SettingsPage,
+    pub cfg: OverlaySettings,
+    pub readonly: bool,
+    pub scroll_y: [i32; 6],
+    pub max_scroll: [i32; 6],
+    pub vscroll: Option<VScrollbar>,
+    pub sb_drag_grab: Option<i32>,
+    pub sb_hovered: bool,
+    pub rebinding_action: Option<String>,
+    pub desktop_sources: Vec<String>,
+    pub mic_sources: Vec<String>,
+    pub status_msg: String,
+    pub launch_preview: bool,
+    hovered: Option<SetAction>,
+    hits: Vec<(HitRect, SetAction)>,
+}
+
+impl SettingsWinState {
+    pub fn new(initial: SettingsPage, readonly: bool) -> Self {
+        Self {
+            page: initial,
+            cfg: OverlaySettings::load(),
+            readonly,
+            scroll_y: [0; 6],
+            max_scroll: [0; 6],
+            vscroll: None,
+            sb_drag_grab: None,
+            sb_hovered: false,
+            rebinding_action: None,
+            desktop_sources: discover_audio_sources(true),
+            mic_sources: discover_audio_sources(false),
+            status_msg: String::new(),
+            launch_preview: false,
+            hovered: None,
+            hits: Vec::new(),
+        }
+    }
+
+    fn apply_patch(&mut self, patch: Map<String, Value>, note: &str) {
+        if self.readonly {
+            self.status_msg = "Read-only inside agent session".into();
+            return;
+        }
+        match settings::apply_settings(patch) {
+            Ok(()) => {
+                self.cfg = OverlaySettings::load();
+                self.status_msg = note.to_string();
+            }
+            Err(e) => self.status_msg = format!("Error: {e}"),
+        }
+    }
+
+    fn hit_test(&self, px: i32, py: i32) -> Option<SetAction> {
+        for (r, a) in self.hits.iter().rev() {
+            if r.contains(px, py) {
+                return Some(a.clone());
+            }
+        }
+        None
+    }
+
+    fn handle(&mut self, act: SetAction) {
+        self.rebinding_action = None;
+        match act {
+            SetAction::Nav(p) => self.page = p,
+            SetAction::ToggleBool(key) => {
+                let cur = self.cfg.raw.get(key).and_then(Value::as_bool).unwrap_or(false);
+                let mut m = Map::new();
+                m.insert(key.into(), json!(!cur));
+                self.apply_patch(m, "Saved");
+            }
+            SetAction::CycleStr(key, choices) => {
+                let cur = self
+                    .cfg
+                    .raw
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or(choices[0]);
+                let idx = choices.iter().position(|&c| c == cur).unwrap_or(0);
+                let next = choices[(idx + 1) % choices.len()];
+                let mut m = Map::new();
+                m.insert(key.into(), json!(next));
+                self.apply_patch(m, &format!("Set {key} = {}", if next.is_empty() { "Default" } else { next }));
+            }
+            SetAction::CycleInt(key, choices) => {
+                let cur = self
+                    .cfg
+                    .raw
+                    .get(key)
+                    .and_then(Value::as_i64)
+                    .unwrap_or(choices[0]);
+                let idx = choices.iter().position(|&c| c == cur).unwrap_or(0);
+                let next = choices[(idx + 1) % choices.len()];
+                let mut m = Map::new();
+                m.insert(key.into(), json!(next));
+                self.apply_patch(m, &format!("Set {key} = {next}"));
+            }
+            SetAction::StepInt(key, delta, lo, hi) => {
+                let cur = self.cfg.raw.get(key).and_then(Value::as_i64).unwrap_or(lo);
+                let next = (cur + delta).clamp(lo, hi);
+                let mut m = Map::new();
+                m.insert(key.into(), json!(next));
+                if key == "bitrate" {
+                    m.insert("quality".into(), json!("custom"));
+                }
+                self.apply_patch(m, &format!("Set {key} = {next}"));
+            }
+            SetAction::CycleAudioSource(is_desktop) => {
+                let (key, cur, list) = if is_desktop {
+                    ("desktop_source", self.cfg.desktop_source.as_str(), &self.desktop_sources)
+                } else {
+                    ("mic_source", self.cfg.mic_source.as_str(), &self.mic_sources)
+                };
+                if list.is_empty() {
+                    return;
+                }
+                let idx = list.iter().position(|s| s == cur).unwrap_or(0);
+                let next = list[(idx + 1) % list.len()].clone();
+                let mut m = Map::new();
+                m.insert(key.into(), json!(next));
+                self.apply_patch(m, "Audio source updated");
+            }
+            SetAction::ToggleHudItem(item) => {
+                let mut items: BTreeSet<String> = self
+                    .cfg
+                    .hud_items
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                if items.contains(item) {
+                    if items.len() > 1 {
+                        items.remove(item);
+                    }
+                } else {
+                    items.insert(item.to_string());
+                }
+                let ordered: Vec<String> = HUD_METRIC_ITEMS
+                    .iter()
+                    .map(|&(k, _)| k)
+                    .filter(|&k| items.contains(k))
+                    .map(str::to_string)
+                    .collect();
+                let mut m = Map::new();
+                m.insert("hud_preset".into(), json!("custom"));
+                m.insert("hud_items".into(), json!(ordered.join(",")));
+                self.apply_patch(m, "HUD metrics updated");
+            }
+            SetAction::OpenHudPreview => {
+                self.launch_preview = true;
+            }
+            SetAction::StartRebind(action) => {
+                if self.readonly {
+                    self.status_msg = "Read-only inside agent session".into();
+                } else {
+                    self.rebinding_action = Some(action);
+                    self.status_msg = "Press new key combination (Esc cancels, BackSpace clears)".into();
+                }
+            }
+            SetAction::ResetHotkeys => {
+                let mut m = Map::new();
+                for &a in HOTKEY_ACTIONS {
+                    m.insert(format!("key_{a}"), json!(hotkey_default(a)));
+                }
+                self.apply_patch(m, "Restored default hotkeys");
+            }
+        }
+    }
+
+    fn finish_rebind(&mut self, combo: &str) {
+        if let Some(action) = self.rebinding_action.take() {
+            let mut m = Map::new();
+            m.insert(format!("key_{action}"), json!(combo));
+            self.apply_patch(
+                m,
+                &format!(
+                    "Bound {action} -> {}",
+                    if combo.is_empty() { "Unbound" } else { combo }
+                ),
+            );
+        }
+    }
+}
+
+fn draw_btn(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    r: HitRect,
+    label: &str,
+    accent: bool,
+    hovered: bool,
+    tok: &ModernTokens,
+    scale: f32,
+) {
+    let rad = ModernTokens::radius_px(tok.r_input, r.w, r.h, scale);
+    let bw = (1.0 * scale).round().max(1.0) as i32;
+    let bg = if accent {
+        if hovered {
+            mix_rgb(tok.accent, (255, 255, 255), 0.14)
+        } else {
+            tok.accent
+        }
+    } else if hovered {
+        tok.hover
+    } else {
+        tok.card2
+    };
+    fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
+    if !accent {
+        stroke_rounded_rect(
+            surf,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            rad,
+            bw,
+            if hovered { tok.accent } else { tok.border_strong },
+        );
+    }
+    let fg = if accent { tok.accent_ink } else { tok.text };
+    let (a, d, _) = text.line_metrics(12.0, scale, FontRole::UiBold);
+    let tw = text
+        .layout_line(label, 12.0, scale, FontRole::UiBold)
+        .width_phys;
+    surf.draw_text(
+        text,
+        r.x + (r.w - tw) / 2,
+        r.y + (r.h + a - d) / 2,
+        r.x + r.w - 4,
+        label,
+        12.0,
+        scale,
+        FontRole::UiBold,
+        fg,
+    );
+}
+
+pub fn render_settings_window(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &mut SettingsWinState,
+    tok: &ModernTokens,
+    scale: f32,
+) {
+    let s = |v: f32| (v * scale).round() as i32;
+    let w = surf.width() as i32;
+    let h = surf.height() as i32;
+    let bw = s(1.0).max(1);
+    st.hits.clear();
+
+    surf.clear(tok.canvas);
+    let sb_w = s(196.0);
+    surf.fill_rect(0, 0, sb_w, h, tok.sidebar);
+    surf.fill_rect(sb_w - bw, 0, bw, h, tok.border);
+
+    let (a_h1, _, lh_h1) = text.line_metrics(17.0, scale, FontRole::UiBold);
+    surf.draw_text(
+        text,
+        s(16.0),
+        s(20.0) + a_h1,
+        sb_w - s(14.0),
+        "Overlay Settings",
+        17.0,
+        scale,
+        FontRole::UiBold,
+        tok.text,
+    );
+
+    let mut ny = s(68.0);
+    let nav_h = s(36.0);
+    let nav_r = ModernTokens::radius_px(tok.r_input, sb_w - s(20.0), nav_h, scale);
+    let (a_nav, d_nav, _) = text.line_metrics(13.0, scale, FontRole::UiRegular);
+    for p in SettingsPage::ALL {
+        let r = HitRect {
+            x: s(10.0),
+            y: ny,
+            w: sb_w - s(20.0),
+            h: nav_h,
+        };
+        let active = st.page == p;
+        let hov = st.hovered == Some(SetAction::Nav(p));
+        if active {
+            fill_rounded_rect(surf, r.x, r.y, r.w, r.h, nav_r, tok.accent_soft);
+            let bar_w = s(tok.accent_bar_w as f32).max(3);
+            fill_rounded_rect(
+                surf,
+                r.x,
+                r.y + s(7.0),
+                bar_w,
+                r.h - s(14.0),
+                bar_w / 2,
+                tok.accent,
+            );
+        } else if hov {
+            fill_rounded_rect(surf, r.x, r.y, r.w, r.h, nav_r, tok.hover);
+        }
+        surf.draw_text(
+            text,
+            r.x + s(14.0),
+            r.y + (r.h + a_nav - d_nav) / 2,
+            r.x + r.w - s(8.0),
+            p.label(),
+            13.0,
+            scale,
+            if active { FontRole::UiBold } else { FontRole::UiRegular },
+            if active { tok.text } else { tok.muted },
+        );
+        st.hits.push((r, SetAction::Nav(p)));
+        ny += nav_h + s(4.0);
+    }
+
+    // Content column
+    let cx = sb_w + s(24.0);
+    let cw = (w - sb_w - s(48.0)).max(s(260.0));
+    let scroll = st.scroll_y[st.page as usize];
+    let mut cy = s(20.0) - scroll;
+
+    surf.draw_text(
+        text,
+        cx,
+        cy + a_h1,
+        cx + cw,
+        st.page.label(),
+        19.0,
+        scale,
+        FontRole::UiBold,
+        tok.text,
+    );
+    cy += lh_h1 + s(14.0);
+
+    let (a_body, _, _) = text.line_metrics(12.5, scale, FontRole::UiRegular);
+    let (a_dim, _, _) = text.line_metrics(11.0, scale, FontRole::UiRegular);
+    let row_h = s(54.0);
+
+    let draw_toggle_row =
+        |surf: &mut ShmSurface,
+         text: &mut TextEngine,
+         hits: &mut Vec<(HitRect, SetAction)>,
+         y: &mut i32,
+         title: &str,
+         desc: &str,
+         on: bool,
+         key: &'static str| {
+            draw_card(surf, cx, *y, cw, row_h, scale, tok);
+            surf.draw_text(
+                text,
+                cx + s(16.0),
+                *y + s(10.0) + a_body,
+                cx + cw - s(84.0),
+                title,
+                13.0,
+                scale,
+                FontRole::UiBold,
+                tok.text,
+            );
+            surf.draw_text(
+                text,
+                cx + s(16.0),
+                *y + s(30.0) + a_dim,
+                cx + cw - s(84.0),
+                desc,
+                11.0,
+                scale,
+                FontRole::UiRegular,
+                tok.muted,
+            );
+            let sw = HitRect {
+                x: cx + cw - s(16.0) - s(46.0),
+                y: *y + (row_h - s(24.0)) / 2,
+                w: s(46.0),
+                h: s(24.0),
+            };
+            draw_toggle_switch(surf, sw.x, sw.y, sw.w, sw.h, on, tok);
+            hits.push((sw, SetAction::ToggleBool(key)));
+            *y += row_h + s(8.0);
+        };
+
+    let draw_cycle_row =
+        |surf: &mut ShmSurface,
+         text: &mut TextEngine,
+         hits: &mut Vec<(HitRect, SetAction)>,
+         hovered: &Option<SetAction>,
+         y: &mut i32,
+         title: &str,
+         desc: &str,
+         val_lbl: &str,
+         act: SetAction| {
+            draw_card(surf, cx, *y, cw, row_h, scale, tok);
+            surf.draw_text(
+                text,
+                cx + s(16.0),
+                *y + s(10.0) + a_body,
+                cx + cw - s(150.0),
+                title,
+                13.0,
+                scale,
+                FontRole::UiBold,
+                tok.text,
+            );
+            surf.draw_text(
+                text,
+                cx + s(16.0),
+                *y + s(30.0) + a_dim,
+                cx + cw - s(150.0),
+                desc,
+                11.0,
+                scale,
+                FontRole::UiRegular,
+                tok.muted,
+            );
+            let btn = HitRect {
+                x: cx + cw - s(16.0) - s(126.0),
+                y: *y + (row_h - s(30.0)) / 2,
+                w: s(126.0),
+                h: s(30.0),
+            };
+            let is_hov = hovered.as_ref() == Some(&act);
+            draw_btn(surf, text, btn, val_lbl, false, is_hov, tok, scale);
+            hits.push((btn, act));
+            *y += row_h + s(8.0);
+        };
+
+    let draw_stepper_row =
+        |surf: &mut ShmSurface,
+         text: &mut TextEngine,
+         hits: &mut Vec<(HitRect, SetAction)>,
+         hovered: &Option<SetAction>,
+         y: &mut i32,
+         title: &str,
+         desc: &str,
+         val_lbl: &str,
+         key: &'static str,
+         step: i64,
+         lo: i64,
+         hi: i64| {
+            draw_card(surf, cx, *y, cw, row_h, scale, tok);
+            surf.draw_text(
+                text,
+                cx + s(16.0),
+                *y + s(10.0) + a_body,
+                cx + cw - s(170.0),
+                title,
+                13.0,
+                scale,
+                FontRole::UiBold,
+                tok.text,
+            );
+            surf.draw_text(
+                text,
+                cx + s(16.0),
+                *y + s(30.0) + a_dim,
+                cx + cw - s(170.0),
+                desc,
+                11.0,
+                scale,
+                FontRole::UiRegular,
+                tok.muted,
+            );
+            let minus_act = SetAction::StepInt(key, -step, lo, hi);
+            let plus_act = SetAction::StepInt(key, step, lo, hi);
+            let by = *y + (row_h - s(28.0)) / 2;
+            let plus_r = HitRect {
+                x: cx + cw - s(16.0) - s(32.0),
+                y: by,
+                w: s(32.0),
+                h: s(28.0),
+            };
+            let minus_r = HitRect {
+                x: plus_r.x - s(112.0),
+                y: by,
+                w: s(32.0),
+                h: s(28.0),
+            };
+            draw_btn(
+                surf,
+                text,
+                minus_r,
+                "-",
+                false,
+                hovered.as_ref() == Some(&minus_act),
+                tok,
+                scale,
+            );
+            let vw = text.layout_line(val_lbl, 12.0, scale, FontRole::UiBold).width_phys;
+            surf.draw_text(
+                text,
+                minus_r.x + minus_r.w + (s(80.0) - vw) / 2,
+                *y + s(19.0) + a_body,
+                plus_r.x - s(4.0),
+                val_lbl,
+                12.0,
+                scale,
+                FontRole::UiBold,
+                tok.accent,
+            );
+            draw_btn(
+                surf,
+                text,
+                plus_r,
+                "+",
+                false,
+                hovered.as_ref() == Some(&plus_act),
+                tok,
+                scale,
+            );
+            hits.push((minus_r, minus_act));
+            hits.push((plus_r, plus_act));
+            *y += row_h + s(8.0);
+        };
+
+    match st.page {
+        SettingsPage::Capture => {
+            let res_lbl = if st.cfg.resolution == "native" {
+                "Native".to_string()
+            } else {
+                format!("{}p", st.cfg.resolution)
+            };
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Resolution",
+                "Output capture height (Native uses display resolution).",
+                &res_lbl,
+                SetAction::CycleStr("resolution", RESOLUTIONS),
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Frame Rate (FPS)",
+                "Video capture refresh rate for recordings & replays.",
+                &format!("{} FPS", st.cfg.fps),
+                SetAction::CycleStr("fps", FPS_OPTS),
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Quality Preset",
+                "Low 20, Balanced 35, High 60 Mbit/s, or Custom.",
+                &st.cfg.quality,
+                SetAction::CycleStr("quality", QUALITIES),
+            );
+            draw_stepper_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Bitrate",
+                "Video target bitrate in Mbit/s (switches quality to Custom).",
+                &format!("{} Mbps", st.cfg.bitrate_now()),
+                "bitrate",
+                5,
+                5,
+                200,
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Encoder / Codec",
+                "Hardware video encoder codec (HEVC / H.264 / AV1).",
+                &st.cfg.codec.to_uppercase(),
+                SetAction::CycleStr("codec", CODECS),
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Capture Backend",
+                "Auto uses GPU Screen Recorder when installed, else FFmpeg.",
+                &st.cfg.backend,
+                SetAction::CycleStr("backend", BACKENDS),
+            );
+            let rlen_lbl = if st.cfg.replay_seconds >= 60 {
+                format!("{} min", st.cfg.replay_seconds / 60)
+            } else {
+                format!("{} s", st.cfg.replay_seconds)
+            };
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Instant Replay Buffer Length",
+                "Rolling in-memory replay clip duration.",
+                &rlen_lbl,
+                SetAction::CycleInt("replay_seconds", REPLAY_LENGTHS),
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Container Format",
+                "MKV is crash-safe; MP4 maximizes editor compatibility.",
+                &st.cfg.container.to_uppercase(),
+                SetAction::CycleStr("container", CONTAINERS),
+            );
+        }
+
+        SettingsPage::Audio => {
+            draw_toggle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &mut cy,
+                "Capture Desktop Audio",
+                "Record game and system audio track.",
+                st.cfg.desktop_audio,
+                "desktop_audio",
+            );
+            draw_toggle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &mut cy,
+                "Capture Microphone",
+                "Include microphone audio in recordings and replays.",
+                st.cfg.mic,
+                "mic",
+            );
+            draw_toggle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &mut cy,
+                "Separate Audio Tracks",
+                "Write desktop sound and microphone onto distinct tracks for editing.",
+                st.cfg.separate_tracks,
+                "separate_tracks",
+            );
+            draw_stepper_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Microphone Boost",
+                "Extra microphone gain in dB inside the overlay mix.",
+                &format!("+{} dB", st.cfg.mic_gain_db),
+                "mic_gain_db",
+                2,
+                0,
+                20,
+            );
+            let ds_lbl = if st.cfg.desktop_source.is_empty() {
+                "System Default".to_string()
+            } else {
+                st.cfg.desktop_source.chars().take(16).collect()
+            };
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Desktop Audio Source",
+                "PipeWire / PulseAudio monitor device for desktop sound.",
+                &ds_lbl,
+                SetAction::CycleAudioSource(true),
+            );
+            let ms_lbl = if st.cfg.mic_source.is_empty() {
+                "System Default".to_string()
+            } else {
+                st.cfg.mic_source.chars().take(16).collect()
+            };
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Microphone Source",
+                "PipeWire / PulseAudio input device for voice.",
+                &ms_lbl,
+                SetAction::CycleAudioSource(false),
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Instant Replay Microphone",
+                "When to record mic inside the rolling replay buffer.",
+                &st.cfg.replay_mic,
+                SetAction::CycleStr("replay_mic", REPLAY_MIC_MODES),
+            );
+        }
+
+        SettingsPage::Hud => {
+            // Live Preview CTA card
+            let pv_h = s(58.0);
+            draw_card(surf, cx, cy, cw, pv_h, scale, tok);
+            surf.draw_text(
+                text,
+                cx + s(16.0),
+                cy + s(11.0) + a_body,
+                cx + cw - s(160.0),
+                "Interactive HUD Live Preview",
+                13.5,
+                scale,
+                FontRole::UiBold,
+                tok.text,
+            );
+            surf.draw_text(
+                text,
+                cx + s(16.0),
+                cy + s(32.0) + a_dim,
+                cx + cw - s(160.0),
+                "Preview live HUD styling & jump between screen corners.",
+                11.0,
+                scale,
+                FontRole::UiRegular,
+                tok.muted,
+            );
+            let pv_btn = HitRect {
+                x: cx + cw - s(16.0) - s(132.0),
+                y: cy + (pv_h - s(32.0)) / 2,
+                w: s(132.0),
+                h: s(32.0),
+            };
+            draw_btn(
+                surf,
+                text,
+                pv_btn,
+                "Live Preview",
+                true,
+                st.hovered == Some(SetAction::OpenHudPreview),
+                tok,
+                scale,
+            );
+            st.hits.push((pv_btn, SetAction::OpenHudPreview));
+            cy += pv_h + s(10.0);
+
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "HUD Corner Position",
+                "Screen corner where the Performance HUD sits.",
+                &st.cfg.hud_position,
+                SetAction::CycleStr("hud_position", HUD_POSITIONS),
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "HUD Preset",
+                "Minimal, Pro, Detailed, or Custom metrics set.",
+                &st.cfg.hud_preset,
+                SetAction::CycleStr("hud_preset", HUD_PRESETS),
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Font Scale",
+                "Performance overlay text & graph scaling percentage.",
+                &format!("{}%", st.cfg.hud_scale),
+                SetAction::CycleInt("hud_scale", HUD_SCALES),
+            );
+            draw_stepper_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Background Opacity",
+                "HUD backdrop darkness (0% transparent to 100% opaque).",
+                &format!("{}%", st.cfg.hud_opacity),
+                "hud_opacity",
+                10,
+                0,
+                100,
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Layout Orientation",
+                "Vertical corner block or horizontal top bar.",
+                &st.cfg.hud_layout,
+                SetAction::CycleStr("hud_layout", HUD_LAYOUTS),
+            );
+            draw_toggle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &mut cy,
+                "Compact HUD Rows",
+                "Tighter row spacing and short metric labels.",
+                st.cfg.hud_compact,
+                "hud_compact",
+            );
+
+            // Metrics Toggle Chips Grid
+            let active_set: BTreeSet<&str> = st
+                .cfg
+                .hud_items
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            surf.draw_text(
+                text,
+                cx,
+                cy + s(4.0) + a_dim,
+                cx + cw,
+                "Metrics Toggles (click to include/exclude in Custom HUD):",
+                11.5,
+                scale,
+                FontRole::UiBold,
+                tok.muted,
+            );
+            cy += s(24.0);
+            let cols = 4;
+            let gap = s(8.0);
+            let chip_w = (cw - gap * (cols - 1)) / cols;
+            let chip_h = s(32.0);
+            for (idx, &(item_id, item_lbl)) in HUD_METRIC_ITEMS.iter().enumerate() {
+                let col = (idx as i32) % cols;
+                let row = (idx as i32) / cols;
+                let r = HitRect {
+                    x: cx + col * (chip_w + gap),
+                    y: cy + row * (chip_h + gap),
+                    w: chip_w,
+                    h: chip_h,
+                };
+                let is_on = active_set.contains(item_id);
+                let act = SetAction::ToggleHudItem(item_id);
+                draw_btn(
+                    surf,
+                    text,
+                    r,
+                    item_lbl,
+                    is_on,
+                    st.hovered == Some(act.clone()),
+                    tok,
+                    scale,
+                );
+                st.hits.push((r, act));
+            }
+            let rows = ((HUD_METRIC_ITEMS.len() as i32) + cols - 1) / cols;
+            cy += rows * (chip_h + gap) + s(8.0);
+        }
+
+        SettingsPage::Hotkeys => {
+            draw_toggle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &mut cy,
+                "Enable Global X11 Hotkeys",
+                "Listen for overlay shortcuts over fullscreen games via XI2 + XGrabKey.",
+                st.cfg.hotkeys_enabled,
+                "hotkeys_enabled",
+            );
+
+            for &action in HOTKEY_ACTIONS {
+                draw_card(surf, cx, cy, cw, row_h, scale, tok);
+                surf.draw_text(
+                    text,
+                    cx + s(16.0),
+                    cy + s(10.0) + a_body,
+                    cx + cw - s(170.0),
+                    action,
+                    13.0,
+                    scale,
+                    FontRole::UiBold,
+                    tok.text,
+                );
+                surf.draw_text(
+                    text,
+                    cx + s(16.0),
+                    cy + s(30.0) + a_dim,
+                    cx + cw - s(170.0),
+                    hotkey_help(action),
+                    11.0,
+                    scale,
+                    FontRole::UiRegular,
+                    tok.muted,
+                );
+                let is_rebind = st.rebinding_action.as_deref() == Some(action);
+                let cur_key = st.cfg.key_for(action);
+                let lbl = if is_rebind {
+                    "Press keys...".to_string()
+                } else if cur_key.is_empty() {
+                    "Unbound".to_string()
+                } else {
+                    cur_key
+                };
+                let btn = HitRect {
+                    x: cx + cw - s(16.0) - s(142.0),
+                    y: cy + (row_h - s(30.0)) / 2,
+                    w: s(142.0),
+                    h: s(30.0),
+                };
+                let act = SetAction::StartRebind(action.to_string());
+                draw_btn(
+                    surf,
+                    text,
+                    btn,
+                    &lbl,
+                    is_rebind,
+                    st.hovered == Some(act.clone()),
+                    tok,
+                    scale,
+                );
+                st.hits.push((btn, act));
+                cy += row_h + s(6.0);
+            }
+
+            let rst = HitRect {
+                x: cx,
+                y: cy + s(6.0),
+                w: s(156.0),
+                h: s(34.0),
+            };
+            draw_btn(
+                surf,
+                text,
+                rst,
+                "Reset Defaults",
+                false,
+                st.hovered == Some(SetAction::ResetHotkeys),
+                tok,
+                scale,
+            );
+            st.hits.push((rst, SetAction::ResetHotkeys));
+            cy += s(48.0);
+        }
+
+        SettingsPage::Storage => {
+            let folder_lbl = if st.cfg.folder.is_empty() {
+                "~/Videos".to_string()
+            } else {
+                st.cfg.folder.clone()
+            };
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Clips Output Folder",
+                "Destination directory for saved replays, recordings, and screenshots.",
+                &folder_lbl,
+                SetAction::CycleStr("folder", FOLDER_PRESETS),
+            );
+            let q_lbl = if st.cfg.max_disk_gb <= 0 {
+                "Unlimited".to_string()
+            } else {
+                format!("{} GB", st.cfg.max_disk_gb)
+            };
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Max Disk Quota",
+                "Cap total space used by clips folder (0 = unlimited).",
+                &q_lbl,
+                SetAction::CycleInt("max_disk_gb", MAX_DISK_OPTS),
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Minimum Free Disk Space",
+                "Automatically stops recording if free disk space drops below limit.",
+                &format!("{} GB", st.cfg.min_free_gb),
+                SetAction::CycleInt("min_free_gb", MIN_FREE_OPTS),
+            );
+            let cl_lbl = if st.cfg.cleanup_days <= 0 {
+                "Never".to_string()
+            } else {
+                format!("{} days", st.cfg.cleanup_days)
+            };
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Auto-Cleanup Old Clips",
+                "Move clips older than N days to Trash automatically.",
+                &cl_lbl,
+                SetAction::CycleInt("cleanup_days", CLEANUP_OPTS),
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Instant Replay Run Mode",
+                "Keep replay buffer active only in games or always.",
+                &st.cfg.replay_mode,
+                SetAction::CycleStr("replay_mode", REPLAY_MODES),
+            );
+            draw_toggle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &mut cy,
+                "Start Instant Replay at Sign-In",
+                "Automatically enable instant replay when logging in.",
+                st.cfg.replay_at_signin,
+                "replay_at_signin",
+            );
+        }
+
+        SettingsPage::Privacy => {
+            draw_toggle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &mut cy,
+                "Allow Desktop Capture",
+                "Allow recording & instant replay outside fullscreen games.",
+                st.cfg.desktop_capture,
+                "desktop_capture",
+            );
+            draw_toggle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &mut cy,
+                "Show Mouse Cursor in Capture",
+                "Include pointer cursor inside recorded clips & replays.",
+                st.cfg.cursor,
+                "cursor",
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Recording Status Dot Corner",
+                "Corner indicator shown while replay or recording is active.",
+                &st.cfg.dot,
+                SetAction::CycleStr("dot", DOT_CORNERS),
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Overlay Panel Anchor",
+                "Screen edge where Alt+Z overlay panel opens.",
+                &st.cfg.panel_corner,
+                SetAction::CycleStr("panel_corner", PANEL_CORNERS),
+            );
+            draw_toggle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &mut cy,
+                "Show Live GPU Telemetry in Panel",
+                "Display GPU load, temperature, and VRAM in the Alt+Z bar.",
+                st.cfg.gpu_stats,
+                "gpu_stats",
+            );
+        }
+    }
+
+    if !st.status_msg.is_empty() {
+        surf.draw_text(
+            text,
+            cx,
+            cy + s(4.0) + a_dim,
+            cx + cw,
+            &st.status_msg,
+            11.0,
+            scale,
+            FontRole::UiBold,
+            tok.accent,
+        );
+        cy += s(24.0);
+    }
+
+    let content_end = cy + scroll + s(24.0);
+    st.max_scroll[st.page as usize] = (content_end - h).max(0);
+    let sy = &mut st.scroll_y[st.page as usize];
+    *sy = (*sy).clamp(0, st.max_scroll[st.page as usize]);
+    let cur_sy = *sy;
+    let sb_w = s(6.0).max(4);
+    let sb_pad = s(6.0);
+    st.vscroll = VScrollbar::compute(
+        w - sb_w - s(4.0),
+        sb_pad,
+        sb_w,
+        (h - sb_pad * 2).max(1),
+        h,
+        content_end,
+        cur_sy,
+        s(28.0).max(16),
+        (14.0 * scale).round() as i32,
+    );
+    if let Some(sb) = st.vscroll {
+        let dragging = st.sb_drag_grab.is_some();
+        if dragging || st.sb_hovered {
+            let tr_col = mix_rgb(tok.canvas, tok.border_strong, 0.25);
+            fill_rounded_rect(surf, sb.track_x, sb.track_y, sb.track_w, sb.track_h, sb.track_w / 2, tr_col);
+        }
+        let col = if dragging {
+            tok.accent
+        } else if st.sb_hovered {
+            mix_rgb(tok.border_strong, tok.accent, 0.5)
+        } else {
+            tok.border_strong
+        };
+        fill_rounded_rect(surf, sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, sb.track_w / 2, col);
+    }
+}
+
+/// Open the interactive HUD Live Preview floating window (`hudpreview.py` parity).
+/// Shows the live Performance HUD at its active corner with 5 clickable corner buttons (`TL..BR`)
+/// and live GPU/CPU telemetry updates.
+pub fn open_hud_preview_window(dry_run: bool) -> i32 {
+    let (conn, screen_num) = match RustConnection::connect(None) {
+        Ok(c) => c,
+        Err(_) => return 1,
+    };
+    let screen = &conn.setup().roots[screen_num];
+    let scr_w = i32::from(screen.width_in_pixels);
+    let scr_h = i32::from(screen.height_in_pixels);
+    let depth = screen.root_depth;
+    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let Some(mut text_eng) = TextEngine::new(None) else {
+        return 1;
+    };
+    let th = theme::current_theme();
+    text_eng.set_mode(match th.font_smoothing {
+        FontSmoothing::Off => TextMode::HardPixel,
+        FontSmoothing::On => TextMode::Smooth,
+    });
+    let tok = ModernTokens::from_mode_accent(false, &th.accent);
+    let pal = Palette::from_tokens(tok);
+
+    let mut cfg = OverlaySettings::load();
+    let readonly = settings::readonly_reason(dry_run).is_some();
+    let mut sys = SysSampler::new();
+    let mut hud_st = CornerHudState::new(160.0);
+    let mut gpu_now = gpu::probe_gpu();
+    let s = |v: f32| (v * scale).round() as i32;
+    let bar_h = s(36.0);
+
+    let compute_geom = |cfg: &OverlaySettings| -> (i32, i32, u32, u32) {
+        let (hw, hh) = corner::measure_corner_hud(cfg, scale);
+        let tw = hw.max(s(260.0) as u32);
+        let th_px = hh + bar_h as u32 + s(6.0) as u32;
+        let (x, y) = corner::place_corner_hud(cfg, 0, 0, scr_w, scr_h, tw as i32, th_px as i32, scale);
+        (x, y, tw, th_px)
+    };
+
+    let (mut wx, mut wy, mut ww, mut wh) = compute_geom(&cfg);
+    let Ok((win, gc)) = create_popup_window(
+        &conn,
+        screen_num,
+        wx as i16,
+        wy as i16,
+        ww as u16,
+        wh as u16,
+        EventMask::EXPOSURE
+            | EventMask::KEY_PRESS
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION,
+    ) else {
+        return 1;
+    };
+
+    let mut surf = ShmSurface::new(&conn);
+    surf.ensure_size(&conn, ww, wh);
+    let pkeys = PhysicalKeys::from_connection(&conn);
+    let corner_tags = [
+        ("TL", "top-left"),
+        ("TC", "top-center"),
+        ("TR", "top-right"),
+        ("BL", "bottom-left"),
+        ("BR", "bottom-right"),
+    ];
+
+    let paint_preview = |surf: &mut ShmSurface,
+                         text: &mut TextEngine,
+                         cfg: &OverlaySettings,
+                         gpu_now: &Option<gpu::GpuStats>,
+                         sys: &SysSampler,
+                         hud_st: &CornerHudState|
+     -> (Vec<(HitRect, &'static str)>, HitRect) {
+        let w = surf.width() as i32;
+        let h = surf.height() as i32;
+        surf.clear(tok.canvas);
+        // Render actual Corner HUD into top portion
+        corner::render_corner_hud(surf, text, cfg, &pal, gpu_now.as_ref(), sys, hud_st, scale);
+        // Bottom interactive corner switcher strip
+        let by = h - bar_h;
+        surf.fill_rect(0, by, w, bar_h, tok.sidebar);
+        surf.fill_rect(0, by, w, s(1.0).max(1), tok.border);
+        let mut bx = s(6.0);
+        let btn_h = s(24.0);
+        let btn_y = by + (bar_h - btn_h) / 2;
+        let mut corner_hits = Vec::new();
+        for (short, pos) in corner_tags {
+            let r = HitRect {
+                x: bx,
+                y: btn_y,
+                w: s(32.0),
+                h: btn_h,
+            };
+            draw_btn(surf, text, r, short, cfg.hud_position == pos, false, &tok, scale);
+            corner_hits.push((r, pos));
+            bx += s(36.0);
+        }
+        let close_r = HitRect {
+            x: w - s(56.0),
+            y: btn_y,
+            w: s(50.0),
+            h: btn_h,
+        };
+        draw_btn(surf, text, close_r, "Done", false, false, &tok, scale);
+        (corner_hits, close_r)
+    };
+
+    let (mut c_hits, mut close_r) =
+        paint_preview(&mut surf, &mut text_eng, &cfg, &gpu_now, &sys, &hud_st);
+    let _ = conn.map_window(win);
+    let _ = surf.present(&conn, win, gc, depth);
+    let _ = conn.flush();
+
+    let xfd = conn.stream().as_raw_fd();
+    let mut last_tick = Instant::now();
+
+    'pv: loop {
+        let mut dirty = false;
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            match ev {
+                Event::Expose(_) => {
+                    let _ = surf.present(&conn, win, gc, depth);
+                }
+                Event::KeyPress(kp) => {
+                    if pkeys.group0_keysym(kp.detail) == XK_ESCAPE {
+                        break 'pv;
+                    }
+                }
+                Event::ButtonRelease(br) if br.detail == 1 => {
+                    let px = i32::from(br.event_x);
+                    let py = i32::from(br.event_y);
+                    if close_r.contains(px, py) {
+                        break 'pv;
+                    }
+                    for &(r, pos) in &c_hits {
+                        if r.contains(px, py) {
+                            cfg.hud_position = pos.to_string();
+                            if !readonly {
+                                let mut m = Map::new();
+                                m.insert("hud_position".into(), json!(pos));
+                                let _ = settings::apply_settings(m);
+                            }
+                            let (nx, ny, nw, nh) = compute_geom(&cfg);
+                            wx = nx;
+                            wy = ny;
+                            ww = nw;
+                            wh = nh;
+                            surf.ensure_size(&conn, ww, wh);
+                            let _ = conn.configure_window(
+                                win,
+                                &ConfigureWindowAux::new()
+                                    .x(wx)
+                                    .y(wy)
+                                    .width(ww)
+                                    .height(wh)
+                                    .stack_mode(StackMode::ABOVE),
+                            );
+                            dirty = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if last_tick.elapsed() >= Duration::from_millis(500) {
+            last_tick = Instant::now();
+            sys.sample();
+            gpu_now = gpu::probe_gpu();
+            hud_st.step(160.0);
+            dirty = true;
+        }
+        if dirty {
+            let (ch, cr) =
+                paint_preview(&mut surf, &mut text_eng, &cfg, &gpu_now, &sys, &hud_st);
+            c_hits = ch;
+            close_r = cr;
+            let _ = surf.present(&conn, win, gc, depth);
+            let _ = conn.flush();
+        }
+        let mut pfd = libc::pollfd {
+            fd: xfd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe {
+            libc::poll(&mut pfd, 1, 150);
+        }
+    }
+
+    let _ = conn.unmap_window(win);
+    surf.release(&conn);
+    let _ = conn.free_gc(gc);
+    let _ = conn.destroy_window(win);
+    let _ = conn.flush();
+    0
+}
+
+/// Open the full 6-page C6 — Titanium Neon Overlay Settings window.
+pub fn open_settings_window(initial_page: Option<&str>, dry_run: bool) -> i32 {
+    let (conn, screen_num) = match RustConnection::connect(None) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("nfua-overlay --settings: X11 connect failed: {e}");
+            return 1;
+        }
+    };
+    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let Some(mut text_eng) = TextEngine::new(None) else {
+        return 1;
+    };
+    let th = theme::current_theme();
+    text_eng.set_mode(match th.font_smoothing {
+        FontSmoothing::Off => TextMode::HardPixel,
+        FontSmoothing::On => TextMode::Smooth,
+    });
+    let tok = ModernTokens::current(ThemeTarget::Apps);
+
+    let min_w = (740.0 * scale).round() as u32;
+    let min_h = (520.0 * scale).round() as u32;
+    let def_w = (920.0 * scale).round() as u32;
+    let def_h = (640.0 * scale).round() as u32;
+
+    let geom_store = WindowGeomStore::for_app("nfua-overlay-settings").ok();
+    let saved = geom_store
+        .as_ref()
+        .and_then(|gs| gs.load("main", scale))
+        .unwrap_or(SavedGeom {
+            x: 130,
+            y: 80,
+            w: def_w,
+            h: def_h,
+            maximized: false,
+            scale,
+        });
+    let (wx, wy, ww, wh) = window_geom::clamp_to_workarea(
+        &conn, screen_num, saved.x, saved.y, saved.w, saved.h, min_w, min_h,
+    );
+
+    let Ok(win) = window_geom::create_zero_flicker_window(
+        &conn,
+        screen_num,
+        wx,
+        wy,
+        ww,
+        wh,
+        min_w,
+        min_h,
+        None,
+        EventMask::EXPOSURE
+            | EventMask::STRUCTURE_NOTIFY
+            | EventMask::KEY_PRESS
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION
+            | EventMask::LEAVE_WINDOW,
+    ) else {
+        return 1;
+    };
+    window_geom::set_window_title(&conn, win.window, "NFUA Overlay — Settings");
+    window_geom::set_wm_class(&conn, win.window, "nfua-overlay-settings", "nfua-overlay-settings");
+
+    let wm_delete = conn
+        .intern_atom(false, b"WM_DELETE_WINDOW")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom)
+        .unwrap_or(0);
+    let wm_protocols = conn
+        .intern_atom(false, b"WM_PROTOCOLS")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom)
+        .unwrap_or(0);
+    if wm_delete != 0 && wm_protocols != 0 {
+        let bytes = wm_delete.to_ne_bytes();
+        let _ = conn.change_property(
+            x11rb::protocol::xproto::PropMode::REPLACE,
+            win.window,
+            wm_protocols,
+            x11rb::protocol::xproto::AtomEnum::ATOM,
+            32,
+            1,
+            &bytes,
+        );
+    }
+
+    let mut surf = ShmSurface::new(&conn);
+    surf.ensure_size(&conn, ww, wh);
+    let mut state = SettingsWinState::new(
+        SettingsPage::from_name(initial_page),
+        settings::readonly_reason(dry_run).is_some(),
+    );
+    let mut cursors = CursorManager::new(&conn, screen_num, scale);
+    let pkeys = PhysicalKeys::from_connection(&conn);
+
+    render_settings_window(&mut surf, &mut text_eng, &mut state, &tok, scale);
+    let _ = conn.map_window(win.window);
+    let _ = surf.present(&conn, win.window, win.gc, win.depth);
+    let _ = conn.flush();
+
+    let mut cur_w = ww;
+    let mut cur_h = wh;
+    let mut cur_x = wx;
+    let mut cur_y = wy;
+    let mut pressed: Option<SetAction> = None;
+    let xfd = conn.stream().as_raw_fd();
+
+    'evloop: loop {
+        let mut dirty = false;
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            match ev {
+                Event::Expose(_) => {
+                    let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                }
+                Event::ConfigureNotify(cfg) => {
+                    let nw = (cfg.width as u32).max(1);
+                    let nh = (cfg.height as u32).max(1);
+                    cur_x = i32::from(cfg.x);
+                    cur_y = i32::from(cfg.y);
+                    if nw != cur_w || nh != cur_h {
+                        cur_w = nw;
+                        cur_h = nh;
+                        surf.ensure_size(&conn, cur_w, cur_h);
+                        dirty = true;
+                    }
+                }
+                Event::ClientMessage(cm) => {
+                    if cm.type_ == wm_protocols && cm.data.as_data32()[0] == wm_delete {
+                        break 'evloop;
+                    }
+                }
+                Event::MotionNotify(m) => {
+                    let (mx, my) = (i32::from(m.event_x), i32::from(m.event_y));
+                    if let Some(grab) = state.sb_drag_grab {
+                        if let Some(sb) = state.vscroll {
+                            let pi = state.page as usize;
+                            let ns = sb.drag_scroll(my, grab);
+                            if ns != state.scroll_y[pi] {
+                                state.scroll_y[pi] = ns;
+                                dirty = true;
+                            }
+                        }
+                    } else {
+                        let nsb = state.vscroll.is_some_and(|sb| sb.hit_track(mx, my));
+                        let nh = if nsb { None } else { state.hit_test(mx, my) };
+                        if nh != state.hovered || nsb != state.sb_hovered {
+                            state.hovered = nh;
+                            state.sb_hovered = nsb;
+                            cursors.set(
+                                &conn,
+                                win.window,
+                                if state.hovered.is_some() {
+                                    CursorKind::Pointer
+                                } else {
+                                    CursorKind::Arrow
+                                },
+                            );
+                            dirty = true;
+                        }
+                    }
+                }
+                Event::LeaveNotify(_) => {
+                    cursors.set(&conn, win.window, CursorKind::Arrow);
+                    if state.sb_drag_grab.is_none() && (state.hovered.is_some() || state.sb_hovered) {
+                        state.hovered = None;
+                        state.sb_hovered = false;
+                        dirty = true;
+                    }
+                }
+                Event::ButtonPress(bp) => {
+                    if bp.detail == 4 || bp.detail == 5 {
+                        let step = (48.0 * scale).round() as i32;
+                        let pi = state.page as usize;
+                        if bp.detail == 4 {
+                            state.scroll_y[pi] = (state.scroll_y[pi] - step).max(0);
+                        } else {
+                            state.scroll_y[pi] = (state.scroll_y[pi] + step).min(state.max_scroll[pi]);
+                        }
+                        dirty = true;
+                    } else if bp.detail == 1 {
+                        let (mx, my) = (i32::from(bp.event_x), i32::from(bp.event_y));
+                        if let Some(sb) = state.vscroll {
+                            if let Some((grab, jumped)) = sb.on_press(mx, my) {
+                                state.sb_drag_grab = Some(grab);
+                                state.sb_hovered = true;
+                                if let Some(ns) = jumped {
+                                    let pi = state.page as usize;
+                                    state.scroll_y[pi] = ns;
+                                }
+                                dirty = true;
+                                continue;
+                            }
+                        }
+                        pressed = state.hit_test(mx, my);
+                    }
+                }
+                Event::ButtonRelease(br) if br.detail == 1 => {
+                    if state.sb_drag_grab.take().is_some() {
+                        dirty = true;
+                        pressed = None;
+                        continue;
+                    }
+                    let rel = state.hit_test(i32::from(br.event_x), i32::from(br.event_y));
+                    if rel.is_some() && rel == pressed {
+                        if let Some(a) = rel {
+                            state.handle(a);
+                            dirty = true;
+                        }
+                    }
+                    pressed = None;
+                }
+                Event::KeyPress(kp) => {
+                    let ks = pkeys.group0_keysym(kp.detail);
+                    if state.rebinding_action.is_some() {
+                        if ks == XK_ESCAPE {
+                            state.rebinding_action = None;
+                            state.status_msg = "Rebind cancelled".into();
+                            dirty = true;
+                        } else if ks == XK_BACKSPACE {
+                            state.finish_rebind("");
+                            dirty = true;
+                        } else if let Some(combo) = hotkeys::format_hotkey(keybut_to_mods(kp.state), ks) {
+                            state.finish_rebind(&combo);
+                            dirty = true;
+                        }
+                    } else if ks == XK_ESCAPE {
+                        break 'evloop;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if state.launch_preview {
+            state.launch_preview = false;
+            let _ = open_hud_preview_window(dry_run);
+            state.cfg = OverlaySettings::load();
+            dirty = true;
+        }
+
+        if dirty {
+            render_settings_window(&mut surf, &mut text_eng, &mut state, &tok, scale);
+            let _ = surf.present(&conn, win.window, win.gc, win.depth);
+            let _ = conn.flush();
+        }
+        let mut pfd = libc::pollfd {
+            fd: xfd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe {
+            libc::poll(&mut pfd, 1, 200);
+        }
+    }
+
+    if let Some(gs) = geom_store {
+        let _ = gs.save(
+            "main",
+            SavedGeom {
+                x: cur_x,
+                y: cur_y,
+                w: cur_w,
+                h: cur_h,
+                maximized: false,
+                scale,
+            },
+        );
+    }
+    surf.release(&conn);
+    cursors.release(&conn);
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_render_all_six_settings_pages_offscreen() {
+        let mut surf = ShmSurface::new_offscreen(1840, 1280);
+        let mut eng = TextEngine::new(None).expect("text engine");
+        let tok = ModernTokens::from_mode_accent(false, "#3898ff");
+        let mut st = SettingsWinState::new(SettingsPage::Capture, true);
+        for p in SettingsPage::ALL {
+            st.page = p;
+            render_settings_window(&mut surf, &mut eng, &mut st, &tok, 2.0);
+            assert!(
+                !st.hits.is_empty(),
+                "settings page {:?} must have interactive controls",
+                p
+            );
+        }
+        assert_eq!(SettingsPage::from_name(Some("hud")), SettingsPage::Hud);
+        assert_eq!(SettingsPage::from_name(Some("privacy")), SettingsPage::Privacy);
+    }
+}

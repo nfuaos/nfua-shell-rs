@@ -1,0 +1,750 @@
+//! Zero-bloat 4K Wallpaper Loader (streaming PNG + lazy `gdk-pixbuf` JPEG/WebP/BMP fallback),
+//! Slideshow controller, and R18 Luminance-Preserving Rodrigues RGB Hue-Shift (Q14 Fixed-Point).
+
+use std::f64::consts::PI;
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::BufReader;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use nfua_common_rs::shm_surface::{self, ShmSurface};
+
+// ---------------------------------------------------------------------------
+// R18 Luminance-Preserving Rodrigues RGB Hue Rotation (Q14 Fixed-Point!)
+// ---------------------------------------------------------------------------
+
+/// 3×3 luminance-preserving Rodrigues rotation matrix around `(1/√3, 1/√3, 1/√3)`
+/// scaled by `16384` (Q14 fixed-point) for blazing-fast integer 4K execution.
+#[derive(Debug, Clone, Copy)]
+pub struct HueMatrixQ14 {
+    m: [[i32; 3]; 3],
+}
+
+impl HueMatrixQ14 {
+    pub fn from_degrees(deg: f64) -> Self {
+        let rad = deg * PI / 180.0;
+        let cos_a = rad.cos();
+        let sin_a = rad.sin();
+        let one_third: f64 = 1.0 / 3.0;
+        let sqrt_one_third = one_third.sqrt();
+        let a00 = cos_a + (1.0 - cos_a) * one_third;
+        let a01 = one_third * (1.0 - cos_a) - sqrt_one_third * sin_a;
+        let a02 = one_third * (1.0 - cos_a) + sqrt_one_third * sin_a;
+        let q = |v: f64| (v * 16384.0).round() as i32;
+        Self {
+            m: [
+                [q(a00), q(a01), q(a02)],
+                [q(a02), q(a00), q(a01)],
+                [q(a01), q(a02), q(a00)],
+            ],
+        }
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub fn rotate_rgb(&self, r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+        let ri = r as i32;
+        let gi = g as i32;
+        let bi = b as i32;
+        let nr = ((self.m[0][0] * ri + self.m[0][1] * gi + self.m[0][2] * bi + 8192) >> 14)
+            .clamp(0, 255) as u8;
+        let ng = ((self.m[1][0] * ri + self.m[1][1] * gi + self.m[1][2] * bi + 8192) >> 14)
+            .clamp(0, 255) as u8;
+        let nb = ((self.m[2][0] * ri + self.m[2][1] * gi + self.m[2][2] * bi + 8192) >> 14)
+            .clamp(0, 255) as u8;
+        (nr, ng, nb)
+    }
+}
+
+/// Compact RGB24 slice of ONLY the non-black bounding box (`bbox`) of a 4K wallpaper
+/// so R18 hue-shift rotates minimal pixels and keeps RAM razor-low.
+pub struct HueBboxCache {
+    pub x0: u32,
+    pub y0: u32,
+    pub w: u32,
+    pub h: u32,
+    rgb24: Vec<u8>,
+}
+
+impl HueBboxCache {
+    /// Extract non-black bounding box (any pixel with R|G|B >= 8) from a BGRA32 surface.
+    pub fn extract_from_bgra(bgra: &[u8], full_w: u32, full_h: u32) -> Option<Self> {
+        let mut min_x = full_w;
+        let mut min_y = full_h;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let stride = (full_w as usize) * 4;
+        for y in 0..full_h {
+            let row = &bgra[(y as usize) * stride..(y as usize + 1) * stride];
+            for x in 0..full_w {
+                let off = (x as usize) * 4;
+                if row[off] >= 8 || row[off + 1] >= 8 || row[off + 2] >= 8 {
+                    if x < min_x {
+                        min_x = x;
+                    }
+                    if x > max_x {
+                        max_x = x;
+                    }
+                    if y < min_y {
+                        min_y = y;
+                    }
+                    if y > max_y {
+                        max_y = y;
+                    }
+                }
+            }
+        }
+        if min_x > max_x || min_y > max_y {
+            return None;
+        }
+        let bw = max_x - min_x + 1;
+        let bh = max_y - min_y + 1;
+        let mut rgb24 = Vec::with_capacity((bw as usize) * (bh as usize) * 3);
+        for y in min_y..=max_y {
+            let row_off = (y as usize) * stride;
+            for x in min_x..=max_x {
+                let off = row_off + (x as usize) * 4;
+                rgb24.push(bgra[off + 2]);
+                rgb24.push(bgra[off + 1]);
+                rgb24.push(bgra[off]);
+            }
+        }
+        Some(Self {
+            x0: min_x,
+            y0: min_y,
+            w: bw,
+            h: bh,
+            rgb24,
+        })
+    }
+
+    /// Apply Rodrigues hue rotation ONLY inside `bbox` directly onto `dst_bgra`.
+    pub fn apply_hue_to_bgra(&self, dst_bgra: &mut [u8], full_w: u32, deg: f64) {
+        let mat = HueMatrixQ14::from_degrees(deg);
+        let (m00, m01, m02) = (mat.m[0][0], mat.m[0][1], mat.m[0][2]);
+        let (m10, m11, m12) = (mat.m[1][0], mat.m[1][1], mat.m[1][2]);
+        let (m20, m21, m22) = (mat.m[2][0], mat.m[2][1], mat.m[2][2]);
+        let dst_stride = (full_w as usize) * 4;
+        let src_stride = (self.w as usize) * 3;
+        let x0_bytes = (self.x0 as usize) * 4;
+        let row_dst_bytes = (self.w as usize) * 4;
+
+        let process_band = |dst_band: &mut [u8], src_band: &[u8]| {
+            for (dst_full_row, src_row) in dst_band
+                .chunks_exact_mut(dst_stride)
+                .zip(src_band.chunks_exact(src_stride))
+            {
+                let dst_row = &mut dst_full_row[x0_bytes..x0_bytes + row_dst_bytes];
+                for (dpx, spx) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(3)) {
+                    let r = spx[0] as i32;
+                    let g = spx[1] as i32;
+                    let b = spx[2] as i32;
+                    let nr = (m00 * r + m01 * g + m02 * b + 8192) >> 14;
+                    let ng = (m10 * r + m11 * g + m12 * b + 8192) >> 14;
+                    let nb = (m20 * r + m21 * g + m22 * b + 8192) >> 14;
+                    dpx[0] = nb.clamp(0, 255) as u8;
+                    dpx[1] = ng.clamp(0, 255) as u8;
+                    dpx[2] = nr.clamp(0, 255) as u8;
+                    dpx[3] = 255;
+                }
+            }
+        };
+
+        let y0 = self.y0 as usize;
+        let bh = self.h as usize;
+        let dst_active = &mut dst_bgra[y0 * dst_stride..(y0 + bh) * dst_stride];
+        if bh < 256 {
+            process_band(dst_active, &self.rgb24);
+            return;
+        }
+        let workers = 4usize;
+        let band_rows = bh.div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut dst_rem = dst_active;
+            let mut src_rem = self.rgb24.as_slice();
+            let mut rows_left = bh;
+            while rows_left > 0 {
+                let take = rows_left.min(band_rows);
+                let (dst_chunk, dst_rest) = dst_rem.split_at_mut(take * dst_stride);
+                let (src_chunk, src_rest) = src_rem.split_at(take * src_stride);
+                dst_rem = dst_rest;
+                src_rem = src_rest;
+                rows_left -= take;
+                if rows_left == 0 {
+                    process_band(dst_chunk, src_chunk);
+                } else {
+                    s.spawn(move || process_band(dst_chunk, src_chunk));
+                }
+            }
+        });
+    }
+}
+
+/// Exact cadence matching Python `hueshift.py`:
+/// `slow` = 2.0° / 1667 ms (~5 min), `medium` = 2.0° / 667 ms (~2 min), `fast` = 2.0° / 333 ms (~1 min).
+pub fn hue_interval_and_step(mode: &str) -> Option<(Duration, f64)> {
+    match mode {
+        "slow" => Some((Duration::from_millis(1667), 2.0)),
+        "medium" => Some((Duration::from_millis(667), 2.0)),
+        "fast" => Some((Duration::from_millis(333), 2.0)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slideshow Controller
+// ---------------------------------------------------------------------------
+
+pub const PICTURE_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "bmp", "gif", "webp", "tif", "tiff", "ppm",
+];
+
+pub fn is_picture_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| PICTURE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Default)]
+pub struct SlideshowState {
+    pub folder: String,
+    pub interval_min: u32,
+    pub shuffle: bool,
+    pub list: Vec<PathBuf>,
+    pub index: usize,
+    pub last_switch: Option<Instant>,
+}
+
+impl SlideshowState {
+    pub fn configure(&mut self, folder: &str, interval_min: u32, shuffle: bool) {
+        let changed = self.folder != folder || self.shuffle != shuffle;
+        self.folder = folder.to_string();
+        self.interval_min = interval_min.clamp(1, 1440);
+        self.shuffle = shuffle;
+        if changed {
+            self.rescan();
+        }
+    }
+
+    pub fn rescan(&mut self) {
+        self.list.clear();
+        self.index = 0;
+        if self.folder.is_empty() {
+            return;
+        }
+        let root = Path::new(&self.folder);
+        if !root.is_dir() {
+            return;
+        }
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if nm.starts_with('.') {
+                    continue;
+                }
+                if p.is_dir() {
+                    if stack.len() < 64 {
+                        stack.push(p);
+                    }
+                } else if is_picture_path(&p) {
+                    self.list.push(p);
+                    if self.list.len() >= 2000 {
+                        break;
+                    }
+                }
+            }
+            if self.list.len() >= 2000 {
+                break;
+            }
+        }
+        self.list.sort();
+        if self.shuffle && self.list.len() > 1 {
+            // Deterministic lightweight LCG shuffle seeded by time
+            let mut seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9e37_79b9_7f4a_7c15);
+            for i in (1..self.list.len()).rev() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let j = ((seed >> 32) as usize) % (i + 1);
+                self.list.swap(i, j);
+            }
+        }
+        self.last_switch = Some(Instant::now());
+    }
+
+    pub fn current(&self) -> Option<&Path> {
+        self.list.get(self.index).map(|p| p.as_path())
+    }
+
+    pub fn advance(&mut self) -> bool {
+        if self.list.is_empty() {
+            return false;
+        }
+        self.index = (self.index + 1) % self.list.len();
+        self.last_switch = Some(Instant::now());
+        true
+    }
+
+    pub fn tick(&mut self) -> bool {
+        if self.list.len() <= 1 {
+            return false;
+        }
+        let iv = Duration::from_secs(self.interval_min.max(1) as u64 * 60);
+        if self.last_switch.map(|t| t.elapsed() >= iv).unwrap_or(true) {
+            return self.advance();
+        }
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Bloat Image Loading (Streaming PNG + Lazy gdk-pixbuf for JPEG/WebP/BMP)
+// ---------------------------------------------------------------------------
+
+fn blit_rgb_styled(
+    surface: &mut ShmSurface,
+    sw: u32,
+    sh: u32,
+    stride_bytes: usize,
+    bpp: usize,
+    bytes: &[u8],
+    style: &str,
+) {
+    let dw = surface.width();
+    let dh = surface.height();
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return;
+    }
+    let sample = |sx: u32, sy: u32| -> (u8, u8, u8) {
+        let sx = sx.min(sw - 1) as usize;
+        let sy = sy.min(sh - 1) as usize;
+        let off = sy * stride_bytes + sx * bpp;
+        match bpp {
+            3 | 4 => (bytes[off], bytes[off + 1], bytes[off + 2]),
+            1 | 2 => (bytes[off], bytes[off], bytes[off]),
+            _ => (0, 0, 0),
+        }
+    };
+
+    let dst = surface.pixels_mut();
+    let dst_stride = (dw as usize) * 4;
+    match style {
+        "tile" => {
+            for y in 0..dh {
+                let row_off = (y as usize) * dst_stride;
+                for x in 0..dw {
+                    let (r, g, b) = sample(x % sw, y % sh);
+                    let off = row_off + (x as usize) * 4;
+                    dst[off] = b;
+                    dst[off + 1] = g;
+                    dst[off + 2] = r;
+                    dst[off + 3] = 255;
+                }
+            }
+        }
+        "center" => {
+            let ox = (dw as i32 - sw as i32) / 2;
+            let oy = (dh as i32 - sh as i32) / 2;
+            for y in 0..dh as i32 {
+                let sy = y - oy;
+                if sy < 0 || sy >= sh as i32 {
+                    continue;
+                }
+                let row_off = (y as usize) * dst_stride;
+                for x in 0..dw as i32 {
+                    let sx = x - ox;
+                    if sx < 0 || sx >= sw as i32 {
+                        continue;
+                    }
+                    let (r, g, b) = sample(sx as u32, sy as u32);
+                    let off = row_off + (x as usize) * 4;
+                    dst[off] = b;
+                    dst[off + 1] = g;
+                    dst[off + 2] = r;
+                    dst[off + 3] = 255;
+                }
+            }
+        }
+        "stretch" => {
+            for y in 0..dh {
+                let sy = ((y as u64) * (sh as u64) / (dh as u64)) as u32;
+                let row_off = (y as usize) * dst_stride;
+                for x in 0..dw {
+                    let sx = ((x as u64) * (sw as u64) / (dw as u64)) as u32;
+                    let (r, g, b) = sample(sx, sy);
+                    let off = row_off + (x as usize) * 4;
+                    dst[off] = b;
+                    dst[off + 1] = g;
+                    dst[off + 2] = r;
+                    dst[off + 3] = 255;
+                }
+            }
+        }
+        "fit" => {
+            let k = (dw as f64 / sw as f64).min(dh as f64 / sh as f64);
+            let rw = ((sw as f64 * k).round() as u32).clamp(1, dw);
+            let rh = ((sh as f64 * k).round() as u32).clamp(1, dh);
+            let ox = (dw - rw) / 2;
+            let oy = (dh - rh) / 2;
+            for y in 0..rh {
+                let sy = ((y as u64) * (sh as u64) / (rh as u64)) as u32;
+                let row_off = ((oy + y) as usize) * dst_stride;
+                for x in 0..rw {
+                    let sx = ((x as u64) * (sw as u64) / (rw as u64)) as u32;
+                    let (r, g, b) = sample(sx, sy);
+                    let off = row_off + ((ox + x) as usize) * 4;
+                    dst[off] = b;
+                    dst[off + 1] = g;
+                    dst[off + 2] = r;
+                    dst[off + 3] = 255;
+                }
+            }
+        }
+        _ => {
+            // "fill" / "span" (cover center crop)
+            let k = (dw as f64 / sw as f64).max(dh as f64 / sh as f64);
+            let crop_w = (dw as f64 / k).min(sw as f64);
+            let crop_h = (dh as f64 / k).min(sh as f64);
+            let ox = (sw as f64 - crop_w) * 0.5;
+            let oy = (sh as f64 - crop_h) * 0.5;
+            for y in 0..dh {
+                let sy = (oy + (y as f64) * crop_h / (dh as f64)) as u32;
+                let row_off = (y as usize) * dst_stride;
+                for x in 0..dw {
+                    let sx = (ox + (x as f64) * crop_w / (dw as f64)) as u32;
+                    let (r, g, b) = sample(sx, sy);
+                    let off = row_off + (x as usize) * 4;
+                    dst[off] = b;
+                    dst[off + 1] = g;
+                    dst[off + 2] = r;
+                    dst[off + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+/// Decode any gdk-pixbuf-supported image (`jpg`, `jpeg`, `webp`, `bmp`, `gif`, `tiff`, etc.)
+/// into a crisp aspect-preserving RGBA8888 thumbnail scaled to fit within `target_px × target_px`.
+pub fn decode_thumbnail_rgba(path: &Path, target_px: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let sz = target_px.clamp(16, 512) as libc::c_int;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    unsafe {
+        let lib = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
+        if lib.is_null() {
+            return None;
+        }
+        let gobj = libc::dlopen(c"libgobject-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
+        let glib = libc::dlopen(c"libglib-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
+
+        type NewAtScaleFn = unsafe extern "C" fn(
+            *const libc::c_char,
+            libc::c_int,
+            libc::c_int,
+            libc::c_int,
+            *mut *mut libc::c_void,
+        ) -> *mut libc::c_void;
+        type GetIntFn = unsafe extern "C" fn(*const libc::c_void) -> libc::c_int;
+        type GetPixelsFn = unsafe extern "C" fn(*const libc::c_void) -> *const u8;
+        type UnrefFn = unsafe extern "C" fn(*mut libc::c_void);
+
+        let p_new = libc::dlsym(lib, c"gdk_pixbuf_new_from_file_at_scale".as_ptr());
+        let p_w = libc::dlsym(lib, c"gdk_pixbuf_get_width".as_ptr());
+        let p_h = libc::dlsym(lib, c"gdk_pixbuf_get_height".as_ptr());
+        let p_rs = libc::dlsym(lib, c"gdk_pixbuf_get_rowstride".as_ptr());
+        let p_nc = libc::dlsym(lib, c"gdk_pixbuf_get_n_channels".as_ptr());
+        let p_px = libc::dlsym(lib, c"gdk_pixbuf_get_pixels".as_ptr());
+        let p_unref = if !gobj.is_null() {
+            libc::dlsym(gobj, c"g_object_unref".as_ptr())
+        } else {
+            libc::dlsym(lib, c"g_object_unref".as_ptr())
+        };
+        let p_err_free = if !glib.is_null() {
+            libc::dlsym(glib, c"g_error_free".as_ptr())
+        } else {
+            std::ptr::null_mut()
+        };
+
+        if p_new.is_null()
+            || p_w.is_null()
+            || p_h.is_null()
+            || p_rs.is_null()
+            || p_nc.is_null()
+            || p_px.is_null()
+        {
+            return None;
+        }
+        let f_new: NewAtScaleFn = std::mem::transmute(p_new);
+        let f_w: GetIntFn = std::mem::transmute(p_w);
+        let f_h: GetIntFn = std::mem::transmute(p_h);
+        let f_rs: GetIntFn = std::mem::transmute(p_rs);
+        let f_nc: GetIntFn = std::mem::transmute(p_nc);
+        let f_px: GetPixelsFn = std::mem::transmute(p_px);
+
+        let mut gerr: *mut libc::c_void = std::ptr::null_mut();
+        let pixbuf = f_new(c_path.as_ptr(), sz, sz, 1, &mut gerr);
+        if pixbuf.is_null() {
+            if !gerr.is_null() && !p_err_free.is_null() {
+                let f_ef: UnrefFn = std::mem::transmute(p_err_free);
+                f_ef(gerr);
+            }
+            return None;
+        }
+        let sw = f_w(pixbuf).max(0) as u32;
+        let sh = f_h(pixbuf).max(0) as u32;
+        let rs = f_rs(pixbuf).max(0) as usize;
+        let nc = f_nc(pixbuf).max(0) as usize;
+        let ptr = f_px(pixbuf);
+        let out = if sw > 0 && sh > 0 && (nc == 3 || nc == 4) && !ptr.is_null() && rs >= (sw as usize) * nc {
+            let slice = std::slice::from_raw_parts(ptr, rs * (sh as usize));
+            let mut rgba = Vec::with_capacity((sw as usize) * (sh as usize) * 4);
+            for y in 0..sh as usize {
+                let row = &slice[y * rs..y * rs + (sw as usize) * nc];
+                for x in 0..sw as usize {
+                    let o = x * nc;
+                    rgba.push(row[o]);
+                    rgba.push(row[o + 1]);
+                    rgba.push(row[o + 2]);
+                    rgba.push(if nc == 4 { row[o + 3] } else { 255 });
+                }
+            }
+            Some((sw, sh, rgba))
+        } else {
+            None
+        };
+        if !p_unref.is_null() {
+            let f_unref: UnrefFn = std::mem::transmute(p_unref);
+            f_unref(pixbuf);
+        }
+        out
+    }
+}
+
+/// Lazy `dlopen("libgdk_pixbuf-2.0.so.0")` decoder ONLY for non-PNG images (JPEG/WebP/BMP/GIF/etc.)
+/// so PNG 4K wallpapers incur ZERO glib/gdk-pixbuf RAM overhead!
+fn decode_via_gdk_pixbuf(surface: &mut ShmSurface, path: &Path, style: &str) -> Result<bool, String> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| "bad path".to_string())?;
+    unsafe {
+        let lib = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
+        if lib.is_null() {
+            return Err("libgdk_pixbuf-2.0.so.0 not available".into());
+        }
+        let gobj = libc::dlopen(c"libgobject-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
+        let glib = libc::dlopen(c"libglib-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
+
+        type NewFromFileFn =
+            unsafe extern "C" fn(*const libc::c_char, *mut *mut libc::c_void) -> *mut libc::c_void;
+        type GetIntFn = unsafe extern "C" fn(*const libc::c_void) -> libc::c_int;
+        type GetPixelsFn = unsafe extern "C" fn(*const libc::c_void) -> *const u8;
+        type UnrefFn = unsafe extern "C" fn(*mut libc::c_void);
+
+        let p_new = libc::dlsym(lib, c"gdk_pixbuf_new_from_file".as_ptr());
+        let p_w = libc::dlsym(lib, c"gdk_pixbuf_get_width".as_ptr());
+        let p_h = libc::dlsym(lib, c"gdk_pixbuf_get_height".as_ptr());
+        let p_rs = libc::dlsym(lib, c"gdk_pixbuf_get_rowstride".as_ptr());
+        let p_nc = libc::dlsym(lib, c"gdk_pixbuf_get_n_channels".as_ptr());
+        let p_px = libc::dlsym(lib, c"gdk_pixbuf_get_pixels".as_ptr());
+        let p_unref = if !gobj.is_null() {
+            libc::dlsym(gobj, c"g_object_unref".as_ptr())
+        } else {
+            libc::dlsym(lib, c"g_object_unref".as_ptr())
+        };
+        let p_err_free = if !glib.is_null() {
+            libc::dlsym(glib, c"g_error_free".as_ptr())
+        } else {
+            std::ptr::null_mut()
+        };
+
+        if p_new.is_null() || p_w.is_null() || p_h.is_null() || p_rs.is_null() || p_nc.is_null() || p_px.is_null() {
+            return Err("gdk-pixbuf symbols missing".into());
+        }
+        let f_new: NewFromFileFn = std::mem::transmute(p_new);
+        let f_w: GetIntFn = std::mem::transmute(p_w);
+        let f_h: GetIntFn = std::mem::transmute(p_h);
+        let f_rs: GetIntFn = std::mem::transmute(p_rs);
+        let f_nc: GetIntFn = std::mem::transmute(p_nc);
+        let f_px: GetPixelsFn = std::mem::transmute(p_px);
+
+        let mut gerr: *mut libc::c_void = std::ptr::null_mut();
+        let pixbuf = f_new(c_path.as_ptr(), &mut gerr);
+        if pixbuf.is_null() {
+            if !gerr.is_null() && !p_err_free.is_null() {
+                let f_ef: UnrefFn = std::mem::transmute(p_err_free);
+                f_ef(gerr);
+            }
+            return Err("gdk_pixbuf_new_from_file failed".into());
+        }
+        let sw = f_w(pixbuf).max(0) as u32;
+        let sh = f_h(pixbuf).max(0) as u32;
+        let rs = f_rs(pixbuf).max(0) as usize;
+        let nc = f_nc(pixbuf).max(0) as usize;
+        let ptr = f_px(pixbuf);
+        if sw > 0 && sh > 0 && (nc == 3 || nc == 4) && !ptr.is_null() && rs >= (sw as usize) * nc {
+            let slice = std::slice::from_raw_parts(ptr, rs * (sh as usize));
+            blit_rgb_styled(surface, sw, sh, rs, nc, slice, style);
+        }
+        if !p_unref.is_null() {
+            let f_unref: UnrefFn = std::mem::transmute(p_unref);
+            f_unref(pixbuf);
+        }
+    }
+    shm_surface::trim_heap();
+    Ok(true)
+}
+
+pub fn render_wallpaper_into_surface(
+    surface: &mut ShmSurface,
+    wp_mode: &str,
+    wp_image: &str,
+    wp_style: &str,
+    wp_color: (u8, u8, u8),
+) -> Result<bool, String> {
+    surface.clear(wp_color);
+    let use_picture = match wp_mode {
+        "color" => false,
+        "picture" | "slideshow" | "" => !wp_image.is_empty(),
+        _ => !wp_image.is_empty(),
+    };
+    if !use_picture {
+        return Ok(false);
+    }
+    let path = Path::new(wp_image);
+    if !path.is_file() {
+        return Ok(false);
+    }
+
+    // Sniff magic bytes to pick zero-overhead streaming PNG vs gdk-pixbuf fallback
+    let mut magic = [0u8; 8];
+    let is_png = File::open(path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+        .map(|()| &magic == b"\x89PNG\r\n\x1a\n")
+        .unwrap_or(false);
+
+    if !is_png {
+        return decode_via_gdk_pixbuf(surface, path, wp_style);
+    }
+
+    let file = File::open(path).map_err(|e| format!("open wallpaper: {e}"))?;
+    let mut decoder = png::Decoder::new(BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("png info: {e}"))?;
+    let info = reader.info();
+    let sw = info.width;
+    let sh = info.height;
+    let color_type = info.color_type;
+    let dw = surface.width();
+    let dh = surface.height();
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Ok(false);
+    }
+
+    // Fast 1:1 streaming zero-extra-RAM path when wallpaper matches 4K screen size!
+    if sw == dw
+        && sh == dh
+        && matches!(wp_style, "fill" | "fit" | "stretch" | "center" | "span")
+    {
+        let dst = surface.pixels_mut();
+        let stride = (dw as usize) * 4;
+        for y in 0..dh {
+            let Ok(Some(row)) = reader.next_row() else {
+                break;
+            };
+            let src = row.data();
+            let dst_row = &mut dst[(y as usize) * stride..(y as usize + 1) * stride];
+            match color_type {
+                png::ColorType::Rgb => {
+                    for (d, s) in dst_row.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = 255;
+                    }
+                }
+                png::ColorType::Rgba => {
+                    for (d, s) in dst_row.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = 255;
+                    }
+                }
+                png::ColorType::Grayscale => {
+                    for (d, &v) in dst_row.chunks_exact_mut(4).zip(src.iter()) {
+                        d[0] = v;
+                        d[1] = v;
+                        d[2] = v;
+                        d[3] = 255;
+                    }
+                }
+                png::ColorType::GrayscaleAlpha => {
+                    for (d, s) in dst_row.chunks_exact_mut(4).zip(src.chunks_exact(2)) {
+                        d[0] = s[0];
+                        d[1] = s[0];
+                        d[2] = s[0];
+                        d[3] = 255;
+                    }
+                }
+                _ => {}
+            }
+        }
+        drop(reader);
+        shm_surface::trim_heap();
+        return Ok(true);
+    }
+
+    // General scaled/cropped fit path (drops temp image immediately + malloc_trim)
+    let mut img_buf = vec![0u8; reader.output_buffer_size()];
+    let frame = reader
+        .next_frame(&mut img_buf)
+        .map_err(|e| format!("png frame: {e}"))?;
+    let bytes = &img_buf[..frame.buffer_size()];
+    let bpp = match color_type {
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        _ => return Ok(false),
+    };
+    blit_rgb_styled(surface, sw, sh, (sw as usize) * bpp, bpp, bytes, wp_style);
+    drop(img_buf);
+    shm_surface::trim_heap();
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rodrigues_hue_matrix_identity_and_luminance_preservation() {
+        let id = HueMatrixQ14::from_degrees(0.0);
+        assert_eq!(id.rotate_rgb(200, 80, 40), (200, 80, 40));
+        let rot120 = HueMatrixQ14::from_degrees(120.0);
+        let (r, g, b) = rot120.rotate_rgb(200, 50, 50);
+        let sum_in = 200i32 + 50 + 50;
+        let sum_out = r as i32 + g as i32 + b as i32;
+        assert!((sum_in - sum_out).abs() <= 2);
+        let rot73 = HueMatrixQ14::from_degrees(73.0);
+        assert_eq!(rot73.rotate_rgb(128, 128, 128), (128, 128, 128));
+    }
+
+    #[test]
+    fn test_bbox_extract_skips_black_margins() {
+        let mut bgra = vec![0u8; 10 * 10 * 4];
+        bgra[(4 * 10 + 3) * 4 + 2] = 200;
+        bgra[(7 * 10 + 6) * 4] = 180;
+        let hc = HueBboxCache::extract_from_bgra(&bgra, 10, 10).unwrap();
+        assert_eq!((hc.x0, hc.y0, hc.w, hc.h), (3, 4, 4, 4));
+    }
+}

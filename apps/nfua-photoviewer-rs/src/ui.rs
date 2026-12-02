@@ -1,0 +1,2535 @@
+//! 1:1 pixel-faithful renderer, hit-testing, in-window overlays/modals, and dropdown menu
+//! builders matching `nfua-photoviewer/ui.py`, `canvas.py`, `panels.py`, and `viewer.py`.
+
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use nfua_common_rs::context_menu::{MenuItem, MenuMark};
+use nfua_common_rs::shm_surface::ShmSurface;
+use nfua_common_rs::text::{FontRole, TextEngine};
+
+use crate::icons::{fill_aa_circle, fill_aa_rounded_rect, fill_rect_alpha, GlyphCache, GlyphKind};
+use crate::media::{
+    format_duration, is_video_path, mime_for_ext, CameraInfo, DecodedImage, HistogramData,
+    ThumbCache, VideoInfo,
+};
+use crate::theme::{
+    format_int_sep, format_local_datetime, format_pct, format_size, Palette, Rgb, ViewerConfig,
+    PT_TO_PX,
+};
+use crate::video::VideoHudState;
+
+pub const TOP_BAR_H: i32 = 32;
+pub const BOTTOM_BAR_H: i32 = 54;
+pub const FILMSTRIP_H: i32 = 86; // BOX_H (64) + 22
+pub const INFO_PANEL_W: i32 = 300;
+pub const NAV_MAX_DP: i32 = 168;
+pub const VIDEO_BAR_H: i32 = 38;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitAction {
+    MenuFile,
+    MenuOpen,
+    MenuView,
+    PercentMenu,
+    ZoomSliderToggle,
+    ToggleActualFit,
+    Prev,
+    PlaySlideshow,
+    Next,
+    RotateLeft,
+    RotateRight,
+    EditInPaint,
+    Delete,
+    PagePrev,
+    PageNext,
+    OverlayPrev,
+    OverlayPlay,
+    OverlayNext,
+    OverlayExitFull,
+    FilmstripItem(usize),
+    InfoMapLink,
+    ModalOk,
+    ModalCancel,
+    ModalDeleteConfirm,
+    VideoPlayPause,
+    VideoMute,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HitTarget {
+    pub rect: Rect,
+    pub action: HitAction,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModalState {
+    None,
+    Properties { scroll_px: i32 },
+    DeleteConfirm { filename: String },
+    HelpAbout,
+}
+
+pub struct LayoutInfo {
+    pub canvas_rect: Rect,
+    pub info_rect: Option<Rect>,
+    pub strip_rect: Option<Rect>,
+    pub zoom_popup_rect: Option<Rect>,
+    pub zoom_track_rect: Option<Rect>,
+    pub nav_rect: Option<Rect>,
+    pub video_seek_rect: Option<Rect>,
+    pub video_vol_rect: Option<Rect>,
+    pub missing_thumbs: Vec<PathBuf>,
+    pub hits: Vec<HitTarget>,
+}
+
+pub struct ViewSnapshot<'a> {
+    pub win_w: i32,
+    pub win_h: i32,
+    pub scale: f32,
+    pub pal: &'a Palette,
+    pub dark_pal: &'a Palette,
+    pub cfg: &'a ViewerConfig,
+    pub files: &'a [PathBuf],
+    pub index: usize,
+    pub current_path: Option<&'a Path>,
+    pub image: Option<&'a DecodedImage>,
+    pub camera: &'a CameraInfo,
+    pub video_hud: Option<VideoHudState>,
+    pub video_info: Option<&'a VideoInfo>,
+    pub loading: bool,
+    pub error_msg: Option<(&'a str, &'a str)>,
+    pub is_fit: bool,
+    pub eff_zoom: f32,
+    pub fit_scale: f32,
+    pub min_zoom: f32,
+    pub max_zoom: f32,
+    pub cx: f32,
+    pub cy: f32,
+    pub fullscreen: bool,
+    pub slideshow: bool,
+    pub slide_paused: bool,
+    pub show_overlay: bool,
+    pub show_nav: bool,
+    pub zoom_popup_open: bool,
+    pub toast: Option<&'a str>,
+    pub hover_action: Option<HitAction>,
+    pub press_action: Option<HitAction>,
+    pub strip_offset_dp: f32,
+    pub info_scroll_px: i32,
+    pub modal: &'a ModalState,
+    pub can_paint: bool,
+}
+
+#[inline]
+pub fn dp(v: i32, scale: f32) -> i32 {
+    (v as f32 * scale).round() as i32
+}
+
+#[inline]
+pub fn dpf(v: f32, scale: f32) -> f32 {
+    v * scale
+}
+
+pub fn compute_canvas_rect(
+    win_w: i32,
+    win_h: i32,
+    scale: f32,
+    fullscreen: bool,
+    info_panel: bool,
+    filmstrip: bool,
+) -> Rect {
+    if fullscreen {
+        return Rect {
+            x: 0,
+            y: 0,
+            w: win_w.max(1),
+            h: win_h.max(1),
+        };
+    }
+    let top_h = dp(TOP_BAR_H, scale);
+    let bot_h = dp(BOTTOM_BAR_H, scale);
+    let strip_h = if filmstrip { dp(FILMSTRIP_H, scale) } else { 0 };
+    let info_w = if info_panel {
+        dp(INFO_PANEL_W, scale).min((win_w / 2).max(0))
+    } else {
+        0
+    };
+    Rect {
+        x: 0,
+        y: top_h,
+        w: (win_w - info_w).max(1),
+        h: (win_h - top_h - bot_h - strip_h).max(1),
+    }
+}
+
+/// Exact child-window viewport for embedded `mpv --wid` video playback, leaving space at the
+/// bottom of `canvas` for the integrated video transport bar when controls are visible.
+pub fn compute_video_viewport(canvas: Rect, scale: f32, show_controls: bool) -> Rect {
+    let ctrl_h = if show_controls {
+        dp(VIDEO_BAR_H, scale)
+    } else {
+        0
+    };
+    Rect {
+        x: canvas.x,
+        y: canvas.y,
+        w: canvas.w.max(2),
+        h: (canvas.h - ctrl_h).max(2),
+    }
+}
+
+/// Top-left corner `(x0, y0)` of image in device pixels relative to `canvas_rect` origin.
+pub fn image_origin(
+    canvas: Rect,
+    img_w: u32,
+    img_h: u32,
+    is_fit: bool,
+    eff_zoom: f32,
+    cx: f32,
+    cy: f32,
+) -> (f32, f32) {
+    let vw = canvas.w as f32;
+    let vh = canvas.h as f32;
+    let disp_w = img_w as f32 * eff_zoom;
+    let disp_h = img_h as f32 * eff_zoom;
+    if is_fit {
+        (
+            ((vw - disp_w.round()) / 2.0).floor(),
+            ((vh - disp_h.round()) / 2.0).floor(),
+        )
+    } else {
+        ((vw * 0.5 - cx * eff_zoom).round(), (vh * 0.5 - cy * eff_zoom).round())
+    }
+}
+
+pub fn render_frame(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    glyphs: &mut GlyphCache,
+    thumbs: &ThumbCache,
+    v: &ViewSnapshot<'_>,
+) -> LayoutInfo {
+    let scale = v.scale;
+    let w = v.win_w.max(1);
+    let h = v.win_h.max(1);
+    let pal = v.pal;
+    let dk = v.dark_pal;
+    let mut hits: Vec<HitTarget> = Vec::with_capacity(32);
+
+    let canvas_rect = compute_canvas_rect(
+        w,
+        h,
+        scale,
+        v.fullscreen,
+        v.cfg.info_panel,
+        v.cfg.filmstrip,
+    );
+
+    let bg_col = if v.fullscreen || v.slideshow {
+        pal.full
+    } else {
+        pal.bg
+    };
+    surf.clear(bg_col);
+
+    // 1. Canvas image / video / loading / message
+    let mut nav_rect: Option<Rect> = None;
+    let mut video_seek_rect: Option<Rect> = None;
+    let mut video_vol_rect: Option<Rect> = None;
+    if let Some(vh) = v.video_hud {
+        let show_vbar = !v.fullscreen || v.show_overlay;
+        let vp = compute_video_viewport(canvas_rect, scale, show_vbar);
+        surf.fill_rect(vp.x, vp.y, vp.w, vp.h, pal.full);
+        if show_vbar {
+            let vbar = Rect {
+                x: canvas_rect.x,
+                y: vp.y + vp.h,
+                w: canvas_rect.w,
+                h: (canvas_rect.y + canvas_rect.h - (vp.y + vp.h)).max(0),
+            };
+            if vbar.h > 8 {
+                let (sr, vr) = draw_video_bar(surf, text, glyphs, vbar, vh, v, &mut hits);
+                video_seek_rect = sr;
+                video_vol_rect = vr;
+            }
+        }
+    } else if let Some(img) = v.image {
+        blit_image(surf, canvas_rect, img, v);
+        if v.show_nav && !v.slideshow && !v.is_fit {
+            let disp_w = img.w as f32 * v.eff_zoom;
+            let disp_h = img.h as f32 * v.eff_zoom;
+            if disp_w > canvas_rect.w as f32 + 0.5 || disp_h > canvas_rect.h as f32 + 0.5 {
+                nav_rect = Some(draw_minimap(surf, canvas_rect, img, v));
+            }
+        }
+    } else if v.loading {
+        let f_load = 10.0 * PT_TO_PX;
+        let msg = "Loading...";
+        let tw = text.measure_width(msg, f_load, scale, FontRole::UiRegular);
+        let (asc, _, lh) = text.line_metrics(f_load, scale, FontRole::UiRegular);
+        let tx = canvas_rect.x + (canvas_rect.w - tw) / 2;
+        let ty = canvas_rect.y + (canvas_rect.h - lh) / 2 + asc;
+        let msg_pal = if v.fullscreen { dk } else { pal };
+        surf.draw_text(text, tx, ty, canvas_rect.x + canvas_rect.w, msg, f_load, scale, FontRole::UiRegular, msg_pal.dim);
+    } else if let Some((title, detail)) = v.error_msg {
+        let msg_pal = if v.fullscreen { dk } else { pal };
+        draw_message_screen(surf, text, glyphs, canvas_rect, title, detail, scale, msg_pal);
+    }
+
+    // 2. Toast bubble over canvas (always dark chrome)
+    if let Some(msg) = v.toast {
+        draw_toast(surf, text, canvas_rect, msg, scale);
+    }
+
+    // 3. Fullscreen floating OverlayBar (always dark chrome `DK`; omitted when video bar is shown)
+    if v.fullscreen && v.show_overlay && v.video_hud.is_none() {
+        draw_overlay_bar(surf, glyphs, canvas_rect, v, dk, &mut hits);
+    }
+
+    // 4. Non-fullscreen chrome: TopBar, InfoPanel, Filmstrip, BottomBar
+    let mut info_rect = None;
+    let mut strip_rect = None;
+    let mut zoom_btn_rect: Option<Rect> = None;
+    let mut missing_thumbs: Vec<PathBuf> = Vec::new();
+
+    if !v.fullscreen {
+        draw_top_bar(surf, text, glyphs, w, scale, pal, v.hover_action, v.press_action, &mut hits);
+
+        if v.cfg.info_panel {
+            let ir = Rect {
+                x: canvas_rect.x + canvas_rect.w,
+                y: canvas_rect.y,
+                w: (w - canvas_rect.w).max(0),
+                h: canvas_rect.h,
+            };
+            if ir.w > 20 && ir.h > 20 {
+                draw_info_panel(surf, text, ir, v, &mut hits);
+                info_rect = Some(ir);
+            }
+        }
+
+        if v.cfg.filmstrip {
+            let bot_h = dp(BOTTOM_BAR_H, scale);
+            let sh = dp(FILMSTRIP_H, scale);
+            let sr = Rect {
+                x: 0,
+                y: h - bot_h - sh,
+                w,
+                h: sh,
+            };
+            draw_filmstrip(surf, glyphs, thumbs, sr, v, &mut hits, &mut missing_thumbs);
+            strip_rect = Some(sr);
+        }
+
+        zoom_btn_rect = draw_bottom_bar(surf, text, glyphs, w, h, scale, v, &mut hits);
+    }
+
+    // 5. Zoom vertical slider popup (when open)
+    let mut zoom_popup_rect = None;
+    let mut zoom_track_rect = None;
+    if v.zoom_popup_open && !v.fullscreen && v.image.is_some() {
+        if let Some(zb) = zoom_btn_rect {
+            let (pr, tr) = draw_zoom_popup(surf, text, zb, w, v);
+            zoom_popup_rect = Some(pr);
+            zoom_track_rect = Some(tr);
+        }
+    }
+
+    // 6. Active Modal Dialog (Properties / Delete Confirm / Help & About)
+    match v.modal {
+        ModalState::None => {}
+        ModalState::Properties { scroll_px } => {
+            hits.clear();
+            draw_properties_modal(surf, text, w, h, scale, v, *scroll_px, &mut hits);
+        }
+        ModalState::DeleteConfirm { filename } => {
+            hits.clear();
+            draw_delete_confirm_modal(surf, text, w, h, scale, pal, filename, v.hover_action, &mut hits);
+        }
+        ModalState::HelpAbout => {
+            hits.clear();
+            draw_help_about_modal(surf, text, w, h, scale, pal, v.hover_action, &mut hits);
+        }
+    }
+
+    LayoutInfo {
+        canvas_rect,
+        info_rect,
+        strip_rect,
+        zoom_popup_rect,
+        zoom_track_rect,
+        nav_rect,
+        video_seek_rect,
+        video_vol_rect,
+        missing_thumbs,
+        hits,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top Bar (`32dp`: File ▾, Open ▾, View ▾)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn draw_top_bar(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    glyphs: &mut GlyphCache,
+    w: i32,
+    scale: f32,
+    pal: &Palette,
+    hover: Option<HitAction>,
+    press: Option<HitAction>,
+    hits: &mut Vec<HitTarget>,
+) {
+    let bar_h = dp(TOP_BAR_H, scale);
+    let line_h = dp(1, scale).max(1);
+    surf.fill_rect(0, 0, w, bar_h, pal.bar);
+    surf.fill_rect(0, bar_h - line_h, w, line_h, pal.line);
+
+    let font_px = 9.0 * PT_TO_PX;
+    let (asc, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
+    let btn_h = dp(26, scale);
+    let btn_y = dp(3, scale);
+    let mut bx = dp(6, scale);
+    let gap = dp(2, scale);
+    let chev_sz = dp(8, scale).max(6) as u32;
+
+    for (label, act) in [
+        ("File", HitAction::MenuFile),
+        ("Open", HitAction::MenuOpen),
+        ("View", HitAction::MenuView),
+    ] {
+        let tw = text.measure_width(label, font_px, scale, FontRole::UiRegular);
+        let bw = tw + dp(30, scale);
+        let rect = Rect {
+            x: bx,
+            y: btn_y,
+            w: bw,
+            h: btn_h,
+        };
+        if press == Some(act) {
+            surf.fill_rect(rect.x, rect.y, rect.w, rect.h, pal.press);
+        } else if hover == Some(act) {
+            surf.fill_rect(rect.x, rect.y, rect.w, rect.h, pal.hover);
+        }
+        let tx = rect.x + dp(9, scale);
+        let ty = rect.y + (rect.h - lh) / 2 + asc;
+        surf.draw_text(
+            text,
+            tx,
+            ty,
+            rect.x + rect.w,
+            label,
+            font_px,
+            scale,
+            FontRole::UiRegular,
+            pal.text,
+        );
+        let cx = (tx + tw) as f32 + dpf(10.0, scale);
+        let cy = rect.y as f32 + rect.h as f32 * 0.5 + dpf(0.5, scale);
+        glyphs.draw_centered(surf, GlyphKind::ChevronDown, cx, cy, chev_sz, pal.dim);
+        hits.push(HitTarget {
+            rect,
+            action: act,
+            enabled: true,
+        });
+        bx += bw + gap;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bottom Bar (`54dp`: centered classic controls + PageBox + right index)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bottom_bar(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    glyphs: &mut GlyphCache,
+    w: i32,
+    h: i32,
+    scale: f32,
+    v: &ViewSnapshot<'_>,
+    hits: &mut Vec<HitTarget>,
+) -> Option<Rect> {
+    let pal = v.pal;
+    let bar_h = dp(BOTTOM_BAR_H, scale);
+    let bar_y = h - bar_h;
+    let line_h = dp(1, scale).max(1);
+    surf.fill_rect(0, bar_y, w, bar_h, pal.bar);
+    surf.fill_rect(0, bar_y, w, line_h, pal.line);
+
+    let ok = v.image.is_some();
+    let have = v.current_path.is_some() && !v.files.is_empty();
+    let many = v.files.len() > 1;
+    let can_actual = ok && !(v.is_fit && (v.fit_scale - 1.0).abs() < 1e-4);
+
+    let font_px = 9.0 * PT_TO_PX;
+    let pct_w = text.measure_width("1600%", font_px, scale, FontRole::UiRegular) + dp(30, scale);
+    let btn_sz = dp(36, scale);
+    let play_sz = dp(42, scale);
+    let sep_w = dp(13, scale);
+    let sep_h = dp(22, scale);
+    let gap = dp(4, scale);
+    let g16 = dp(16, scale).max(10) as u32;
+    let g17 = dp(17, scale).max(10) as u32;
+    let g15 = dp(15, scale).max(10) as u32;
+    let chev_sz = dp(8, scale).max(6) as u32;
+
+    // Exact 13-widget centered group matching `viewer.py` `BottomBar`
+    let widths = [
+        pct_w,   // 0: percent
+        btn_sz,  // 1: zoom
+        btn_sz,  // 2: actual/fit
+        sep_w,   // 3: sep
+        btn_sz,  // 4: prev
+        play_sz, // 5: play (round)
+        btn_sz,  // 6: next
+        sep_w,   // 7: sep
+        btn_sz,  // 8: rot_l
+        btn_sz,  // 9: rot_r
+        btn_sz,  // 10: edit
+        sep_w,   // 11: sep
+        btn_sz,  // 12: delete
+    ];
+    let group_w: i32 = widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1);
+    let mut x = (w - group_w) / 2;
+    let cy_bar = bar_y + bar_h / 2;
+
+    let (asc, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
+
+    // 0: PercentButton
+    let pct_rect = Rect {
+        x,
+        y: cy_bar - btn_sz / 2,
+        w: pct_w,
+        h: btn_sz,
+    };
+    draw_flat_bg(surf, pct_rect, HitAction::PercentMenu, ok, v.hover_action, v.press_action, pal);
+    if ok {
+        let label = format_pct(v.eff_zoom);
+        let tw = text.measure_width(&label, font_px, scale, FontRole::UiRegular);
+        let area_w = pct_rect.w - dp(12, scale);
+        let tx = pct_rect.x + (area_w - tw) / 2;
+        let ty = pct_rect.y + (pct_rect.h - lh) / 2 + asc;
+        surf.draw_text(
+            text,
+            tx,
+            ty,
+            pct_rect.x + area_w,
+            &label,
+            font_px,
+            scale,
+            FontRole::UiRegular,
+            pal.text,
+        );
+    }
+    glyphs.draw_centered(
+        surf,
+        GlyphKind::ChevronDown,
+        (pct_rect.x + pct_rect.w) as f32 - dpf(13.0, scale),
+        pct_rect.y as f32 + pct_rect.h as f32 * 0.5 + dpf(0.5, scale),
+        chev_sz,
+        if ok { pal.dim } else { pal.off },
+    );
+    hits.push(HitTarget {
+        rect: pct_rect,
+        action: HitAction::PercentMenu,
+        enabled: ok,
+    });
+    x += pct_w + gap;
+
+    // 1: Zoom magnifier
+    let zoom_rect = Rect {
+        x,
+        y: cy_bar - btn_sz / 2,
+        w: btn_sz,
+        h: btn_sz,
+    };
+    draw_glyph_btn(surf, glyphs, zoom_rect, GlyphKind::Zoom, g16, HitAction::ZoomSliderToggle, ok, pal.text, v.hover_action, v.press_action, pal, hits);
+    x += btn_sz + gap;
+
+    // 2: Actual / Fit
+    let act_rect = Rect {
+        x,
+        y: cy_bar - btn_sz / 2,
+        w: btn_sz,
+        h: btn_sz,
+    };
+    let act_glyph = if !ok || v.is_fit {
+        GlyphKind::ActualSize
+    } else {
+        GlyphKind::Fit
+    };
+    draw_glyph_btn(surf, glyphs, act_rect, act_glyph, g16, HitAction::ToggleActualFit, can_actual, pal.text, v.hover_action, v.press_action, pal, hits);
+    x += btn_sz + gap;
+
+    // 3: Separator
+    draw_sep(surf, x, cy_bar - sep_h / 2, sep_h, scale, pal.sep);
+    x += sep_w + gap;
+
+    // 4: Prev
+    let prev_rect = Rect {
+        x,
+        y: cy_bar - btn_sz / 2,
+        w: btn_sz,
+        h: btn_sz,
+    };
+    draw_glyph_btn(surf, glyphs, prev_rect, GlyphKind::Prev, g16, HitAction::Prev, many, pal.text, v.hover_action, v.press_action, pal, hits);
+    x += btn_sz + gap;
+
+    // 5: Round Play button
+    let play_rect = Rect {
+        x,
+        y: cy_bar - play_sz / 2,
+        w: play_sz,
+        h: play_sz,
+    };
+    let play_en = !v.files.is_empty();
+    let video_playing = v.video_hud.is_some_and(|vh| !vh.paused);
+    let circle_col = if !play_en {
+        pal.round_off
+    } else if v.press_action == Some(HitAction::PlaySlideshow) {
+        pal.accent_lo
+    } else if v.hover_action == Some(HitAction::PlaySlideshow) {
+        pal.accent_hi
+    } else {
+        pal.accent
+    };
+    let pr = (play_sz as f32 * 0.5) - dpf(1.0, scale);
+    let pcx = play_rect.x as f32 + play_rect.w as f32 * 0.5;
+    let pcy = play_rect.y as f32 + play_rect.h as f32 * 0.5;
+    fill_aa_circle(surf, pcx, pcy, pr, circle_col, 1.0);
+    let play_glyph = if video_playing {
+        GlyphKind::Pause
+    } else {
+        GlyphKind::Play
+    };
+    let play_xshift = if video_playing { 0.0 } else { dpf(1.5, scale) };
+    glyphs.draw_centered(
+        surf,
+        play_glyph,
+        pcx + play_xshift,
+        pcy,
+        g17,
+        if play_en { pal.on_accent } else { pal.grey },
+    );
+    hits.push(HitTarget {
+        rect: play_rect,
+        action: HitAction::PlaySlideshow,
+        enabled: play_en,
+    });
+    x += play_sz + gap;
+
+    // 6: Next
+    let next_rect = Rect {
+        x,
+        y: cy_bar - btn_sz / 2,
+        w: btn_sz,
+        h: btn_sz,
+    };
+    draw_glyph_btn(surf, glyphs, next_rect, GlyphKind::Next, g16, HitAction::Next, many, pal.text, v.hover_action, v.press_action, pal, hits);
+    x += btn_sz + gap;
+
+    // 7: Separator
+    draw_sep(surf, x, cy_bar - sep_h / 2, sep_h, scale, pal.sep);
+    x += sep_w + gap;
+
+    // 8: Rotate Left
+    let rot_l_rect = Rect {
+        x,
+        y: cy_bar - btn_sz / 2,
+        w: btn_sz,
+        h: btn_sz,
+    };
+    draw_glyph_btn(surf, glyphs, rot_l_rect, GlyphKind::RotL, g16, HitAction::RotateLeft, ok, pal.text, v.hover_action, v.press_action, pal, hits);
+    x += btn_sz + gap;
+
+    // 9: Rotate Right
+    let rot_r_rect = Rect {
+        x,
+        y: cy_bar - btn_sz / 2,
+        w: btn_sz,
+        h: btn_sz,
+    };
+    draw_glyph_btn(surf, glyphs, rot_r_rect, GlyphKind::RotR, g16, HitAction::RotateRight, ok, pal.text, v.hover_action, v.press_action, pal, hits);
+    x += btn_sz + gap;
+
+    // 10: Edit in Paint
+    let edit_rect = Rect {
+        x,
+        y: cy_bar - btn_sz / 2,
+        w: btn_sz,
+        h: btn_sz,
+    };
+    draw_glyph_btn(surf, glyphs, edit_rect, GlyphKind::Edit, g16, HitAction::EditInPaint, v.can_paint, pal.text, v.hover_action, v.press_action, pal, hits);
+    x += btn_sz + gap;
+
+    // 11: Separator
+    draw_sep(surf, x, cy_bar - sep_h / 2, sep_h, scale, pal.sep);
+    x += sep_w + gap;
+
+    // 12: Delete (red X)
+    let del_rect = Rect {
+        x,
+        y: cy_bar - btn_sz / 2,
+        w: btn_sz,
+        h: btn_sz,
+    };
+    draw_glyph_btn(surf, glyphs, del_rect, GlyphKind::Delete, g15, HitAction::Delete, have, pal.red, v.hover_action, v.press_action, pal, hits);
+
+    let group_right = del_rect.x + del_rect.w;
+
+    // Optional left PageBox (for animated GIFs / multi-frame images when paused or browsing frames)
+    if let Some(img) = v.image {
+        if img.frames.len() > 1 {
+            let ptxt = format!("{} / {}", img.cur_frame + 1, img.frames.len());
+            let tw = text.measure_width(&ptxt, font_px, scale, FontRole::UiRegular);
+            let arrow_w = dp(28, scale);
+            let box_w = tw + arrow_w * 2 + dp(8, scale);
+            let box_h = dp(32, scale);
+            let bx = dp(10, scale);
+            let by = cy_bar - box_h / 2;
+            if bx + box_w + dp(12, scale) < (w - group_w) / 2 {
+                let prev_p = Rect { x: bx, y: by, w: arrow_w, h: box_h };
+                let next_p = Rect { x: bx + box_w - arrow_w, y: by, w: arrow_w, h: box_h };
+                let g10 = dp(10, scale).max(6) as u32;
+                draw_glyph_btn(surf, glyphs, prev_p, GlyphKind::ChevronLeft, g10, HitAction::PagePrev, img.cur_frame > 0, pal.text, v.hover_action, v.press_action, pal, hits);
+                draw_glyph_btn(surf, glyphs, next_p, GlyphKind::ChevronRight, g10, HitAction::PageNext, img.cur_frame + 1 < img.frames.len(), pal.text, v.hover_action, v.press_action, pal, hits);
+                let tx = bx + arrow_w + (box_w - arrow_w * 2 - tw) / 2;
+                let ty = by + (box_h - lh) / 2 + asc;
+                surf.draw_text(text, tx, ty, next_p.x, &ptxt, font_px, scale, FontRole::UiRegular, pal.text);
+            }
+        }
+    }
+
+    // Right index text ("1 of 3")
+    if !v.files.is_empty() && v.index < v.files.len() {
+        let idx_txt = format!("{} of {}", v.index + 1, v.files.len());
+        let tw = text.measure_width(&idx_txt, font_px, scale, FontRole::UiRegular);
+        let right = w - dp(14, scale);
+        if right - tw > group_right + dp(20, scale) {
+            let ty = bar_y + (bar_h - lh) / 2 + asc;
+            surf.draw_text(
+                text,
+                right - tw,
+                ty,
+                w,
+                &idx_txt,
+                font_px,
+                scale,
+                FontRole::UiRegular,
+                pal.grey,
+            );
+        }
+    }
+
+    Some(zoom_rect)
+}
+
+fn draw_flat_bg(
+    surf: &mut ShmSurface,
+    r: Rect,
+    act: HitAction,
+    enabled: bool,
+    hover: Option<HitAction>,
+    press: Option<HitAction>,
+    pal: &Palette,
+) {
+    if !enabled {
+        return;
+    }
+    if press == Some(act) {
+        surf.fill_rect(r.x, r.y, r.w, r.h, pal.press);
+    } else if hover == Some(act) {
+        surf.fill_rect(r.x, r.y, r.w, r.h, pal.hover);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_glyph_btn(
+    surf: &mut ShmSurface,
+    glyphs: &mut GlyphCache,
+    r: Rect,
+    kind: GlyphKind,
+    size_px: u32,
+    act: HitAction,
+    enabled: bool,
+    fg: Rgb,
+    hover: Option<HitAction>,
+    press: Option<HitAction>,
+    pal: &Palette,
+    hits: &mut Vec<HitTarget>,
+) {
+    draw_flat_bg(surf, r, act, enabled, hover, press, pal);
+    let col = if enabled { fg } else { pal.off };
+    glyphs.draw_centered(
+        surf,
+        kind,
+        r.x as f32 + r.w as f32 * 0.5,
+        r.y as f32 + r.h as f32 * 0.5,
+        size_px,
+        col,
+    );
+    hits.push(HitTarget {
+        rect: r,
+        action: act,
+        enabled,
+    });
+}
+
+fn draw_sep(surf: &mut ShmSurface, x: i32, y: i32, h: i32, scale: f32, col: Rgb) {
+    let sx = x + dp(6, scale);
+    let sw = dp(1, scale).max(1);
+    surf.fill_rect(sx, y, sw, h, col);
+}
+
+// ---------------------------------------------------------------------------
+// Integrated Video Playback Control Strip (38dp, shown under `mpv --wid`)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn draw_video_bar(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    glyphs: &mut GlyphCache,
+    bar: Rect,
+    vh: VideoHudState,
+    v: &ViewSnapshot<'_>,
+    hits: &mut Vec<HitTarget>,
+) -> (Option<Rect>, Option<Rect>) {
+    let scale = v.scale;
+    let pal = if v.fullscreen { v.dark_pal } else { v.pal };
+    surf.fill_rect(bar.x, bar.y, bar.w, bar.h, pal.bar);
+    surf.fill_rect(bar.x, bar.y, bar.w, dp(1, scale).max(1), pal.line);
+
+    let pad_x = dp(10, scale);
+    let btn_sz = dp(30, scale);
+    let g14 = dp(14, scale).max(10) as u32;
+    let cy = bar.y + bar.h / 2;
+    let font_px = 8.5 * PT_TO_PX;
+    let (asc, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
+
+    // Play / Pause button
+    let play_r = Rect {
+        x: bar.x + pad_x,
+        y: cy - btn_sz / 2,
+        w: btn_sz,
+        h: btn_sz,
+    };
+    let play_kind = if vh.paused {
+        GlyphKind::Play
+    } else {
+        GlyphKind::Pause
+    };
+    draw_glyph_btn(
+        surf,
+        glyphs,
+        play_r,
+        play_kind,
+        g14,
+        HitAction::VideoPlayPause,
+        true,
+        pal.text,
+        v.hover_action,
+        v.press_action,
+        pal,
+        hits,
+    );
+
+    // Elapsed time
+    let pos_str = format_duration(vh.pos_secs);
+    let dur_str = format_duration(vh.duration_secs);
+    let pos_w = text.measure_width(&pos_str, font_px, scale, FontRole::UiRegular);
+    let dur_w = text.measure_width(&dur_str, font_px, scale, FontRole::UiRegular);
+    let pos_x = play_r.x + play_r.w + dp(8, scale);
+    let ty = cy - lh / 2 + asc;
+    surf.draw_text(
+        text,
+        pos_x,
+        ty,
+        bar.x + bar.w,
+        &pos_str,
+        font_px,
+        scale,
+        FontRole::UiRegular,
+        pal.dim,
+    );
+
+    // Right side: Volume slider + Mute button + Duration label
+    let vol_w = dp(76, scale);
+    let vol_h = dp(18, scale);
+    let vol_x = bar.x + bar.w - pad_x - vol_w;
+    let vol_r = Rect {
+        x: vol_x,
+        y: cy - vol_h / 2,
+        w: vol_w,
+        h: vol_h,
+    };
+    let mute_r = Rect {
+        x: vol_r.x - dp(6, scale) - btn_sz,
+        y: cy - btn_sz / 2,
+        w: btn_sz,
+        h: btn_sz,
+    };
+    let dur_x = mute_r.x - dp(10, scale) - dur_w;
+
+    // Seek track between pos_x + pos_w and dur_x
+    let seek_x0 = pos_x + pos_w + dp(12, scale);
+    let seek_x1 = dur_x - dp(12, scale);
+    let mut seek_rect_out = None;
+    if seek_x1 - seek_x0 >= dp(36, scale) {
+        let track_h = dp(4, scale).max(2);
+        let hit_h = dp(20, scale);
+        let sr = Rect {
+            x: seek_x0,
+            y: cy - hit_h / 2,
+            w: seek_x1 - seek_x0,
+            h: hit_h,
+        };
+        surf.fill_rect(sr.x, cy - track_h / 2, sr.w, track_h, pal.sl_track);
+        let frac = if vh.duration_secs > 0.05 {
+            (vh.pos_secs / vh.duration_secs).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let fill_w = (sr.w as f32 * frac).round() as i32;
+        if fill_w > 0 {
+            surf.fill_rect(sr.x, cy - track_h / 2, fill_w, track_h, pal.accent);
+        }
+        let thumb_r = dpf(5.5, scale).max(4.0);
+        fill_aa_circle(
+            surf,
+            sr.x as f32 + sr.w as f32 * frac,
+            cy as f32,
+            thumb_r,
+            pal.accent,
+            1.0,
+        );
+        seek_rect_out = Some(sr);
+    }
+
+    if dur_x > pos_x + pos_w + dp(4, scale) {
+        surf.draw_text(
+            text,
+            dur_x,
+            ty,
+            mute_r.x,
+            &dur_str,
+            font_px,
+            scale,
+            FontRole::UiRegular,
+            pal.dim,
+        );
+    }
+
+    // Mute button
+    let mut vol_rect_out = None;
+    if mute_r.x > play_r.x + play_r.w + dp(4, scale) {
+        let mkind = if vh.muted || vh.volume <= 0 {
+            GlyphKind::VolumeMute
+        } else {
+            GlyphKind::VolumeOn
+        };
+        draw_glyph_btn(
+            surf,
+            glyphs,
+            mute_r,
+            mkind,
+            g14,
+            HitAction::VideoMute,
+            true,
+            pal.text,
+            v.hover_action,
+            v.press_action,
+            pal,
+            hits,
+        );
+
+        // Volume slider bar
+        let track_h = dp(4, scale).max(2);
+        surf.fill_rect(vol_r.x, cy - track_h / 2, vol_r.w, track_h, pal.sl_track);
+        let vf = if vh.muted {
+            0.0
+        } else {
+            (vh.volume.clamp(0, 100) as f32) / 100.0
+        };
+        let vfw = (vol_r.w as f32 * vf).round() as i32;
+        if vfw > 0 {
+            surf.fill_rect(vol_r.x, cy - track_h / 2, vfw, track_h, pal.accent);
+        }
+        fill_aa_circle(
+            surf,
+            vol_r.x as f32 + vol_r.w as f32 * vf,
+            cy as f32,
+            dpf(4.5, scale).max(3.5),
+            pal.sl_thumb,
+            1.0,
+        );
+        vol_rect_out = Some(vol_r);
+    }
+
+    (seek_rect_out, vol_rect_out)
+}
+
+// ---------------------------------------------------------------------------
+// Fullscreen Floating OverlayBar (always uses `DK` dark palette!)
+// ---------------------------------------------------------------------------
+
+fn draw_overlay_bar(
+    surf: &mut ShmSurface,
+    glyphs: &mut GlyphCache,
+    canvas: Rect,
+    v: &ViewSnapshot<'_>,
+    dk: &Palette,
+    hits: &mut Vec<HitTarget>,
+) {
+    let scale = v.scale;
+    let btn_sz = dp(36, scale);
+    let play_sz = dp(42, scale);
+    let sep_w = dp(13, scale);
+    let sep_h = dp(22, scale);
+    let pad_x = dp(12, scale);
+    let pad_y = dp(6, scale);
+    let gap = dp(6, scale);
+    let g16 = dp(16, scale).max(10) as u32;
+    let g17 = dp(17, scale).max(10) as u32;
+
+    let ow = pad_x * 2 + btn_sz * 3 + play_sz + sep_w + gap * 4;
+    let oh = pad_y * 2 + play_sz;
+    let ox = canvas.x + (canvas.w - ow) / 2;
+    let oy = canvas.y + canvas.h - oh - dp(28, scale);
+    fill_aa_rounded_rect(surf, ox, oy, ow, oh, dpf(6.0, scale), (32, 32, 32), 225.0 / 255.0);
+
+    let cy = oy + oh / 2;
+    let mut x = ox + pad_x;
+    let many = v.files.len() > 1;
+
+    let prev_r = Rect { x, y: cy - btn_sz / 2, w: btn_sz, h: btn_sz };
+    draw_glyph_btn(surf, glyphs, prev_r, GlyphKind::Prev, g16, HitAction::OverlayPrev, many, dk.text, v.hover_action, v.press_action, dk, hits);
+    x += btn_sz + gap;
+
+    let play_r = Rect { x, y: cy - play_sz / 2, w: play_sz, h: play_sz };
+    let playing = v.slideshow && !v.slide_paused;
+    let col = if v.press_action == Some(HitAction::OverlayPlay) {
+        dk.accent_lo
+    } else if v.hover_action == Some(HitAction::OverlayPlay) {
+        dk.accent_hi
+    } else {
+        dk.accent
+    };
+    let pcx = play_r.x as f32 + play_r.w as f32 * 0.5;
+    let pcy = play_r.y as f32 + play_r.h as f32 * 0.5;
+    fill_aa_circle(surf, pcx, pcy, play_sz as f32 * 0.5 - dpf(1.0, scale), col, 1.0);
+    let gkind = if playing { GlyphKind::Pause } else { GlyphKind::Play };
+    let xshift = if playing { 0.0 } else { dpf(1.5, scale) };
+    glyphs.draw_centered(surf, gkind, pcx + xshift, pcy, g17, dk.on_accent);
+    hits.push(HitTarget {
+        rect: play_r,
+        action: HitAction::OverlayPlay,
+        enabled: !v.files.is_empty(),
+    });
+    x += play_sz + gap;
+
+    let next_r = Rect { x, y: cy - btn_sz / 2, w: btn_sz, h: btn_sz };
+    draw_glyph_btn(surf, glyphs, next_r, GlyphKind::Next, g16, HitAction::OverlayNext, many, dk.text, v.hover_action, v.press_action, dk, hits);
+    x += btn_sz + gap;
+
+    draw_sep(surf, x, cy - sep_h / 2, sep_h, scale, dk.sep);
+    x += sep_w + gap;
+
+    let exit_r = Rect { x, y: cy - btn_sz / 2, w: btn_sz, h: btn_sz };
+    draw_glyph_btn(surf, glyphs, exit_r, GlyphKind::Fit, g16, HitAction::OverlayExitFull, true, dk.text, v.hover_action, v.press_action, dk, hits);
+}
+
+// ---------------------------------------------------------------------------
+// Image Blitter (Exact 1:1 / Crisp NN > 100% / Mipmapped Bilinear < 100%)
+// ---------------------------------------------------------------------------
+
+fn blit_image(surf: &mut ShmSurface, canvas: Rect, img: &DecodedImage, v: &ViewSnapshot<'_>) {
+    if canvas.w <= 0 || canvas.h <= 0 || img.w == 0 || img.h == 0 {
+        return;
+    }
+    let z = v.eff_zoom;
+    let (ox_rel, oy_rel) = image_origin(canvas, img.w, img.h, v.is_fit, z, v.cx, v.cy);
+    let ox = canvas.x as f32 + ox_rel;
+    let oy = canvas.y as f32 + oy_rel;
+    let disp_w = (img.w as f32 * z).round() as i32;
+    let disp_h = (img.h as f32 * z).round() as i32;
+
+    let x0 = (ox.round() as i32).max(canvas.x);
+    let y0 = (oy.round() as i32).max(canvas.y);
+    let x1 = (ox.round() as i32 + disp_w).min(canvas.x + canvas.w);
+    let y1 = (oy.round() as i32 + disp_h).min(canvas.y + canvas.h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let (src_w, src_h, src) = img.pick_source(z);
+    let src_scale = src_w as f32 / img.w.max(1) as f32;
+    let k = src_scale / z;
+    let exact_one_to_one = (k - 1.0).abs() < 1e-3 && (z - 1.0).abs() < 1e-3;
+    // Crisp nearest-neighbor when zoomed > 100%, smooth bilinear when zoomed out < 100%
+    let use_nn = z >= 1.0;
+
+    let cell_px = (8.0 * v.scale).round().max(8.0) as i32;
+    let trans_mode = v.cfg.transparency.as_str();
+    let chk_a = v.pal.chk_a;
+    let chk_b = v.pal.chk_b;
+    let sw = surf.width() as i32;
+    let dst = surf.pixels_mut();
+    let iw = src_w as i32;
+    let ih = src_h as i32;
+    let ox_i = ox.round() as i32;
+    let oy_i = oy.round() as i32;
+
+    let blend_alpha = |r: u32, g: u32, b: u32, a: u32, dx: i32, dy: i32| -> (u8, u8, u8) {
+        let bg = match trans_mode {
+            "dark" => (0x20u32, 0x20u32, 0x20u32),
+            "light" => (0xf0u32, 0xf0u32, 0xf0u32),
+            _ => {
+                let cx_cell = (dx - ox_i).div_euclid(cell_px);
+                let cy_cell = (dy - oy_i).div_euclid(cell_px);
+                let c = if ((cx_cell + cy_cell) & 1) == 0 { chk_a } else { chk_b };
+                (c.0 as u32, c.1 as u32, c.2 as u32)
+            }
+        };
+        let inv = 255 - a;
+        (
+            ((b * a + bg.2 * inv + 127) / 255) as u8,
+            ((g * a + bg.1 * inv + 127) / 255) as u8,
+            ((r * a + bg.0 * inv + 127) / 255) as u8,
+        )
+    };
+
+    if exact_one_to_one {
+        for dy in y0..y1 {
+            let sy = (dy - oy_i).clamp(0, ih - 1) as usize;
+            let srow = sy * (src_w as usize) * 4;
+            let drow = (dy as usize) * (sw as usize) * 4;
+            for dx in x0..x1 {
+                let sx = (dx - ox_i).clamp(0, iw - 1) as usize;
+                let soff = srow + sx * 4;
+                let doff = drow + (dx as usize) * 4;
+                let a = src[soff + 3] as u32;
+                if a == 255 {
+                    dst[doff] = src[soff + 2];
+                    dst[doff + 1] = src[soff + 1];
+                    dst[doff + 2] = src[soff];
+                    dst[doff + 3] = 255;
+                } else {
+                    let (b, g, r) = blend_alpha(src[soff] as u32, src[soff + 1] as u32, src[soff + 2] as u32, a, dx, dy);
+                    dst[doff] = b;
+                    dst[doff + 1] = g;
+                    dst[doff + 2] = r;
+                    dst[doff + 3] = 255;
+                }
+            }
+        }
+        return;
+    }
+
+    if use_nn {
+        for dy in y0..y1 {
+            let sy = (((dy - oy_i) as f32 + 0.5) * k).floor() as i32;
+            let sy = sy.clamp(0, ih - 1) as usize;
+            let srow = sy * (src_w as usize) * 4;
+            let drow = (dy as usize) * (sw as usize) * 4;
+            for dx in x0..x1 {
+                let sx = (((dx - ox_i) as f32 + 0.5) * k).floor() as i32;
+                let sx = sx.clamp(0, iw - 1) as usize;
+                let soff = srow + sx * 4;
+                let doff = drow + (dx as usize) * 4;
+                let a = src[soff + 3] as u32;
+                if a == 255 {
+                    dst[doff] = src[soff + 2];
+                    dst[doff + 1] = src[soff + 1];
+                    dst[doff + 2] = src[soff];
+                    dst[doff + 3] = 255;
+                } else {
+                    let (b, g, r) = blend_alpha(src[soff] as u32, src[soff + 1] as u32, src[soff + 2] as u32, a, dx, dy);
+                    dst[doff] = b;
+                    dst[doff + 1] = g;
+                    dst[doff + 2] = r;
+                    dst[doff + 3] = 255;
+                }
+            }
+        }
+    } else {
+        for dy in y0..y1 {
+            let fy = ((dy - oy_i) as f32 + 0.5) * k - 0.5;
+            let sy_f = fy.clamp(0.0, (ih - 1) as f32);
+            let sy0 = sy_f.floor() as usize;
+            let sy1 = (sy0 + 1).min((ih - 1) as usize);
+            let wy = ((sy_f - sy0 as f32) * 256.0) as u32;
+            let iwy = 256 - wy;
+            let r0 = sy0 * (src_w as usize) * 4;
+            let r1 = sy1 * (src_w as usize) * 4;
+            let drow = (dy as usize) * (sw as usize) * 4;
+            for dx in x0..x1 {
+                let fx = (((dx - ox_i) as f32 + 0.5) * k - 0.5).clamp(0.0, (iw - 1) as f32);
+                let sx0 = fx.floor() as usize;
+                let sx1 = (sx0 + 1).min((iw - 1) as usize);
+                let wx = ((fx - sx0 as f32) * 256.0) as u32;
+                let iwx = 256 - wx;
+                let w00 = iwx * iwy;
+                let w10 = wx * iwy;
+                let w01 = iwx * wy;
+                let w11 = wx * wy;
+                let o00 = r0 + sx0 * 4;
+                let o10 = r0 + sx1 * 4;
+                let o01 = r1 + sx0 * 4;
+                let o11 = r1 + sx1 * 4;
+                let r = (src[o00] as u32 * w00 + src[o10] as u32 * w10 + src[o01] as u32 * w01 + src[o11] as u32 * w11) >> 16;
+                let g = (src[o00 + 1] as u32 * w00 + src[o10 + 1] as u32 * w10 + src[o01 + 1] as u32 * w01 + src[o11 + 1] as u32 * w11) >> 16;
+                let b = (src[o00 + 2] as u32 * w00 + src[o10 + 2] as u32 * w10 + src[o01 + 2] as u32 * w01 + src[o11 + 2] as u32 * w11) >> 16;
+                let a = (src[o00 + 3] as u32 * w00 + src[o10 + 3] as u32 * w10 + src[o01 + 3] as u32 * w01 + src[o11 + 3] as u32 * w11) >> 16;
+                let doff = drow + (dx as usize) * 4;
+                if a >= 254 {
+                    dst[doff] = b as u8;
+                    dst[doff + 1] = g as u8;
+                    dst[doff + 2] = r as u8;
+                    dst[doff + 3] = 255;
+                } else {
+                    let (cb, cg, cr) = blend_alpha(r, g, b, a, dx, dy);
+                    dst[doff] = cb;
+                    dst[doff + 1] = cg;
+                    dst[doff + 2] = cr;
+                    dst[doff + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mini-Map Navigator (bottom-right when zoomed & pannable)
+// ---------------------------------------------------------------------------
+
+fn draw_minimap(surf: &mut ShmSurface, canvas: Rect, img: &DecodedImage, v: &ViewSnapshot<'_>) -> Rect {
+    let scale = v.scale;
+    let nav_max = dpf(NAV_MAX_DP as f32, scale);
+    let s = nav_max / img.w.max(img.h).max(1) as f32;
+    let nw = ((img.w as f32 * s).round() as i32).max(dp(24, scale));
+    let nh = ((img.h as f32 * s).round() as i32).max(dp(24, scale));
+    let margin = dp(14, scale);
+    let nr = Rect {
+        x: canvas.x + canvas.w - nw - margin,
+        y: canvas.y + canvas.h - nh - margin,
+        w: nw,
+        h: nh,
+    };
+    let pad = dp(3, scale);
+    fill_rect_alpha(surf, nr.x - pad, nr.y - pad, nr.w + pad * 2, nr.h + pad * 2, (20, 20, 20), 225);
+
+    // Draw scaled preview into `nr`
+    let (sw, sh, src) = img.pick_source(nw as f32 / img.w.max(1) as f32);
+    blit_rgba_fit(surf, nr.x, nr.y, nr.w, nr.h, sw, sh, src);
+
+    // Visible viewport rectangle inside mini-map
+    let (ox, oy) = image_origin(canvas, img.w, img.h, v.is_fit, v.eff_zoom, v.cx, v.cy);
+    let k = nr.w as f32 / img.w.max(1) as f32;
+    let vx0 = (nr.x as f32 + (-ox / v.eff_zoom) * k).round() as i32;
+    let vy0 = (nr.y as f32 + (-oy / v.eff_zoom) * k).round() as i32;
+    let vx1 = (vx0 as f32 + (canvas.w as f32 / v.eff_zoom) * k).round() as i32;
+    let vy1 = (vy0 as f32 + (canvas.h as f32 / v.eff_zoom) * k).round() as i32;
+    let cx0 = vx0.clamp(nr.x, nr.x + nr.w);
+    let cy0 = vy0.clamp(nr.y, nr.y + nr.h);
+    let cx1 = vx1.clamp(nr.x, nr.x + nr.w);
+    let cy1 = vy1.clamp(nr.y, nr.y + nr.h);
+
+    fill_rect_alpha(surf, nr.x, nr.y, nr.w, (cy0 - nr.y).max(0), (0, 0, 0), 120);
+    fill_rect_alpha(surf, nr.x, cy1, nr.w, (nr.y + nr.h - cy1).max(0), (0, 0, 0), 120);
+    fill_rect_alpha(surf, nr.x, cy0, (cx0 - nr.x).max(0), (cy1 - cy0).max(0), (0, 0, 0), 120);
+    fill_rect_alpha(surf, cx1, cy0, (nr.x + nr.w - cx1).max(0), (cy1 - cy0).max(0), (0, 0, 0), 120);
+    if cx1 > cx0 && cy1 > cy0 {
+        surf.stroke_rect(cx0, cy0, cx1 - cx0, cy1 - cy0, dp(2, scale).max(1), (255, 255, 255));
+    }
+    nr
+}
+
+fn blit_rgba_fit(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, sw: u32, sh: u32, src: &[u8]) {
+    if w <= 0 || h <= 0 || sw == 0 || sh == 0 {
+        return;
+    }
+    let bw = surf.width() as i32;
+    let bh = surf.height() as i32;
+    let dst = surf.pixels_mut();
+    let y0 = y.max(0);
+    let y1 = (y + h).min(bh);
+    let x0 = x.max(0);
+    let x1 = (x + w).min(bw);
+    for py in y0..y1 {
+        let sy = (((py - y) as u64 * sh as u64) / h as u64).min(sh as u64 - 1) as usize;
+        let srow = sy * sw as usize * 4;
+        let drow = py as usize * bw as usize * 4;
+        for px in x0..x1 {
+            let sx = (((px - x) as u64 * sw as u64) / w as u64).min(sw as u64 - 1) as usize;
+            let soff = srow + sx * 4;
+            let doff = drow + px as usize * 4;
+            let a = src[soff + 3] as u32;
+            if a >= 254 {
+                dst[doff] = src[soff + 2];
+                dst[doff + 1] = src[soff + 1];
+                dst[doff + 2] = src[soff];
+                dst[doff + 3] = 255;
+            } else {
+                let inv = 255 - a;
+                dst[doff] = ((src[soff + 2] as u32 * a + dst[doff] as u32 * inv + 127) / 255) as u8;
+                dst[doff + 1] = ((src[soff + 1] as u32 * a + dst[doff + 1] as u32 * inv + 127) / 255) as u8;
+                dst[doff + 2] = ((src[soff] as u32 * a + dst[doff + 2] as u32 * inv + 127) / 255) as u8;
+                dst[doff + 3] = 255;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filmstrip (`86dp`, centered thumbnails, accent active border)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn draw_filmstrip(
+    surf: &mut ShmSurface,
+    glyphs: &mut GlyphCache,
+    thumbs: &ThumbCache,
+    sr: Rect,
+    v: &ViewSnapshot<'_>,
+    hits: &mut Vec<HitTarget>,
+    missing_thumbs: &mut Vec<PathBuf>,
+) {
+    let scale = v.scale;
+    let pal = v.pal;
+    surf.fill_rect(sr.x, sr.y, sr.w, sr.h, pal.strip);
+    let line_h = dp(1, scale).max(1);
+    surf.fill_rect(sr.x, sr.y, sr.w, line_h, pal.line);
+
+    if v.files.is_empty() {
+        return;
+    }
+
+    let item_w = dpf(92.0, scale);
+    let box_w = dp(84, scale);
+    let box_h = dp(64, scale);
+    let x0 = sr.x as f32 + sr.w as f32 * 0.5 + dpf(v.strip_offset_dp, scale);
+    let top = sr.y + (sr.h - box_h) / 2;
+    let pad4 = dp(4, scale);
+    let pad3 = dp(3, scale);
+    let bdr2 = dp(2, scale).max(1);
+    let g22 = dp(22, scale).max(12) as u32;
+    let g12 = dp(12, scale).max(8) as u32;
+
+    let first = (((sr.x as f32 - x0) / item_w).floor() as i32 - 1).max(0) as usize;
+    let last = (((sr.x as f32 + sr.w as f32 - x0) / item_w).ceil() as i32 + 1)
+        .min(v.files.len() as i32 - 1)
+        .max(0) as usize;
+
+    for i in first..=last {
+        let bx = (x0 + i as f32 * item_w + (item_w - box_w as f32) * 0.5).round() as i32;
+        let box_r = Rect {
+            x: bx,
+            y: top,
+            w: box_w,
+            h: box_h,
+        };
+        let is_sel = i == v.index;
+        let is_hov = v.hover_action == Some(HitAction::FilmstripItem(i));
+        let is_vid = is_video_path(&v.files[i]);
+        if is_sel {
+            surf.fill_rect(bx - pad4, top - pad4, box_w + pad4 * 2, box_h + pad4 * 2, pal.strip_sel);
+        } else if is_hov {
+            surf.fill_rect(bx - pad4, top - pad4, box_w + pad4 * 2, box_h + pad4 * 2, pal.strip_hov);
+        }
+        if let Some(th) = thumbs.get_cached(&v.files[i]) {
+            let tw = th.w as i32;
+            let th_h = th.h as i32;
+            let tx = bx + (box_w - tw) / 2;
+            let ty = top + (box_h - th_h) / 2;
+            blit_rgba_fit(surf, tx, ty, tw, th_h, th.w, th.h, &th.rgba);
+        } else {
+            if !thumbs.contains(&v.files[i]) {
+                missing_thumbs.push(v.files[i].clone());
+            }
+            glyphs.draw_centered(
+                surf,
+                if is_vid { GlyphKind::Play } else { GlyphKind::Picture },
+                bx as f32 + box_w as f32 * 0.5,
+                top as f32 + box_h as f32 * 0.5,
+                g22,
+                pal.strip_glyph,
+            );
+        }
+        if is_vid {
+            let badge_r = dpf(10.0, scale).max(8.0);
+            let bcx = (bx + box_w) as f32 - badge_r - dpf(4.0, scale);
+            let bcy = (top + box_h) as f32 - badge_r - dpf(4.0, scale);
+            fill_aa_circle(surf, bcx, bcy, badge_r, (20, 20, 20), 0.82);
+            glyphs.draw_centered(surf, GlyphKind::Play, bcx + dpf(1.0, scale), bcy, g12, (255, 255, 255));
+        }
+        if is_sel {
+            surf.stroke_rect(bx - pad3, top - pad3, box_w + pad3 * 2, box_h + pad3 * 2, bdr2, pal.accent);
+        }
+        hits.push(HitTarget {
+            rect: box_r,
+            action: HitAction::FilmstripItem(i),
+            enabled: true,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Info Panel (`300dp` wide: Filename, Folder, Histogram, PICTURE/CAMERA/LOCATION/FILE)
+// ---------------------------------------------------------------------------
+
+fn draw_info_panel(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    ir: Rect,
+    v: &ViewSnapshot<'_>,
+    hits: &mut Vec<HitTarget>,
+) {
+    let scale = v.scale;
+    let pal = v.pal;
+    surf.fill_rect(ir.x, ir.y, ir.w, ir.h, pal.panel);
+
+    let pad_l = dp(16, scale);
+    let pad_r = dp(14, scale);
+    let content_x = ir.x + pad_l;
+    let content_w = (ir.w - pad_l - pad_r).max(40);
+    let mut y = ir.y + dp(12, scale) - v.info_scroll_px;
+
+    let Some(path) = v.current_path else {
+        let f9 = 9.0 * PT_TO_PX;
+        let (asc, _, _) = text.line_metrics(f9, scale, FontRole::UiRegular);
+        surf.draw_text(
+            text,
+            content_x,
+            y + asc,
+            content_x + content_w,
+            "No picture",
+            f9,
+            scale,
+            FontRole::UiRegular,
+            pal.panel_head,
+        );
+        return;
+    };
+
+    let f_title = 10.5 * PT_TO_PX;
+    let f_body = 9.0 * PT_TO_PX;
+    let f_head = 7.5 * PT_TO_PX;
+
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let folder = path
+        .parent()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    // Filename (10.5pt Bold)
+    y = draw_wrapped_clipped(surf, text, ir, content_x, y, content_w, &fname, f_title, scale, FontRole::UiBold, pal.text);
+    y += dp(4, scale);
+    // Folder path (9pt Regular, grey)
+    y = draw_wrapped_clipped(surf, text, ir, content_x, y, content_w, &folder, f_body, scale, FontRole::UiRegular, pal.panel_head);
+    y += dp(10, scale);
+
+    // Histogram (`96dp` tall)
+    let hist_h = dp(96, scale);
+    let hr = Rect {
+        x: content_x,
+        y,
+        w: content_w,
+        h: hist_h,
+    };
+    if hr.y + hr.h > ir.y && hr.y < ir.y + ir.h {
+        draw_histogram(
+            surf,
+            hr,
+            ir,
+            v.image.map(|i| &i.histogram),
+            pal,
+            scale,
+        );
+    }
+    y += hist_h + dp(4, scale);
+
+    // Gather sections
+    let meta = std::fs::metadata(path).ok();
+    if is_video_path(path) {
+        let mut vid_rows: Vec<(String, String)> = Vec::new();
+        if let Some(vi) = v.video_info {
+            if vi.width > 0 && vi.height > 0 {
+                vid_rows.push((
+                    "Dimensions".into(),
+                    format!("{} \u{00d7} {}", format_int_sep(vi.width as u64), format_int_sep(vi.height as u64)),
+                ));
+            }
+            if vi.duration_secs > 0.0 {
+                vid_rows.push(("Duration".into(), format_duration(vi.duration_secs)));
+            }
+            if let Some(ref vc) = vi.video_codec {
+                vid_rows.push(("Video codec".into(), vc.clone()));
+            }
+            if let Some(fps) = vi.fps {
+                vid_rows.push(("Frame rate".into(), format!("{fps:.2} fps")));
+            }
+            if let Some(ref ac) = vi.audio_codec {
+                vid_rows.push(("Audio codec".into(), ac.clone()));
+            }
+            if let Some(br) = vi.bitrate {
+                vid_rows.push(("Bitrate".into(), format!("{} kbps", format_int_sep(br / 1000))));
+            }
+        }
+        if let Some(ref m) = meta {
+            vid_rows.push(("Size".into(), format_size(m.len())));
+        }
+        let ext = crate::media::ext_of(path);
+        let (type_label, _) = mime_for_ext(&ext);
+        vid_rows.push(("Type".into(), type_label.into()));
+        y = draw_info_section(surf, text, ir, content_x, y, content_w, "VIDEO", &vid_rows, f_head, f_body, scale, pal);
+    } else {
+        let mut pic_rows: Vec<(String, String)> = Vec::new();
+        if let Some(img) = v.image {
+            let mp = (img.w as f64 * img.h as f64) / 1e6;
+            let dim = if mp >= 1.0 {
+                format!(
+                    "{} \u{00d7} {}  ({:.1} MP)",
+                    format_int_sep(img.w as u64),
+                    format_int_sep(img.h as u64),
+                    mp
+                )
+            } else {
+                format!(
+                    "{} \u{00d7} {}",
+                    format_int_sep(img.w as u64),
+                    format_int_sep(img.h as u64)
+                )
+            };
+            pic_rows.push(("Dimensions".into(), dim));
+        }
+        if let Some(ref m) = meta {
+            pic_rows.push(("Size".into(), format_size(m.len())));
+        }
+        if let Some(img) = v.image {
+            pic_rows.push(("Type".into(), img.format_name.clone()));
+            pic_rows.push(("Bit depth".into(), img.bit_depth.clone()));
+            if img.frames.len() > 1 {
+                pic_rows.push(("Animation".into(), "yes".into()));
+            }
+        }
+        y = draw_info_section(surf, text, ir, content_x, y, content_w, "PICTURE", &pic_rows, f_head, f_body, scale, pal);
+    }
+
+    let cam_desc = v.camera.describe();
+    let cam_rows: Vec<(String, String)> = cam_desc
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "Program name" | "Authors" | "Copyright"))
+        .cloned()
+        .collect();
+    y = draw_info_section(surf, text, ir, content_x, y, content_w, "CAMERA", &cam_rows, f_head, f_body, scale, pal);
+
+    if let Some((lat, lon, alt)) = v.camera.gps {
+        let mut loc_rows = vec![
+            (
+                "Latitude".into(),
+                format!("{:.5}\u{00b0} {}", lat.abs(), if lat >= 0.0 { "N" } else { "S" }),
+            ),
+            (
+                "Longitude".into(),
+                format!("{:.5}\u{00b0} {}", lon.abs(), if lon >= 0.0 { "E" } else { "W" }),
+            ),
+        ];
+        if let Some(a) = alt {
+            loc_rows.push(("Altitude".into(), format!("{:.0} m", a)));
+        }
+        y = draw_info_section(surf, text, ir, content_x, y, content_w, "LOCATION", &loc_rows, f_head, f_body, scale, pal);
+        // Clickable "Show on map" link
+        let (_, _, lh) = text.line_metrics(f_body, scale, FontRole::UiRegular);
+        let (asc, _, _) = text.line_metrics(f_body, scale, FontRole::UiRegular);
+        let key_col_w = dp(82, scale);
+        let lx = content_x + key_col_w;
+        let lw = text.measure_width("Show on map", f_body, scale, FontRole::UiRegular);
+        if y >= ir.y && y + lh <= ir.y + ir.h {
+            surf.draw_text(text, lx, y + asc, content_x + content_w, "Show on map", f_body, scale, FontRole::UiRegular, pal.link);
+            surf.fill_rect(lx, y + asc + dp(2, scale), lw, dp(1, scale).max(1), pal.link);
+            hits.push(HitTarget {
+                rect: Rect { x: lx, y, w: lw, h: lh },
+                action: HitAction::InfoMapLink,
+                enabled: true,
+            });
+        }
+        y += lh + dp(4, scale);
+    }
+
+    let mut file_rows: Vec<(String, String)> = Vec::new();
+    if let Some(ref m) = meta {
+        if let Ok(mod_t) = m.modified() {
+            if let Ok(d) = mod_t.duration_since(UNIX_EPOCH) {
+                file_rows.push(("Modified".into(), format_local_datetime(d.as_secs() as i64)));
+            }
+        }
+    }
+    for (k, val) in &cam_desc {
+        if matches!(k.as_str(), "Program name" | "Authors" | "Copyright") {
+            file_rows.push((k.clone(), val.clone()));
+        }
+    }
+    let _ = draw_info_section(surf, text, ir, content_x, y, content_w, "FILE", &file_rows, f_head, f_body, scale, pal);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_info_section(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    clip: Rect,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    title: &str,
+    rows: &[(String, String)],
+    f_head: f32,
+    f_body: f32,
+    scale: f32,
+    pal: &Palette,
+) -> i32 {
+    if rows.is_empty() {
+        return y;
+    }
+    y += dp(14, scale);
+    let (hasc, _, hlh) = text.line_metrics(f_head, scale, FontRole::UiBold);
+    if y >= clip.y && y + hlh <= clip.y + clip.h {
+        surf.draw_text(text, x, y + hasc, x + w, title, f_head, scale, FontRole::UiBold, pal.panel_head);
+    }
+    y += hlh + dp(6, scale);
+
+    let key_x = x + dp(10, scale);
+    let mut key_w = dp(64, scale);
+    for (k, _) in rows {
+        let kw = text.measure_width(k, f_body, scale, FontRole::UiRegular);
+        key_w = key_w.max(kw);
+    }
+    key_w = key_w.min((w - dp(24, scale)) / 2);
+    let val_x = key_x + key_w + dp(10, scale);
+    let val_w = (x + w - val_x).max(30);
+    let (basc, _, blh) = text.line_metrics(f_body, scale, FontRole::UiRegular);
+    let row_gap = dp(3, scale);
+
+    for (k, val) in rows {
+        if y >= clip.y && y + blh <= clip.y + clip.h {
+            surf.draw_text(text, key_x, y + basc, val_x - dp(2, scale), k, f_body, scale, FontRole::UiRegular, pal.panel_key);
+        }
+        let next_y = draw_wrapped_clipped(surf, text, clip, val_x, y, val_w, val, f_body, scale, FontRole::UiRegular, pal.text);
+        y = next_y.max(y + blh) + row_gap;
+    }
+    y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_wrapped_clipped(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    clip: Rect,
+    x: i32,
+    mut y: i32,
+    max_w: i32,
+    s: &str,
+    font_px: f32,
+    scale: f32,
+    role: FontRole,
+    col: Rgb,
+) -> i32 {
+    let (asc, _, lh) = text.line_metrics(font_px, scale, role);
+    if s.is_empty() {
+        return y + lh;
+    }
+    let mut rest = s;
+    let mut lines = 0;
+    while !rest.is_empty() && lines < 6 {
+        if text.measure_width(rest, font_px, scale, role) <= max_w {
+            if y >= clip.y && y + lh <= clip.y + clip.h {
+                surf.draw_text(text, x, y + asc, x + max_w, rest, font_px, scale, role, col);
+            }
+            y += lh;
+            break;
+        }
+        // Binary search longest prefix that fits `max_w`
+        let chars: Vec<(usize, char)> = rest.char_indices().collect();
+        let mut lo = 1usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let end = chars.get(mid).map(|c| c.0).unwrap_or(rest.len());
+            if text.measure_width(&rest[..end], font_px, scale, role) <= max_w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let cut = chars.get(lo).map(|c| c.0).unwrap_or(rest.len());
+        let piece = &rest[..cut];
+        if y >= clip.y && y + lh <= clip.y + clip.h {
+            surf.draw_text(text, x, y + asc, x + max_w, piece, font_px, scale, role, col);
+        }
+        y += lh;
+        rest = &rest[cut..];
+        lines += 1;
+    }
+    y
+}
+
+/// RGB + brightness histogram matching `panels.py` `Histogram` (additive on dark, multiplicative on light).
+fn draw_histogram(
+    surf: &mut ShmSurface,
+    hr: Rect,
+    clip: Rect,
+    hist: Option<&HistogramData>,
+    pal: &Palette,
+    scale: f32,
+) {
+    let y0 = hr.y.max(clip.y);
+    let y1 = (hr.y + hr.h).min(clip.y + clip.h);
+    if y0 >= y1 {
+        return;
+    }
+    surf.fill_rect(hr.x, y0, hr.w, y1 - y0, pal.hist_bg);
+    let gw = dp(1, scale).max(1);
+    for k in 1..=3 {
+        let gx = hr.x + (hr.w * k) / 4;
+        surf.fill_rect(gx, y0, gw, y1 - y0, pal.hist_grid);
+    }
+    let Some(h) = hist else {
+        return;
+    };
+    let mut peak = 1u32;
+    for i in 1..255 {
+        peak = peak.max(h.r[i]).max(h.g[i]).max(h.b[i]);
+    }
+    let bw = surf.width() as i32;
+    let dst = surf.pixels_mut();
+    let max_bar = (hr.h - dp(2, scale)).max(1) as f32;
+    let light = !pal.dark;
+
+    let mut prev_ly: Option<i32> = None;
+    for col_px in 0..hr.w {
+        let bin = ((col_px as usize * 255) / (hr.w.max(2) as usize - 1)).min(255);
+        let hr_px = ((h.r[bin] as f32 / peak as f32).min(1.0) * max_bar).round() as i32;
+        let hg_px = ((h.g[bin] as f32 / peak as f32).min(1.0) * max_bar).round() as i32;
+        let hb_px = ((h.b[bin] as f32 / peak as f32).min(1.0) * max_bar).round() as i32;
+        let hl_px = ((h.l[bin] as f32 / peak as f32).min(1.0) * max_bar).round() as i32;
+        let px = hr.x + col_px;
+        let bot = hr.y + hr.h - 1;
+
+        for py in y0..y1 {
+            let from_bot = bot - py;
+            if from_bot < 0 {
+                continue;
+            }
+            let in_r = from_bot <= hr_px;
+            let in_g = from_bot <= hg_px;
+            let in_b = from_bot <= hb_px;
+            if !in_r && !in_g && !in_b {
+                continue;
+            }
+            let off = (py as usize * bw as usize + px as usize) * 4;
+            let (mut b, mut g, mut r) = (dst[off] as u32, dst[off + 1] as u32, dst[off + 2] as u32);
+            if light {
+                if in_r {
+                    g = (g * 110) / 255;
+                    b = (b * 110) / 255;
+                }
+                if in_g {
+                    r = (r * 110) / 255;
+                    g = (g * 215) / 255;
+                    b = (b * 110) / 255;
+                }
+                if in_b {
+                    r = (r * 120) / 255;
+                    g = (g * 150) / 255;
+                }
+            } else {
+                if in_r {
+                    r = (r + 200).min(255);
+                    g = (g + 40).min(255);
+                    b = (b + 40).min(255);
+                }
+                if in_g {
+                    r = (r + 40).min(255);
+                    g = (g + 170).min(255);
+                    b = (b + 50).min(255);
+                }
+                if in_b {
+                    r = (r + 50).min(255);
+                    g = (g + 80).min(255);
+                    b = (b + 220).min(255);
+                }
+            }
+            dst[off] = b as u8;
+            dst[off + 1] = g as u8;
+            dst[off + 2] = r as u8;
+            dst[off + 3] = 255;
+        }
+        // Continuous brightness polyline matching QPainter::drawPath
+        let ly = bot - hl_px;
+        let seg_lo = prev_ly.map(|p| p.min(ly)).unwrap_or(ly);
+        let seg_hi = prev_ly.map(|p| p.max(ly)).unwrap_or(ly);
+        prev_ly = Some(ly);
+        let thick = dp(1, scale).max(1);
+        for py in (seg_lo.max(y0))..=((seg_hi + thick - 1).min(y1 - 1)) {
+            let off = (py as usize * bw as usize + px as usize) * 4;
+            // Alpha 200/255 blend of hist_edge over histogram
+            const A: u32 = 200;
+            const INV: u32 = 55;
+            dst[off] = ((pal.hist_edge.2 as u32 * A + dst[off] as u32 * INV + 127) / 255) as u8;
+            dst[off + 1] = ((pal.hist_edge.1 as u32 * A + dst[off + 1] as u32 * INV + 127) / 255) as u8;
+            dst[off + 2] = ((pal.hist_edge.0 as u32 * A + dst[off + 2] as u32 * INV + 127) / 255) as u8;
+            dst[off + 3] = 255;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Toast Bubble, Empty/Error Message Screen, Zoom Vertical Slider Popup
+// ---------------------------------------------------------------------------
+
+fn draw_toast(surf: &mut ShmSurface, text: &mut TextEngine, canvas: Rect, msg: &str, scale: f32) {
+    let font_px = 9.0 * PT_TO_PX;
+    let tw = text.measure_width(msg, font_px, scale, FontRole::UiRegular);
+    let (asc, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
+    let w = tw + dp(28, scale);
+    let h = lh + dp(14, scale);
+    let x = canvas.x + (canvas.w - w) / 2;
+    let y = canvas.y + canvas.h - h - dp(18, scale);
+    fill_aa_rounded_rect(surf, x, y, w, h, dpf(4.0, scale), (20, 20, 20), 215.0 / 255.0);
+    surf.draw_text(
+        text,
+        x + (w - tw) / 2,
+        y + (h - lh) / 2 + asc,
+        x + w,
+        msg,
+        font_px,
+        scale,
+        FontRole::UiRegular,
+        (255, 255, 255),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_message_screen(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    glyphs: &mut GlyphCache,
+    canvas: Rect,
+    title: &str,
+    detail: &str,
+    scale: f32,
+    pal: &Palette,
+) {
+    let f_title = 9.0 * 1.25 * PT_TO_PX;
+    let f_body = 9.0 * PT_TO_PX;
+    let (_, _, tlh) = text.line_metrics(f_title, scale, FontRole::UiRegular);
+    let (_, _, dlh) = text.line_metrics(f_body, scale, FontRole::UiRegular);
+    let total = dp(82, scale) + tlh + if detail.is_empty() { 0 } else { dp(10, scale) + dlh };
+    let y = (canvas.y + (canvas.h - total) / 2).max(canvas.y + dp(10, scale));
+    let cx = canvas.x as f32 + canvas.w as f32 * 0.5;
+    glyphs.draw_centered(surf, GlyphKind::Picture, cx, y as f32 + dpf(28.0, scale), dp(56, scale) as u32, pal.empty);
+    glyphs.draw_centered(surf, GlyphKind::Warn, cx + dpf(30.0, scale), y as f32 + dpf(50.0, scale), dp(22, scale) as u32, pal.warn);
+    let tw = text.measure_width(title, f_title, scale, FontRole::UiRegular);
+    let (tasc, _, _) = text.line_metrics(f_title, scale, FontRole::UiRegular);
+    surf.draw_text(
+        text,
+        canvas.x + (canvas.w - tw) / 2,
+        y + dp(82, scale) + tasc,
+        canvas.x + canvas.w - dp(20, scale),
+        title,
+        f_title,
+        scale,
+        FontRole::UiRegular,
+        pal.text,
+    );
+    if !detail.is_empty() {
+        let dw = text.measure_width(detail, f_body, scale, FontRole::UiRegular);
+        let (dasc, _, _) = text.line_metrics(f_body, scale, FontRole::UiRegular);
+        surf.draw_text(
+            text,
+            canvas.x + (canvas.w - dw) / 2,
+            y + dp(82, scale) + tlh + dp(10, scale) + dasc,
+            canvas.x + canvas.w - dp(20, scale),
+            detail,
+            f_body,
+            scale,
+            FontRole::UiRegular,
+            pal.grey,
+        );
+    }
+}
+
+fn draw_zoom_popup(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    zoom_btn: Rect,
+    win_w: i32,
+    v: &ViewSnapshot<'_>,
+) -> (Rect, Rect) {
+    let scale = v.scale;
+    let pal = v.pal;
+    let pw = dp(46, scale);
+    let ph = dp(208, scale);
+    let px = (zoom_btn.x + zoom_btn.w / 2 - pw / 2).clamp(dp(4, scale), (win_w - pw - dp(4, scale)).max(0));
+    let py = (zoom_btn.y - ph - dp(4, scale)).max(dp(4, scale));
+    let pr = Rect { x: px, y: py, w: pw, h: ph };
+
+    surf.fill_rect(pr.x, pr.y, pr.w, pr.h, pal.bar);
+    surf.stroke_rect(pr.x, pr.y, pr.w, pr.h, dp(1, scale).max(1), pal.sl_border);
+
+    let font_px = 9.0 * PT_TO_PX;
+    let lbl = format_pct(v.eff_zoom);
+    let tw = text.measure_width(&lbl, font_px, scale, FontRole::UiRegular);
+    let (asc, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
+    surf.draw_text(
+        text,
+        pr.x + (pr.w - tw) / 2,
+        pr.y + dp(6, scale) + (dp(20, scale) - lh) / 2 + asc,
+        pr.x + pr.w,
+        &lbl,
+        font_px,
+        scale,
+        FontRole::UiRegular,
+        pal.text,
+    );
+
+    let track_w = dp(4, scale).max(2);
+    let track_top = pr.y + dp(34, scale);
+    let track_h = (pr.h - dp(34 + 16, scale)).max(20);
+    let tr = Rect {
+        x: pr.x + (pr.w - track_w) / 2,
+        y: track_top,
+        w: track_w,
+        h: track_h,
+    };
+    surf.fill_rect(tr.x, tr.y, tr.w, tr.h, pal.sl_track);
+
+    let lo = v.min_zoom.max(0.01);
+    let hi = v.max_zoom.max(lo + 0.01);
+    let pos01 = ((v.eff_zoom / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0);
+    let thumb_y = tr.y + tr.h - (pos01 * tr.h as f32).round() as i32;
+    surf.fill_rect(tr.x, thumb_y, tr.w, (tr.y + tr.h - thumb_y).max(0), pal.accent);
+
+    let th_w = dp(18, scale);
+    let th_h = dp(8, scale);
+    fill_aa_rounded_rect(
+        surf,
+        pr.x + (pr.w - th_w) / 2,
+        thumb_y - th_h / 2,
+        th_w,
+        th_h,
+        dpf(3.0, scale),
+        pal.sl_thumb,
+        1.0,
+    );
+    (pr, tr)
+}
+
+// ---------------------------------------------------------------------------
+// Modal Dialogs (Properties, Delete Confirmation, Help / About)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn draw_properties_modal(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    win_w: i32,
+    win_h: i32,
+    scale: f32,
+    v: &ViewSnapshot<'_>,
+    scroll_px: i32,
+    hits: &mut Vec<HitTarget>,
+) {
+    let pal = v.pal;
+    fill_rect_alpha(surf, 0, 0, win_w, win_h, (0, 0, 0), 130);
+
+    let mw = dp(480, scale).min(win_w - dp(40, scale));
+    let mh = dp(420, scale).min(win_h - dp(40, scale));
+    let mx = (win_w - mw) / 2;
+    let my = (win_h - mh) / 2;
+
+    surf.fill_rect(mx, my, mw, mh, pal.bar);
+    surf.stroke_rect(mx, my, mw, mh, dp(1, scale).max(1), pal.menu_border);
+
+    let f_title = 10.0 * PT_TO_PX;
+    let f_body = 9.0 * PT_TO_PX;
+    let (tasc, _, tlh) = text.line_metrics(f_title, scale, FontRole::UiBold);
+    let header_h = dp(38, scale);
+    let fname = v
+        .current_path
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Picture".into());
+    let title = format!("{fname} Properties");
+    surf.draw_text(
+        text,
+        mx + dp(16, scale),
+        my + (header_h - tlh) / 2 + tasc,
+        mx + mw - dp(16, scale),
+        &title,
+        f_title,
+        scale,
+        FontRole::UiBold,
+        pal.text,
+    );
+    surf.fill_rect(mx, my + header_h, mw, dp(1, scale).max(1), pal.line);
+
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if let Some(p) = v.current_path {
+        rows.push(("Name".into(), fname));
+        rows.push((
+            "Folder".into(),
+            p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default(),
+        ));
+        let (comment, mime) = mime_for_ext(&crate::media::ext_of(p));
+        rows.push(("Type".into(), format!("{comment} ({mime})")));
+        if let Ok(m) = std::fs::metadata(p) {
+            rows.push((
+                "Size".into(),
+                format!("{} ({} bytes)", format_size(m.len()), format_int_sep(m.len())),
+            ));
+            if let Ok(mt) = m.modified() {
+                if let Ok(d) = mt.duration_since(UNIX_EPOCH) {
+                    rows.push(("Modified".into(), format_local_datetime(d.as_secs() as i64)));
+                }
+            }
+        }
+    }
+    if let Some(img) = v.image {
+        let mp = (img.w as f64 * img.h as f64) / 1e6;
+        let dim = if mp >= 1.0 {
+            format!(
+                "{} \u{00d7} {} ({:.1} megapixels)",
+                format_int_sep(img.w as u64),
+                format_int_sep(img.h as u64),
+                mp
+            )
+        } else {
+            format!(
+                "{} \u{00d7} {}",
+                format_int_sep(img.w as u64),
+                format_int_sep(img.h as u64)
+            )
+        };
+        rows.push(("Dimensions".into(), dim));
+        rows.push(("Bit depth".into(), img.bit_depth.clone()));
+        if img.frames.len() > 1 {
+            rows.push(("Frames".into(), format!("{} (animated)", img.frames.len())));
+        }
+        rows.push(("Format".into(), img.format_name.clone()));
+    }
+    for (k, val) in v.camera.describe() {
+        rows.push((k, val));
+    }
+
+    let footer_h = dp(48, scale);
+    let clip = Rect {
+        x: mx + dp(16, scale),
+        y: my + header_h + dp(10, scale),
+        w: mw - dp(32, scale),
+        h: (mh - header_h - footer_h - dp(16, scale)).max(40),
+    };
+    let key_w = dp(115, scale);
+    let (basc, _, blh) = text.line_metrics(f_body, scale, FontRole::UiRegular);
+    let mut y = clip.y - scroll_px;
+    for (k, val) in &rows {
+        let lbl = format!("{k}:");
+        if y >= clip.y && y + blh <= clip.y + clip.h {
+            surf.draw_text(text, clip.x, y + basc, clip.x + key_w, &lbl, f_body, scale, FontRole::UiRegular, pal.dim);
+        }
+        let ny = draw_wrapped_clipped(surf, text, clip, clip.x + key_w + dp(12, scale), y, clip.w - key_w - dp(12, scale), val, f_body, scale, FontRole::UiRegular, pal.text);
+        y = ny.max(y + blh) + dp(5, scale);
+    }
+
+    // OK button
+    let btn_w = dp(80, scale);
+    let btn_h = dp(28, scale);
+    let ok_r = Rect {
+        x: mx + mw - btn_w - dp(16, scale),
+        y: my + mh - btn_h - dp(12, scale),
+        w: btn_w,
+        h: btn_h,
+    };
+    draw_modal_button(surf, text, ok_r, "OK", true, false, v.hover_action == Some(HitAction::ModalOk), scale, pal);
+    hits.push(HitTarget {
+        rect: ok_r,
+        action: HitAction::ModalOk,
+        enabled: true,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_delete_confirm_modal(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    win_w: i32,
+    win_h: i32,
+    scale: f32,
+    pal: &Palette,
+    filename: &str,
+    hover: Option<HitAction>,
+    hits: &mut Vec<HitTarget>,
+) {
+    fill_rect_alpha(surf, 0, 0, win_w, win_h, (0, 0, 0), 135);
+    let mw = dp(420, scale).min(win_w - dp(40, scale));
+    let mh = dp(154, scale);
+    let mx = (win_w - mw) / 2;
+    let my = (win_h - mh) / 2;
+    surf.fill_rect(mx, my, mw, mh, pal.bar);
+    surf.stroke_rect(mx, my, mw, mh, dp(1, scale).max(1), pal.menu_border);
+
+    let f_title = 10.0 * PT_TO_PX;
+    let f_body = 9.0 * PT_TO_PX;
+    let (tasc, _, tlh) = text.line_metrics(f_title, scale, FontRole::UiBold);
+    surf.draw_text(
+        text,
+        mx + dp(18, scale),
+        my + dp(16, scale) + tasc,
+        mx + mw - dp(18, scale),
+        "Delete File",
+        f_title,
+        scale,
+        FontRole::UiBold,
+        pal.text,
+    );
+    let msg = format!("Move \"{filename}\" to the Recycle Bin?");
+    let clip = Rect {
+        x: mx + dp(18, scale),
+        y: my + dp(24, scale) + tlh,
+        w: mw - dp(36, scale),
+        h: dp(54, scale),
+    };
+    let _ = draw_wrapped_clipped(surf, text, clip, clip.x, clip.y, clip.w, &msg, f_body, scale, FontRole::UiRegular, pal.dim);
+
+    let btn_w = dp(86, scale);
+    let btn_h = dp(28, scale);
+    let by = my + mh - btn_h - dp(14, scale);
+    let cancel_r = Rect {
+        x: mx + mw - btn_w - dp(16, scale),
+        y: by,
+        w: btn_w,
+        h: btn_h,
+    };
+    let del_r = Rect {
+        x: cancel_r.x - btn_w - dp(10, scale),
+        y: by,
+        w: btn_w,
+        h: btn_h,
+    };
+    draw_modal_button(surf, text, del_r, "Delete", true, true, hover == Some(HitAction::ModalDeleteConfirm), scale, pal);
+    draw_modal_button(surf, text, cancel_r, "Cancel", false, false, hover == Some(HitAction::ModalCancel), scale, pal);
+    hits.push(HitTarget {
+        rect: del_r,
+        action: HitAction::ModalDeleteConfirm,
+        enabled: true,
+    });
+    hits.push(HitTarget {
+        rect: cancel_r,
+        action: HitAction::ModalCancel,
+        enabled: true,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_help_about_modal(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    win_w: i32,
+    win_h: i32,
+    scale: f32,
+    pal: &Palette,
+    hover: Option<HitAction>,
+    hits: &mut Vec<HitTarget>,
+) {
+    fill_rect_alpha(surf, 0, 0, win_w, win_h, (0, 0, 0), 135);
+    let mw = dp(520, scale).min(win_w - dp(40, scale));
+    let mh = dp(470, scale).min(win_h - dp(40, scale));
+    let mx = (win_w - mw) / 2;
+    let my = (win_h - mh) / 2;
+    surf.fill_rect(mx, my, mw, mh, pal.bar);
+    surf.stroke_rect(mx, my, mw, mh, dp(1, scale).max(1), pal.menu_border);
+
+    // Canonical strict 90-degree sharp-corner NFUA 3x3 emblem (Rule #1!)
+    let emb_sz = dp(30, scale);
+    surf.draw_nfua_logo_3x3(mx + dp(18, scale), my + dp(14, scale), emb_sz);
+
+    let f_title = 11.0 * PT_TO_PX;
+    let f_body = 9.0 * PT_TO_PX;
+    let (tasc, _, tlh) = text.line_metrics(f_title, scale, FontRole::UiBold);
+    let (basc, _, blh) = text.line_metrics(f_body, scale, FontRole::UiRegular);
+    surf.draw_text(
+        text,
+        mx + dp(58, scale),
+        my + dp(12, scale) + tasc,
+        mx + mw - dp(16, scale),
+        "NFUA Photo Viewer",
+        f_title,
+        scale,
+        FontRole::UiBold,
+        pal.text,
+    );
+    surf.draw_text(
+        text,
+        mx + dp(58, scale),
+        my + dp(12, scale) + tlh + dp(2, scale) + basc,
+        mx + mw - dp(16, scale),
+        "Native X11 Picture Viewer  \u{00b7}  Keyboard Shortcuts",
+        f_body,
+        scale,
+        FontRole::UiRegular,
+        pal.dim,
+    );
+    let div_y = my + dp(56, scale);
+    surf.fill_rect(mx, div_y, mw, dp(1, scale).max(1), pal.line);
+
+    let shortcuts: &[(&str, &str)] = &[
+        ("Left / Right, PgUp / PgDn", "Previous / next picture in folder"),
+        ("Home / End", "First / last picture"),
+        ("Mouse wheel, + / -", "Zoom in / out around cursor"),
+        ("Ctrl+0 / 0,  Ctrl+1 / 1,  Z", "Fit to window / 100% actual size / toggle"),
+        ("Ctrl+9", "Fill window"),
+        ("Drag / Arrow keys", "Pan zoomed picture"),
+        ("Ctrl+. / R,  Ctrl+, / Ctrl+L", "Rotate clockwise / counterclockwise"),
+        ("H / V", "Flip horizontal / vertical"),
+        ("F11 / Double-click / Esc", "Toggle / exit full screen"),
+        ("F5 / Space / M", "Slide show / pause video or show / mute video"),
+        ("I  /  F", "Toggle Info panel / Filmstrip"),
+        ("Ctrl+C / Ctrl+Shift+C", "Copy picture / copy file path"),
+        ("E  /  Ctrl+E", "Edit in Paint / Show in folder"),
+        ("Del  /  Ctrl+Z", "Delete to Recycle Bin / Undo"),
+        ("Alt+Enter  /  F1", "Image properties / Keyboard shortcuts"),
+    ];
+    let mut y = div_y + dp(12, scale);
+    let key_col_w = dp(185, scale);
+    let max_y = my + mh - dp(50, scale);
+    for &(k, desc) in shortcuts {
+        if y + blh > max_y {
+            break;
+        }
+        surf.draw_text(text, mx + dp(18, scale), y + basc, mx + dp(18, scale) + key_col_w, k, f_body, scale, FontRole::UiBold, pal.text);
+        surf.draw_text(text, mx + dp(24, scale) + key_col_w, y + basc, mx + mw - dp(16, scale), desc, f_body, scale, FontRole::UiRegular, pal.dim);
+        y += blh + dp(5, scale);
+    }
+
+    let btn_w = dp(80, scale);
+    let btn_h = dp(28, scale);
+    let ok_r = Rect {
+        x: mx + mw - btn_w - dp(16, scale),
+        y: my + mh - btn_h - dp(12, scale),
+        w: btn_w,
+        h: btn_h,
+    };
+    draw_modal_button(surf, text, ok_r, "OK", true, false, hover == Some(HitAction::ModalOk), scale, pal);
+    hits.push(HitTarget {
+        rect: ok_r,
+        action: HitAction::ModalOk,
+        enabled: true,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modal_button(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    r: Rect,
+    label: &str,
+    default: bool,
+    danger: bool,
+    hovered: bool,
+    scale: f32,
+    pal: &Palette,
+) {
+    let bg = if danger {
+        if hovered { (0xf0, 0x28, 0x38) } else { pal.red }
+    } else if hovered {
+        pal.btn_hover
+    } else {
+        pal.btn
+    };
+    let fg = if danger { (255, 255, 255) } else { pal.text };
+    let bdr = if danger {
+        pal.red
+    } else if default {
+        pal.accent
+    } else if hovered {
+        pal.btn_hover_border
+    } else {
+        pal.btn_border
+    };
+    surf.fill_rect(r.x, r.y, r.w, r.h, bg);
+    surf.stroke_rect(r.x, r.y, r.w, r.h, dp(if default && !danger { 2 } else { 1 }, scale).max(1), bdr);
+
+    let font_px = 9.0 * PT_TO_PX;
+    let tw = text.measure_width(label, font_px, scale, FontRole::UiRegular);
+    let (asc, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
+    surf.draw_text(
+        text,
+        r.x + (r.w - tw) / 2,
+        r.y + (r.h - lh) / 2 + asc,
+        r.x + r.w,
+        label,
+        font_px,
+        scale,
+        FontRole::UiRegular,
+        fg,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Native Dropdown & Context Menu Builders (matching `viewer.py`)
+// ---------------------------------------------------------------------------
+
+pub fn build_folder_action_submenu(prefix: &str, folders: &[(String, std::path::PathBuf)]) -> Vec<MenuItem> {
+    let mut items: Vec<MenuItem> = folders
+        .iter()
+        .enumerate()
+        .map(|(i, (lbl, _))| MenuItem::action(format!("{prefix}_dir_{i}"), lbl.clone()))
+        .collect();
+    if !items.is_empty() {
+        items.push(MenuItem::Separator);
+    }
+    items.push(MenuItem::action(format!("{prefix}_browse"), "Choose folder..."));
+    items
+}
+
+pub fn build_file_menu(
+    have: bool,
+    can_paint: bool,
+    undo_label: Option<&str>,
+    folders: &[(String, std::path::PathBuf)],
+) -> Vec<MenuItem> {
+    let mut items = vec![
+        MenuItem::action("open_dialog", "Open...").with_shortcut("Ctrl+O"),
+        MenuItem::action("make_copy", "Make a copy...").with_shortcut("Ctrl+S").with_enabled(have),
+        MenuItem::action("copy", "Copy").with_shortcut("Ctrl+C").with_enabled(have),
+        MenuItem::action("copy_path", "Copy as path").with_shortcut("Ctrl+Shift+C").with_enabled(have),
+        MenuItem::action("show_folder", "Show in folder").with_shortcut("Ctrl+E").with_enabled(have),
+        MenuItem::action("edit_paint", "Edit in Paint").with_shortcut("E").with_enabled(can_paint),
+        MenuItem::Separator,
+        MenuItem::submenu("Move to", build_folder_action_submenu("move_to", folders)).with_enabled(have),
+        MenuItem::submenu("Copy to", build_folder_action_submenu("copy_to", folders)).with_enabled(have),
+        MenuItem::Separator,
+        MenuItem::action("delete", "Delete").with_shortcut("Del").with_enabled(have).with_danger(),
+    ];
+    if let Some(ul) = undo_label {
+        items.push(MenuItem::action("undo", ul).with_shortcut("Ctrl+Z"));
+    }
+    items.extend([
+        MenuItem::Separator,
+        MenuItem::action("properties", "Properties").with_shortcut("Alt+Return").with_enabled(have),
+        MenuItem::Separator,
+        MenuItem::action("exit", "Exit").with_shortcut("Ctrl+W"),
+    ]);
+    items
+}
+
+pub fn build_open_menu(
+    have: bool,
+    can_paint: bool,
+    open_with_apps: &[crate::media::OpenWithApp],
+) -> Vec<MenuItem> {
+    let mut items = vec![MenuItem::action("edit_paint", "NFUA Paint").with_enabled(can_paint)];
+    if have && !open_with_apps.is_empty() {
+        items.push(MenuItem::Separator);
+        for (i, app) in open_with_apps.iter().enumerate() {
+            if app.desktop_id.to_ascii_lowercase().contains("nfua-paint") {
+                continue;
+            }
+            items.push(MenuItem::action(format!("open_app_{i}"), app.name.clone()));
+        }
+    }
+    items.push(MenuItem::Separator);
+    items.push(MenuItem::action("open_default_ext", "Open with system default").with_enabled(have));
+    items.push(MenuItem::action("show_folder", "Show in folder").with_shortcut("Ctrl+E").with_enabled(have));
+    items
+}
+
+pub fn build_view_menu(cfg: &ViewerConfig, fullscreen: bool, has_items: bool) -> Vec<MenuItem> {
+    let trans_items = vec![
+        MenuItem::action("trans_checker", "Checkerboard").with_mark(if cfg.transparency == "checker" { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("trans_dark", "Dark").with_mark(if cfg.transparency == "dark" { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("trans_light", "Light").with_mark(if cfg.transparency == "light" { MenuMark::Radio } else { MenuMark::None }),
+    ];
+    vec![
+        MenuItem::action("toggle_info", "Info panel")
+            .with_shortcut("I")
+            .with_mark(if cfg.info_panel { MenuMark::Check } else { MenuMark::None }),
+        MenuItem::action("toggle_filmstrip", "Filmstrip")
+            .with_shortcut("F")
+            .with_mark(if cfg.filmstrip { MenuMark::Check } else { MenuMark::None }),
+        MenuItem::action("toggle_videos", "Show video clips with the pictures")
+            .with_mark(if cfg.show_videos { MenuMark::Check } else { MenuMark::None }),
+        MenuItem::Separator,
+        MenuItem::action("toggle_full", "Full screen")
+            .with_shortcut("F11")
+            .with_mark(if fullscreen { MenuMark::Check } else { MenuMark::None }),
+        MenuItem::action("start_slideshow", "Play slide show")
+            .with_shortcut("F5")
+            .with_enabled(has_items),
+        MenuItem::Separator,
+        MenuItem::submenu("Transparent areas", trans_items),
+        MenuItem::Separator,
+        MenuItem::action("help_about", "Keyboard shortcuts & About").with_shortcut("F1"),
+    ]
+}
+
+pub fn build_zoom_menu(
+    is_fit: bool,
+    eff_zoom: f32,
+    min_zoom: f32,
+    max_zoom: f32,
+    cfg: &ViewerConfig,
+) -> Vec<MenuItem> {
+    let mut items = vec![
+        MenuItem::action("zoom_fit", "Fit to window")
+            .with_shortcut("Ctrl+0")
+            .with_mark(if is_fit { MenuMark::Check } else { MenuMark::None }),
+        MenuItem::action("zoom_fill", "Fill window").with_shortcut("Ctrl+9"),
+        MenuItem::Separator,
+    ];
+    for p in [25, 50, 100, 200, 400, 800] {
+        let z = p as f32 / 100.0;
+        let ok = z >= min_zoom - 1e-4 && z <= max_zoom + 1e-4;
+        let label = if p == 100 {
+            "100%   (actual size)".to_string()
+        } else {
+            format!("{p}%")
+        };
+        let mut it = MenuItem::action(format!("zoom_pct_{p}"), label)
+            .with_enabled(ok)
+            .with_mark(if !is_fit && (eff_zoom - z).abs() < 1e-3 {
+                MenuMark::Check
+            } else {
+                MenuMark::None
+            });
+        if p == 100 {
+            it = it.with_shortcut("Ctrl+1");
+        }
+        items.push(it);
+    }
+    items.push(MenuItem::Separator);
+    items.push(
+        MenuItem::action("toggle_keep_zoom", "Keep zoom when changing pictures")
+            .with_mark(if cfg.keep_zoom { MenuMark::Check } else { MenuMark::None }),
+    );
+    items.push(
+        MenuItem::action("toggle_smooth_zoom", "Smooth zooming")
+            .with_mark(if cfg.smooth_zoom { MenuMark::Check } else { MenuMark::None }),
+    );
+    items
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_canvas_context_menu(
+    have: bool,
+    ok: bool,
+    can_paint: bool,
+    fullscreen: bool,
+    has_items: bool,
+    animated: bool,
+    anim_paused: bool,
+    cfg: &ViewerConfig,
+    folders: &[(String, std::path::PathBuf)],
+    open_with_apps: &[crate::media::OpenWithApp],
+) -> Vec<MenuItem> {
+    let zoom_sub = vec![
+        MenuItem::action("zoom_fit", "Fit to window").with_shortcut("Ctrl+0").with_enabled(ok),
+        MenuItem::action("zoom_actual", "Actual size").with_shortcut("Ctrl+1").with_enabled(ok),
+        MenuItem::action("zoom_fill", "Fill window").with_shortcut("Ctrl+9").with_enabled(ok),
+        MenuItem::action("zoom_toggle", "Fit / actual size").with_shortcut("Z").with_enabled(ok),
+        MenuItem::Separator,
+        MenuItem::action("toggle_keep_zoom", "Keep zoom when changing pictures")
+            .with_mark(if cfg.keep_zoom { MenuMark::Check } else { MenuMark::None }),
+        MenuItem::action("toggle_smooth_zoom", "Smooth zooming")
+            .with_mark(if cfg.smooth_zoom { MenuMark::Check } else { MenuMark::None }),
+    ];
+    let trans_sub = vec![
+        MenuItem::action("trans_checker", "Checkerboard").with_mark(if cfg.transparency == "checker" { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("trans_dark", "Dark").with_mark(if cfg.transparency == "dark" { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("trans_light", "Light").with_mark(if cfg.transparency == "light" { MenuMark::Radio } else { MenuMark::None }),
+    ];
+    let mut items = vec![
+        MenuItem::action("show_folder", "Show in folder").with_shortcut("Ctrl+E").with_enabled(have),
+        MenuItem::action("edit_paint", "Edit in Paint").with_shortcut("E").with_enabled(can_paint),
+        MenuItem::submenu("Open with", build_open_menu(have, can_paint, open_with_apps)).with_enabled(have),
+        MenuItem::Separator,
+        MenuItem::action("copy", "Copy").with_shortcut("Ctrl+C").with_enabled(have),
+        MenuItem::action("copy_path", "Copy as path").with_shortcut("Ctrl+Shift+C").with_enabled(have),
+        MenuItem::action("make_copy", "Make a copy...").with_shortcut("Ctrl+S").with_enabled(have),
+        MenuItem::submenu("Move to", build_folder_action_submenu("move_to", folders)).with_enabled(have),
+        MenuItem::submenu("Copy to", build_folder_action_submenu("copy_to", folders)).with_enabled(have),
+        MenuItem::Separator,
+        MenuItem::action("rot_cw", "Rotate clockwise").with_shortcut("Ctrl+.").with_enabled(ok),
+        MenuItem::action("rot_ccw", "Rotate counterclockwise").with_shortcut("Ctrl+,").with_enabled(ok),
+        MenuItem::action("flip_h", "Flip horizontal").with_shortcut("H").with_enabled(ok),
+        MenuItem::action("flip_v", "Flip vertical").with_shortcut("V").with_enabled(ok),
+        MenuItem::Separator,
+        MenuItem::submenu("Zoom", zoom_sub),
+        MenuItem::action("toggle_full", "Full screen")
+            .with_shortcut("F11")
+            .with_mark(if fullscreen { MenuMark::Check } else { MenuMark::None }),
+        MenuItem::action("start_slideshow", "Play slide show")
+            .with_shortcut("F5")
+            .with_enabled(has_items),
+    ];
+    if animated {
+        items.push(
+            MenuItem::action("toggle_anim_pause", "Pause animation")
+                .with_shortcut("Space")
+                .with_mark(if anim_paused { MenuMark::Check } else { MenuMark::None }),
+        );
+    }
+    items.extend([
+        MenuItem::submenu("Transparent areas", trans_sub),
+        MenuItem::Separator,
+        MenuItem::action("delete", "Delete").with_shortcut("Del").with_enabled(have).with_danger(),
+        MenuItem::Separator,
+        MenuItem::action("properties", "Properties").with_shortcut("Alt+Return").with_enabled(have),
+    ]);
+    items
+}
+
+pub fn build_slideshow_menu(paused: bool, cfg: &ViewerConfig) -> Vec<MenuItem> {
+    vec![
+        MenuItem::action("slide_toggle", if paused { "Play" } else { "Pause" }).with_shortcut("Space"),
+        MenuItem::action("nav_next", "Next").with_shortcut("Right"),
+        MenuItem::action("nav_prev", "Back").with_shortcut("Left"),
+        MenuItem::Separator,
+        MenuItem::action("toggle_shuffle", "Shuffle")
+            .with_mark(if cfg.shuffle { MenuMark::Check } else { MenuMark::None }),
+        MenuItem::action("toggle_loop", "Loop")
+            .with_mark(if cfg.loop_show { MenuMark::Check } else { MenuMark::None }),
+        MenuItem::Separator,
+        MenuItem::action("speed_7000", "Slide show speed: Slow")
+            .with_mark(if cfg.slideshow_speed == 7000 { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("speed_4000", "Slide show speed: Medium")
+            .with_mark(if cfg.slideshow_speed == 4000 { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("speed_2000", "Slide show speed: Fast")
+            .with_mark(if cfg.slideshow_speed == 2000 { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::Separator,
+        MenuItem::action("exit_full", "Exit").with_shortcut("Esc"),
+    ]
+}

@@ -1,0 +1,8240 @@
+//! Full 1:1 native X11 MIT-SHM interactive GUI for `nfua-accounts-rs`:
+//! - Control Panel User Accounts (`nusrmgr.cpl`, all 10 pages)
+//! - Local Users and Groups (`lusrmgr.msc`, 3-pane MMC console, menubar, toolbar, Actions pane,
+//!   User Properties & Group Properties modal dialogs)
+//! - Advanced User Accounts (`netplwiz`, Users + Advanced tabs)
+//! - Standalone `--dialog WHAT [NAME]` mode
+//!
+//! Uses `nfua-common-rs` toolkit: `window_geom`, `xcursor::CursorManager`,
+//! `wheel::WheelCoalescer::dir_from_button`, `clipboard::ClipboardManager`, `context_menu`, `dialogs`,
+//! `ShmSurface`, `TextEngine`, and `IconLoader`. Zero flicker on uncomposited 160 Hz X11.
+
+use crate::accounts::{self as A, Bus, State, User};
+use crate::autologin as AL;
+use crate::changes::{self as C, Changes, ExpiryPolicy};
+use crate::names;
+use crate::palette::Palette;
+use crate::pictures;
+use crate::rules::{self, Level, Verdict};
+use crate::widgets::{self, px, Rect, TextField};
+use nfua_common_rs::cli::{self, KeySpec, KeyTable};
+use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::config;
+use nfua_common_rs::context_menu::{
+    show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem, MenuMark, MenuOutcome,
+};
+use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::ipc::LineServer;
+use nfua_common_rs::modern_ui::{
+    draw_card, draw_toggle_switch, fill_rounded_rect, stroke_rounded_rect, ModernTokens,
+};
+use nfua_common_rs::shm_surface::{
+    self, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT,
+    XK_RETURN, XK_RIGHT, XK_TAB, XK_UP,
+};
+use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
+use nfua_common_rs::theme::{self, ThemeCache, ThemeMode, ThemeTarget};
+use nfua_common_rs::wheel::WheelCoalescer;
+use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
+use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use serde_json::{json, Map, Value};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    AtomEnum, ConnectionExt, EventMask, KeyButMask, PropMode, Window,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+
+const XK_BACKSPACE: u32 = 0xff08;
+const XK_F5: u32 = 0xffc2;
+const XK_PAGE_UP: u32 = 0xff55;
+const XK_PAGE_DOWN: u32 = 0xff56;
+
+const STANDARD_TEXT: &str = "Standard accounts can use most software and change system settings \
+    that don't affect other users or the security of this PC.";
+const ADMIN_TEXT: &str = "Administrators have complete control over the PC. They can change any \
+    settings and access all of the files and programs stored on the PC.";
+const NEW_ACCOUNT_NOTE: &str = "New accounts start with the standard Xfce desktop. The NFUA OS \
+    shell runs only in the accounts it is set up for.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Cpl,
+    Lusrmgr,
+    Netplwiz,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CplPage {
+    Home,
+    Manage,
+    User,
+    Name,
+    Password,
+    Picture,
+    Type,
+    Create,
+    Delete,
+    Confirm,
+}
+
+impl CplPage {
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "manage" => Self::Manage,
+            "user" => Self::User,
+            "name" => Self::Name,
+            "password" => Self::Password,
+            "picture" => Self::Picture,
+            "type" => Self::Type,
+            "create" => Self::Create,
+            "delete" => Self::Delete,
+            "confirm" => Self::Confirm,
+            _ => Self::Home,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Manage => "manage",
+            Self::User => "user",
+            Self::Name => "name",
+            Self::Password => "password",
+            Self::Picture => "picture",
+            Self::Type => "type",
+            Self::Create => "create",
+            Self::Delete => "delete",
+            Self::Confirm => "confirm",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Home => "User Accounts",
+            Self::Manage => "Manage Accounts",
+            Self::User => "Change an Account",
+            Self::Name => "Rename Account",
+            Self::Password => "Change Password",
+            Self::Picture => "Change Picture",
+            Self::Type => "Change Account Type",
+            Self::Create => "Create New Account",
+            Self::Delete | Self::Confirm => "Delete Account",
+        }
+    }
+
+    pub fn is_form(self) -> bool {
+        !matches!(self, Self::Home | Self::Manage | Self::User)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LusrNode {
+    Users,
+    Groups,
+}
+
+#[derive(Debug, Clone)]
+pub struct LaunchOpts {
+    pub mode: ViewMode,
+    pub page: CplPage,
+    pub who: Option<String>,
+    pub lusr_node: LusrNode,
+    pub standalone: bool,
+    pub theme_override: Option<ThemeMode>,
+    pub open_props: Option<String>,
+    pub shot_path: Option<PathBuf>,
+    pub embed_into: Option<u32>,
+    pub dialog_only: Option<(String, Option<String>)>,
+}
+
+impl Default for LaunchOpts {
+    fn default() -> Self {
+        Self {
+            mode: ViewMode::Cpl,
+            page: CplPage::Home,
+            who: None,
+            lusr_node: LusrNode::Users,
+            standalone: false,
+            theme_override: None,
+            open_props: None,
+            shot_path: None,
+            embed_into: None,
+            dialog_only: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum HitAction {
+    // CPL
+    Back,
+    Forward,
+    Up,
+    Refresh,
+    NavLink(String),
+    CplPage(CplPage, Option<String>),
+    CplDeleteMode(String),
+    CplSelectRadio(i32),
+    CplPickPicture(String),
+    CplBrowsePicture,
+    CplSubmit,
+    CplCancel,
+    ToggleAutologin,
+    ChooseAutologin,
+    OpenUserProps(String, usize),
+    FocusField(String),
+    // Lusrmgr
+    MenuBar(usize),
+    TbOverview,
+    TbToggleTree,
+    TbRefresh,
+    TbProps,
+    LusrNode(LusrNode),
+    LusrRow(usize),
+    LusrAction(String),
+    // Netplwiz
+    NetTab(usize),
+    NetRow(usize),
+    NetToggleMust,
+    NetAdd,
+    NetRemove,
+    NetProps,
+    NetPassword,
+    NetAdvancedLusrmgr,
+    NetOk,
+    NetCancel,
+    NetApply,
+    // Modal
+    ModalTab(usize),
+    ModalCheck(String),
+    ModalRadio(i32),
+    ModalToggleGroup(String),
+    ModalToggleUser(String),
+    ModalReadExpiry,
+    ModalOk,
+    ModalCancel,
+}
+
+#[derive(Debug, Clone)]
+struct HitRegion {
+    rect: Rect,
+    action: HitAction,
+    cursor: CursorKind,
+    enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+enum Modal {
+    Message {
+        title: String,
+        body: String,
+        is_error: bool,
+    },
+    Warn {
+        title: String,
+        verdict: Verdict,
+        go_text: String,
+        typed: TextField,
+        problem: Option<String>,
+        pending: PendingOp,
+    },
+    UserProps {
+        user_name: String,
+        tab: usize, // 0=General, 1=Member Of, 2=Profile
+        full: TextField,
+        desc: TextField,
+        must_change: bool,
+        cannot_change: bool,
+        never_expires: bool,
+        disabled: bool,
+        expiry: Option<ExpiryPolicy>,
+        members: Vec<String>,
+        added: Vec<String>,
+        removed: Vec<String>,
+        error: Option<String>,
+    },
+    GroupProps {
+        group_name: Option<String>, // None = New Group
+        name_field: TextField,
+        desc_field: TextField,
+        members: Vec<String>,
+        added: Vec<String>,
+        removed: Vec<String>,
+        error: Option<String>,
+    },
+    PasswordModal {
+        user_name: String,
+        new_pw: TextField,
+        confirm_pw: TextField,
+        hint: TextField,
+        error: Option<String>,
+    },
+    AddUserModal {
+        display: TextField,
+        login: TextField,
+        new_pw: TextField,
+        confirm_pw: TextField,
+        hint: TextField,
+        account_type: i32,
+        login_edited: bool,
+        error: Option<String>,
+    },
+    DeleteModal {
+        user_name: String,
+        choice: i32, // 0=keep, 1=delete, 2=leave
+        error: Option<String>,
+    },
+    AutologinModal {
+        selected_idx: usize,
+        error: Option<String>,
+    },
+    RenameModal {
+        is_group: bool,
+        old_name: String,
+        new_field: TextField,
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum PendingOp {
+    DeleteUser { login: String, files: String },
+    SetType { login: String, account_type: i32 },
+    SetPassword { login: String, pw: String, hint: String },
+    CreateUser {
+        display: String,
+        login: String,
+        account_type: i32,
+        pw: String,
+        hint: String,
+    },
+    RenameUser { login: String, new_name: String },
+    DeleteGroup { name: String },
+    SetAutologin { login: Option<String> },
+    ApplyUserProps {
+        login: String,
+        full: Option<String>,
+        desc: Option<String>,
+        locked: Option<bool>,
+        expiry_chg: Option<(bool, bool, ExpiryPolicy)>,
+        must_change: Option<bool>,
+        added: Vec<String>,
+        removed: Vec<String>,
+    },
+    ApplyGroupProps {
+        name: String,
+        is_new: bool,
+        desc: String,
+        added: Vec<String>,
+        removed: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct AppSettings {
+    pub theme: String,
+    pub show_all_groups: bool,
+    pub show_system_accounts: bool,
+}
+
+impl AppSettings {
+    pub fn load() -> Self {
+        let path = C::config_dir().join("settings.json");
+        let m = config::read(&path);
+        Self {
+            theme: m
+                .get("theme")
+                .and_then(Value::as_str)
+                .unwrap_or("follow")
+                .to_string(),
+            show_all_groups: m
+                .get("show_all_groups")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            show_system_accounts: m
+                .get("show_system_accounts")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+
+    pub fn save_key(&self, key: &str, val: Value) {
+        let path = C::config_dir().join("settings.json");
+        let mut map = Map::new();
+        map.insert(key.into(), val);
+        let _ = config::merge_write(&path, &map, &[], true);
+    }
+
+    pub fn to_map(&self) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("theme".into(), json!(self.theme));
+        m.insert("show_all_groups".into(), json!(self.show_all_groups));
+        m.insert("show_system_accounts".into(), json!(self.show_system_accounts));
+        m
+    }
+}
+
+pub fn app_keys() -> KeyTable {
+    let mut keys = KeyTable::new();
+    keys.insert(
+        "theme",
+        KeySpec::word(
+            "follow",
+            &["follow", "dark", "light"],
+            "View > Theme: follow the shell (apps key), or pin Dark / Light",
+        ),
+    );
+    keys.insert(
+        "show_all_groups",
+        KeySpec::bool(
+            false,
+            "Local Users and Groups: View > Show all groups (personal and daemon groups)",
+        ),
+    );
+    keys.insert(
+        "show_system_accounts",
+        KeySpec::bool(false, "Local Users and Groups: View > Show system accounts"),
+    );
+    keys.insert(
+        "refresh",
+        KeySpec::Action {
+            help: "read the accounts again (Refresh)".into(),
+        },
+    );
+    keys
+}
+
+struct AppState {
+    mode: ViewMode,
+    // CPL state
+    page: CplPage,
+    who: Option<String>,
+    delete_mode: String,
+    history: Vec<(CplPage, Option<String>, String)>,
+    forward: Vec<(CplPage, Option<String>, String)>,
+    cpl_scroll: i32,
+    // CPL form fields
+    f_name: TextField,
+    f_display: TextField,
+    f_login: TextField,
+    f_new_pw: TextField,
+    f_confirm_pw: TextField,
+    f_hint: TextField,
+    f_typed: TextField,
+    login_edited: bool,
+    radio_type: i32,
+    picture_choice: Option<String>,
+    form_error: Option<String>,
+    confirm_verdict: Option<Verdict>,
+    // Lusrmgr state
+    lusr_node: LusrNode,
+    tree_visible: bool,
+    lusr_sel_user: usize,
+    lusr_sel_group: usize,
+    lusr_scroll: i32,
+    // Netplwiz state
+    net_tab: usize,
+    net_sel: usize,
+    net_must_sign_in: bool,
+    net_box_pending: Option<bool>,
+    // Modal & focus
+    modal: Option<Modal>,
+    focused_field: Option<String>,
+    // Backend state
+    bus: Bus,
+    state: State,
+    gate_reason: Option<String>,
+    settings: AppSettings,
+    theme_override: Option<ThemeMode>,
+    theme_cache: ThemeCache,
+    // Interactive UI state
+    hits: Vec<HitRegion>,
+    menubar_rects: Vec<(i32, i32, i32, i32)>,
+    hover_idx: Option<usize>,
+    last_click_time: Instant,
+    last_click_row: Option<usize>,
+    dialog_changed: bool,
+    dialog_only: bool,
+    should_quit: bool,
+}
+
+impl AppState {
+    fn new(opts: &LaunchOpts) -> Self {
+        let mut bus = Bus::new(None);
+        let state = A::read_state(&mut bus);
+        let gate_reason = C::gate(&mut bus);
+        let settings = AppSettings::load();
+        let auto = AL::effective().user;
+
+        let mut app = Self {
+            mode: opts.mode,
+            page: opts.page,
+            who: opts.who.clone().or_else(|| state.me_name.clone()),
+            delete_mode: "delete".into(),
+            history: Vec::new(),
+            forward: Vec::new(),
+            cpl_scroll: 0,
+            f_name: TextField::new("", 100),
+            f_display: TextField::new("", 100).with_placeholder("New account name"),
+            f_login: TextField::new("", names::MAX_LEN),
+            f_new_pw: TextField::password(256),
+            f_confirm_pw: TextField::password(256),
+            f_hint: TextField::new("", 200),
+            f_typed: TextField::new("", names::MAX_LEN),
+            login_edited: false,
+            radio_type: A::STANDARD,
+            picture_choice: None,
+            form_error: None,
+            confirm_verdict: None,
+            lusr_node: opts.lusr_node,
+            tree_visible: true,
+            lusr_sel_user: 0,
+            lusr_sel_group: 0,
+            lusr_scroll: 0,
+            net_tab: 0,
+            net_sel: 0,
+            net_must_sign_in: auto.is_empty(),
+            net_box_pending: None,
+            modal: None,
+            focused_field: None,
+            bus,
+            state,
+            gate_reason,
+            settings,
+            theme_override: opts.theme_override,
+            theme_cache: ThemeCache::new(),
+            hits: Vec::new(),
+            menubar_rects: Vec::new(),
+            hover_idx: None,
+            last_click_time: Instant::now() - Duration::from_secs(5),
+            last_click_row: None,
+            dialog_changed: false,
+            dialog_only: opts.dialog_only.is_some(),
+            should_quit: false,
+        };
+
+        if app.page == CplPage::User {
+            if let (Some(me), Some(w)) = (app.state.me_name.as_deref(), app.who.as_deref()) {
+                if me == w {
+                    app.page = CplPage::Home;
+                }
+            }
+        }
+        app.init_page_fields();
+
+        if let Some(ref target) = opts.open_props {
+            if app.mode == ViewMode::Lusrmgr && app.lusr_node == LusrNode::Groups {
+                app.open_group_props(Some(target));
+            } else {
+                app.open_user_props(target);
+            }
+        }
+
+        if let Some((ref what, ref who)) = opts.dialog_only {
+            let target = who
+                .clone()
+                .or_else(|| app.state.me_name.clone())
+                .unwrap_or_default();
+            match what.as_str() {
+                "password" => app.open_password_modal(&target),
+                "add" => app.open_add_user_modal(),
+                "type" => {
+                    app.mode = ViewMode::Cpl;
+                    app.navigate_cpl(CplPage::Type, Some(target), false);
+                }
+                "remove" => app.open_delete_modal(&target),
+                "picture" => {
+                    app.mode = ViewMode::Cpl;
+                    app.navigate_cpl(CplPage::Picture, Some(target), false);
+                }
+                "name" => {
+                    app.mode = ViewMode::Cpl;
+                    app.navigate_cpl(CplPage::Name, Some(target), false);
+                }
+                "autologin" => app.open_autologin_modal(),
+                _ => {}
+            }
+        }
+
+        app
+    }
+
+    fn effective_theme(&self) -> (ThemeMode, String) {
+        let snap = self.theme_cache.snapshot();
+        let mode = if let Some(ov) = self.theme_override {
+            ov
+        } else {
+            match self.settings.theme.as_str() {
+                "light" => ThemeMode::Light,
+                "dark" => ThemeMode::Dark,
+                _ => snap.mode(ThemeTarget::Apps),
+            }
+        };
+        (mode, snap.accent.clone())
+    }
+
+    fn palette(&self) -> Palette {
+        let (mode, accent) = self.effective_theme();
+        Palette::for_mode(mode, &accent)
+    }
+
+    fn refresh(&mut self) {
+        self.state = A::read_state(&mut self.bus);
+        self.gate_reason = C::gate(&mut self.bus);
+        let auto = AL::effective().user;
+        if self.net_box_pending.is_none() {
+            self.net_must_sign_in = auto.is_empty();
+        }
+        if self.lusr_sel_user >= self.lusr_users().len() {
+            self.lusr_sel_user = 0;
+        }
+        if self.lusr_sel_group >= self.lusr_groups().len() {
+            self.lusr_sel_group = 0;
+        }
+        if self.net_sel >= self.state.users.len() {
+            self.net_sel = 0;
+        }
+    }
+
+    fn current_cpl_user(&self) -> Option<&User> {
+        let name = self.who.as_deref().or(self.state.me_name.as_deref())?;
+        self.state.user(name)
+    }
+
+    fn lusr_users(&self) -> Vec<&User> {
+        let mut out: Vec<&User> = self.state.users.iter().collect();
+        if self.settings.show_system_accounts {
+            out.extend(self.state.system_users.iter());
+        }
+        out
+    }
+
+    fn lusr_groups(&self) -> Vec<&A::Group> {
+        A::interesting_groups(&self.state.groups, self.settings.show_all_groups)
+    }
+
+    fn window_title(&self) -> String {
+        match self.mode {
+            ViewMode::Cpl => self.page.title().to_string(),
+            ViewMode::Netplwiz => "User Accounts".to_string(),
+            ViewMode::Lusrmgr => format!(
+                "lusrmgr - [Local Users and Groups (Local)\\{}]",
+                if self.lusr_node == LusrNode::Groups {
+                    "Groups"
+                } else {
+                    "Users"
+                }
+            ),
+        }
+    }
+
+    fn navigate_cpl(&mut self, mut page: CplPage, who: Option<String>, remember: bool) {
+        let who = who.or_else(|| self.state.me_name.clone());
+        if page == CplPage::User {
+            if let (Some(me), Some(w)) = (self.state.me_name.as_deref(), who.as_deref()) {
+                if me == w {
+                    page = CplPage::Home;
+                }
+            }
+        }
+        if remember && (page != self.page || who != self.who) {
+            self.history
+                .push((self.page, self.who.clone(), self.delete_mode.clone()));
+            self.forward.clear();
+        }
+        self.mode = ViewMode::Cpl;
+        self.page = page;
+        self.who = who;
+        self.cpl_scroll = 0;
+        self.form_error = None;
+        self.init_page_fields();
+    }
+
+    fn init_page_fields(&mut self) {
+        self.focused_field = None;
+        self.confirm_verdict = None;
+        self.picture_choice = None;
+        self.login_edited = false;
+        let u_opt = self.current_cpl_user().cloned();
+        match self.page {
+            CplPage::Name => {
+                let d = u_opt.as_ref().map(|u| u.display().to_string()).unwrap_or_default();
+                self.f_name = TextField::new(d, 100);
+                self.focused_field = Some("name".into());
+            }
+            CplPage::Password => {
+                self.f_new_pw.clear();
+                self.f_confirm_pw.clear();
+                self.f_hint.clear();
+                self.focused_field = Some("new_pw".into());
+            }
+            CplPage::Type => {
+                self.radio_type = if u_opt.as_ref().map(|u| u.admin()).unwrap_or(false) {
+                    A::ADMINISTRATOR
+                } else {
+                    A::STANDARD
+                };
+            }
+            CplPage::Create => {
+                self.f_display.clear();
+                self.f_login.clear();
+                self.f_new_pw.clear();
+                self.f_confirm_pw.clear();
+                self.f_hint.clear();
+                self.radio_type = A::STANDARD;
+                self.focused_field = Some("display".into());
+            }
+            CplPage::Confirm => {
+                self.f_typed.clear();
+                if let Some(u) = u_opt {
+                    let v = match self.delete_mode.as_str() {
+                        "keep" => rules::keep_files(&self.state, &u, self.state.helper),
+                        "leave" => rules::delete(&self.state, &u, false),
+                        _ => rules::delete(&self.state, &u, true),
+                    };
+                    if v.level == Level::Typed {
+                        self.focused_field = Some("typed".into());
+                    }
+                    self.confirm_verdict = Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn go_back(&mut self) {
+        if let Some((p, w, dm)) = self.history.pop() {
+            self.forward
+                .push((self.page, self.who.clone(), self.delete_mode.clone()));
+            self.page = p;
+            self.who = w;
+            self.delete_mode = dm;
+            self.cpl_scroll = 0;
+            self.form_error = None;
+            self.init_page_fields();
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some((p, w, dm)) = self.forward.pop() {
+            self.history
+                .push((self.page, self.who.clone(), self.delete_mode.clone()));
+            self.page = p;
+            self.who = w;
+            self.delete_mode = dm;
+            self.cpl_scroll = 0;
+            self.form_error = None;
+            self.init_page_fields();
+        }
+    }
+
+    fn go_up(&mut self) {
+        match self.page {
+            CplPage::Home | CplPage::Manage => {
+                let _ = Command::new("nfua-settings")
+                    .args(["--page", "control"])
+                    .spawn();
+            }
+            CplPage::User | CplPage::Create => self.navigate_cpl(CplPage::Manage, None, true),
+            CplPage::Confirm => {
+                let w = self.who.clone();
+                self.navigate_cpl(CplPage::Delete, w, true);
+            }
+            _ => {
+                let target = self
+                    .current_cpl_user()
+                    .map(|u| if u.me { CplPage::Home } else { CplPage::User })
+                    .unwrap_or(CplPage::Home);
+                let w = self.who.clone();
+                self.navigate_cpl(target, w, true);
+            }
+        }
+    }
+
+    fn open_user_props(&mut self, uname: &str) {
+        self.open_user_props_tab(uname, 0);
+    }
+
+    fn open_user_props_tab(&mut self, uname: &str, init_tab: usize) {
+        let Some(u) = self.state.user(uname).cloned() else {
+            return;
+        };
+        let desc = self
+            .state
+            .descriptions
+            .users
+            .get(&u.name)
+            .cloned()
+            .unwrap_or_default();
+        let mut desc_field = TextField::new(desc, 200);
+        desc_field.readonly = !self.state.helper;
+        let expiry = if (A::UID_MIN..=A::UID_MAX).contains(&u.uid) && !self.state.stand_in {
+            let mut ch = Changes::new(Bus::new(None), false);
+            ch.get_expiry(&u.name, false).ok()
+        } else {
+            None
+        };
+        let never_expires = expiry.as_ref().map(|e| e.never_expires).unwrap_or(true);
+        let cannot_change = expiry.as_ref().map(|e| e.cannot_change).unwrap_or(false);
+        let must_change = expiry.as_ref().map(|e| e.must_change).unwrap_or(false);
+        self.modal = Some(Modal::UserProps {
+            user_name: u.name.clone(),
+            tab: init_tab.min(2),
+            full: TextField::new(u.real_name.clone(), 100),
+            desc: desc_field,
+            must_change,
+            cannot_change,
+            never_expires,
+            disabled: u.locked,
+            expiry,
+            members: u.groups.clone(),
+            added: Vec::new(),
+            removed: Vec::new(),
+            error: None,
+        });
+        self.focused_field = if init_tab == 0 {
+            Some("modal_full".into())
+        } else {
+            None
+        };
+    }
+
+    fn open_group_props(&mut self, gname: Option<&str>) {
+        if let Some(name) = gname {
+            let Some(g) = self.state.group(name).cloned() else {
+                return;
+            };
+            let desc = self
+                .state
+                .descriptions
+                .groups
+                .get(&g.name)
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| g.description.clone());
+            let mut nf = TextField::new(g.name.clone(), names::MAX_LEN);
+            nf.readonly = true;
+            let mut df = TextField::new(desc, 200);
+            df.readonly = !self.state.helper;
+            self.modal = Some(Modal::GroupProps {
+                group_name: Some(g.name.clone()),
+                name_field: nf,
+                desc_field: df,
+                members: g.members.clone(),
+                added: Vec::new(),
+                removed: Vec::new(),
+                error: None,
+            });
+            self.focused_field = Some("modal_desc".into());
+        } else {
+            self.modal = Some(Modal::GroupProps {
+                group_name: None,
+                name_field: TextField::new("", names::MAX_LEN),
+                desc_field: TextField::new("", 200),
+                members: Vec::new(),
+                added: Vec::new(),
+                removed: Vec::new(),
+                error: None,
+            });
+            self.focused_field = Some("modal_gname".into());
+        }
+    }
+
+    fn open_password_modal(&mut self, uname: &str) {
+        self.modal = Some(Modal::PasswordModal {
+            user_name: uname.into(),
+            new_pw: TextField::password(256),
+            confirm_pw: TextField::password(256),
+            hint: TextField::new("", 200),
+            error: None,
+        });
+        self.focused_field = Some("modal_pw1".into());
+    }
+
+    fn open_add_user_modal(&mut self) {
+        self.modal = Some(Modal::AddUserModal {
+            display: TextField::new("", 100),
+            login: TextField::new("", names::MAX_LEN),
+            new_pw: TextField::password(256),
+            confirm_pw: TextField::password(256),
+            hint: TextField::new("", 200),
+            account_type: A::STANDARD,
+            login_edited: false,
+            error: None,
+        });
+        self.focused_field = Some("modal_disp".into());
+    }
+
+    fn open_delete_modal(&mut self, uname: &str) {
+        let choice = if self.state.helper { 0 } else { 2 };
+        self.modal = Some(Modal::DeleteModal {
+            user_name: uname.into(),
+            choice,
+            error: None,
+        });
+        self.focused_field = None;
+    }
+
+    fn open_autologin_modal(&mut self) {
+        let cur_auto = AL::effective().user;
+        let idx = self
+            .state
+            .users
+            .iter()
+            .position(|u| !cur_auto.is_empty() && u.name == cur_auto)
+            .or_else(|| self.state.users.iter().position(|u| u.me))
+            .unwrap_or_else(|| self.net_sel.min(self.state.users.len().saturating_sub(1)));
+        self.modal = Some(Modal::AutologinModal {
+            selected_idx: idx,
+            error: None,
+        });
+        self.focused_field = None;
+    }
+
+    fn open_warn(&mut self, title: &str, verdict: Verdict, go_text: &str, pending: PendingOp) {
+        if !verdict.ok {
+            self.modal = Some(Modal::Message {
+                title: title.into(),
+                body: verdict.reason.unwrap_or_else(|| "Action blocked.".into()),
+                is_error: false,
+            });
+            return;
+        }
+        if matches!(verdict.level, Level::Confirm | Level::Red | Level::Typed)
+            && verdict.warning.is_some()
+        {
+            let focus = if verdict.level == Level::Typed {
+                Some("modal_typed".into())
+            } else {
+                None
+            };
+            self.modal = Some(Modal::Warn {
+                title: title.into(),
+                verdict,
+                go_text: go_text.into(),
+                typed: TextField::new("", names::MAX_LEN),
+                problem: None,
+                pending,
+            });
+            self.focused_field = focus;
+        } else {
+            let target = verdict.target;
+            self.execute_pending(pending, Some(target));
+        }
+    }
+
+    fn execute_pending(&mut self, op: PendingOp, expect: Option<Vec<(String, Option<i64>)>>) {
+        if let Some(why) = self.gate_reason.clone() {
+            self.modal = Some(Modal::Message {
+                title: "User Accounts".into(),
+                body: why,
+                is_error: false,
+            });
+            return;
+        }
+        let mut ch = Changes::new(Bus::new(None), false);
+        ch.set_expect(expect);
+        let res = match op {
+            PendingOp::DeleteUser { login, files } => ch.delete(&login, &files).map(|_| ()),
+            PendingOp::SetType {
+                login,
+                account_type,
+            } => ch.set_account_type(&login, account_type).map(|_| ()),
+            PendingOp::SetPassword { login, pw, hint } => {
+                let p = if pw.is_empty() { None } else { Some(pw.as_str()) };
+                ch.set_password(&login, p, &hint).map(|_| ())
+            }
+            PendingOp::CreateUser {
+                display,
+                login,
+                account_type,
+                pw,
+                hint,
+            } => {
+                let p = if pw.is_empty() { None } else { Some(pw.as_str()) };
+                ch.create(&display, &login, account_type, p, &hint, None)
+                    .map(|_| ())
+            }
+            PendingOp::RenameUser { login, new_name } => {
+                ch.set_user_name(&login, &new_name).map(|_| ())
+            }
+            PendingOp::DeleteGroup { name } => ch.delete_group(&name).map(|_| ()),
+            PendingOp::SetAutologin { login } => ch.set_autologin(login.as_deref()).map(|_| ()),
+            PendingOp::ApplyUserProps {
+                login,
+                full,
+                desc,
+                locked,
+                expiry_chg,
+                must_change,
+                added,
+                removed,
+            } => {
+                let mut r = Ok(());
+                if let Some(f) = full {
+                    r = ch.set_real_name(&login, &f).map(|_| ());
+                }
+                if r.is_ok() {
+                    if let Some(d) = desc {
+                        r = ch.set_description("user", &login, &d).map(|_| ());
+                    }
+                }
+                if r.is_ok() {
+                    if let Some(l) = locked {
+                        r = ch.set_locked(&login, l).map(|_| ());
+                    }
+                }
+                if r.is_ok() {
+                    if let Some((never, cant, cur)) = expiry_chg {
+                        r = ch
+                            .set_expiry(&login, Some(never), Some(cant), Some(cur))
+                            .map(|_| ());
+                    }
+                }
+                if r.is_ok() {
+                    if let Some(mc) = must_change {
+                        r = ch.must_change(&login, mc).map(|_| ());
+                    }
+                }
+                for g in added {
+                    if r.is_ok() {
+                        r = ch.set_members(&g, &[login.clone()], &[]).map(|_| ());
+                    }
+                }
+                for g in removed {
+                    if r.is_ok() {
+                        r = ch.set_members(&g, &[], &[login.clone()]).map(|_| ());
+                    }
+                }
+                r
+            }
+            PendingOp::ApplyGroupProps {
+                name,
+                is_new,
+                desc,
+                added,
+                removed,
+            } => {
+                let mut r = if is_new {
+                    ch.create_group(&name, &desc).map(|_| ())
+                } else {
+                    ch.set_description("group", &name, &desc).map(|_| ())
+                };
+                if r.is_ok() && (!added.is_empty() || !removed.is_empty()) {
+                    r = ch.set_members(&name, &added, &removed).map(|_| ());
+                }
+                r
+            }
+        };
+
+        match res {
+            Ok(()) => {
+                self.dialog_changed = true;
+                self.modal = None;
+                self.refresh();
+                if self.dialog_only {
+                    self.should_quit = true;
+                } else if self.mode == ViewMode::Cpl && self.page.is_form() {
+                    let target = if matches!(self.page, CplPage::Delete | CplPage::Confirm) {
+                        CplPage::Manage
+                    } else if self.current_cpl_user().map(|u| u.me).unwrap_or(true) {
+                        CplPage::Home
+                    } else {
+                        CplPage::User
+                    };
+                    let w = self.who.clone();
+                    self.navigate_cpl(target, w, false);
+                }
+            }
+            Err(err) => {
+                self.modal = Some(Modal::Message {
+                    title: "User Accounts".into(),
+                    body: err.to_string(),
+                    is_error: matches!(err, C::ChangeError::Failed { .. }),
+                });
+            }
+        }
+    }
+
+    fn active_field_mut(&mut self) -> Option<&mut TextField> {
+        let key = self.focused_field.as_deref()?;
+        if let Some(ref mut modal) = self.modal {
+            return match modal {
+                Modal::Warn { typed, .. } if key == "modal_typed" => Some(typed),
+                Modal::UserProps { full, desc, .. } => match key {
+                    "modal_full" => Some(full),
+                    "modal_desc" => Some(desc),
+                    _ => None,
+                },
+                Modal::GroupProps {
+                    name_field,
+                    desc_field,
+                    ..
+                } => match key {
+                    "modal_gname" => Some(name_field),
+                    "modal_desc" => Some(desc_field),
+                    _ => None,
+                },
+                Modal::PasswordModal {
+                    new_pw,
+                    confirm_pw,
+                    hint,
+                    ..
+                } => match key {
+                    "modal_pw1" => Some(new_pw),
+                    "modal_pw2" => Some(confirm_pw),
+                    "modal_hint" => Some(hint),
+                    _ => None,
+                },
+                Modal::AddUserModal {
+                    display,
+                    login,
+                    new_pw,
+                    confirm_pw,
+                    hint,
+                    ..
+                } => match key {
+                    "modal_disp" => Some(display),
+                    "modal_login" => Some(login),
+                    "modal_pw1" => Some(new_pw),
+                    "modal_pw2" => Some(confirm_pw),
+                    "modal_hint" => Some(hint),
+                    _ => None,
+                },
+                Modal::RenameModal { new_field, .. } if key == "modal_rename" => Some(new_field),
+                _ => None,
+            };
+        }
+        match key {
+            "name" => Some(&mut self.f_name),
+            "display" => Some(&mut self.f_display),
+            "login" => Some(&mut self.f_login),
+            "new_pw" => Some(&mut self.f_new_pw),
+            "confirm_pw" => Some(&mut self.f_confirm_pw),
+            "hint" => Some(&mut self.f_hint),
+            "typed" => Some(&mut self.f_typed),
+            _ => None,
+        }
+    }
+
+    fn sync_auto_login_suggestion(&mut self) {
+        let taken: Vec<String> = self
+            .state
+            .users
+            .iter()
+            .chain(self.state.system_users.iter())
+            .map(|u| u.name.clone())
+            .collect();
+        if let Some(Modal::AddUserModal {
+            display,
+            login,
+            login_edited,
+            ..
+        }) = &mut self.modal
+        {
+            if !*login_edited {
+                let d = display.value.trim();
+                login.set_text(if d.is_empty() {
+                    String::new()
+                } else {
+                    names::login_from(d, &taken)
+                });
+            }
+            return;
+        }
+        if self.page == CplPage::Create && !self.login_edited {
+            let d = self.f_display.value.trim();
+            self.f_login.set_text(if d.is_empty() {
+                String::new()
+            } else {
+                names::login_from(d, &taken)
+            });
+        }
+    }
+
+    fn status_map(&self) -> Map<String, Value> {
+        let (mode, _) = self.effective_theme();
+        let mut m = Map::new();
+        m.insert("visible".into(), json!(true));
+        m.insert(
+            "mode".into(),
+            json!(match self.mode {
+                ViewMode::Cpl => "cpl",
+                ViewMode::Lusrmgr => "lusrmgr",
+                ViewMode::Netplwiz => "netplwiz",
+            }),
+        );
+        m.insert("page".into(), json!(self.page.as_str()));
+        m.insert("who".into(), json!(self.who));
+        m.insert(
+            "users".into(),
+            json!(self
+                .state
+                .users
+                .iter()
+                .map(|u| u.name.clone())
+                .collect::<Vec<_>>()),
+        );
+        m.insert("me".into(), json!(self.state.me_name));
+        m.insert("helper".into(), json!(self.state.helper));
+        m.insert("changes_allowed".into(), json!(self.gate_reason.is_none()));
+        m.insert("gate".into(), json!(self.gate_reason));
+        m.insert("theme".into(), json!(mode.as_str()));
+        m.insert("theme_which".into(), json!("apps"));
+        m.insert("errors".into(), json!(self.state.errors));
+        m
+    }
+
+    fn handle_ipc_line(&mut self, line: &str) -> String {
+        if line == "DO refresh" || line.starts_with("DO refresh ") {
+            self.refresh();
+            return "OK".into();
+        }
+        let keys = app_keys();
+        let settings_map = self.settings.to_map();
+        let status_map = self.status_map();
+        let mut applied: Vec<(String, Value)> = Vec::new();
+        if let Some(reply) = cli::serve_hook(
+            line,
+            &keys,
+            || settings_map.clone(),
+            |k, v| {
+                applied.push((k.to_string(), v));
+                Ok(())
+            },
+            || status_map.clone(),
+        ) {
+            for (k, v) in applied {
+                match k.as_str() {
+                    "theme" => {
+                        if let Some(s) = v.as_str() {
+                            self.settings.theme = s.into();
+                            self.settings.save_key("theme", json!(s));
+                        }
+                    }
+                    "show_all_groups" => {
+                        if let Some(b) = v.as_bool() {
+                            self.settings.show_all_groups = b;
+                            self.settings.save_key("show_all_groups", json!(b));
+                        }
+                    }
+                    "show_system_accounts" => {
+                        if let Some(b) = v.as_bool() {
+                            self.settings.show_system_accounts = b;
+                            self.settings.save_key("show_system_accounts", json!(b));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return reply;
+        }
+        if line == "PING" {
+            return "PONG".into();
+        }
+        if line == "QUIT" {
+            self.should_quit = true;
+            return "OK".into();
+        }
+        if let Some(rest) = line.strip_prefix("PAGE\t") {
+            let mut parts = rest.splitn(2, '\t');
+            let p = CplPage::from_str(parts.next().unwrap_or("home"));
+            let w = parts.next().filter(|s| !s.is_empty()).map(String::from);
+            self.navigate_cpl(p, w, true);
+            return "OK".into();
+        }
+        if line == "NETPLWIZ" {
+            self.mode = ViewMode::Netplwiz;
+            return "OK".into();
+        }
+        if let Some(rest) = line.strip_prefix("LUSRMGR") {
+            let node = rest.trim_start_matches('\t');
+            self.mode = ViewMode::Lusrmgr;
+            self.lusr_node = if node == "groups" {
+                LusrNode::Groups
+            } else {
+                LusrNode::Users
+            };
+            return "OK".into();
+        }
+        if let Some(node) = line.strip_prefix("SELECT\t") {
+            self.mode = ViewMode::Lusrmgr;
+            self.lusr_node = if node == "groups" {
+                LusrNode::Groups
+            } else {
+                LusrNode::Users
+            };
+            return "OK".into();
+        }
+        "ERR unknown command".into()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+fn render(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    scale: f32,
+) {
+    let pal = app.palette();
+    app.hits.clear();
+    app.menubar_rects.clear();
+
+    match app.mode {
+        ViewMode::Cpl => render_cpl(app, surf, text, icons, scale, &pal),
+        ViewMode::Lusrmgr => render_lusrmgr(app, surf, text, icons, scale, &pal),
+        ViewMode::Netplwiz => render_netplwiz(app, surf, text, icons, scale, &pal),
+    }
+
+    if app.modal.is_some() {
+        surf.dim_all(110);
+        render_modal(app, surf, text, icons, scale, &pal);
+    }
+}
+
+fn render_cpl(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    scale: f32,
+    pal: &Palette,
+) {
+    let w = surf.width() as i32;
+    let h = surf.height() as i32;
+    let t = px(1.0, scale).max(1);
+    let ic16 = px(16.0, scale);
+    let addr_h = px(44.0, scale);
+    let nav_w = px(220.0, scale);
+    let body_y = addr_h;
+    let body_h = (h - body_y).max(1);
+
+    surf.clear(pal.cp_page);
+
+    // 1. Main scrollable content area (rendered first so header/sidebar clip scroll cleanly and
+    //    take hit-test priority via reverse hit lookup)
+    let px0 = nav_w + px(24.0, scale);
+    let content_w = (w - px0 - px(24.0, scale)).max(px(280.0, scale));
+    let mut py = body_y + px(16.0, scale) - app.cpl_scroll;
+
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(ref g) = app.gate_reason {
+        notes.push(g.clone());
+    }
+    for e in app.state.errors.iter().take(2) {
+        notes.push(e.clone());
+    }
+    if !notes.is_empty() {
+        let joined = notes.join("\n");
+        let lines = widgets::wrap_lines(
+            text,
+            &joined,
+            content_w - px(48.0, scale),
+            12.0,
+            scale,
+            FontRole::UiRegular,
+        );
+        let lh = px(17.0, scale);
+        let bh = (lines.len() as i32) * lh + px(18.0, scale);
+        let rad = ModernTokens::radius_px(pal.tok.r_card, content_w, bh, scale);
+        fill_rounded_rect(surf, px0, py, content_w, bh, rad, pal.cp_warn_bg);
+        stroke_rounded_rect(surf, px0, py, content_w, bh, rad, t, pal.cp_warn_line);
+        pictures::draw_glyph(
+            surf,
+            "info",
+            px0 + px(12.0, scale),
+            py + (bh - ic16) / 2,
+            ic16,
+            pal,
+            true,
+        );
+        widgets::draw_wrapped_text(
+            surf,
+            text,
+            px0 + px(36.0, scale),
+            py + px(9.0, scale),
+            content_w - px(48.0, scale),
+            &joined,
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            pal.cp_text,
+        );
+        py += bh + px(12.0, scale);
+    }
+
+    match app.page {
+        CplPage::Home => render_cpl_home(app, surf, text, icons, px0, py, content_w, scale, pal),
+        CplPage::Manage => render_cpl_manage(app, surf, text, icons, px0, py, content_w, scale, pal),
+        CplPage::User => render_cpl_user(app, surf, text, icons, px0, py, content_w, scale, pal),
+        CplPage::Name => render_cpl_name(app, surf, text, icons, px0, py, content_w, scale, pal),
+        CplPage::Password => {
+            render_cpl_password(app, surf, text, icons, px0, py, content_w, scale, pal)
+        }
+        CplPage::Picture => {
+            render_cpl_picture(app, surf, text, icons, px0, py, content_w, scale, pal)
+        }
+        CplPage::Type => render_cpl_type(app, surf, text, icons, px0, py, content_w, scale, pal),
+        CplPage::Create => render_cpl_create(app, surf, text, icons, px0, py, content_w, scale, pal),
+        CplPage::Delete => render_cpl_delete(app, surf, text, icons, px0, py, content_w, scale, pal),
+        CplPage::Confirm => {
+            render_cpl_confirm(app, surf, text, icons, px0, py, content_w, scale, pal)
+        }
+    }
+
+    // 2. Left Navigation Sidebar (Code C nav pills on Titanium Neon sidebar)
+    surf.fill_rect(0, body_y, nav_w, body_h, pal.cp_nav);
+    surf.fill_rect(nav_w - t, body_y, t, body_h, pal.cp_nav_line);
+
+    let nx = px(12.0, scale);
+    let nw = nav_w - px(24.0, scale);
+    let mut ny = body_y + px(14.0, scale);
+    let pill_h = px(34.0, scale);
+    let sec_h = px(18.0, scale);
+
+    widgets::draw_text_vcenter(
+        surf,
+        text,
+        nx + px(10.0, scale),
+        ny,
+        sec_h,
+        nx + nw,
+        "ACCOUNTS",
+        10.5,
+        scale,
+        FontRole::UiBold,
+        pal.cp_dim,
+    );
+    ny += sec_h + px(6.0, scale);
+
+    let cur_is_me = app.current_cpl_user().map(|u| u.me).unwrap_or(true);
+    let on_your = app.page == CplPage::Home
+        || (matches!(
+            app.page,
+            CplPage::Name | CplPage::Password | CplPage::Picture | CplPage::Type
+        ) && cur_is_me);
+    let on_users = !on_your;
+
+    let user_count = app.state.users.len();
+    let group_count = app.lusr_groups().len();
+
+    let primary_nav = [
+        (
+            "Your Account",
+            None,
+            on_your,
+            HitAction::CplPage(CplPage::Home, None),
+        ),
+        (
+            "Other Users",
+            Some(user_count),
+            on_users,
+            HitAction::CplPage(CplPage::Manage, None),
+        ),
+        (
+            "Groups",
+            Some(group_count),
+            false,
+            HitAction::NavLink("lusrmgr_groups".into()),
+        ),
+    ];
+    for (lbl, cnt, active, act) in primary_nav {
+        let r = Rect::new(nx, ny, nw, pill_h);
+        let hov = app.hover_idx == Some(app.hits.len());
+        widgets::draw_nav_pill(surf, text, r, lbl, cnt, active, hov, scale, pal);
+        app.hits.push(HitRegion {
+            rect: r,
+            action: act,
+            cursor: CursorKind::Pointer,
+            enabled: true,
+        });
+        ny += pill_h + px(4.0, scale);
+    }
+
+    ny += px(10.0, scale);
+    surf.fill_rect(nx + px(6.0, scale), ny, nw - px(12.0, scale), t, pal.line);
+    ny += px(12.0, scale);
+
+    widgets::draw_text_vcenter(
+        surf,
+        text,
+        nx + px(10.0, scale),
+        ny,
+        sec_h,
+        nx + nw,
+        "ADVANCED",
+        10.5,
+        scale,
+        FontRole::UiBold,
+        pal.cp_dim,
+    );
+    ny += sec_h + px(6.0, scale);
+
+    let tool_nav = [
+        ("Local Users & Groups", "lusrmgr"),
+        ("Sign-in Options (netplwiz)", "netplwiz"),
+        ("PC Settings", "pcsettings"),
+        ("Control Panel Home", "controlpanel"),
+    ];
+    for (lbl, href) in tool_nav {
+        let r = Rect::new(nx, ny, nw, px(32.0, scale));
+        let hov = app.hover_idx == Some(app.hits.len());
+        widgets::draw_nav_pill(surf, text, r, lbl, None, false, hov, scale, pal);
+        app.hits.push(HitRegion {
+            rect: r,
+            action: HitAction::NavLink(href.into()),
+            cursor: CursorKind::Pointer,
+            enabled: true,
+        });
+        ny += px(35.0, scale);
+    }
+
+    // 3. Top Header Bar (clean Titanium Neon bar with rounded nav pills & breadcrumbs)
+    surf.fill_rect(0, 0, w, addr_h, pal.cp_addr);
+    surf.fill_rect(0, addr_h - t, w, t, pal.cp_addr_line);
+
+    let mut ax = px(12.0, scale);
+    let btn_sz = px(28.0, scale);
+    let by = (addr_h - btn_sz) / 2;
+    let btn_rad = ModernTokens::radius_px(pal.tok.r_pill, btn_sz, btn_sz, scale);
+    let nav_btns = [
+        ("back", HitAction::Back, !app.history.is_empty()),
+        ("forward", HitAction::Forward, !app.forward.is_empty()),
+        ("up", HitAction::Up, true),
+    ];
+    for (glyph, act, en) in nav_btns {
+        let r = Rect::new(ax, by, btn_sz, btn_sz);
+        let idx = app.hits.len();
+        if en && app.hover_idx == Some(idx) {
+            fill_rounded_rect(surf, r.x, r.y, r.w, r.h, btn_rad, pal.button_hover);
+            stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, btn_rad, t, pal.tb_hover_border);
+        } else if en {
+            fill_rounded_rect(surf, r.x, r.y, r.w, r.h, btn_rad, pal.tok.card);
+            stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, btn_rad, t, pal.tok.border);
+        }
+        pictures::draw_glyph(
+            surf,
+            glyph,
+            r.x + (btn_sz - ic16) / 2,
+            r.y + (btn_sz - ic16) / 2,
+            ic16,
+            pal,
+            en,
+        );
+        app.hits.push(HitRegion {
+            rect: r,
+            action: act,
+            cursor: if en { CursorKind::Pointer } else { CursorKind::Arrow },
+            enabled: en,
+        });
+        ax += btn_sz + px(6.0, scale);
+    }
+
+    ax += px(6.0, scale);
+    let app_ic = px(20.0, scale);
+    pictures::draw_app_icon(surf, icons, ax, (addr_h - app_ic) / 2, app_ic, pal);
+    ax += app_ic + px(8.0, scale);
+
+    // Right side: Refresh pill button + optional Read-only badge
+    let ref_lbl = "Refresh";
+    let ref_w = text.measure_width(ref_lbl, 11.5, scale, FontRole::UiRegular) + px(38.0, scale);
+    let ref_h = px(28.0, scale);
+    let ref_r = Rect::new(w - px(14.0, scale) - ref_w, (addr_h - ref_h) / 2, ref_w, ref_h);
+    let ref_idx = app.hits.len();
+    let ref_hov = app.hover_idx == Some(ref_idx);
+    let ref_rad = ModernTokens::radius_px(pal.tok.r_pill, ref_r.w, ref_r.h, scale);
+    fill_rounded_rect(
+        surf,
+        ref_r.x,
+        ref_r.y,
+        ref_r.w,
+        ref_r.h,
+        ref_rad,
+        if ref_hov { pal.button_hover } else { pal.tok.card },
+    );
+    stroke_rounded_rect(
+        surf,
+        ref_r.x,
+        ref_r.y,
+        ref_r.w,
+        ref_r.h,
+        ref_rad,
+        t,
+        if ref_hov { pal.tok.border_strong } else { pal.tok.border },
+    );
+    pictures::draw_glyph(
+        surf,
+        "refresh",
+        ref_r.x + px(10.0, scale),
+        ref_r.y + (ref_h - ic16) / 2,
+        ic16,
+        pal,
+        true,
+    );
+    widgets::draw_text_vcenter(
+        surf,
+        text,
+        ref_r.x + px(28.0, scale),
+        ref_r.y,
+        ref_h,
+        ref_r.x + ref_r.w - px(6.0, scale),
+        ref_lbl,
+        11.5,
+        scale,
+        FontRole::UiRegular,
+        pal.text,
+    );
+    app.hits.push(HitRegion {
+        rect: ref_r,
+        action: HitAction::Refresh,
+        cursor: CursorKind::Pointer,
+        enabled: true,
+    });
+
+    let mut right_edge = ref_r.x - px(10.0, scale);
+    if app.gate_reason.is_some() {
+        let ro_w = text.measure_width("Read-only", 11.0, scale, FontRole::UiBold) + px(28.0, scale);
+        let ro_x = right_edge - ro_w;
+        if ro_x > ax + px(100.0, scale) {
+            widgets::draw_pill_badge(
+                surf,
+                text,
+                ro_x,
+                (addr_h - px(22.0, scale)) / 2,
+                "Read-only",
+                pal.pill_warn_bg,
+                pal.pill_warn_fg,
+                Some(pal.tok.warning),
+                scale,
+                pal,
+            );
+            right_edge = ro_x - px(10.0, scale);
+        }
+    }
+
+    // Breadcrumb text
+    let mut crumbs = vec!["User Accounts"];
+    let cur_u = app.current_cpl_user().cloned();
+    if app.page != CplPage::Home {
+        let not_me = cur_u.as_ref().map(|u| !u.me).unwrap_or(false);
+        if matches!(
+            app.page,
+            CplPage::Manage | CplPage::User | CplPage::Create | CplPage::Delete | CplPage::Confirm
+        ) || not_me
+        {
+            crumbs.push("Other Users");
+        }
+        if !matches!(app.page, CplPage::Manage | CplPage::Home | CplPage::Create) && not_me {
+            crumbs.push(cur_u.as_ref().map(|u| u.display()).unwrap_or("Account"));
+        }
+        if !matches!(app.page, CplPage::Manage | CplPage::User | CplPage::Home) {
+            crumbs.push(app.page.title());
+        }
+    }
+    let crumb_str = crumbs.join("  ›  ");
+    widgets::draw_text_vcenter(
+        surf,
+        text,
+        ax,
+        0,
+        addr_h,
+        right_edge,
+        &crumb_str,
+        13.0,
+        scale,
+        FontRole::UiBold,
+        pal.cp_text,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cpl_heading(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    x: i32,
+    y: i32,
+    max_w: i32,
+    heading: &str,
+    scale: f32,
+    pal: &Palette,
+) -> i32 {
+    let h = widgets::draw_wrapped_text(
+        surf,
+        text,
+        x,
+        y,
+        max_w,
+        heading,
+        18.5,
+        scale,
+        FontRole::UiBold,
+        pal.cp_head,
+    );
+    y + h + px(12.0, scale)
+}
+
+fn user_status_dot(u: &User, pal: &Palette) -> (u8, u8, u8) {
+    if u.locked {
+        pal.tok.danger
+    } else if u.signed_in || u.me {
+        pal.tok.success
+    } else {
+        pal.tok.muted
+    }
+}
+
+/// Draw semantic Code C role/status pills for `u`, wrapping cleanly within `max_x`.
+/// Returns the bottom Y after the last pill row.
+#[allow(clippy::too_many_arguments)]
+fn draw_user_role_pills(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    u: &User,
+    auto_user: &str,
+    x: i32,
+    y: i32,
+    max_x: i32,
+    scale: f32,
+    pal: &Palette,
+) -> i32 {
+    let gap_x = px(6.0, scale);
+    let gap_y = px(6.0, scale);
+    let pill_h = px(22.0, scale);
+
+    let mut pills: Vec<(&str, (u8, u8, u8), (u8, u8, u8), Option<(u8, u8, u8)>)> = Vec::new();
+    if u.admin() {
+        pills.push((
+            "Administrator",
+            pal.pill_admin_bg,
+            pal.pill_admin_fg,
+            Some(pal.accent),
+        ));
+    } else {
+        pills.push(("Standard", pal.pill_std_bg, pal.pill_std_fg, None));
+    }
+    if u.me {
+        pills.push((
+            "Current Session",
+            pal.pill_signed_bg,
+            pal.pill_signed_fg,
+            Some(pal.tok.success),
+        ));
+    } else if u.signed_in {
+        pills.push((
+            "Signed in",
+            pal.pill_signed_bg,
+            pal.pill_signed_fg,
+            Some(pal.tok.success),
+        ));
+    }
+    if u.locked {
+        pills.push((
+            "Disabled",
+            pal.pill_danger_bg,
+            pal.pill_danger_fg,
+            Some(pal.tok.danger),
+        ));
+    } else if u.password_mode == A::MODE_NONE {
+        pills.push((
+            "No password",
+            pal.pill_warn_bg,
+            pal.pill_warn_fg,
+            Some(pal.tok.warning),
+        ));
+    }
+    if u.autologin || (!auto_user.is_empty() && auto_user == u.name) {
+        pills.push((
+            "Auto sign-in",
+            pal.pill_admin_bg,
+            pal.pill_admin_fg,
+            Some(pal.accent),
+        ));
+    }
+
+    let mut cx = x;
+    let mut cy = y;
+    for (lbl, bg, fg, dot) in pills {
+        let dot_extra = if dot.is_some() {
+            px(6.0, scale).max(5) + px(5.0, scale)
+        } else {
+            0
+        };
+        let pw =
+            px(18.0, scale) + dot_extra + text.measure_width(lbl, 11.0, scale, FontRole::UiBold);
+        if cx > x && cx + pw > max_x {
+            cx = x;
+            cy += pill_h + gap_y;
+        }
+        let (drawn_w, _) =
+            widgets::draw_pill_badge(surf, text, cx, cy, lbl, bg, fg, dot, scale, pal);
+        cx += drawn_w + gap_x;
+    }
+    cy + pill_h
+}
+
+/// Draw a horizontal wrapping row of Code C full-pill buttons. Returns bottom Y.
+#[allow(clippy::too_many_arguments)]
+fn draw_pill_action_row(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    x: i32,
+    y: i32,
+    max_w: i32,
+    actions: &[(&str, bool, bool, bool, HitAction)], // (label, shield, enabled, is_primary, action)
+    scale: f32,
+    pal: &Palette,
+) -> i32 {
+    let bh = px(30.0, scale);
+    let gap_x = px(8.0, scale);
+    let gap_y = px(8.0, scale);
+    let mut cx = x;
+    let mut cy = y;
+    for (lbl, shield, en, primary, act) in actions {
+        let role = if *primary {
+            FontRole::UiBold
+        } else {
+            FontRole::UiRegular
+        };
+        let tw = text.measure_width(lbl, 12.0, scale, role);
+        let sh_extra = if *shield { px(20.0, scale) } else { 0 };
+        let bw = (tw + sh_extra + px(26.0, scale)).max(px(96.0, scale));
+        if cx > x && cx + bw > x + max_w {
+            cx = x;
+            cy += bh + gap_y;
+        }
+        let r = Rect::new(cx, cy, bw, bh);
+        let hov = *en && app.hover_idx == Some(app.hits.len());
+        widgets::draw_button(
+            surf, text, icons, r, lbl, *shield, *en, hov, *primary, scale, pal,
+        );
+        app.hits.push(HitRegion {
+            rect: r,
+            action: act.clone(),
+            cursor: if *en {
+                CursorKind::Pointer
+            } else {
+                CursorKind::Arrow
+            },
+            enabled: *en,
+        });
+        cx += bw + gap_x;
+    }
+    cy + bh
+}
+
+/// Draw a Code C user card (clickable elevated `draw_card` on Manage, or compact `tok.card2`
+/// summary strip inside form cards).
+#[allow(clippy::too_many_arguments)]
+fn draw_user_tile(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    u: &User,
+    x: i32,
+    y: i32,
+    w: i32,
+    avatar_logical: f32,
+    clickable: bool,
+    scale: f32,
+    pal: &Palette,
+) -> i32 {
+    let auto_user = AL::effective().user;
+    let av = px(avatar_logical, scale);
+    let pad = px(14.0, scale);
+    let name_h = px(20.0, scale);
+    let handle_h = px(16.0, scale);
+    let pills_est = px(26.0, scale);
+    let text_block_h = name_h + handle_h + px(6.0, scale) + pills_est;
+    let card_h = av.max(text_block_h) + pad * 2;
+    let bw = px(1.0, scale).max(1);
+
+    let bg_for_cutout = if clickable {
+        let r = Rect::new(x, y, w, card_h);
+        let hov = app.hover_idx == Some(app.hits.len());
+        if hov {
+            let rad = ModernTokens::radius_px(pal.tok.r_card, r.w, r.h, scale);
+            fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, pal.tile_hover);
+            stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bw, pal.accent);
+        } else {
+            draw_card(surf, r.x, r.y, r.w, r.h, scale, &pal.tok);
+        }
+        app.hits.push(HitRegion {
+            rect: r,
+            action: HitAction::CplPage(
+                if u.me { CplPage::Home } else { CplPage::User },
+                Some(u.name.clone()),
+            ),
+            cursor: CursorKind::Pointer,
+            enabled: true,
+        });
+        if hov { pal.tile_hover } else { pal.tok.card }
+    } else {
+        let rad = ModernTokens::radius_px(pal.tok.r_input, w, card_h, scale);
+        fill_rounded_rect(surf, x, y, w, card_h, rad, pal.tok.card2);
+        stroke_rounded_rect(surf, x, y, w, card_h, rad, bw, pal.tok.border);
+        pal.tok.card2
+    };
+
+    let pic_x = x + pad;
+    let pic_y = y + (card_h - av) / 2;
+    let dot_col = user_status_dot(u, pal);
+    pictures::draw_circular_avatar(
+        surf,
+        text,
+        icons,
+        &u.icon,
+        u.display(),
+        pic_x,
+        pic_y,
+        av,
+        scale,
+        u.locked,
+        if u.me { Some(pal.accent) } else { None },
+        Some((dot_col, bg_for_cutout)),
+        true,
+        pal,
+    );
+
+    let tx = pic_x + av + px(14.0, scale);
+    let clip_x = x + w - pad;
+    let mut ty = y + pad;
+    widgets::draw_text_vcenter(
+        surf,
+        text,
+        tx,
+        ty,
+        name_h,
+        clip_x,
+        u.display(),
+        14.0,
+        scale,
+        FontRole::UiBold,
+        pal.cp_text,
+    );
+    ty += name_h;
+    let sub = format!("@{}  ·  {}", u.name, u.password_text());
+    widgets::draw_text_vcenter(
+        surf,
+        text,
+        tx,
+        ty,
+        handle_h,
+        clip_x,
+        &sub,
+        11.5,
+        scale,
+        FontRole::UiRegular,
+        pal.cp_dim,
+    );
+    ty += handle_h + px(6.0, scale);
+    let _ = draw_user_role_pills(surf, text, u, &auto_user, tx, ty, clip_x, scale, pal);
+    card_h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_info_box(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    x: i32,
+    y: i32,
+    w: i32,
+    msg: &str,
+    kind: &str, // "info" | "red" | "block"
+    scale: f32,
+    pal: &Palette,
+) -> i32 {
+    let t = px(1.0, scale).max(1);
+    let (bg, bdr, glyph, ic_sz) = match kind {
+        "red" => (pal.red_bg, pal.red_line, "warning", px(20.0, scale)),
+        "block" => (pal.tok.card2, pal.tok.border_strong, "info", px(16.0, scale)),
+        _ => (pal.cp_busy_bg, pal.cp_busy_line, "info", px(16.0, scale)),
+    };
+    let text_x = x + px(12.0, scale) + ic_sz + px(10.0, scale);
+    let text_w = (w - (text_x - x) - px(12.0, scale)).max(px(120.0, scale));
+    let lines = widgets::wrap_lines(text, msg, text_w, 12.0, scale, FontRole::UiRegular);
+    let lh = px(17.5, scale);
+    let box_h = ((lines.len() as i32) * lh).max(ic_sz) + px(18.0, scale);
+    let rad = ModernTokens::radius_px(pal.tok.r_input, w, box_h, scale);
+    fill_rounded_rect(surf, x, y, w, box_h, rad, bg);
+    stroke_rounded_rect(surf, x, y, w, box_h, rad, t, bdr);
+    pictures::draw_glyph(
+        surf,
+        glyph,
+        x + px(12.0, scale),
+        y + px(9.0, scale),
+        ic_sz,
+        pal,
+        true,
+    );
+    widgets::draw_wrapped_text(
+        surf,
+        text,
+        text_x,
+        y + px(9.0, scale),
+        text_w,
+        msg,
+        12.0,
+        scale,
+        FontRole::UiRegular,
+        pal.cp_text,
+    );
+    y + box_h + px(12.0, scale)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cpl_home(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    scale: f32,
+    pal: &Palette,
+) {
+    let Some(me) = app.state.me().cloned() else {
+        y = draw_cpl_heading(surf, text, x, y, w, "User Accounts", scale, pal);
+        widgets::draw_wrapped_text(
+            surf,
+            text,
+            x,
+            y,
+            w,
+            "The accounts could not be read.",
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            pal.cp_text,
+        );
+        return;
+    };
+
+    let auto_user = AL::effective().user;
+    let can = app.gate_reason.is_none();
+    let pad = px(16.0, scale);
+    let t = px(1.0, scale).max(1);
+
+    // -----------------------------------------------------------------------
+    // 1. Hero Profile Card (12 lpx elevated C6 Titanium Neon card)
+    // -----------------------------------------------------------------------
+    let av_sz = px(76.0, scale);
+    let type_blocked = me.admin() && rules::last_admin(&app.state, &me);
+    let inner_x = x + pad;
+    let inner_w = w - pad * 2;
+    let info_x = inner_x + av_sz + px(16.0, scale);
+    let info_w = (inner_w - av_sz - px(16.0, scale)).max(px(160.0, scale));
+
+    // Estimate hero height dynamically for narrow vs wide viewports
+    let hero_actions_w = px(480.0, scale);
+    let hero_btn_rows = if inner_w < hero_actions_w { 2 } else { 1 };
+    let hero_h = pad
+        + av_sz
+        + px(14.0, scale)
+        + hero_btn_rows * px(30.0, scale)
+        + (hero_btn_rows - 1) * px(8.0, scale)
+        + if type_blocked { px(20.0, scale) } else { 0 }
+        + pad;
+
+    draw_card(surf, x, y, w, hero_h, scale, &pal.tok);
+
+    // Clickable circular avatar with accent ring + emerald online dot
+    let av_r = Rect::new(inner_x, y + pad, av_sz, av_sz);
+    let av_hov = app.hover_idx == Some(app.hits.len());
+    pictures::draw_circular_avatar(
+        surf,
+        text,
+        icons,
+        &me.icon,
+        me.display(),
+        av_r.x,
+        av_r.y,
+        av_sz,
+        scale,
+        me.locked,
+        Some(if av_hov { pal.accent_hover } else { pal.accent }),
+        Some((user_status_dot(&me, pal), pal.tok.card)),
+        false,
+        pal,
+    );
+    app.hits.push(HitRegion {
+        rect: av_r,
+        action: HitAction::CplPage(CplPage::Picture, Some(me.name.clone())),
+        cursor: CursorKind::Pointer,
+        enabled: true,
+    });
+
+    // Bold Full Name + @username + UID
+    let mut ty = y + pad + px(2.0, scale);
+    let name_h = px(24.0, scale);
+    let name_w = widgets::draw_text_vcenter(
+        surf,
+        text,
+        info_x,
+        ty,
+        name_h,
+        inner_x + inner_w,
+        me.display(),
+        19.0,
+        scale,
+        FontRole::UiBold,
+        pal.text,
+    );
+    let handle = format!("@{}  ·  UID {}", me.name, me.uid);
+    let hx = info_x + name_w + px(10.0, scale);
+    if hx + px(80.0, scale) < inner_x + inner_w {
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            hx,
+            ty + px(2.0, scale),
+            name_h,
+            inner_x + inner_w,
+            &handle,
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+        ty += name_h + px(6.0, scale);
+    } else {
+        ty += name_h + px(2.0, scale);
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            info_x,
+            ty,
+            px(16.0, scale),
+            inner_x + inner_w,
+            &handle,
+            11.5,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+        ty += px(20.0, scale);
+    }
+
+    // Semantic role pills
+    let _ = draw_user_role_pills(
+        surf,
+        text,
+        &me,
+        &auto_user,
+        info_x,
+        ty,
+        info_x + info_w,
+        scale,
+        pal,
+    );
+
+    // Quick full-pill actions row inside Hero Card
+    let act_y = y + pad + av_sz + px(14.0, scale);
+    let after_btns = draw_pill_action_row(
+        app,
+        surf,
+        text,
+        icons,
+        inner_x,
+        act_y,
+        inner_w,
+        &[
+            (
+                "Change password…",
+                true,
+                true,
+                true,
+                HitAction::CplPage(CplPage::Password, Some(me.name.clone())),
+            ),
+            (
+                "Change picture…",
+                false,
+                true,
+                false,
+                HitAction::CplPage(CplPage::Picture, Some(me.name.clone())),
+            ),
+            (
+                "Edit name…",
+                false,
+                true,
+                false,
+                HitAction::CplPage(CplPage::Name, Some(me.name.clone())),
+            ),
+            (
+                "Account type…",
+                true,
+                !type_blocked,
+                false,
+                HitAction::CplPage(CplPage::Type, Some(me.name.clone())),
+            ),
+        ],
+        scale,
+        pal,
+    );
+    if type_blocked {
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            inner_x,
+            after_btns + px(4.0, scale),
+            px(16.0, scale),
+            inner_x + inner_w,
+            "Only administrator on this PC — promote another account before changing your account type.",
+            11.0,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+    }
+    y += hero_h + px(12.0, scale);
+
+    // -----------------------------------------------------------------------
+    // 2. Sign-in & Autologin Card (12 lpx elevated card + pill toggle switch)
+    // -----------------------------------------------------------------------
+    let auto_on = !auto_user.is_empty();
+    let blockers = AL::blockers();
+    let status_line = if auto_on {
+        format!("Automatic sign-in is enabled for @{auto_user}. Takes effect at next startup.")
+    } else {
+        "Password sign-in is required at startup (automatic sign-in is off).".to_string()
+    };
+    let keyring_note = "Your login keyring keeps its own password so saved browser and app \
+        sign-ins stay unlocked. The lock screen still protects your session when locked.";
+    let note_lines = widgets::wrap_lines(
+        text,
+        keyring_note,
+        inner_w,
+        11.5,
+        scale,
+        FontRole::UiRegular,
+    );
+    let status_lines = widgets::wrap_lines(
+        text,
+        &status_line,
+        inner_w - if app.state.users.len() > 1 { px(140.0, scale) } else { 0 },
+        12.0,
+        scale,
+        FontRole::UiRegular,
+    );
+    let blocker_h = if blockers.is_empty() { 0 } else { px(22.0, scale) };
+    let sign_h = pad
+        + px(26.0, scale)
+        + px(6.0, scale)
+        + (status_lines.len() as i32) * px(16.5, scale)
+        + px(6.0, scale)
+        + (note_lines.len() as i32) * px(16.0, scale)
+        + blocker_h
+        + pad;
+
+    draw_card(surf, x, y, w, sign_h, scale, &pal.tok);
+    let mut sy = y + pad;
+    let tog_r = widgets::draw_toggle_row(
+        surf,
+        text,
+        inner_x,
+        sy,
+        inner_w,
+        "Automatic Sign-in",
+        auto_on,
+        can,
+        scale,
+        pal,
+    );
+    app.hits.push(HitRegion {
+        rect: tog_r,
+        action: HitAction::ToggleAutologin,
+        cursor: if can {
+            CursorKind::Pointer
+        } else {
+            CursorKind::Arrow
+        },
+        enabled: can,
+    });
+    sy += tog_r.h + px(6.0, scale);
+
+    let mut status_max_w = inner_w;
+    if app.state.users.len() > 1 {
+        let ch_lbl = "Choose account…";
+        let ch_w = text.measure_width(ch_lbl, 11.5, scale, FontRole::UiRegular) + px(24.0, scale);
+        let ch_h = px(26.0, scale);
+        let ch_r = Rect::new(inner_x + inner_w - ch_w, sy - px(2.0, scale), ch_w, ch_h);
+        let ch_hov = can && app.hover_idx == Some(app.hits.len());
+        widgets::draw_button(
+            surf, text, icons, ch_r, ch_lbl, false, can, ch_hov, false, scale, pal,
+        );
+        app.hits.push(HitRegion {
+            rect: ch_r,
+            action: HitAction::ChooseAutologin,
+            cursor: if can {
+                CursorKind::Pointer
+            } else {
+                CursorKind::Arrow
+            },
+            enabled: can,
+        });
+        status_max_w = (inner_w - ch_w - px(12.0, scale)).max(px(140.0, scale));
+    }
+
+    let sh = widgets::draw_wrapped_text(
+        surf,
+        text,
+        inner_x,
+        sy,
+        status_max_w,
+        &status_line,
+        12.0,
+        scale,
+        FontRole::UiRegular,
+        if auto_on { pal.text } else { pal.text_dim },
+    );
+    sy += sh + px(6.0, scale);
+    let nh = widgets::draw_wrapped_text(
+        surf,
+        text,
+        inner_x,
+        sy,
+        inner_w,
+        keyring_note,
+        11.5,
+        scale,
+        FontRole::UiRegular,
+        pal.text_dim,
+    );
+    sy += nh;
+    if !blockers.is_empty() {
+        let bmsg = format!(
+            "Also set in {} (outside AccountsService).",
+            blockers.join(", ")
+        );
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            inner_x,
+            sy + px(4.0, scale),
+            px(18.0, scale),
+            inner_x + inner_w,
+            &bmsg,
+            11.0,
+            scale,
+            FontRole::UiRegular,
+            pal.pill_warn_fg,
+        );
+    }
+    y += sign_h + px(12.0, scale);
+
+    // -----------------------------------------------------------------------
+    // 3. Users & Groups Card (12 lpx elevated card)
+    // -----------------------------------------------------------------------
+    let users = app.state.users.clone();
+    let shown_users = users.len().min(4);
+    let row_h = px(48.0, scale);
+    let row_gap = px(6.0, scale);
+    let admin_cnt = app.state.admins(false).len();
+
+    // Measure wrapped height of group chips for `me.groups`
+    let chip_h = px(24.0, scale);
+    let chip_gap = px(6.0, scale);
+    let mut chip_rows = 1i32;
+    let mut cx_sim = 0i32;
+    for gname in &me.groups {
+        let cw = px(32.0, scale) + text.measure_width(gname, 11.5, scale, FontRole::UiBold);
+        if cx_sim > 0 && cx_sim + cw > inner_w {
+            chip_rows += 1;
+            cx_sim = 0;
+        }
+        cx_sim += cw + chip_gap;
+    }
+    let groups_block_h = if me.groups.is_empty() {
+        px(28.0, scale)
+    } else {
+        px(30.0, scale) + chip_rows * chip_h + (chip_rows - 1) * chip_gap
+    };
+
+    let users_h = pad
+        + px(30.0, scale)
+        + px(10.0, scale)
+        + (shown_users as i32) * row_h
+        + (shown_users.saturating_sub(1) as i32) * row_gap
+        + px(14.0, scale)
+        + t
+        + px(12.0, scale)
+        + groups_block_h
+        + pad;
+
+    draw_card(surf, x, y, w, users_h, scale, &pal.tok);
+    let mut uy = y + pad;
+
+    // Header row with title + "+ Add account" primary pill + "All users" secondary pill
+    let add_lbl = "+ Add account";
+    let add_w = text.measure_width(add_lbl, 12.0, scale, FontRole::UiBold) + px(42.0, scale);
+    let btn_h = px(28.0, scale);
+    let add_r = Rect::new(inner_x + inner_w - add_w, uy, add_w, btn_h);
+    let add_hov = can && app.hover_idx == Some(app.hits.len());
+    widgets::draw_button(
+        surf, text, icons, add_r, add_lbl, true, can, add_hov, true, scale, pal,
+    );
+    app.hits.push(HitRegion {
+        rect: add_r,
+        action: HitAction::CplPage(CplPage::Create, None),
+        cursor: if can {
+            CursorKind::Pointer
+        } else {
+            CursorKind::Arrow
+        },
+        enabled: can,
+    });
+
+    let all_lbl = "Manage all";
+    let all_w = text.measure_width(all_lbl, 12.0, scale, FontRole::UiRegular) + px(24.0, scale);
+    let all_r = Rect::new(add_r.x - px(8.0, scale) - all_w, uy, all_w, btn_h);
+    let all_hov = app.hover_idx == Some(app.hits.len());
+    widgets::draw_button(
+        surf, text, icons, all_r, all_lbl, false, true, all_hov, false, scale, pal,
+    );
+    app.hits.push(HitRegion {
+        rect: all_r,
+        action: HitAction::CplPage(CplPage::Manage, None),
+        cursor: CursorKind::Pointer,
+        enabled: true,
+    });
+
+    let u_summary = format!(
+        "Accounts on this PC  ·  {} total, {} admin",
+        users.len(),
+        admin_cnt
+    );
+    widgets::draw_text_vcenter(
+        surf,
+        text,
+        inner_x,
+        uy,
+        btn_h,
+        all_r.x - px(10.0, scale),
+        &u_summary,
+        13.0,
+        scale,
+        FontRole::UiBold,
+        pal.text,
+    );
+    uy += px(30.0, scale) + px(10.0, scale);
+
+    // Compact rounded user rows
+    let mini_av = px(32.0, scale);
+    for u in users.iter().take(shown_users) {
+        let rr = Rect::new(inner_x, uy, inner_w, row_h);
+        let hov = app.hover_idx == Some(app.hits.len());
+        let row_bg = if hov { pal.tok.hover } else { pal.tok.card2 };
+        let row_rad = ModernTokens::radius_px(pal.tok.r_input, rr.w, rr.h, scale);
+        fill_rounded_rect(surf, rr.x, rr.y, rr.w, rr.h, row_rad, row_bg);
+        stroke_rounded_rect(
+            surf,
+            rr.x,
+            rr.y,
+            rr.w,
+            rr.h,
+            row_rad,
+            t,
+            if hov { pal.tok.border_strong } else { pal.tok.border },
+        );
+
+        pictures::draw_circular_avatar(
+            surf,
+            text,
+            icons,
+            &u.icon,
+            u.display(),
+            rr.x + px(10.0, scale),
+            rr.y + (row_h - mini_av) / 2,
+            mini_av,
+            scale,
+            u.locked,
+            None,
+            Some((user_status_dot(u, pal), row_bg)),
+            true,
+            pal,
+        );
+
+        // Right-aligned role badge + optional status badge
+        let mut rx = rr.x + rr.w - px(10.0, scale);
+        let (rlbl, rbg, rfg, rdot) = if u.admin() {
+            (
+                "Administrator",
+                pal.pill_admin_bg,
+                pal.pill_admin_fg,
+                Some(pal.accent),
+            )
+        } else {
+            ("Standard", pal.pill_std_bg, pal.pill_std_fg, None)
+        };
+        let rdot_w = if rdot.is_some() {
+            px(6.0, scale).max(5) + px(5.0, scale)
+        } else {
+            0
+        };
+        let rw = px(18.0, scale)
+            + rdot_w
+            + text.measure_width(rlbl, 11.0, scale, FontRole::UiBold);
+        rx -= rw;
+        widgets::draw_pill_badge(
+            surf,
+            text,
+            rx,
+            rr.y + (row_h - px(22.0, scale)) / 2,
+            rlbl,
+            rbg,
+            rfg,
+            rdot,
+            scale,
+            pal,
+        );
+        if u.me {
+            let slbl = "You";
+            let sw = px(18.0, scale)
+                + px(6.0, scale).max(5)
+                + px(5.0, scale)
+                + text.measure_width(slbl, 11.0, scale, FontRole::UiBold);
+            rx -= sw + px(6.0, scale);
+            widgets::draw_pill_badge(
+                surf,
+                text,
+                rx,
+                rr.y + (row_h - px(22.0, scale)) / 2,
+                slbl,
+                pal.pill_signed_bg,
+                pal.pill_signed_fg,
+                Some(pal.tok.success),
+                scale,
+                pal,
+            );
+        } else if u.locked {
+            let slbl = "Disabled";
+            let sw = px(18.0, scale)
+                + px(6.0, scale).max(5)
+                + px(5.0, scale)
+                + text.measure_width(slbl, 11.0, scale, FontRole::UiBold);
+            rx -= sw + px(6.0, scale);
+            widgets::draw_pill_badge(
+                surf,
+                text,
+                rx,
+                rr.y + (row_h - px(22.0, scale)) / 2,
+                slbl,
+                pal.pill_danger_bg,
+                pal.pill_danger_fg,
+                Some(pal.tok.danger),
+                scale,
+                pal,
+            );
+        }
+
+        let tx = rr.x + px(10.0, scale) + mini_av + px(12.0, scale);
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            tx,
+            rr.y + px(5.0, scale),
+            px(19.0, scale),
+            rx - px(8.0, scale),
+            u.display(),
+            12.5,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+        let sub = format!("@{}  ·  {}", u.name, u.password_text());
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            tx,
+            rr.y + px(24.0, scale),
+            px(16.0, scale),
+            rx - px(8.0, scale),
+            &sub,
+            11.0,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+
+        app.hits.push(HitRegion {
+            rect: rr,
+            action: HitAction::CplPage(
+                if u.me { CplPage::Home } else { CplPage::User },
+                Some(u.name.clone()),
+            ),
+            cursor: CursorKind::Pointer,
+            enabled: true,
+        });
+        uy += row_h + row_gap;
+    }
+
+    // Divider before Groups strip
+    uy += px(8.0, scale);
+    surf.fill_rect(inner_x, uy, inner_w, t, pal.tok.border);
+    uy += px(12.0, scale);
+
+    // Group memberships header + "Edit groups…" button
+    let eg_lbl = "Edit groups…";
+    let eg_w = text.measure_width(eg_lbl, 11.5, scale, FontRole::UiRegular) + px(24.0, scale);
+    let eg_h = px(24.0, scale);
+    let eg_r = Rect::new(inner_x + inner_w - eg_w, uy, eg_w, eg_h);
+    let eg_hov = app.hover_idx == Some(app.hits.len());
+    widgets::draw_button(
+        surf, text, icons, eg_r, eg_lbl, false, true, eg_hov, false, scale, pal,
+    );
+    app.hits.push(HitRegion {
+        rect: eg_r,
+        action: HitAction::OpenUserProps(me.name.clone(), 1),
+        cursor: CursorKind::Pointer,
+        enabled: true,
+    });
+    widgets::draw_text_vcenter(
+        surf,
+        text,
+        inner_x,
+        uy,
+        eg_h,
+        eg_r.x - px(8.0, scale),
+        "Group Memberships",
+        12.5,
+        scale,
+        FontRole::UiBold,
+        pal.text,
+    );
+    uy += px(30.0, scale);
+
+    // Wrapping pill chips for `me.groups`
+    let mut gx = inner_x;
+    let mut gy = uy;
+    for gname in &me.groups {
+        let powerful = A::POWERFUL_GROUPS.contains(&gname.as_str());
+        let est_w = px(32.0, scale) + text.measure_width(gname, 11.5, scale, FontRole::UiBold);
+        if gx > inner_x && gx + est_w > inner_x + inner_w {
+            gx = inner_x;
+            gy += chip_h + chip_gap;
+        }
+        let cr = widgets::draw_chip(
+            surf, text, gx, gy, gname, true, powerful, false, true, scale, pal,
+        );
+        gx += cr.w + chip_gap;
+    }
+
+    y += users_h + px(10.0, scale);
+    widgets::draw_wrapped_text(
+        surf,
+        text,
+        x + px(4.0, scale),
+        y,
+        w - px(8.0, scale),
+        "Administrator elevation is handled via polkit password prompts (replaces legacy UAC sliders).",
+        11.0,
+        scale,
+        FontRole::UiRegular,
+        pal.cp_dim,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cpl_manage(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    scale: f32,
+    pal: &Palette,
+) {
+    let can = app.gate_reason.is_none();
+    let add_lbl = "+ Add account";
+    let add_w = text.measure_width(add_lbl, 12.0, scale, FontRole::UiBold) + px(42.0, scale);
+    let add_h = px(30.0, scale);
+    let add_r = Rect::new(x + w - add_w, y, add_w, add_h);
+    let add_hov = can && app.hover_idx == Some(app.hits.len());
+    widgets::draw_button(
+        surf, text, icons, add_r, add_lbl, true, can, add_hov, true, scale, pal,
+    );
+    app.hits.push(HitRegion {
+        rect: add_r,
+        action: HitAction::CplPage(CplPage::Create, None),
+        cursor: if can {
+            CursorKind::Pointer
+        } else {
+            CursorKind::Arrow
+        },
+        enabled: can,
+    });
+
+    let _ = widgets::draw_text_vcenter(
+        surf,
+        text,
+        x,
+        y,
+        add_h,
+        add_r.x - px(12.0, scale),
+        "Accounts on this PC",
+        18.5,
+        scale,
+        FontRole::UiBold,
+        pal.cp_head,
+    );
+    y += add_h + px(14.0, scale);
+
+    let users = app.state.users.clone();
+    let gap = px(12.0, scale);
+    let cols = if users.len() > 1 && w >= px(580.0, scale) {
+        2
+    } else {
+        1
+    };
+    let card_w = if cols == 2 { (w - gap) / 2 } else { w };
+    let mut row_y = y;
+    let mut i = 0;
+    while i < users.len() {
+        let h0 = draw_user_tile(
+            app,
+            surf,
+            text,
+            icons,
+            &users[i],
+            x,
+            row_y,
+            card_w,
+            52.0,
+            true,
+            scale,
+            pal,
+        );
+        let mut max_h = h0;
+        if cols == 2 && i + 1 < users.len() {
+            let h1 = draw_user_tile(
+                app,
+                surf,
+                text,
+                icons,
+                &users[i + 1],
+                x + card_w + gap,
+                row_y,
+                card_w,
+                52.0,
+                true,
+                scale,
+                pal,
+            );
+            max_h = max_h.max(h1);
+        }
+        row_y += max_h + gap;
+        i += cols;
+    }
+
+    row_y += px(4.0, scale);
+    let _ = draw_info_box(surf, text, x, row_y, w, NEW_ACCOUNT_NOTE, "info", scale, pal);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cpl_user(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    scale: f32,
+    pal: &Palette,
+) {
+    let Some(u) = app.current_cpl_user().cloned() else {
+        let _ = draw_cpl_heading(surf, text, x, y, w, "This account no longer exists.", scale, pal);
+        return;
+    };
+    let auto_user = AL::effective().user;
+    let can = app.gate_reason.is_none();
+    let pad = px(16.0, scale);
+    let inner_x = x + pad;
+    let inner_w = w - pad * 2;
+
+    // 1. User Hero Card
+    let av_sz = px(68.0, scale);
+    let type_v = if u.admin() && rules::last_admin(&app.state, &u) {
+        Some(rules::set_type(&app.state, &u, A::STANDARD))
+    } else {
+        None
+    };
+    let type_block = type_v
+        .as_ref()
+        .and_then(|v| if !v.ok { v.reason.as_deref() } else { None });
+    let btn_rows = if inner_w < px(560.0, scale) { 2 } else { 1 };
+    let hero_h = pad
+        + av_sz
+        + px(14.0, scale)
+        + btn_rows * px(30.0, scale)
+        + (btn_rows - 1) * px(8.0, scale)
+        + if type_block.is_some() { px(20.0, scale) } else { 0 }
+        + pad;
+
+    draw_card(surf, x, y, w, hero_h, scale, &pal.tok);
+    let av_r = Rect::new(inner_x, y + pad, av_sz, av_sz);
+    let av_hov = app.hover_idx == Some(app.hits.len());
+    pictures::draw_circular_avatar(
+        surf,
+        text,
+        icons,
+        &u.icon,
+        u.display(),
+        av_r.x,
+        av_r.y,
+        av_sz,
+        scale,
+        u.locked,
+        Some(if av_hov { pal.accent_hover } else { pal.accent }),
+        Some((user_status_dot(&u, pal), pal.tok.card)),
+        false,
+        pal,
+    );
+    app.hits.push(HitRegion {
+        rect: av_r,
+        action: HitAction::CplPage(CplPage::Picture, Some(u.name.clone())),
+        cursor: CursorKind::Pointer,
+        enabled: true,
+    });
+
+    let info_x = inner_x + av_sz + px(16.0, scale);
+    let mut ty = y + pad;
+    widgets::draw_text_vcenter(
+        surf,
+        text,
+        info_x,
+        ty,
+        px(24.0, scale),
+        inner_x + inner_w,
+        u.display(),
+        18.0,
+        scale,
+        FontRole::UiBold,
+        pal.text,
+    );
+    ty += px(24.0, scale);
+    let sub = format!("@{}  ·  UID {}  ·  {}", u.name, u.uid, u.password_text());
+    widgets::draw_text_vcenter(
+        surf,
+        text,
+        info_x,
+        ty,
+        px(16.0, scale),
+        inner_x + inner_w,
+        &sub,
+        11.5,
+        scale,
+        FontRole::UiRegular,
+        pal.text_dim,
+    );
+    ty += px(20.0, scale);
+    let _ = draw_user_role_pills(
+        surf,
+        text,
+        &u,
+        &auto_user,
+        info_x,
+        ty,
+        inner_x + inner_w,
+        scale,
+        pal,
+    );
+
+    let pw_label = if u.password_mode != A::MODE_REGULAR {
+        "Create password…"
+    } else {
+        "Change password…"
+    };
+    let after_btns = draw_pill_action_row(
+        app,
+        surf,
+        text,
+        icons,
+        inner_x,
+        y + pad + av_sz + px(14.0, scale),
+        inner_w,
+        &[
+            (
+                pw_label,
+                true,
+                true,
+                true,
+                HitAction::CplPage(CplPage::Password, Some(u.name.clone())),
+            ),
+            (
+                "Edit name…",
+                true,
+                true,
+                false,
+                HitAction::CplPage(CplPage::Name, Some(u.name.clone())),
+            ),
+            (
+                "Change picture…",
+                true,
+                true,
+                false,
+                HitAction::CplPage(CplPage::Picture, Some(u.name.clone())),
+            ),
+            (
+                "Account type…",
+                true,
+                type_block.is_none(),
+                false,
+                HitAction::CplPage(CplPage::Type, Some(u.name.clone())),
+            ),
+            (
+                "Properties…",
+                false,
+                true,
+                false,
+                HitAction::OpenUserProps(u.name.clone(), 0),
+            ),
+        ],
+        scale,
+        pal,
+    );
+    if let Some(reason) = type_block {
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            inner_x,
+            after_btns + px(4.0, scale),
+            px(16.0, scale),
+            inner_x + inner_w,
+            reason,
+            11.0,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+    }
+    y += hero_h + px(12.0, scale);
+
+    // 2. Group Memberships Card
+    let chip_h = px(24.0, scale);
+    let chip_gap = px(6.0, scale);
+    let mut chip_rows = 1i32;
+    let mut cx_sim = 0i32;
+    for gname in &u.groups {
+        let cw = px(32.0, scale) + text.measure_width(gname, 11.5, scale, FontRole::UiBold);
+        if cx_sim > 0 && cx_sim + cw > inner_w {
+            chip_rows += 1;
+            cx_sim = 0;
+        }
+        cx_sim += cw + chip_gap;
+    }
+    let grp_h = pad
+        + px(28.0, scale)
+        + px(8.0, scale)
+        + chip_rows * chip_h
+        + (chip_rows - 1) * chip_gap
+        + pad;
+    draw_card(surf, x, y, w, grp_h, scale, &pal.tok);
+    let gy0 = y + pad;
+    let eg_lbl = "Edit groups…";
+    let eg_w = text.measure_width(eg_lbl, 11.5, scale, FontRole::UiRegular) + px(24.0, scale);
+    let eg_r = Rect::new(inner_x + inner_w - eg_w, gy0, eg_w, px(26.0, scale));
+    let eg_hov = app.hover_idx == Some(app.hits.len());
+    widgets::draw_button(
+        surf, text, icons, eg_r, eg_lbl, false, true, eg_hov, false, scale, pal,
+    );
+    app.hits.push(HitRegion {
+        rect: eg_r,
+        action: HitAction::OpenUserProps(u.name.clone(), 1),
+        cursor: CursorKind::Pointer,
+        enabled: true,
+    });
+    widgets::draw_text_vcenter(
+        surf,
+        text,
+        inner_x,
+        gy0,
+        px(26.0, scale),
+        eg_r.x - px(8.0, scale),
+        "Group Memberships",
+        13.0,
+        scale,
+        FontRole::UiBold,
+        pal.text,
+    );
+    let mut gx = inner_x;
+    let mut gy = gy0 + px(36.0, scale);
+    for gname in &u.groups {
+        let powerful = A::POWERFUL_GROUPS.contains(&gname.as_str());
+        let est_w = px(32.0, scale) + text.measure_width(gname, 11.5, scale, FontRole::UiBold);
+        if gx > inner_x && gx + est_w > inner_x + inner_w {
+            gx = inner_x;
+            gy += chip_h + chip_gap;
+        }
+        let cr = widgets::draw_chip(
+            surf, text, gx, gy, gname, true, powerful, false, true, scale, pal,
+        );
+        gx += cr.w + chip_gap;
+    }
+    y += grp_h + px(12.0, scale);
+
+    // 3. Danger Zone Card (Delete account with hard-block explanation)
+    let del_v = rules::delete(&app.state, &u, false);
+    let del_desc = if let Some(ref why) = del_v.reason {
+        why.clone()
+    } else {
+        format!(
+            "Delete {}'s account with options to keep, delete, or leave files in {}.",
+            u.display(),
+            u.home
+        )
+    };
+    let del_btn_w = px(152.0, scale);
+    let desc_w = (inner_w - del_btn_w - px(16.0, scale)).max(px(160.0, scale));
+    let dlines = widgets::wrap_lines(text, &del_desc, desc_w, 12.0, scale, FontRole::UiRegular);
+    let dz_h = pad + px(22.0, scale) + (dlines.len() as i32) * px(17.0, scale) + pad;
+    let dz_rad = ModernTokens::radius_px(pal.tok.r_card, w, dz_h, scale);
+    fill_rounded_rect(surf, x, y, w, dz_h, dz_rad, pal.tok.card);
+    stroke_rounded_rect(
+        surf,
+        x,
+        y,
+        w,
+        dz_h,
+        dz_rad,
+        px(1.0, scale).max(1),
+        if del_v.ok { pal.red_line } else { pal.tok.border },
+    );
+
+    widgets::draw_text_vcenter(
+        surf,
+        text,
+        inner_x,
+        y + pad,
+        px(20.0, scale),
+        inner_x + desc_w,
+        "Delete Account",
+        13.0,
+        scale,
+        FontRole::UiBold,
+        if del_v.ok { pal.pill_danger_fg } else { pal.text_dim },
+    );
+    widgets::draw_wrapped_text(
+        surf,
+        text,
+        inner_x,
+        y + pad + px(22.0, scale),
+        desc_w,
+        &del_desc,
+        11.5,
+        scale,
+        FontRole::UiRegular,
+        pal.text_dim,
+    );
+    let del_en = can && del_v.ok;
+    let dr = Rect::new(
+        inner_x + inner_w - del_btn_w,
+        y + (dz_h - px(30.0, scale)) / 2,
+        del_btn_w,
+        px(30.0, scale),
+    );
+    let dhov = del_en && app.hover_idx == Some(app.hits.len());
+    widgets::draw_danger_button(
+        surf,
+        text,
+        icons,
+        dr,
+        "Delete Account",
+        true,
+        del_en,
+        dhov,
+        scale,
+        pal,
+    );
+    app.hits.push(HitRegion {
+        rect: dr,
+        action: HitAction::CplPage(CplPage::Delete, Some(u.name.clone())),
+        cursor: if del_en {
+            CursorKind::Pointer
+        } else {
+            CursorKind::Arrow
+        },
+        enabled: del_en,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_form_buttons(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    x: i32,
+    y: i32,
+    w: i32,
+    buttons: &[(&str, bool, bool, HitAction)],
+    scale: f32,
+    pal: &Palette,
+) {
+    draw_form_buttons_styled(app, surf, text, icons, x, y, w, buttons, false, scale, pal);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_form_buttons_styled(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    buttons: &[(&str, bool, bool, HitAction)], // (label, shield, enabled, action)
+    primary_danger: bool,
+    scale: f32,
+    pal: &Palette,
+) {
+    if let Some(ref err) = app.form_error {
+        let eh = widgets::draw_wrapped_text(
+            surf,
+            text,
+            x,
+            y,
+            w,
+            err,
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            pal.error_text,
+        );
+        y += eh + px(8.0, scale);
+    }
+    y += px(8.0, scale);
+    let bh = px(30.0, scale);
+    let gap = px(8.0, scale);
+    let mut widths = Vec::new();
+    for (i, (lbl, sh, _, _)) in buttons.iter().enumerate() {
+        let role = if i == 0 {
+            FontRole::UiBold
+        } else {
+            FontRole::UiRegular
+        };
+        let tw = text.measure_width(lbl, 12.0, scale, role);
+        let extra = if *sh { px(20.0, scale) } else { 0 };
+        widths.push((tw + extra + px(28.0, scale)).max(px(108.0, scale)));
+    }
+    let total_w: i32 = widths.iter().sum::<i32>() + gap * (buttons.len().saturating_sub(1) as i32);
+    let mut bx = (x + w - total_w).max(x);
+    for (i, (lbl, sh, en, act)) in buttons.iter().enumerate() {
+        let r = Rect::new(bx, y, widths[i], bh);
+        let hov = *en && app.hover_idx == Some(app.hits.len());
+        if i == 0 && primary_danger {
+            widgets::draw_danger_button(surf, text, icons, r, lbl, *sh, *en, hov, scale, pal);
+        } else {
+            widgets::draw_button(
+                surf, text, icons, r, lbl, *sh, *en, hov, i == 0, scale, pal,
+            );
+        }
+        app.hits.push(HitRegion {
+            rect: r,
+            action: act.clone(),
+            cursor: if *en {
+                CursorKind::Pointer
+            } else {
+                CursorKind::Arrow
+            },
+            enabled: *en,
+        });
+        bx += widths[i] + gap;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cpl_name(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    scale: f32,
+    pal: &Palette,
+) {
+    let Some(u) = app.current_cpl_user().cloned() else {
+        return;
+    };
+    let head = if u.me {
+        "Change your account name".to_string()
+    } else {
+        format!("Rename {}'s display name", u.display())
+    };
+    y = draw_cpl_heading(surf, text, x, y, w, &head, scale, pal);
+
+    let pad = px(18.0, scale);
+    let card_h = px(270.0, scale);
+    draw_card(surf, x, y, w, card_h, scale, &pal.tok);
+    let ix = x + pad;
+    let iw = w - pad * 2;
+    let mut cy = y + pad;
+
+    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, scale, pal)
+        + px(14.0, scale);
+    cy += widgets::draw_wrapped_text(
+        surf,
+        text,
+        ix,
+        cy,
+        iw,
+        "New display name",
+        12.0,
+        scale,
+        FontRole::UiBold,
+        pal.cp_text,
+    ) + px(6.0, scale);
+    let fr = Rect::new(ix, cy, px(300.0, scale).min(iw), px(30.0, scale));
+    let focused = app.focused_field.as_deref() == Some("name");
+    widgets::draw_text_field(surf, text, fr, &app.f_name, focused, true, scale, pal);
+    app.hits.push(HitRegion {
+        rect: fr,
+        action: HitAction::FocusField("name".into()),
+        cursor: CursorKind::Text,
+        enabled: true,
+    });
+    cy += fr.h + px(8.0, scale);
+    cy += widgets::draw_wrapped_text(
+        surf,
+        text,
+        ix,
+        cy,
+        iw,
+        "This name will appear on the sign-in screen and in the Start menu.",
+        11.5,
+        scale,
+        FontRole::UiRegular,
+        pal.cp_dim,
+    ) + px(8.0, scale);
+    let can = app.gate_reason.is_none();
+    draw_form_buttons(
+        app,
+        surf,
+        text,
+        icons,
+        ix,
+        cy,
+        iw,
+        &[
+            ("Change Name", !u.me, can, HitAction::CplSubmit),
+            ("Cancel", false, true, HitAction::CplCancel),
+        ],
+        scale,
+        pal,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cpl_password(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    scale: f32,
+    pal: &Palette,
+) {
+    let Some(u) = app.current_cpl_user().cloned() else {
+        return;
+    };
+    let head = if u.me {
+        "Change your password".to_string()
+    } else if u.password_mode != A::MODE_REGULAR {
+        format!("Create a password for {}'s account", u.display())
+    } else {
+        format!("Change {}'s password", u.display())
+    };
+    y = draw_cpl_heading(surf, text, x, y, w, &head, scale, pal);
+
+    let pad = px(18.0, scale);
+    let card_h = px(440.0, scale);
+    draw_card(surf, x, y, w, card_h, scale, &pal.tok);
+    let ix = x + pad;
+    let iw = w - pad * 2;
+    let mut cy = y + pad;
+
+    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, scale, pal)
+        + px(12.0, scale);
+    if u.me {
+        let note = format!(
+            "You will be asked for your current password (the administrator prompt) when you press \
+             Change password.\n\n{}",
+            rules::KEYRING_TEXT
+        );
+        cy = draw_info_box(surf, text, ix, cy, iw, &note, "info", scale, pal);
+    } else if u.password_mode == A::MODE_REGULAR {
+        let note = format!(
+            "You are changing the password for {}. If you do this, {}'s saved passwords (their \
+             keyring) stay locked with the old password; {} can unlock them once by typing the old \
+             one.",
+            u.display(),
+            u.display(),
+            u.display()
+        );
+        cy = draw_info_box(surf, text, ix, cy, iw, &note, "info", scale, pal);
+    }
+
+    let lbl_w = px(155.0, scale);
+    let fh = px(30.0, scale);
+    let fw = px(280.0, scale).min((iw - lbl_w - px(10.0, scale)).max(px(140.0, scale)));
+    let rows = [
+        ("New password", "new_pw", app.f_new_pw.clone()),
+        ("Confirm new password", "confirm_pw", app.f_confirm_pw.clone()),
+        ("Password hint", "hint", app.f_hint.clone()),
+    ];
+    for (lbl, key, fld) in rows {
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            ix,
+            cy,
+            fh,
+            ix + lbl_w,
+            lbl,
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            pal.cp_text,
+        );
+        let fr = Rect::new(ix + lbl_w + px(8.0, scale), cy, fw, fh);
+        let foc = app.focused_field.as_deref() == Some(key);
+        widgets::draw_text_field(surf, text, fr, &fld, foc, true, scale, pal);
+        app.hits.push(HitRegion {
+            rect: fr,
+            action: HitAction::FocusField(key.into()),
+            cursor: CursorKind::Text,
+            enabled: true,
+        });
+        cy += fh + px(10.0, scale);
+    }
+    cy += widgets::draw_wrapped_text(
+        surf,
+        text,
+        ix,
+        cy,
+        iw,
+        "The password hint will be visible to everyone who uses this computer.",
+        11.5,
+        scale,
+        FontRole::UiRegular,
+        pal.cp_dim,
+    ) + px(6.0, scale);
+
+    let btn_lbl = if u.password_mode == A::MODE_REGULAR {
+        "Change password"
+    } else {
+        "Create password"
+    };
+    let can = app.gate_reason.is_none();
+    draw_form_buttons(
+        app,
+        surf,
+        text,
+        icons,
+        ix,
+        cy,
+        iw,
+        &[
+            (btn_lbl, true, can, HitAction::CplSubmit),
+            ("Cancel", false, true, HitAction::CplCancel),
+        ],
+        scale,
+        pal,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cpl_picture(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    scale: f32,
+    pal: &Palette,
+) {
+    let Some(u) = app.current_cpl_user().cloned() else {
+        return;
+    };
+    let head = if u.me {
+        "Choose your account picture".to_string()
+    } else {
+        format!("Choose a picture for {}'s account", u.display())
+    };
+    y = draw_cpl_heading(surf, text, x, y, w, &head, scale, pal);
+
+    let pad = px(18.0, scale);
+    let gallery = pictures::gallery();
+    let gallery_rows = if gallery.is_empty() {
+        0
+    } else {
+        ((gallery.len() + 3) / 4) as i32
+    };
+    let btn_sz = px(60.0, scale);
+    let gap = px(10.0, scale);
+    let est_h = pad * 2
+        + px(40.0, scale)
+        + btn_sz
+        + px(28.0, scale)
+        + gallery_rows * (btn_sz + gap)
+        + px(112.0, scale);
+    let card_h = est_h.max(px(300.0, scale));
+    draw_card(surf, x, y, w, card_h, scale, &pal.tok);
+
+    let ix = x + pad;
+    let iw = w - pad * 2;
+    let mut cy = y + pad;
+    let sub = if u.me {
+        "Your picture appears on the sign-in screen, lock screen, and Start menu.".to_string()
+    } else {
+        format!("{}'s picture appears on the sign-in screen.", u.display())
+    };
+    cy += widgets::draw_wrapped_text(
+        surf,
+        text,
+        ix,
+        cy,
+        iw,
+        &sub,
+        12.0,
+        scale,
+        FontRole::UiRegular,
+        pal.cp_dim,
+    ) + px(14.0, scale);
+
+    let prev_sz = px(96.0, scale);
+    let preview_path = app
+        .picture_choice
+        .as_deref()
+        .unwrap_or(u.icon.as_str());
+    pictures::draw_circular_avatar(
+        surf,
+        text,
+        icons,
+        preview_path,
+        u.display(),
+        ix,
+        cy,
+        prev_sz,
+        scale,
+        false,
+        Some(pal.accent),
+        None,
+        false,
+        pal,
+    );
+
+    let gx0 = ix + prev_sz + px(20.0, scale);
+    let mut gy = cy;
+    let pic_sz = px(48.0, scale);
+
+    // Default + recent row
+    let mut choices: Vec<String> = vec![String::new()];
+    for p in pictures::recent_pictures() {
+        choices.push(p.to_string_lossy().into_owned());
+    }
+    let mut cx = gx0;
+    for path in &choices {
+        let r = Rect::new(cx, gy, btn_sz, btn_sz);
+        let sel = app.picture_choice.as_deref() == Some(path.as_str());
+        let hov = app.hover_idx == Some(app.hits.len());
+        let rad = ModernTokens::radius_px(pal.tok.r_tile, r.w, r.h, scale);
+        fill_rounded_rect(
+            surf,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            rad,
+            if sel { pal.accent_soft } else if hov { pal.tok.hover } else { pal.tok.card2 },
+        );
+        stroke_rounded_rect(
+            surf,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            rad,
+            if sel { px(2.0, scale).max(2) } else { px(1.0, scale).max(1) },
+            if sel {
+                pal.accent
+            } else if hov {
+                pal.tok.border_strong
+            } else {
+                pal.tok.border
+            },
+        );
+        pictures::draw_account_picture(
+            surf,
+            icons,
+            path,
+            r.x + (btn_sz - pic_sz) / 2,
+            r.y + (btn_sz - pic_sz) / 2,
+            pic_sz,
+            false,
+        );
+        app.hits.push(HitRegion {
+            rect: r,
+            action: HitAction::CplPickPicture(path.clone()),
+            cursor: CursorKind::Pointer,
+            enabled: true,
+        });
+        cx += btn_sz + gap;
+    }
+    gy += btn_sz + px(14.0, scale);
+
+    if !gallery.is_empty() {
+        gy += widgets::draw_wrapped_text(
+            surf,
+            text,
+            gx0,
+            gy,
+            iw - (gx0 - ix),
+            "Choose an avatar",
+            12.0,
+            scale,
+            FontRole::UiBold,
+            pal.cp_dim,
+        ) + px(8.0, scale);
+        for (i, (p, _lbl)) in gallery.iter().enumerate() {
+            let col = (i % 4) as i32;
+            let row = (i / 4) as i32;
+            let ps = p.to_string_lossy().into_owned();
+            let r = Rect::new(
+                gx0 + col * (btn_sz + gap),
+                gy + row * (btn_sz + gap),
+                btn_sz,
+                btn_sz,
+            );
+            let sel = app.picture_choice.as_deref() == Some(ps.as_str());
+            let hov = app.hover_idx == Some(app.hits.len());
+            let rad = ModernTokens::radius_px(pal.tok.r_tile, r.w, r.h, scale);
+            fill_rounded_rect(
+                surf,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                rad,
+                if sel { pal.accent_soft } else if hov { pal.tok.hover } else { pal.tok.card2 },
+            );
+            stroke_rounded_rect(
+                surf,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                rad,
+                if sel { px(2.0, scale).max(2) } else { px(1.0, scale).max(1) },
+                if sel {
+                    pal.accent
+                } else if hov {
+                    pal.tok.border_strong
+                } else {
+                    pal.tok.border
+                },
+            );
+            pictures::draw_account_picture(
+                surf,
+                icons,
+                &ps,
+                r.x + (btn_sz - pic_sz) / 2,
+                r.y + (btn_sz - pic_sz) / 2,
+                pic_sz,
+                false,
+            );
+            app.hits.push(HitRegion {
+                rect: r,
+                action: HitAction::CplPickPicture(ps),
+                cursor: CursorKind::Pointer,
+                enabled: true,
+            });
+        }
+        gy += gallery_rows * (btn_sz + gap) + px(8.0, scale);
+    }
+
+    // "Browse for more pictures..." button
+    let browse_lbl = "Browse for more pictures...";
+    let browse_w = (text.measure_width(browse_lbl, 12.0, scale, FontRole::UiRegular)
+        + px(28.0, scale))
+    .max(px(190.0, scale));
+    let browse_h = px(30.0, scale);
+    let browse_r = Rect::new(gx0, gy, browse_w, browse_h);
+    let browse_hov = app.hover_idx == Some(app.hits.len());
+    widgets::draw_button(
+        surf,
+        text,
+        icons,
+        browse_r,
+        browse_lbl,
+        false,
+        true,
+        browse_hov,
+        false,
+        scale,
+        pal,
+    );
+    app.hits.push(HitRegion {
+        rect: browse_r,
+        action: HitAction::CplBrowsePicture,
+        cursor: CursorKind::Pointer,
+        enabled: true,
+    });
+    gy += browse_h + px(12.0, scale);
+
+    let end_y = gy.max(cy + prev_sz + px(16.0, scale));
+    let can = app.gate_reason.is_none() && app.picture_choice.is_some();
+    draw_form_buttons(
+        app,
+        surf,
+        text,
+        icons,
+        ix,
+        end_y,
+        iw,
+        &[
+            ("Change Picture", !u.me, can, HitAction::CplSubmit),
+            ("Cancel", false, true, HitAction::CplCancel),
+        ],
+        scale,
+        pal,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cpl_type(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    scale: f32,
+    pal: &Palette,
+) {
+    let Some(u) = app.current_cpl_user().cloned() else {
+        return;
+    };
+    let head = format!(
+        "Choose a new account type for {}",
+        if u.me { "your account" } else { u.display() }
+    );
+    y = draw_cpl_heading(surf, text, x, y, w, &head, scale, pal);
+
+    let pad = px(18.0, scale);
+    let block_std = if u.admin() {
+        let v = rules::set_type(&app.state, &u, A::STANDARD);
+        if !v.ok { v.reason } else { None }
+    } else {
+        None
+    };
+    let card_h = px(390.0, scale) + if block_std.is_some() { px(56.0, scale) } else { 0 };
+    draw_card(surf, x, y, w, card_h, scale, &pal.tok);
+    let ix = x + pad;
+    let iw = w - pad * 2;
+    let mut cy = y + pad;
+
+    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, scale, pal)
+        + px(14.0, scale);
+
+    let t = px(1.0, scale).max(1);
+    for (val, title, desc, en) in [
+        (A::STANDARD, "Standard", STANDARD_TEXT, block_std.is_none()),
+        (A::ADMINISTRATOR, "Administrator", ADMIN_TEXT, true),
+    ] {
+        let sel = app.radio_type == val;
+        let dlines = widgets::wrap_lines(
+            text,
+            desc,
+            iw - px(46.0, scale),
+            11.5,
+            scale,
+            FontRole::UiRegular,
+        );
+        let rh = px(44.0, scale) + (dlines.len() as i32) * px(16.0, scale);
+        let opt_r = Rect::new(ix, cy, iw, rh);
+        let hov = en && app.hover_idx == Some(app.hits.len());
+        let rad = ModernTokens::radius_px(pal.tok.r_input, opt_r.w, opt_r.h, scale);
+        fill_rounded_rect(
+            surf,
+            opt_r.x,
+            opt_r.y,
+            opt_r.w,
+            opt_r.h,
+            rad,
+            if sel { pal.accent_soft } else if hov { pal.tok.hover } else { pal.tok.card2 },
+        );
+        stroke_rounded_rect(
+            surf,
+            opt_r.x,
+            opt_r.y,
+            opt_r.w,
+            opt_r.h,
+            rad,
+            if sel { px(2.0, scale).max(2) } else { t },
+            if sel { pal.accent } else if hov { pal.tok.border_strong } else { pal.tok.border },
+        );
+        let _ = widgets::draw_radio(
+            surf,
+            text,
+            opt_r.x + px(12.0, scale),
+            opt_r.y + px(10.0, scale),
+            opt_r.w - px(24.0, scale),
+            title,
+            sel,
+            en,
+            scale,
+            pal,
+        );
+        widgets::draw_wrapped_text(
+            surf,
+            text,
+            opt_r.x + px(36.0, scale),
+            opt_r.y + px(34.0, scale),
+            opt_r.w - px(46.0, scale),
+            desc,
+            11.5,
+            scale,
+            FontRole::UiRegular,
+            pal.cp_dim,
+        );
+        app.hits.push(HitRegion {
+            rect: opt_r,
+            action: HitAction::CplSelectRadio(val),
+            cursor: if en {
+                CursorKind::Pointer
+            } else {
+                CursorKind::Arrow
+            },
+            enabled: en,
+        });
+        cy += rh + px(10.0, scale);
+    }
+
+    if let Some(ref why) = block_std {
+        cy = draw_info_box(surf, text, ix, cy, iw, why, "block", scale, pal);
+    }
+    let can = app.gate_reason.is_none();
+    draw_form_buttons(
+        app,
+        surf,
+        text,
+        icons,
+        ix,
+        cy,
+        iw,
+        &[
+            ("Change Account Type", true, can, HitAction::CplSubmit),
+            ("Cancel", false, true, HitAction::CplCancel),
+        ],
+        scale,
+        pal,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cpl_create(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    scale: f32,
+    pal: &Palette,
+) {
+    y = draw_cpl_heading(
+        surf,
+        text,
+        x,
+        y,
+        w,
+        "Create a new account",
+        scale,
+        pal,
+    );
+    let pad = px(18.0, scale);
+    let card_h = px(510.0, scale);
+    draw_card(surf, x, y, w, card_h, scale, &pal.tok);
+    let ix = x + pad;
+    let iw = w - pad * 2;
+    let mut cy = y + pad;
+
+    let lbl_w = px(140.0, scale);
+    let fw = px(280.0, scale).min((iw - lbl_w - px(10.0, scale)).max(px(140.0, scale)));
+    let fh = px(28.0, scale);
+    let rows = [
+        ("Account name", "display", app.f_display.clone()),
+        ("Sign-in name", "login", app.f_login.clone()),
+        ("Password", "new_pw", app.f_new_pw.clone()),
+        ("Confirm password", "confirm_pw", app.f_confirm_pw.clone()),
+        ("Password hint", "hint", app.f_hint.clone()),
+    ];
+    for (lbl, key, fld) in rows {
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            ix,
+            cy,
+            fh,
+            ix + lbl_w,
+            lbl,
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            pal.cp_text,
+        );
+        let fr = Rect::new(ix + lbl_w + px(8.0, scale), cy, fw, fh);
+        let foc = app.focused_field.as_deref() == Some(key);
+        widgets::draw_text_field(surf, text, fr, &fld, foc, true, scale, pal);
+        app.hits.push(HitRegion {
+            rect: fr,
+            action: HitAction::FocusField(key.into()),
+            cursor: CursorKind::Text,
+            enabled: true,
+        });
+        cy += fh + px(8.0, scale);
+    }
+
+    cy += px(6.0, scale);
+    let t = px(1.0, scale).max(1);
+    for (val, title, desc) in [
+        (A::STANDARD, "Standard user", STANDARD_TEXT),
+        (A::ADMINISTRATOR, "Administrator", ADMIN_TEXT),
+    ] {
+        let sel = app.radio_type == val;
+        let dlines = widgets::wrap_lines(
+            text,
+            desc,
+            iw - px(46.0, scale),
+            11.5,
+            scale,
+            FontRole::UiRegular,
+        );
+        let rh = px(38.0, scale) + (dlines.len() as i32) * px(15.5, scale);
+        let opt_r = Rect::new(ix, cy, iw, rh);
+        let hov = app.hover_idx == Some(app.hits.len());
+        let rad = ModernTokens::radius_px(pal.tok.r_input, opt_r.w, opt_r.h, scale);
+        fill_rounded_rect(
+            surf,
+            opt_r.x,
+            opt_r.y,
+            opt_r.w,
+            opt_r.h,
+            rad,
+            if sel { pal.accent_soft } else if hov { pal.tok.hover } else { pal.tok.card2 },
+        );
+        stroke_rounded_rect(
+            surf,
+            opt_r.x,
+            opt_r.y,
+            opt_r.w,
+            opt_r.h,
+            rad,
+            if sel { px(2.0, scale).max(2) } else { t },
+            if sel { pal.accent } else if hov { pal.tok.border_strong } else { pal.tok.border },
+        );
+        let _ = widgets::draw_radio(
+            surf,
+            text,
+            opt_r.x + px(12.0, scale),
+            opt_r.y + px(8.0, scale),
+            opt_r.w - px(24.0, scale),
+            title,
+            sel,
+            true,
+            scale,
+            pal,
+        );
+        widgets::draw_wrapped_text(
+            surf,
+            text,
+            opt_r.x + px(36.0, scale),
+            opt_r.y + px(30.0, scale),
+            opt_r.w - px(46.0, scale),
+            desc,
+            11.5,
+            scale,
+            FontRole::UiRegular,
+            pal.cp_dim,
+        );
+        app.hits.push(HitRegion {
+            rect: opt_r,
+            action: HitAction::CplSelectRadio(val),
+            cursor: CursorKind::Pointer,
+            enabled: true,
+        });
+        cy += rh + px(8.0, scale);
+    }
+
+    cy = draw_info_box(surf, text, ix, cy, iw, NEW_ACCOUNT_NOTE, "info", scale, pal);
+    let can = app.gate_reason.is_none();
+    draw_form_buttons(
+        app,
+        surf,
+        text,
+        icons,
+        ix,
+        cy,
+        iw,
+        &[
+            ("Create Account", true, can, HitAction::CplSubmit),
+            ("Cancel", false, true, HitAction::CplCancel),
+        ],
+        scale,
+        pal,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cpl_delete(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    scale: f32,
+    pal: &Palette,
+) {
+    let Some(u) = app.current_cpl_user().cloned() else {
+        return;
+    };
+    y = draw_cpl_heading(
+        surf,
+        text,
+        x,
+        y,
+        w,
+        &format!("Do you want to keep {}'s files?", u.display()),
+        scale,
+        pal,
+    );
+    let pad = px(18.0, scale);
+    let card_h = px(340.0, scale);
+    draw_card(surf, x, y, w, card_h, scale, &pal.tok);
+    let ix = x + pad;
+    let iw = w - pad * 2;
+    let mut cy = y + pad;
+
+    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, scale, pal)
+        + px(14.0, scale);
+    let base = rules::delete(&app.state, &u, false);
+    if !base.ok {
+        cy = draw_info_box(
+            surf,
+            text,
+            ix,
+            cy,
+            iw,
+            base.reason.as_deref().unwrap_or(""),
+            "block",
+            scale,
+            pal,
+        );
+        draw_form_buttons(
+            app,
+            surf,
+            text,
+            icons,
+            ix,
+            cy,
+            iw,
+            &[("Cancel", false, true, HitAction::CplCancel)],
+            scale,
+            pal,
+        );
+        return;
+    }
+    let body = format!(
+        "Before you delete {}'s account, the whole home folder {} (desktop, documents, pictures, \
+         downloads and settings) can be copied to a new folder called \"{}'s files\" on your \
+         desktop.",
+        u.display(),
+        u.home,
+        u.display()
+    );
+    cy += widgets::draw_wrapped_text(
+        surf,
+        text,
+        ix,
+        cy,
+        iw,
+        &body,
+        12.0,
+        scale,
+        FontRole::UiRegular,
+        pal.cp_text,
+    ) + px(12.0, scale);
+    let keep = rules::keep_files(&app.state, &u, app.state.helper);
+    if !keep.ok {
+        let note = format!(
+            "Keep Files {}. Until then, Leave Files is the safe choice: it deletes the account \
+             but leaves its home folder at {}, where only an administrator can open it.",
+            rules::HELPER_NEEDED,
+            u.home
+        );
+        cy = draw_info_box(surf, text, ix, cy, iw, &note, "block", scale, pal);
+    }
+    let can = app.gate_reason.is_none();
+    let mut btns = vec![
+        ("Delete Files", true, can, HitAction::CplDeleteMode("delete".into())),
+        ("Keep Files", true, can && keep.ok, HitAction::CplDeleteMode("keep".into())),
+    ];
+    if !keep.ok {
+        btns.push(("Leave Files", true, can, HitAction::CplDeleteMode("leave".into())));
+    }
+    btns.push(("Cancel", false, true, HitAction::CplCancel));
+    draw_form_buttons_styled(app, surf, text, icons, ix, cy, iw, &btns, true, scale, pal);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cpl_confirm(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    scale: f32,
+    pal: &Palette,
+) {
+    let Some(u) = app.current_cpl_user().cloned() else {
+        return;
+    };
+    y = draw_cpl_heading(
+        surf,
+        text,
+        x,
+        y,
+        w,
+        &format!("Are you sure you want to delete {}'s account?", u.display()),
+        scale,
+        pal,
+    );
+    let pad = px(18.0, scale);
+    let card_h = px(370.0, scale);
+    draw_card(surf, x, y, w, card_h, scale, &pal.tok);
+    let ix = x + pad;
+    let iw = w - pad * 2;
+    let mut cy = y + pad;
+
+    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, scale, pal)
+        + px(12.0, scale);
+    let Some(v) = app.confirm_verdict.clone() else {
+        return;
+    };
+    if !v.ok {
+        cy = draw_info_box(
+            surf,
+            text,
+            ix,
+            cy,
+            iw,
+            v.reason.as_deref().unwrap_or(""),
+            "block",
+            scale,
+            pal,
+        );
+        draw_form_buttons(
+            app,
+            surf,
+            text,
+            icons,
+            ix,
+            cy,
+            iw,
+            &[("Cancel", false, true, HitAction::CplCancel)],
+            scale,
+            pal,
+        );
+        return;
+    }
+    let kind = if app.delete_mode == "keep" { "info" } else { "red" };
+    cy = draw_info_box(
+        surf,
+        text,
+        ix,
+        cy,
+        iw,
+        v.warning.as_deref().unwrap_or(""),
+        kind,
+        scale,
+        pal,
+    );
+    let mut ready = app.gate_reason.is_none();
+    if v.level == Level::Typed {
+        let want = v.typed.as_deref().unwrap_or("");
+        cy += widgets::draw_wrapped_text(
+            surf,
+            text,
+            ix,
+            cy,
+            iw,
+            &format!("To delete the account and its files, type {want}:"),
+            12.0,
+            scale,
+            FontRole::UiBold,
+            pal.cp_text,
+        ) + px(6.0, scale);
+        let fr = Rect::new(ix, cy, px(240.0, scale).min(iw), px(30.0, scale));
+        let foc = app.focused_field.as_deref() == Some("typed");
+        widgets::draw_text_field(surf, text, fr, &app.f_typed, foc, true, scale, pal);
+        app.hits.push(HitRegion {
+            rect: fr,
+            action: HitAction::FocusField("typed".into()),
+            cursor: CursorKind::Text,
+            enabled: true,
+        });
+        cy += fr.h + px(10.0, scale);
+        ready = ready && app.f_typed.value.trim() == want;
+    }
+    draw_form_buttons_styled(
+        app,
+        surf,
+        text,
+        icons,
+        ix,
+        cy,
+        iw,
+        &[
+            ("Delete Account", true, ready, HitAction::CplSubmit),
+            ("Cancel", false, true, HitAction::CplCancel),
+        ],
+        app.delete_mode != "keep",
+        scale,
+        pal,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Local Users and Groups (lusrmgr.msc) — C6 Titanium Neon Edition
+// ---------------------------------------------------------------------------
+
+fn render_lusrmgr(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    scale: f32,
+    pal: &Palette,
+) {
+    let w = surf.width() as i32;
+    let h = surf.height() as i32;
+    let t = px(1.0, scale).max(1);
+    let ic16 = px(16.0, scale);
+    surf.clear(pal.window);
+
+    // 1. Menubar (File, Action, View, Help)
+    let mb_h = px(26.0, scale);
+    surf.fill_rect(0, 0, w, mb_h, pal.cp_nav);
+    let menus = ["File", "Action", "View", "Help"];
+    let mut mx = px(8.0, scale);
+    for (i, lbl) in menus.iter().enumerate() {
+        let mw = text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + px(18.0, scale);
+        let r = Rect::new(mx, px(2.0, scale), mw, mb_h - px(4.0, scale));
+        if app.hover_idx == Some(app.hits.len()) {
+            let rad = ModernTokens::radius_px(6, r.w, r.h, scale);
+            fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, pal.hover);
+        }
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            r.x + px(9.0, scale),
+            r.y,
+            r.h,
+            r.x + r.w,
+            lbl,
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            pal.text,
+        );
+        app.menubar_rects.push((r.x, r.y, r.w, r.h));
+        app.hits.push(HitRegion {
+            rect: r,
+            action: HitAction::MenuBar(i),
+            cursor: CursorKind::Pointer,
+            enabled: true,
+        });
+        mx += mw + px(2.0, scale);
+    }
+
+    // 2. Modern Toolbar
+    let tb_y = mb_h;
+    let tb_h = px(38.0, scale);
+    surf.fill_rect(0, tb_y, w, tb_h, pal.cp_nav);
+    surf.fill_rect(0, tb_y + tb_h - t, w, t, pal.line);
+
+    let bsz = px(28.0, scale);
+    let mut bx = px(10.0, scale);
+    let by = tb_y + (tb_h - bsz) / 2;
+
+    // Quick "Overview" pill to switch back to Account Overview
+    let ov_lbl = "Overview";
+    let ov_w = text.measure_width(ov_lbl, 11.5, scale, FontRole::UiRegular) + px(26.0, scale);
+    let ov_r = Rect::new(bx, by, ov_w, bsz);
+    let ov_hov = app.hover_idx == Some(app.hits.len());
+    widgets::draw_button(
+        surf, text, icons, ov_r, ov_lbl, false, true, ov_hov, false, scale, pal,
+    );
+    app.hits.push(HitRegion {
+        rect: ov_r,
+        action: HitAction::TbOverview,
+        cursor: CursorKind::Pointer,
+        enabled: true,
+    });
+    bx += ov_w + px(10.0, scale);
+
+    let btn_rad = ModernTokens::radius_px(pal.tok.r_pill, bsz, bsz, scale);
+    let tb_items: [(&str, Option<HitAction>, bool); 3] = [
+        ("tree", Some(HitAction::TbToggleTree), true),
+        ("refresh", Some(HitAction::TbRefresh), true),
+        ("properties", Some(HitAction::TbProps), true),
+    ];
+    for (glyph, act_opt, en) in tb_items {
+        let r = Rect::new(bx, by, bsz, bsz);
+        if let Some(act) = act_opt {
+            let hov = en && app.hover_idx == Some(app.hits.len());
+            fill_rounded_rect(
+                surf,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                btn_rad,
+                if hov { pal.button_hover } else { pal.tok.card },
+            );
+            stroke_rounded_rect(
+                surf,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                btn_rad,
+                t,
+                if hov { pal.tb_hover_border } else { pal.tok.border },
+            );
+            app.hits.push(HitRegion {
+                rect: r,
+                action: act,
+                cursor: CursorKind::Pointer,
+                enabled: en,
+            });
+        }
+        pictures::draw_glyph(
+            surf,
+            glyph,
+            r.x + (bsz - ic16) / 2,
+            r.y + (bsz - ic16) / 2,
+            ic16,
+            pal,
+            en,
+        );
+        bx += bsz + px(6.0, scale);
+    }
+
+    // Right-aligned primary CTA pill (+ New User / + New Group)
+    let gate_ok = app.gate_reason.is_none();
+    let (cta_lbl, cta_key, cta_en) = if app.lusr_node == LusrNode::Groups {
+        (
+            "+ New Group",
+            "newGroup",
+            gate_ok && rules::group_create(&app.state, app.state.helper).ok,
+        )
+    } else {
+        ("+ New User", "newUser", gate_ok)
+    };
+    let cta_w = text.measure_width(cta_lbl, 12.0, scale, FontRole::UiBold) + px(42.0, scale);
+    let cta_r = Rect::new(w - px(12.0, scale) - cta_w, by, cta_w, bsz);
+    let cta_hov = cta_en && app.hover_idx == Some(app.hits.len());
+    widgets::draw_button(
+        surf, text, icons, cta_r, cta_lbl, true, cta_en, cta_hov, true, scale, pal,
+    );
+    app.hits.push(HitRegion {
+        rect: cta_r,
+        action: HitAction::LusrAction(cta_key.into()),
+        cursor: if cta_en {
+            CursorKind::Pointer
+        } else {
+            CursorKind::Arrow
+        },
+        enabled: cta_en,
+    });
+
+    // 3. Three-pane body
+    let body_y = tb_y + tb_h;
+    let body_h = (h - body_y).max(1);
+    let pad = px(12.0, scale);
+    let tree_w = if app.tree_visible { px(208.0, scale) } else { 0 };
+    let act_w = px(206.0, scale);
+    let mid_x = if app.tree_visible { tree_w + pad } else { pad };
+    let mid_w = (w - mid_x - act_w - pad * 2).max(px(220.0, scale));
+    let act_x = mid_x + mid_w + pad;
+
+    // Left Console Tree Sidebar
+    if app.tree_visible {
+        surf.fill_rect(0, body_y, tree_w, body_h, pal.cp_nav);
+        surf.fill_rect(tree_w - t, body_y, t, body_h, pal.line);
+
+        let nx = px(10.0, scale);
+        let nw = tree_w - px(20.0, scale);
+        let mut ty = body_y + px(14.0, scale);
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            nx + px(10.0, scale),
+            ty,
+            px(18.0, scale),
+            nx + nw,
+            "LOCAL MACHINE",
+            10.5,
+            scale,
+            FontRole::UiBold,
+            pal.text_dim,
+        );
+        ty += px(24.0, scale);
+
+        let u_cnt = app.lusr_users().len();
+        let g_cnt = app.lusr_groups().len();
+        let nav_h = px(34.0, scale);
+        for (node, lbl, cnt) in [
+            (LusrNode::Users, "Users", u_cnt),
+            (LusrNode::Groups, "Groups", g_cnt),
+        ] {
+            let r = Rect::new(nx, ty, nw, nav_h);
+            let sel = app.lusr_node == node;
+            let hov = app.hover_idx == Some(app.hits.len());
+            widgets::draw_nav_pill(surf, text, r, lbl, Some(cnt), sel, hov, scale, pal);
+            app.hits.push(HitRegion {
+                rect: r,
+                action: HitAction::LusrNode(node),
+                cursor: CursorKind::Pointer,
+                enabled: true,
+            });
+            ty += nav_h + px(6.0, scale);
+        }
+    }
+
+    // Middle Table Card + optional bottom note
+    let mut notes = Vec::new();
+    if let Some(ref g) = app.gate_reason {
+        notes.push(g.clone());
+    }
+    if !app.state.helper {
+        notes.push(format!(
+            "Groups are shown read-only: creating, deleting and renaming groups and changing \
+             members {}.",
+            rules::HELPER_NEEDED
+        ));
+    }
+    let note_text = notes.join("\n");
+    let note_h = if note_text.is_empty() {
+        0
+    } else {
+        let lines = widgets::wrap_lines(
+            text,
+            &note_text,
+            mid_w - px(20.0, scale),
+            11.5,
+            scale,
+            FontRole::UiRegular,
+        );
+        (lines.len() as i32) * px(16.0, scale) + px(14.0, scale)
+    };
+    let card_y = body_y + pad;
+    let table_h = (body_h - pad * 2 - note_h).max(px(100.0, scale));
+    draw_card(surf, mid_x, card_y, mid_w, table_h, scale, &pal.tok);
+
+    let hdr_h = px(30.0, scale);
+    let hdr_rad = ModernTokens::radius_px(pal.tok.r_input, mid_w - px(8.0, scale), hdr_h, scale);
+    fill_rounded_rect(
+        surf,
+        mid_x + px(4.0, scale),
+        card_y + px(4.0, scale),
+        mid_w - px(8.0, scale),
+        hdr_h,
+        hdr_rad,
+        pal.tok.card2,
+    );
+
+    let row_h = px(32.0, scale);
+    let data_y0 = card_y + hdr_h + px(8.0, scale);
+    let max_rows = ((table_h - hdr_h - px(14.0, scale)) / row_h).max(1) as usize;
+
+    if app.lusr_node == LusrNode::Users {
+        let c0 = px(150.0, scale);
+        let c1 = px(150.0, scale);
+        let c2 = px(92.0, scale);
+        let cols = [
+            (mid_x + px(14.0, scale), c0, "USER"),
+            (mid_x + c0 + px(8.0, scale), c1, "FULL NAME"),
+            (mid_x + c0 + c1 + px(8.0, scale), c2, "ROLE"),
+            (
+                mid_x + c0 + c1 + c2 + px(8.0, scale),
+                (mid_w - c0 - c1 - c2 - px(14.0, scale)).max(40),
+                "DESCRIPTION",
+            ),
+        ];
+        for (cx, cw, lbl) in cols {
+            widgets::draw_text_vcenter(
+                surf,
+                text,
+                cx,
+                card_y + px(4.0, scale),
+                hdr_h,
+                cx + cw - px(6.0, scale),
+                lbl,
+                10.5,
+                scale,
+                FontRole::UiBold,
+                pal.text_dim,
+            );
+        }
+
+        let users: Vec<User> = app.lusr_users().into_iter().cloned().collect();
+        let start = (app.lusr_scroll.max(0) as usize).min(users.len().saturating_sub(1));
+        let mini_av = px(22.0, scale);
+        for (vis_i, u) in users.iter().skip(start).take(max_rows).enumerate() {
+            let idx = start + vis_i;
+            let ry = data_y0 + (vis_i as i32) * row_h;
+            let r = Rect::new(
+                mid_x + px(6.0, scale),
+                ry + px(1.0, scale),
+                mid_w - px(12.0, scale),
+                row_h - px(2.0, scale),
+            );
+            let sel = idx == app.lusr_sel_user;
+            let hov = app.hover_idx == Some(app.hits.len());
+            let rrad = ModernTokens::radius_px(8, r.w, r.h, scale);
+            let row_bg = if sel {
+                pal.tree_sel
+            } else if hov {
+                pal.hover_list
+            } else {
+                pal.tok.card
+            };
+            if sel || hov {
+                fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rrad, row_bg);
+            }
+            if sel {
+                let bar_w = px(3.0, scale).max(3);
+                fill_rounded_rect(
+                    surf,
+                    r.x + px(2.0, scale),
+                    r.y + px(5.0, scale),
+                    bar_w,
+                    r.h - px(10.0, scale),
+                    bar_w / 2,
+                    pal.accent,
+                );
+            }
+            let fg = if sel {
+                pal.tree_sel_text
+            } else if !(A::UID_MIN..=A::UID_MAX).contains(&u.uid) {
+                pal.disabled_text
+            } else {
+                pal.tree_text
+            };
+            pictures::draw_circular_avatar(
+                surf,
+                text,
+                icons,
+                &u.icon,
+                u.display(),
+                r.x + px(10.0, scale),
+                r.y + (r.h - mini_av) / 2,
+                mini_av,
+                scale,
+                u.locked,
+                None,
+                Some((user_status_dot(u, pal), row_bg)),
+                true,
+                pal,
+            );
+            let n_el = text.elide_right(
+                &u.name,
+                c0 - px(42.0, scale),
+                12.0,
+                scale,
+                FontRole::UiBold,
+            );
+            widgets::draw_text_vcenter(
+                surf,
+                text,
+                r.x + px(38.0, scale),
+                r.y,
+                r.h,
+                mid_x + c0,
+                &n_el,
+                12.0,
+                scale,
+                FontRole::UiBold,
+                fg,
+            );
+            let fn_el = text.elide_right(
+                &u.real_name,
+                c1 - px(10.0, scale),
+                12.0,
+                scale,
+                FontRole::UiRegular,
+            );
+            widgets::draw_text_vcenter(
+                surf,
+                text,
+                mid_x + c0 + px(8.0, scale),
+                r.y,
+                r.h,
+                mid_x + c0 + c1 - px(4.0, scale),
+                &fn_el,
+                12.0,
+                scale,
+                FontRole::UiRegular,
+                fg,
+            );
+            let (rlbl, rbg, rfg) = if !(A::UID_MIN..=A::UID_MAX).contains(&u.uid) {
+                ("System", pal.pill_std_bg, pal.disabled_text)
+            } else if u.admin() {
+                ("Admin", pal.pill_admin_bg, pal.pill_admin_fg)
+            } else {
+                ("Standard", pal.pill_std_bg, pal.pill_std_fg)
+            };
+            widgets::draw_pill_badge(
+                surf,
+                text,
+                mid_x + c0 + c1 + px(8.0, scale),
+                r.y + (r.h - px(22.0, scale)) / 2,
+                rlbl,
+                rbg,
+                rfg,
+                None,
+                scale,
+                pal,
+            );
+            let desc = app
+                .state
+                .descriptions
+                .users
+                .get(&u.name)
+                .cloned()
+                .unwrap_or_else(|| {
+                    if u.system || u.uid < A::UID_MIN {
+                        "System account".into()
+                    } else {
+                        String::new()
+                    }
+                });
+            let d_el = text.elide_right(
+                &desc,
+                (mid_w - c0 - c1 - c2 - px(20.0, scale)).max(20),
+                11.5,
+                scale,
+                FontRole::UiRegular,
+            );
+            widgets::draw_text_vcenter(
+                surf,
+                text,
+                mid_x + c0 + c1 + c2 + px(8.0, scale),
+                r.y,
+                r.h,
+                mid_x + mid_w - px(10.0, scale),
+                &d_el,
+                11.5,
+                scale,
+                FontRole::UiRegular,
+                pal.text_dim,
+            );
+            app.hits.push(HitRegion {
+                rect: r,
+                action: HitAction::LusrRow(idx),
+                cursor: CursorKind::Pointer,
+                enabled: true,
+            });
+        }
+    } else {
+        let c0 = px(150.0, scale);
+        let c1 = px(92.0, scale);
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            mid_x + px(14.0, scale),
+            card_y + px(4.0, scale),
+            hdr_h,
+            mid_x + c0,
+            "GROUP",
+            10.5,
+            scale,
+            FontRole::UiBold,
+            pal.text_dim,
+        );
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            mid_x + c0 + px(8.0, scale),
+            card_y + px(4.0, scale),
+            hdr_h,
+            mid_x + c0 + c1,
+            "MEMBERS",
+            10.5,
+            scale,
+            FontRole::UiBold,
+            pal.text_dim,
+        );
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            mid_x + c0 + c1 + px(8.0, scale),
+            card_y + px(4.0, scale),
+            hdr_h,
+            mid_x + mid_w - px(10.0, scale),
+            "DESCRIPTION",
+            10.5,
+            scale,
+            FontRole::UiBold,
+            pal.text_dim,
+        );
+
+        let groups: Vec<A::Group> = app.lusr_groups().into_iter().cloned().collect();
+        let start = (app.lusr_scroll.max(0) as usize).min(groups.len().saturating_sub(1));
+        for (vis_i, g) in groups.iter().skip(start).take(max_rows).enumerate() {
+            let idx = start + vis_i;
+            let ry = data_y0 + (vis_i as i32) * row_h;
+            let r = Rect::new(
+                mid_x + px(6.0, scale),
+                ry + px(1.0, scale),
+                mid_w - px(12.0, scale),
+                row_h - px(2.0, scale),
+            );
+            let sel = idx == app.lusr_sel_group;
+            let hov = app.hover_idx == Some(app.hits.len());
+            let rrad = ModernTokens::radius_px(8, r.w, r.h, scale);
+            if sel {
+                fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rrad, pal.tree_sel);
+                let bar_w = px(3.0, scale).max(3);
+                fill_rounded_rect(
+                    surf,
+                    r.x + px(2.0, scale),
+                    r.y + px(5.0, scale),
+                    bar_w,
+                    r.h - px(10.0, scale),
+                    bar_w / 2,
+                    pal.accent,
+                );
+            } else if hov {
+                fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rrad, pal.hover_list);
+            }
+            let fg = if sel { pal.tree_sel_text } else { pal.tree_text };
+            pictures::draw_glyph(
+                surf,
+                "group",
+                r.x + px(10.0, scale),
+                r.y + (r.h - ic16) / 2,
+                ic16,
+                pal,
+                true,
+            );
+            let n_el = text.elide_right(
+                &g.name,
+                c0 - px(36.0, scale),
+                12.0,
+                scale,
+                FontRole::UiBold,
+            );
+            widgets::draw_text_vcenter(
+                surf,
+                text,
+                r.x + px(32.0, scale),
+                r.y,
+                r.h,
+                mid_x + c0,
+                &n_el,
+                12.0,
+                scale,
+                FontRole::UiBold,
+                fg,
+            );
+            let powerful = A::POWERFUL_GROUPS.contains(&g.name.as_str());
+            let m_lbl = format!("{}", g.members.len());
+            widgets::draw_pill_badge(
+                surf,
+                text,
+                mid_x + c0 + px(8.0, scale),
+                r.y + (r.h - px(22.0, scale)) / 2,
+                &m_lbl,
+                if powerful { pal.pill_admin_bg } else { pal.pill_std_bg },
+                if powerful { pal.pill_admin_fg } else { pal.pill_std_fg },
+                if powerful { Some(pal.accent) } else { None },
+                scale,
+                pal,
+            );
+            let desc = app
+                .state
+                .descriptions
+                .groups
+                .get(&g.name)
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| g.description.clone());
+            let d_el = text.elide_right(
+                &desc,
+                (mid_w - c0 - c1 - px(20.0, scale)).max(20),
+                11.5,
+                scale,
+                FontRole::UiRegular,
+            );
+            widgets::draw_text_vcenter(
+                surf,
+                text,
+                mid_x + c0 + c1 + px(8.0, scale),
+                r.y,
+                r.h,
+                mid_x + mid_w - px(10.0, scale),
+                &d_el,
+                11.5,
+                scale,
+                FontRole::UiRegular,
+                pal.text_dim,
+            );
+            app.hits.push(HitRegion {
+                rect: r,
+                action: HitAction::LusrRow(idx),
+                cursor: CursorKind::Pointer,
+                enabled: true,
+            });
+        }
+    }
+
+    if note_h > 0 {
+        widgets::draw_wrapped_text(
+            surf,
+            text,
+            mid_x + px(6.0, scale),
+            card_y + table_h + px(8.0, scale),
+            mid_w - px(12.0, scale),
+            &note_text,
+            11.5,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+    }
+
+    // Right Actions Card
+    let act_h = (body_h - pad * 2).max(px(120.0, scale));
+    draw_card(surf, act_x, card_y, act_w, act_h, scale, &pal.tok);
+
+    let ah = px(30.0, scale);
+    widgets::draw_text_vcenter(
+        surf,
+        text,
+        act_x + px(14.0, scale),
+        card_y + px(8.0, scale),
+        ah,
+        act_x + act_w - px(10.0, scale),
+        if app.lusr_node == LusrNode::Groups {
+            "Group Actions"
+        } else {
+            "User Actions"
+        },
+        13.0,
+        scale,
+        FontRole::UiBold,
+        pal.text,
+    );
+    surf.fill_rect(
+        act_x + px(12.0, scale),
+        card_y + px(40.0, scale),
+        act_w - px(24.0, scale),
+        t,
+        pal.line,
+    );
+
+    let actions = lusr_actions(app);
+    let mut ay = card_y + px(48.0, scale);
+    let arow_h = px(30.0, scale);
+    for (key, lbl, shield, enabled) in actions {
+        if key == "sep" {
+            surf.fill_rect(
+                act_x + px(12.0, scale),
+                ay + px(4.0, scale),
+                act_w - px(24.0, scale),
+                t,
+                pal.line,
+            );
+            ay += px(10.0, scale);
+            continue;
+        }
+        let r = Rect::new(
+            act_x + px(10.0, scale),
+            ay,
+            act_w - px(20.0, scale),
+            arow_h,
+        );
+        let hov = enabled && app.hover_idx == Some(app.hits.len());
+        let rrad = ModernTokens::radius_px(8, r.w, r.h, scale);
+        if hov {
+            fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rrad, pal.hover);
+            stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rrad, t, pal.tok.border_strong);
+        }
+        let mut tx = r.x + px(10.0, scale);
+        if shield {
+            pictures::draw_admin_shield(
+                surf,
+                icons,
+                tx,
+                r.y + (arow_h - ic16) / 2,
+                ic16,
+                !enabled,
+            );
+            tx += ic16 + px(8.0, scale);
+        }
+        let fg = if !enabled {
+            pal.disabled_text
+        } else if key == "delete" {
+            pal.pill_danger_fg
+        } else {
+            pal.text
+        };
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            tx,
+            r.y,
+            arow_h,
+            r.x + r.w - px(8.0, scale),
+            lbl,
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            fg,
+        );
+        app.hits.push(HitRegion {
+            rect: r,
+            action: HitAction::LusrAction(key.into()),
+            cursor: if enabled {
+                CursorKind::Pointer
+            } else {
+                CursorKind::Arrow
+            },
+            enabled,
+        });
+        ay += arow_h + px(4.0, scale);
+    }
+}
+
+fn lusr_actions(app: &AppState) -> Vec<(&'static str, &'static str, bool, bool)> {
+    let gate_ok = app.gate_reason.is_none();
+    let mut out = Vec::new();
+    if app.lusr_node == LusrNode::Users {
+        out.push(("newUser", "New User…", true, gate_ok));
+        if let Some(u) = app.lusr_users().get(app.lusr_sel_user).copied() {
+            out.push(("sep", "", false, false));
+            if (A::UID_MIN..=A::UID_MAX).contains(&u.uid) {
+                let d_ok = gate_ok && rules::delete(&app.state, u, false).ok;
+                let r_ok = gate_ok && rules::rename(&app.state, u).ok;
+                out.push(("setPassword", "Set Password…", true, gate_ok));
+                out.push(("delete", "Delete", true, d_ok));
+                out.push(("rename", "Rename", true, r_ok));
+                out.push(("properties", "Properties", false, true));
+            } else {
+                out.push(("properties", "Properties", false, true));
+            }
+        }
+    } else {
+        let c_ok = gate_ok && rules::group_create(&app.state, app.state.helper).ok;
+        out.push(("newGroup", "New Group…", true, c_ok));
+        if let Some(g) = app.lusr_groups().get(app.lusr_sel_group).copied() {
+            out.push(("sep", "", false, false));
+            let d_ok = gate_ok && rules::group_delete(&app.state, &g.name, app.state.helper).ok;
+            let r_ok = gate_ok && rules::group_rename(&app.state, &g.name, app.state.helper).ok;
+            out.push(("delete", "Delete", true, d_ok));
+            out.push(("rename", "Rename", true, r_ok));
+            out.push(("properties", "Properties", false, true));
+        }
+    }
+    out.push(("sep", "", false, false));
+    out.push(("refresh", "Refresh", false, true));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Advanced User Accounts (netplwiz) — C6 Titanium Neon Edition
+// ---------------------------------------------------------------------------
+
+fn render_netplwiz(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    scale: f32,
+    pal: &Palette,
+) {
+    let w = surf.width() as i32;
+    let h = surf.height() as i32;
+    let t = px(1.0, scale).max(1);
+    surf.clear(pal.window);
+
+    let pad = px(12.0, scale);
+    let strip_h = px(52.0, scale);
+    let tab_bar_h = px(32.0, scale);
+
+    // Modern segmented pill tab bar
+    let seg_w = px(200.0, scale).min(w - pad * 2);
+    let seg_r = ModernTokens::radius_px(pal.tok.r_pill, seg_w, tab_bar_h, scale);
+    fill_rounded_rect(surf, pad, pad, seg_w, tab_bar_h, seg_r, pal.tok.sidebar);
+    stroke_rounded_rect(surf, pad, pad, seg_w, tab_bar_h, seg_r, t, pal.tok.border);
+    let half_w = (seg_w - px(6.0, scale)) / 2;
+    for (idx, lbl) in [(0usize, "Users"), (1usize, "Advanced")] {
+        let tx = pad + px(3.0, scale) + (idx as i32) * half_w;
+        let r = Rect::new(tx, pad + px(3.0, scale), half_w, tab_bar_h - px(6.0, scale));
+        let sel = app.net_tab == idx;
+        let hov = !sel && app.hover_idx == Some(app.hits.len());
+        let rad = ModernTokens::radius_px(pal.tok.r_pill, r.w, r.h, scale);
+        if sel {
+            fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, pal.accent);
+        } else if hov {
+            fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, pal.tok.hover);
+        }
+        let role = if sel {
+            FontRole::UiBold
+        } else {
+            FontRole::UiRegular
+        };
+        let tw = text.measure_width(lbl, 12.0, scale, role);
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            r.x + (r.w - tw) / 2,
+            r.y,
+            r.h,
+            r.x + r.w,
+            lbl,
+            12.0,
+            scale,
+            role,
+            if sel { pal.accent_ink } else { pal.text_dim },
+        );
+        app.hits.push(HitRegion {
+            rect: r,
+            action: HitAction::NetTab(idx),
+            cursor: CursorKind::Pointer,
+            enabled: true,
+        });
+    }
+
+    let ix = pad;
+    let iw = w - pad * 2;
+    let mut iy = pad + tab_bar_h + px(10.0, scale);
+    let avail_bottom = h - strip_h - pad;
+
+    if app.net_tab == 0 {
+        let can = app.gate_reason.is_none();
+        let auto = AL::effective().user;
+
+        // 1. Sign-in Policy Card (toggle switch!)
+        let note_h = if !auto.is_empty() { px(34.0, scale) } else { px(18.0, scale) };
+        let pol_h = px(20.0, scale) + px(26.0, scale) + note_h;
+        draw_card(surf, ix, iy, iw, pol_h, scale, &pal.tok);
+        let cpad = px(12.0, scale);
+        let tog_r = widgets::draw_toggle_row(
+            surf,
+            text,
+            ix + cpad,
+            iy + px(10.0, scale),
+            iw - cpad * 2,
+            "Require user name & password",
+            app.net_must_sign_in,
+            can,
+            scale,
+            pal,
+        );
+        app.hits.push(HitRegion {
+            rect: tog_r,
+            action: HitAction::NetToggleMust,
+            cursor: if can {
+                CursorKind::Pointer
+            } else {
+                CursorKind::Arrow
+            },
+            enabled: can,
+        });
+        let sub_note = if !auto.is_empty() {
+            format!("Auto sign-in: @{auto}. Keyring stays unlocked; applies next startup.")
+        } else {
+            "Sign-in screen prompts for password at startup.".into()
+        };
+        widgets::draw_wrapped_text(
+            surf,
+            text,
+            ix + cpad,
+            iy + px(38.0, scale),
+            iw - cpad * 2,
+            &sub_note,
+            11.0,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+        iy += pol_h + px(10.0, scale);
+
+        // 2. Users Card
+        let pw_box_h = px(82.0, scale);
+        let users_card_h = (avail_bottom - iy - pw_box_h - px(10.0, scale)).max(px(140.0, scale));
+        draw_card(surf, ix, iy, iw, users_card_h, scale, &pal.tok);
+        let mut uy = iy + px(10.0, scale);
+        widgets::draw_text_vcenter(
+            surf,
+            text,
+            ix + cpad,
+            uy,
+            px(20.0, scale),
+            ix + iw - cpad,
+            "Users for this computer",
+            12.5,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+        uy += px(24.0, scale);
+
+        let list_h = (users_card_h - px(74.0, scale)).max(px(64.0, scale));
+        let row_h = px(28.0, scale);
+        let mini_av = px(20.0, scale);
+        let users = app.state.users.clone();
+        for (i, u) in users.iter().enumerate() {
+            let ry = uy + (i as i32) * row_h;
+            if ry + row_h > uy + list_h {
+                break;
+            }
+            let r = Rect::new(ix + px(8.0, scale), ry, iw - px(16.0, scale), row_h - px(2.0, scale));
+            let sel = i == app.net_sel;
+            let hov = app.hover_idx == Some(app.hits.len());
+            let rrad = ModernTokens::radius_px(8, r.w, r.h, scale);
+            let row_bg = if sel {
+                pal.tree_sel
+            } else if hov {
+                pal.hover_list
+            } else {
+                pal.tok.card
+            };
+            if sel || hov {
+                fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rrad, row_bg);
+            }
+            pictures::draw_circular_avatar(
+                surf,
+                text,
+                icons,
+                &u.icon,
+                u.display(),
+                r.x + px(8.0, scale),
+                r.y + (r.h - mini_av) / 2,
+                mini_av,
+                scale,
+                u.locked,
+                None,
+                Some((user_status_dot(u, pal), row_bg)),
+                true,
+                pal,
+            );
+            let rlbl = if u.admin() { "Admin" } else { "Standard" };
+            let rw = text.measure_width(rlbl, 10.5, scale, FontRole::UiBold) + px(18.0, scale);
+            widgets::draw_pill_badge(
+                surf,
+                text,
+                r.x + r.w - rw - px(6.0, scale),
+                r.y + (r.h - px(20.0, scale)) / 2,
+                rlbl,
+                if u.admin() { pal.pill_admin_bg } else { pal.pill_std_bg },
+                if u.admin() { pal.pill_admin_fg } else { pal.pill_std_fg },
+                None,
+                scale,
+                pal,
+            );
+            widgets::draw_text_vcenter(
+                surf,
+                text,
+                r.x + px(34.0, scale),
+                r.y,
+                r.h,
+                r.x + r.w - rw - px(12.0, scale),
+                &u.name,
+                12.0,
+                scale,
+                if sel { FontRole::UiBold } else { FontRole::UiRegular },
+                pal.tree_text,
+            );
+            app.hits.push(HitRegion {
+                rect: r,
+                action: HitAction::NetRow(i),
+                cursor: CursorKind::Pointer,
+                enabled: true,
+            });
+        }
+
+        // Add… / Remove / Properties pills
+        let sel_u = app.state.users.get(app.net_sel).cloned();
+        let can_rm = can
+            && sel_u
+                .as_ref()
+                .map(|u| rules::delete(&app.state, u, false).ok)
+                .unwrap_or(false);
+        let btn_y = iy + users_card_h - px(36.0, scale);
+        let bw = px(92.0, scale);
+        let gap = px(8.0, scale);
+        let mut bx = ix + iw - cpad - (bw * 3 + gap * 2);
+        for (lbl, sh, en, act) in [
+            ("Add…", true, can, HitAction::NetAdd),
+            ("Remove", true, can_rm, HitAction::NetRemove),
+            ("Properties", false, sel_u.is_some(), HitAction::NetProps),
+        ] {
+            let r = Rect::new(bx, btn_y, bw, px(26.0, scale));
+            let hov = en && app.hover_idx == Some(app.hits.len());
+            widgets::draw_button(surf, text, icons, r, lbl, sh, en, hov, false, scale, pal);
+            app.hits.push(HitRegion {
+                rect: r,
+                action: act,
+                cursor: if en { CursorKind::Pointer } else { CursorKind::Arrow },
+                enabled: en,
+            });
+            bx += bw + gap;
+        }
+        iy += users_card_h + px(10.0, scale);
+
+        // 3. Password Card
+        let pw_title = sel_u
+            .as_ref()
+            .map(|u| format!("Password for {}", u.name))
+            .unwrap_or_else(|| "Password".into());
+        let gbox = Rect::new(ix, iy, iw, pw_box_h);
+        widgets::draw_group_box(surf, text, gbox, &pw_title, scale, pal);
+        pictures::draw_glyph(
+            surf,
+            "keys",
+            gbox.x + px(14.0, scale),
+            gbox.y + px(36.0, scale),
+            px(26.0, scale),
+            pal,
+            true,
+        );
+        let (pw_msg, pw_btn_lbl) = match sel_u.as_ref() {
+            Some(u) if u.me => ("Change your account password.".to_string(), "Change Password…"),
+            Some(u) => (
+                format!("Reset password for @{}.", u.name),
+                "Reset Password…",
+            ),
+            None => ("Select an account.".to_string(), "Reset Password…"),
+        };
+        let pbw = px(152.0, scale);
+        widgets::draw_wrapped_text(
+            surf,
+            text,
+            gbox.x + px(48.0, scale),
+            gbox.y + px(40.0, scale),
+            (gbox.w - pbw - px(72.0, scale)).max(px(80.0, scale)),
+            &pw_msg,
+            11.5,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+        let pbr = Rect::new(
+            gbox.x + gbox.w - pbw - px(12.0, scale),
+            gbox.y + gbox.h - px(38.0, scale),
+            pbw,
+            px(28.0, scale),
+        );
+        let pw_en = can && sel_u.is_some();
+        let hov = pw_en && app.hover_idx == Some(app.hits.len());
+        widgets::draw_button(
+            surf, text, icons, pbr, pw_btn_lbl, true, pw_en, hov, false, scale, pal,
+        );
+        app.hits.push(HitRegion {
+            rect: pbr,
+            action: HitAction::NetPassword,
+            cursor: if pw_en { CursorKind::Pointer } else { CursorKind::Arrow },
+            enabled: pw_en,
+        });
+    } else {
+        // Advanced tab — 3 elevated Code C cards
+        let boxes = [
+            (
+                "Passwords",
+                "Manage passwords stored on this computer.",
+                Some(("Manage Passwords", false, None)),
+            ),
+            (
+                "Advanced user management",
+                "Local Users and Groups can be used to manage users, roles, and group memberships.",
+                Some(("Advanced…", true, Some(HitAction::NetAdvancedLusrmgr))),
+            ),
+            (
+                "Secure sign-in",
+                "Require users to press Ctrl+Alt+Delete when signing in.",
+                None,
+            ),
+        ];
+        for (title, body, btn) in boxes {
+            let bh = px(102.0, scale);
+            let r = Rect::new(ix, iy, iw, bh);
+            widgets::draw_group_box(surf, text, r, title, scale, pal);
+            widgets::draw_wrapped_text(
+                surf,
+                text,
+                r.x + px(14.0, scale),
+                r.y + px(32.0, scale),
+                r.w - px(28.0, scale),
+                body,
+                11.5,
+                scale,
+                FontRole::UiRegular,
+                pal.text_dim,
+            );
+            if let Some((blbl, en, act_opt)) = btn {
+                let bw = px(140.0, scale);
+                let br = Rect::new(
+                    r.x + r.w - bw - px(14.0, scale),
+                    r.y + r.h - px(36.0, scale),
+                    bw,
+                    px(26.0, scale),
+                );
+                let hov = en && app.hover_idx == Some(app.hits.len());
+                widgets::draw_button(surf, text, icons, br, blbl, false, en, hov, false, scale, pal);
+                if let Some(act) = act_opt {
+                    app.hits.push(HitRegion {
+                        rect: br,
+                        action: act,
+                        cursor: CursorKind::Pointer,
+                        enabled: en,
+                    });
+                }
+            } else {
+                let _ = widgets::draw_checkbox(
+                    surf,
+                    text,
+                    r.x + px(14.0, scale),
+                    r.y + r.h - px(32.0, scale),
+                    r.w - px(28.0, scale),
+                    "Require users to press Ctrl+Alt+Delete",
+                    false,
+                    false,
+                    scale,
+                    pal,
+                );
+            }
+            iy += bh + px(10.0, scale);
+        }
+    }
+
+    // Bottom Strip: OK / Cancel / Apply
+    let sy = h - strip_h;
+    surf.fill_rect(0, sy, w, strip_h, pal.dialog_strip);
+    surf.fill_rect(0, sy, w, t, pal.dialog_strip_line);
+    let bw = px(82.0, scale);
+    let bh = px(28.0, scale);
+    let gap = px(8.0, scale);
+    let mut bx = w - pad - (bw * 3 + gap * 2);
+    let by = sy + (strip_h - bh) / 2;
+    for (i, (lbl, act)) in [
+        ("OK", HitAction::NetOk),
+        ("Cancel", HitAction::NetCancel),
+        ("Apply", HitAction::NetApply),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = Rect::new(bx, by, bw, bh);
+        let hov = app.hover_idx == Some(app.hits.len());
+        widgets::draw_button(surf, text, icons, r, lbl, false, true, hov, i == 0, scale, pal);
+        app.hits.push(HitRegion {
+            rect: r,
+            action: act,
+            cursor: CursorKind::Pointer,
+            enabled: true,
+        });
+        bx += bw + gap;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modal overlays — C6 Titanium Neon rounded dialogs
+// ---------------------------------------------------------------------------
+
+fn render_modal(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    scale: f32,
+    pal: &Palette,
+) {
+    let Some(modal) = app.modal.clone() else {
+        return;
+    };
+    app.hits.clear(); // modal captures all pointer clicks!
+
+    let sw = surf.width() as i32;
+    let sh = surf.height() as i32;
+    let t = px(1.0, scale).max(1);
+
+    let (mw, mh, title) = match &modal {
+        Modal::Message { title, .. } => (px(470.0, scale), px(220.0, scale), title.clone()),
+        Modal::Warn { title, verdict, .. } => (
+            px(520.0, scale),
+            if verdict.level == Level::Typed {
+                px(340.0, scale)
+            } else {
+                px(268.0, scale)
+            },
+            title.clone(),
+        ),
+        Modal::UserProps { user_name, .. } => (
+            px(510.0, scale),
+            px(480.0, scale),
+            format!("{user_name} Properties"),
+        ),
+        Modal::GroupProps { group_name, .. } => (
+            px(480.0, scale),
+            px(420.0, scale),
+            group_name
+                .as_ref()
+                .map(|g| format!("{g} Properties"))
+                .unwrap_or_else(|| "New Group".into()),
+        ),
+        Modal::PasswordModal { user_name, .. } => {
+            let own = app.state.me_name.as_deref() == Some(user_name.as_str());
+            (
+                px(490.0, scale),
+                px(360.0, scale),
+                if own {
+                    "Change Password".into()
+                } else {
+                    "Reset Password".into()
+                },
+            )
+        }
+        Modal::AddUserModal { .. } => (px(500.0, scale), px(468.0, scale), "Add a user".into()),
+        Modal::DeleteModal { .. } => (px(510.0, scale), px(380.0, scale), "Delete Account".into()),
+        Modal::AutologinModal { .. } => (
+            px(470.0, scale),
+            px(340.0, scale),
+            "Automatic Sign-in".into(),
+        ),
+        Modal::RenameModal { .. } => (px(430.0, scale), px(216.0, scale), "Rename".into()),
+    };
+
+    let mw = mw.min(sw - px(24.0, scale));
+    let mh = mh.min(sh - px(24.0, scale));
+    let mx = (sw - mw) / 2;
+    let my = (sh - mh) / 2;
+
+    // Code C 14 lpx rounded modal container with specular rim
+    widgets::draw_modal_frame(surf, mx, my, mw, mh, scale, pal);
+
+    // Header
+    let tb_h = px(44.0, scale);
+    widgets::draw_text_vcenter(
+        surf,
+        text,
+        mx + px(20.0, scale),
+        my + px(2.0, scale),
+        tb_h,
+        mx + mw - px(20.0, scale),
+        &title,
+        14.5,
+        scale,
+        FontRole::UiBold,
+        pal.text,
+    );
+    surf.fill_rect(mx + px(16.0, scale), my + tb_h, mw - px(32.0, scale), t, pal.line);
+
+    let strip_h = px(54.0, scale);
+    let sy = my + mh - strip_h;
+    surf.fill_rect(mx + px(16.0, scale), sy, mw - px(32.0, scale), t, pal.line);
+
+    let bx0 = mx + px(20.0, scale);
+    let bw = mw - px(40.0, scale);
+    let mut by = my + tb_h + px(14.0, scale);
+    let can = app.gate_reason.is_none();
+
+    let mut ok_lbl = "OK".to_string();
+    let mut ok_shield = false;
+    let mut ok_en = true;
+    let mut ok_danger = false;
+    let mut show_cancel = true;
+
+    match modal {
+        Modal::Message { body, is_error, .. } => {
+            show_cancel = false;
+            pictures::draw_glyph(
+                surf,
+                if is_error { "warning" } else { "info" },
+                bx0,
+                by,
+                px(30.0, scale),
+                pal,
+                true,
+            );
+            widgets::draw_wrapped_text(
+                surf,
+                text,
+                bx0 + px(42.0, scale),
+                by,
+                bw - px(42.0, scale),
+                &body,
+                12.0,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
+        }
+        Modal::Warn {
+            verdict,
+            go_text,
+            typed,
+            problem,
+            ..
+        } => {
+            ok_lbl = go_text;
+            ok_shield = true;
+            let red = matches!(verdict.level, Level::Red | Level::Typed);
+            ok_danger = red;
+            by = draw_info_box(
+                surf,
+                text,
+                bx0,
+                by,
+                bw,
+                verdict.warning.as_deref().unwrap_or(""),
+                if red { "red" } else { "info" },
+                scale,
+                pal,
+            );
+            if verdict.level == Level::Typed {
+                let want = verdict.typed.as_deref().unwrap_or("");
+                by += widgets::draw_wrapped_text(
+                    surf,
+                    text,
+                    bx0,
+                    by,
+                    bw,
+                    &format!("To go ahead, type {want}:"),
+                    12.0,
+                    scale,
+                    FontRole::UiBold,
+                    pal.text,
+                ) + px(8.0, scale);
+                let fr = Rect::new(bx0, by, px(240.0, scale).min(bw), px(30.0, scale));
+                let foc = app.focused_field.as_deref() == Some("modal_typed");
+                widgets::draw_text_field(surf, text, fr, &typed, foc, true, scale, pal);
+                app.hits.push(HitRegion {
+                    rect: fr,
+                    action: HitAction::FocusField("modal_typed".into()),
+                    cursor: CursorKind::Text,
+                    enabled: true,
+                });
+                let matched = typed.value.trim() == want;
+                if matched && fr.x + fr.w + px(84.0, scale) <= bx0 + bw {
+                    widgets::draw_pill_badge(
+                        surf,
+                        text,
+                        fr.x + fr.w + px(10.0, scale),
+                        fr.y + (fr.h - px(22.0, scale)) / 2,
+                        "Matched",
+                        pal.pill_signed_bg,
+                        pal.pill_signed_fg,
+                        Some(pal.tok.success),
+                        scale,
+                        pal,
+                    );
+                }
+                by += fr.h + px(8.0, scale);
+                ok_en = problem.is_none() && matched;
+            } else {
+                ok_en = problem.is_none();
+            }
+            if let Some(p) = problem {
+                widgets::draw_wrapped_text(
+                    surf,
+                    text,
+                    bx0,
+                    by,
+                    bw,
+                    &p,
+                    12.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.error_text,
+                );
+            }
+        }
+        Modal::UserProps {
+            user_name,
+            tab,
+            full,
+            desc,
+            must_change,
+            cannot_change,
+            never_expires,
+            disabled,
+            expiry,
+            members,
+            error,
+            ..
+        } => {
+            ok_shield = true;
+            ok_en = can;
+            // Modern segmented pill tab strip: General | Member Of | Profile
+            let tab_bar_h = px(32.0, scale);
+            let seg_rad = ModernTokens::radius_px(pal.tok.r_pill, bw, tab_bar_h, scale);
+            fill_rounded_rect(surf, bx0, by, bw, tab_bar_h, seg_rad, pal.tok.sidebar);
+            stroke_rounded_rect(surf, bx0, by, bw, tab_bar_h, seg_rad, t, pal.tok.border);
+            let seg_w = (bw - px(6.0, scale)) / 3;
+            for (i, lbl) in [(0, "General"), (1, "Member Of"), (2, "Profile")] {
+                let r = Rect::new(
+                    bx0 + px(3.0, scale) + (i as i32) * seg_w,
+                    by + px(3.0, scale),
+                    seg_w,
+                    tab_bar_h - px(6.0, scale),
+                );
+                let sel = tab == i;
+                let hov = !sel && app.hover_idx == Some(app.hits.len());
+                let rad = ModernTokens::radius_px(pal.tok.r_pill, r.w, r.h, scale);
+                if sel {
+                    fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, pal.accent);
+                } else if hov {
+                    fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, pal.tok.hover);
+                }
+                let role = if sel {
+                    FontRole::UiBold
+                } else {
+                    FontRole::UiRegular
+                };
+                let tw = text.measure_width(lbl, 11.5, scale, role);
+                widgets::draw_text_vcenter(
+                    surf,
+                    text,
+                    r.x + (r.w - tw) / 2,
+                    r.y,
+                    r.h,
+                    r.x + r.w,
+                    lbl,
+                    11.5,
+                    scale,
+                    role,
+                    if sel { pal.accent_ink } else { pal.text_dim },
+                );
+                app.hits.push(HitRegion {
+                    rect: r,
+                    action: HitAction::ModalTab(i),
+                    cursor: CursorKind::Pointer,
+                    enabled: true,
+                });
+            }
+
+            let mut iy = by + tab_bar_h + px(14.0, scale);
+            let u_opt = app.state.user(&user_name).cloned();
+
+            if tab == 0 {
+                let av_sz = px(38.0, scale);
+                let u_disp = u_opt
+                    .as_ref()
+                    .map(|u| u.display().to_string())
+                    .unwrap_or_else(|| user_name.clone());
+                let u_icon = u_opt.as_ref().map(|u| u.icon.as_str()).unwrap_or("");
+                pictures::draw_circular_avatar(
+                    surf,
+                    text,
+                    icons,
+                    u_icon,
+                    &u_disp,
+                    bx0,
+                    iy,
+                    av_sz,
+                    scale,
+                    disabled,
+                    Some(pal.accent),
+                    None,
+                    true,
+                    pal,
+                );
+                widgets::draw_text_vcenter(
+                    surf,
+                    text,
+                    bx0 + av_sz + px(12.0, scale),
+                    iy,
+                    px(20.0, scale),
+                    bx0 + bw,
+                    &u_disp,
+                    14.5,
+                    scale,
+                    FontRole::UiBold,
+                    pal.text,
+                );
+                widgets::draw_text_vcenter(
+                    surf,
+                    text,
+                    bx0 + av_sz + px(12.0, scale),
+                    iy + px(20.0, scale),
+                    px(16.0, scale),
+                    bx0 + bw,
+                    &format!("@{user_name}"),
+                    11.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
+                iy += av_sz + px(12.0, scale);
+
+                let lw = px(92.0, scale);
+                let fh = px(28.0, scale);
+                for (lbl, key, fld, en) in [
+                    ("Full name", "modal_full", &full, true),
+                    ("Description", "modal_desc", &desc, app.state.helper),
+                ] {
+                    widgets::draw_text_vcenter(
+                        surf,
+                        text,
+                        bx0,
+                        iy,
+                        fh,
+                        bx0 + lw,
+                        lbl,
+                        12.0,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.text_dim,
+                    );
+                    let fr = Rect::new(bx0 + lw, iy, bw - lw, fh);
+                    widgets::draw_text_field(
+                        surf,
+                        text,
+                        fr,
+                        fld,
+                        app.focused_field.as_deref() == Some(key),
+                        en,
+                        scale,
+                        pal,
+                    );
+                    app.hits.push(HitRegion {
+                        rect: fr,
+                        action: HitAction::FocusField(key.into()),
+                        cursor: if en { CursorKind::Text } else { CursorKind::Arrow },
+                        enabled: en,
+                    });
+                    iy += fh + px(8.0, scale);
+                }
+
+                iy += px(4.0, scale);
+                surf.fill_rect(bx0, iy, bw, t, pal.line);
+                iy += px(10.0, scale);
+
+                let known = expiry.is_some();
+                let u_ref = u_opt.as_ref();
+                let mv_ok = u_ref
+                    .map(|u| rules::must_change(&app.state, u, app.state.helper).ok)
+                    .unwrap_or(false)
+                    && known;
+                let fv_ok = u_ref
+                    .map(|u| rules::force_change(&app.state, u).ok)
+                    .unwrap_or(false);
+                let dis_ok = u_ref
+                    .map(|u| u.locked || rules::set_locked(&app.state, u, true).ok)
+                    .unwrap_or(false);
+
+                for (key, lbl, val, en) in [
+                    ("must", "Must change password at next logon", must_change, mv_ok),
+                    ("cant", "User cannot change password", cannot_change, known),
+                    (
+                        "never",
+                        "Password never expires",
+                        never_expires,
+                        known && (fv_ok || !never_expires),
+                    ),
+                    ("disabled", "Account is disabled", disabled, dis_ok),
+                ] {
+                    let sw_w = px(38.0, scale);
+                    let sw_h = px(20.0, scale);
+                    let rh = px(26.0, scale);
+                    let sw_x = bx0 + bw - sw_w;
+                    let sw_y = iy + (rh - sw_h) / 2;
+                    widgets::draw_text_vcenter(
+                        surf,
+                        text,
+                        bx0,
+                        iy,
+                        rh,
+                        sw_x - px(10.0, scale),
+                        lbl,
+                        12.0,
+                        scale,
+                        FontRole::UiRegular,
+                        if en { pal.text } else { pal.disabled_text },
+                    );
+                    if en {
+                        draw_toggle_switch(surf, sw_x, sw_y, sw_w, sw_h, val, &pal.tok);
+                    } else {
+                        fill_rounded_rect(surf, sw_x, sw_y, sw_w, sw_h, sw_h / 2, pal.tok.border);
+                        let p = (sw_h / 8).max(2);
+                        let k = (sw_h - p * 2).max(4);
+                        let kx = if val { sw_x + sw_w - p - k } else { sw_x + p };
+                        fill_rounded_rect(surf, kx, sw_y + p, k, k, k / 2, pal.disabled_text);
+                    }
+                    app.hits.push(HitRegion {
+                        rect: Rect::new(bx0, iy, bw, rh),
+                        action: HitAction::ModalCheck(key.into()),
+                        cursor: if en { CursorKind::Pointer } else { CursorKind::Arrow },
+                        enabled: en,
+                    });
+                    iy += rh + px(4.0, scale);
+                }
+
+                if !known {
+                    iy += px(6.0, scale);
+                    let rb = Rect::new(bx0, iy, px(196.0, scale), px(28.0, scale));
+                    let hov = can && app.hover_idx == Some(app.hits.len());
+                    widgets::draw_button(
+                        surf,
+                        text,
+                        icons,
+                        rb,
+                        "Read password settings",
+                        true,
+                        can,
+                        hov,
+                        false,
+                        scale,
+                        pal,
+                    );
+                    app.hits.push(HitRegion {
+                        rect: rb,
+                        action: HitAction::ModalReadExpiry,
+                        cursor: if can { CursorKind::Pointer } else { CursorKind::Arrow },
+                        enabled: can,
+                    });
+                }
+            } else if tab == 1 {
+                let h_ok = can && app.state.helper;
+                iy += widgets::draw_wrapped_text(
+                    surf,
+                    text,
+                    bx0,
+                    iy,
+                    bw,
+                    if h_ok {
+                        "Click any group chip to toggle membership (changes apply at next sign-in):"
+                    } else {
+                        "Group memberships (install the accounts helper to modify):"
+                    },
+                    11.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                ) + px(10.0, scale);
+
+                // Collect unique group names: current memberships first, then available interesting groups
+                let mut all_groups: Vec<String> = members.clone();
+                for g in app.lusr_groups() {
+                    if !all_groups.contains(&g.name) {
+                        all_groups.push(g.name.clone());
+                    }
+                }
+
+                let chip_h = px(24.0, scale);
+                let chip_gap = px(7.0, scale);
+                let max_y = sy - px(32.0, scale);
+                let mut gx = bx0;
+                let mut gy = iy;
+                for gname in all_groups {
+                    let active = members.contains(&gname);
+                    let powerful = A::POWERFUL_GROUPS.contains(&gname.as_str());
+                    let role = if active {
+                        FontRole::UiBold
+                    } else {
+                        FontRole::UiRegular
+                    };
+                    let est_w = px(32.0, scale) + text.measure_width(&gname, 11.5, scale, role);
+                    if gx > bx0 && gx + est_w > bx0 + bw {
+                        gx = bx0;
+                        gy += chip_h + chip_gap;
+                    }
+                    if gy + chip_h > max_y {
+                        break;
+                    }
+                    let hov = h_ok && app.hover_idx == Some(app.hits.len());
+                    let cr = widgets::draw_chip(
+                        surf, text, gx, gy, &gname, active, powerful, hov, h_ok, scale, pal,
+                    );
+                    app.hits.push(HitRegion {
+                        rect: cr,
+                        action: HitAction::ModalToggleGroup(gname),
+                        cursor: if h_ok {
+                            CursorKind::Pointer
+                        } else {
+                            CursorKind::Arrow
+                        },
+                        enabled: h_ok,
+                    });
+                    gx += cr.w + chip_gap;
+                }
+            } else if let Some(u) = u_opt {
+                let card_h = px(136.0, scale);
+                let crad = ModernTokens::radius_px(pal.tok.r_input, bw, card_h, scale);
+                fill_rounded_rect(surf, bx0, iy, bw, card_h, crad, pal.tok.card2);
+                stroke_rounded_rect(surf, bx0, iy, bw, card_h, crad, t, pal.tok.border);
+                let mut py = iy + px(12.0, scale);
+                let lw = px(112.0, scale);
+                let rh = px(26.0, scale);
+                let uid_s = u.uid.to_string();
+                let type_s = A::type_name(if u.admin() { A::ADMINISTRATOR } else { A::STANDARD });
+                for (k, v) in [
+                    ("Home folder", u.home.as_str()),
+                    ("Login shell", u.shell.as_str()),
+                    ("User ID", uid_s.as_str()),
+                    ("Account type", type_s),
+                ] {
+                    widgets::draw_text_vcenter(
+                        surf,
+                        text,
+                        bx0 + px(14.0, scale),
+                        py,
+                        rh,
+                        bx0 + px(14.0, scale) + lw,
+                        k,
+                        12.0,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.text_dim,
+                    );
+                    widgets::draw_text_vcenter(
+                        surf,
+                        text,
+                        bx0 + px(14.0, scale) + lw,
+                        py,
+                        rh,
+                        bx0 + bw - px(14.0, scale),
+                        v,
+                        12.0,
+                        scale,
+                        FontRole::UiBold,
+                        pal.text,
+                    );
+                    py += rh + px(2.0, scale);
+                }
+            }
+
+            if let Some(err) = error {
+                widgets::draw_wrapped_text(
+                    surf,
+                    text,
+                    bx0,
+                    sy - px(26.0, scale),
+                    bw,
+                    &err,
+                    11.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.error_text,
+                );
+            }
+        }
+        Modal::GroupProps {
+            group_name,
+            name_field,
+            desc_field,
+            members,
+            error,
+            ..
+        } => {
+            ok_lbl = if group_name.is_none() {
+                "Create Group".into()
+            } else {
+                "Save".into()
+            };
+            ok_shield = true;
+            ok_en = can && app.state.helper;
+            let lw = px(100.0, scale);
+            let fh = px(28.0, scale);
+            for (lbl, key, fld, en) in [
+                (
+                    "Group name",
+                    "modal_gname",
+                    &name_field,
+                    group_name.is_none() && app.state.helper,
+                ),
+                ("Description", "modal_desc", &desc_field, app.state.helper),
+            ] {
+                widgets::draw_text_vcenter(
+                    surf,
+                    text,
+                    bx0,
+                    by,
+                    fh,
+                    bx0 + lw,
+                    lbl,
+                    12.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
+                let fr = Rect::new(bx0 + lw, by, bw - lw, fh);
+                widgets::draw_text_field(
+                    surf,
+                    text,
+                    fr,
+                    fld,
+                    app.focused_field.as_deref() == Some(key),
+                    en,
+                    scale,
+                    pal,
+                );
+                app.hits.push(HitRegion {
+                    rect: fr,
+                    action: HitAction::FocusField(key.into()),
+                    cursor: if en { CursorKind::Text } else { CursorKind::Arrow },
+                    enabled: en,
+                });
+                by += fh + px(10.0, scale);
+            }
+
+            let h_ok = can && app.state.helper;
+            by += widgets::draw_wrapped_text(
+                surf,
+                text,
+                bx0,
+                by,
+                bw,
+                if h_ok {
+                    "Members (click a user chip to add or remove):"
+                } else {
+                    "Members:"
+                },
+                12.0,
+                scale,
+                FontRole::UiBold,
+                pal.text,
+            ) + px(10.0, scale);
+
+            let mut all_users: Vec<String> = members.clone();
+            for u in &app.state.users {
+                if !all_users.contains(&u.name) {
+                    all_users.push(u.name.clone());
+                }
+            }
+            let chip_h = px(24.0, scale);
+            let chip_gap = px(7.0, scale);
+            let max_y = sy - px(34.0, scale);
+            let mut gx = bx0;
+            let mut gy = by;
+            for uname in all_users {
+                let active = members.contains(&uname);
+                let role = if active {
+                    FontRole::UiBold
+                } else {
+                    FontRole::UiRegular
+                };
+                let est_w = px(32.0, scale) + text.measure_width(&uname, 11.5, scale, role);
+                if gx > bx0 && gx + est_w > bx0 + bw {
+                    gx = bx0;
+                    gy += chip_h + chip_gap;
+                }
+                if gy + chip_h > max_y {
+                    break;
+                }
+                let hov = h_ok && app.hover_idx == Some(app.hits.len());
+                let cr = widgets::draw_chip(
+                    surf, text, gx, gy, &uname, active, false, hov, h_ok, scale, pal,
+                );
+                app.hits.push(HitRegion {
+                    rect: cr,
+                    action: HitAction::ModalToggleUser(uname),
+                    cursor: if h_ok {
+                        CursorKind::Pointer
+                    } else {
+                        CursorKind::Arrow
+                    },
+                    enabled: h_ok,
+                });
+                gx += cr.w + chip_gap;
+            }
+            if let Some(err) = error {
+                widgets::draw_wrapped_text(
+                    surf,
+                    text,
+                    bx0,
+                    sy - px(26.0, scale),
+                    bw,
+                    &err,
+                    11.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.error_text,
+                );
+            }
+        }
+        Modal::PasswordModal {
+            user_name,
+            new_pw,
+            confirm_pw,
+            hint,
+            error,
+        } => {
+            ok_lbl = "Save Password".into();
+            ok_shield = true;
+            ok_en = can;
+            let own = app.state.me_name.as_deref() == Some(user_name.as_str());
+            let head = if own {
+                "Type a new password for your account.".to_string()
+            } else {
+                format!("Type a new password for @{user_name}.")
+            };
+            by += widgets::draw_wrapped_text(
+                surf,
+                text,
+                bx0,
+                by,
+                bw,
+                &head,
+                12.5,
+                scale,
+                FontRole::UiBold,
+                pal.text,
+            ) + px(8.0, scale);
+            by = draw_info_box(surf, text, bx0, by, bw, rules::KEYRING_TEXT, "info", scale, pal);
+            let lw = px(146.0, scale);
+            let fh = px(28.0, scale);
+            for (lbl, key, fld) in [
+                ("New password", "modal_pw1", &new_pw),
+                ("Confirm password", "modal_pw2", &confirm_pw),
+                ("Password hint", "modal_hint", &hint),
+            ] {
+                widgets::draw_text_vcenter(
+                    surf,
+                    text,
+                    bx0,
+                    by,
+                    fh,
+                    bx0 + lw,
+                    lbl,
+                    12.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
+                let fr = Rect::new(bx0 + lw, by, bw - lw, fh);
+                widgets::draw_text_field(
+                    surf,
+                    text,
+                    fr,
+                    fld,
+                    app.focused_field.as_deref() == Some(key),
+                    true,
+                    scale,
+                    pal,
+                );
+                app.hits.push(HitRegion {
+                    rect: fr,
+                    action: HitAction::FocusField(key.into()),
+                    cursor: CursorKind::Text,
+                    enabled: true,
+                });
+                by += fh + px(8.0, scale);
+            }
+            if let Some(err) = error {
+                widgets::draw_wrapped_text(
+                    surf,
+                    text,
+                    bx0,
+                    by,
+                    bw,
+                    &err,
+                    11.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.error_text,
+                );
+            }
+        }
+        Modal::AddUserModal {
+            display,
+            login,
+            new_pw,
+            confirm_pw,
+            hint,
+            account_type,
+            error,
+            ..
+        } => {
+            ok_lbl = "Create Account".into();
+            ok_shield = true;
+            ok_en = can;
+            let lw = px(136.0, scale);
+            let fh = px(28.0, scale);
+            for (lbl, key, fld) in [
+                ("Account name", "modal_disp", &display),
+                ("Sign-in name", "modal_login", &login),
+                ("Password", "modal_pw1", &new_pw),
+                ("Confirm password", "modal_pw2", &confirm_pw),
+                ("Password hint", "modal_hint", &hint),
+            ] {
+                widgets::draw_text_vcenter(
+                    surf,
+                    text,
+                    bx0,
+                    by,
+                    fh,
+                    bx0 + lw,
+                    lbl,
+                    12.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
+                let fr = Rect::new(bx0 + lw, by, bw - lw, fh);
+                widgets::draw_text_field(
+                    surf,
+                    text,
+                    fr,
+                    fld,
+                    app.focused_field.as_deref() == Some(key),
+                    true,
+                    scale,
+                    pal,
+                );
+                app.hits.push(HitRegion {
+                    rect: fr,
+                    action: HitAction::FocusField(key.into()),
+                    cursor: CursorKind::Text,
+                    enabled: true,
+                });
+                by += fh + px(8.0, scale);
+            }
+            by += px(6.0, scale);
+            let half_w = (bw - px(10.0, scale)) / 2;
+            let opt_h = px(42.0, scale);
+            for (col, (val, lbl)) in [
+                (A::STANDARD, "Standard user"),
+                (A::ADMINISTRATOR, "Administrator"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rx = bx0 + (col as i32) * (half_w + px(10.0, scale));
+                let opt_r = Rect::new(rx, by, half_w, opt_h);
+                let sel = account_type == val;
+                let hov = app.hover_idx == Some(app.hits.len());
+                let rad = ModernTokens::radius_px(pal.tok.r_input, opt_r.w, opt_r.h, scale);
+                fill_rounded_rect(
+                    surf,
+                    opt_r.x,
+                    opt_r.y,
+                    opt_r.w,
+                    opt_r.h,
+                    rad,
+                    if sel { pal.accent_soft } else if hov { pal.tok.hover } else { pal.tok.card2 },
+                );
+                stroke_rounded_rect(
+                    surf,
+                    opt_r.x,
+                    opt_r.y,
+                    opt_r.w,
+                    opt_r.h,
+                    rad,
+                    if sel { px(2.0, scale).max(2) } else { t },
+                    if sel { pal.accent } else { pal.tok.border },
+                );
+                let _ = widgets::draw_radio(
+                    surf,
+                    text,
+                    opt_r.x + px(12.0, scale),
+                    opt_r.y + (opt_h - px(22.0, scale)) / 2,
+                    opt_r.w - px(20.0, scale),
+                    lbl,
+                    sel,
+                    true,
+                    scale,
+                    pal,
+                );
+                app.hits.push(HitRegion {
+                    rect: opt_r,
+                    action: HitAction::ModalRadio(val),
+                    cursor: CursorKind::Pointer,
+                    enabled: true,
+                });
+            }
+            by += opt_h + px(8.0, scale);
+            if let Some(err) = error {
+                widgets::draw_wrapped_text(
+                    surf,
+                    text,
+                    bx0,
+                    by,
+                    bw,
+                    &err,
+                    11.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.error_text,
+                );
+            }
+        }
+        Modal::DeleteModal {
+            user_name,
+            choice,
+            error,
+        } => {
+            ok_lbl = "Delete Account".into();
+            ok_shield = true;
+            ok_danger = true;
+            if let Some(u) = app.state.user(&user_name).cloned() {
+                let base = rules::delete(&app.state, &u, false);
+                ok_en = can && base.ok;
+                by += widgets::draw_wrapped_text(
+                    surf,
+                    text,
+                    bx0,
+                    by,
+                    bw,
+                    &format!("Do you want to keep {}'s files?", u.display()),
+                    14.5,
+                    scale,
+                    FontRole::UiBold,
+                    pal.text,
+                ) + px(12.0, scale);
+                if !base.ok {
+                    let _ = draw_info_box(
+                        surf,
+                        text,
+                        bx0,
+                        by,
+                        bw,
+                        base.reason.as_deref().unwrap_or(""),
+                        "red",
+                        scale,
+                        pal,
+                    );
+                } else {
+                    let keep = rules::keep_files(&app.state, &u, app.state.helper);
+                    for (idx, head, sub, en) in [
+                        (
+                            0,
+                            "Keep Files",
+                            format!("Copy {} to your desktop, then delete account", u.home),
+                            keep.ok,
+                        ),
+                        (
+                            1,
+                            "Delete Files",
+                            format!("Permanently delete account and everything in {}", u.home),
+                            true,
+                        ),
+                        (
+                            2,
+                            "Leave Files",
+                            format!("Delete account but leave {} on this PC", u.home),
+                            true,
+                        ),
+                    ] {
+                        let opt_h = px(54.0, scale);
+                        let opt_r = Rect::new(bx0, by, bw, opt_h);
+                        let sel = choice == idx;
+                        let hov = en && app.hover_idx == Some(app.hits.len());
+                        let rad = ModernTokens::radius_px(pal.tok.r_input, opt_r.w, opt_r.h, scale);
+                        let sel_bg = if idx == 1 { pal.red_bg } else { pal.accent_soft };
+                        let sel_bdr = if idx == 1 { pal.tok.danger } else { pal.accent };
+                        fill_rounded_rect(
+                            surf,
+                            opt_r.x,
+                            opt_r.y,
+                            opt_r.w,
+                            opt_r.h,
+                            rad,
+                            if sel { sel_bg } else if hov { pal.tok.hover } else { pal.tok.card2 },
+                        );
+                        stroke_rounded_rect(
+                            surf,
+                            opt_r.x,
+                            opt_r.y,
+                            opt_r.w,
+                            opt_r.h,
+                            rad,
+                            if sel { px(2.0, scale).max(2) } else { t },
+                            if sel { sel_bdr } else { pal.tok.border },
+                        );
+                        let _ = widgets::draw_radio(
+                            surf,
+                            text,
+                            opt_r.x + px(12.0, scale),
+                            opt_r.y + px(8.0, scale),
+                            opt_r.w - px(24.0, scale),
+                            head,
+                            sel,
+                            en,
+                            scale,
+                            pal,
+                        );
+                        widgets::draw_text_vcenter(
+                            surf,
+                            text,
+                            opt_r.x + px(36.0, scale),
+                            opt_r.y + px(30.0, scale),
+                            px(18.0, scale),
+                            opt_r.x + opt_r.w - px(12.0, scale),
+                            &sub,
+                            11.0,
+                            scale,
+                            FontRole::UiRegular,
+                            if en { pal.text_dim } else { pal.disabled_text },
+                        );
+                        app.hits.push(HitRegion {
+                            rect: opt_r,
+                            action: HitAction::ModalRadio(idx),
+                            cursor: if en {
+                                CursorKind::Pointer
+                            } else {
+                                CursorKind::Arrow
+                            },
+                            enabled: en,
+                        });
+                        by += opt_h + px(8.0, scale);
+                    }
+                }
+            }
+            if let Some(err) = error {
+                widgets::draw_wrapped_text(
+                    surf,
+                    text,
+                    bx0,
+                    by,
+                    bw,
+                    &err,
+                    11.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.error_text,
+                );
+            }
+        }
+        Modal::AutologinModal {
+            selected_idx,
+            error,
+        } => {
+            ok_lbl = "Enable Auto Sign-in".into();
+            ok_shield = true;
+            ok_en = can && !app.state.users.is_empty();
+            by += widgets::draw_wrapped_text(
+                surf,
+                text,
+                bx0,
+                by,
+                bw,
+                "Choose the account that signs in automatically when this PC starts. Your keyring \
+                 stays unlocked for apps; the lock screen still protects your session.",
+                11.5,
+                scale,
+                FontRole::UiRegular,
+                pal.text_dim,
+            ) + px(12.0, scale);
+            let users = app.state.users.clone();
+            let row_h = px(44.0, scale);
+            let mini_av = px(28.0, scale);
+            for (i, u) in users.iter().enumerate() {
+                if by + row_h > sy - px(20.0, scale) {
+                    break;
+                }
+                let r = Rect::new(bx0, by, bw, row_h);
+                let sel = i == selected_idx;
+                let hov = app.hover_idx == Some(app.hits.len());
+                let rad = ModernTokens::radius_px(pal.tok.r_input, r.w, r.h, scale);
+                let rbg = if sel {
+                    pal.accent_soft
+                } else if hov {
+                    pal.tok.hover
+                } else {
+                    pal.tok.card2
+                };
+                fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, rbg);
+                stroke_rounded_rect(
+                    surf,
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    rad,
+                    if sel { px(2.0, scale).max(2) } else { t },
+                    if sel { pal.accent } else { pal.tok.border },
+                );
+                pictures::draw_circular_avatar(
+                    surf,
+                    text,
+                    icons,
+                    &u.icon,
+                    u.display(),
+                    r.x + px(10.0, scale),
+                    r.y + (row_h - mini_av) / 2,
+                    mini_av,
+                    scale,
+                    u.locked,
+                    None,
+                    Some((user_status_dot(u, pal), rbg)),
+                    true,
+                    pal,
+                );
+                let rlbl = if u.admin() { "Administrator" } else { "Standard" };
+                let rw = text.measure_width(rlbl, 10.5, scale, FontRole::UiBold) + px(22.0, scale);
+                widgets::draw_pill_badge(
+                    surf,
+                    text,
+                    r.x + r.w - rw - px(10.0, scale),
+                    r.y + (row_h - px(22.0, scale)) / 2,
+                    rlbl,
+                    if u.admin() { pal.pill_admin_bg } else { pal.pill_std_bg },
+                    if u.admin() { pal.pill_admin_fg } else { pal.pill_std_fg },
+                    None,
+                    scale,
+                    pal,
+                );
+                widgets::draw_text_vcenter(
+                    surf,
+                    text,
+                    r.x + px(48.0, scale),
+                    r.y + px(4.0, scale),
+                    px(18.0, scale),
+                    r.x + r.w - rw - px(16.0, scale),
+                    u.display(),
+                    12.5,
+                    scale,
+                    FontRole::UiBold,
+                    pal.text,
+                );
+                widgets::draw_text_vcenter(
+                    surf,
+                    text,
+                    r.x + px(48.0, scale),
+                    r.y + px(22.0, scale),
+                    px(16.0, scale),
+                    r.x + r.w - rw - px(16.0, scale),
+                    &format!("@{}", u.name),
+                    11.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
+                app.hits.push(HitRegion {
+                    rect: r,
+                    action: HitAction::ModalRadio(i as i32),
+                    cursor: CursorKind::Pointer,
+                    enabled: true,
+                });
+                by += row_h + px(8.0, scale);
+            }
+            if let Some(err) = error {
+                widgets::draw_wrapped_text(
+                    surf,
+                    text,
+                    bx0,
+                    by,
+                    bw,
+                    &err,
+                    11.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.error_text,
+                );
+            }
+        }
+        Modal::RenameModal {
+            old_name,
+            new_field,
+            error,
+            ..
+        } => {
+            ok_lbl = "Rename".into();
+            ok_shield = true;
+            ok_en = can;
+            by += widgets::draw_wrapped_text(
+                surf,
+                text,
+                bx0,
+                by,
+                bw,
+                &format!("New name for {old_name}:"),
+                12.5,
+                scale,
+                FontRole::UiBold,
+                pal.text,
+            ) + px(10.0, scale);
+            let fr = Rect::new(bx0, by, bw, px(30.0, scale));
+            widgets::draw_text_field(
+                surf,
+                text,
+                fr,
+                &new_field,
+                app.focused_field.as_deref() == Some("modal_rename"),
+                true,
+                scale,
+                pal,
+            );
+            app.hits.push(HitRegion {
+                rect: fr,
+                action: HitAction::FocusField("modal_rename".into()),
+                cursor: CursorKind::Text,
+                enabled: true,
+            });
+            if let Some(err) = error {
+                widgets::draw_wrapped_text(
+                    surf,
+                    text,
+                    bx0,
+                    by + px(38.0, scale),
+                    bw,
+                    &err,
+                    11.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.error_text,
+                );
+            }
+        }
+    }
+
+    // Modal Footer Full-Pill Buttons
+    let btn_h = px(30.0, scale);
+    let btn_y = sy + (strip_h - btn_h) / 2;
+    let gap = px(10.0, scale);
+    let cancel_w = px(88.0, scale);
+    let ok_w = (text.measure_width(&ok_lbl, 12.0, scale, FontRole::UiBold)
+        + if ok_shield { px(42.0, scale) } else { px(28.0, scale) })
+    .max(px(96.0, scale));
+    let mut rx = mx + mw - px(20.0, scale);
+    if show_cancel {
+        rx -= cancel_w;
+        let cr = Rect::new(rx, btn_y, cancel_w, btn_h);
+        let hov = app.hover_idx == Some(app.hits.len());
+        widgets::draw_button(
+            surf, text, icons, cr, "Cancel", false, true, hov, false, scale, pal,
+        );
+        app.hits.push(HitRegion {
+            rect: cr,
+            action: HitAction::ModalCancel,
+            cursor: CursorKind::Pointer,
+            enabled: true,
+        });
+        rx -= gap;
+    }
+    rx -= ok_w;
+    let or = Rect::new(rx, btn_y, ok_w, btn_h);
+    let hov = ok_en && app.hover_idx == Some(app.hits.len());
+    if ok_danger {
+        widgets::draw_danger_button(surf, text, icons, or, &ok_lbl, ok_shield, ok_en, hov, scale, pal);
+    } else {
+        widgets::draw_button(
+            surf, text, icons, or, &ok_lbl, ok_shield, ok_en, hov, true, scale, pal,
+        );
+    }
+    app.hits.push(HitRegion {
+        rect: or,
+        action: HitAction::ModalOk,
+        cursor: if ok_en {
+            CursorKind::Pointer
+        } else {
+            CursorKind::Arrow
+        },
+        enabled: ok_en,
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Action dispatch
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn handle_action(
+    app: &mut AppState,
+    action: HitAction,
+    conn: &RustConnection,
+    screen_num: usize,
+    win: Window,
+    gc: u32,
+    depth: u8,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    scale: f32,
+) {
+    match action {
+        HitAction::Back => app.go_back(),
+        HitAction::Forward => app.go_forward(),
+        HitAction::Up => app.go_up(),
+        HitAction::Refresh | HitAction::TbRefresh => app.refresh(),
+        HitAction::NavLink(href) => match href.as_str() {
+            "lusrmgr" => {
+                app.mode = ViewMode::Lusrmgr;
+                app.lusr_node = LusrNode::Users;
+                app.lusr_scroll = 0;
+            }
+            "lusrmgr_groups" => {
+                app.mode = ViewMode::Lusrmgr;
+                app.lusr_node = LusrNode::Groups;
+                app.lusr_scroll = 0;
+            }
+            "netplwiz" => {
+                app.mode = ViewMode::Netplwiz;
+                app.net_tab = 0;
+            }
+            "controlpanel" => {
+                let _ = Command::new("nfua-settings").args(["--page", "control"]).spawn();
+            }
+            "pcsettings" => {
+                let _ = Command::new("nfua-settings").args(["--page", "signin"]).spawn();
+            }
+            _ => {}
+        },
+        HitAction::CplPage(p, who) => app.navigate_cpl(p, who, true),
+        HitAction::CplDeleteMode(m) => {
+            app.delete_mode = m;
+            let w = app.who.clone();
+            app.navigate_cpl(CplPage::Confirm, w, true);
+        }
+        HitAction::CplSelectRadio(val) => app.radio_type = val,
+        HitAction::CplPickPicture(path) => {
+            app.picture_choice = Some(path);
+            app.form_error = None;
+        }
+        HitAction::CplBrowsePicture => {
+            let (mode, _) = app.effective_theme();
+            let light = mode == ThemeMode::Light;
+            if let Some(src_path) = pictures::pick_image_file(light) {
+                let uname = app
+                    .current_cpl_user()
+                    .map(|u| u.name.clone())
+                    .unwrap_or_else(|| "picture".to_string());
+                match pictures::prepare(&src_path, &uname) {
+                    Ok(prepared) => {
+                        app.picture_choice = Some(prepared.to_string_lossy().into_owned());
+                        app.form_error = None;
+                    }
+                    Err(e) => {
+                        app.form_error = Some(e);
+                    }
+                }
+            }
+        }
+        HitAction::CplCancel => {
+            if app.dialog_only {
+                app.should_quit = true;
+            } else {
+                app.go_up();
+            }
+        }
+        HitAction::CplSubmit => submit_cpl_form(app),
+        HitAction::ToggleAutologin => {
+            if let Some(why) = app.gate_reason.clone() {
+                app.modal = Some(Modal::Message {
+                    title: "Automatic sign-in".into(),
+                    body: why,
+                    is_error: false,
+                });
+            } else if !AL::effective().user.is_empty() {
+                if let Err(why) = AL::can_turn_off() {
+                    app.modal = Some(Modal::Message {
+                        title: "Automatic sign-in".into(),
+                        body: why,
+                        is_error: false,
+                    });
+                } else {
+                    let v = rules::autologin(&app.state, None, false);
+                    app.open_warn(
+                        "Automatic sign-in",
+                        v,
+                        "Turn off",
+                        PendingOp::SetAutologin { login: None },
+                    );
+                }
+            } else {
+                app.open_autologin_modal();
+            }
+        }
+        HitAction::ChooseAutologin => app.open_autologin_modal(),
+        HitAction::OpenUserProps(uname, tab) => app.open_user_props_tab(&uname, tab),
+        HitAction::FocusField(k) => app.focused_field = Some(k),
+        HitAction::TbOverview => {
+            app.mode = ViewMode::Cpl;
+            app.page = CplPage::Home;
+            app.cpl_scroll = 0;
+        }
+        HitAction::TbToggleTree => app.tree_visible = !app.tree_visible,
+        HitAction::TbProps => open_selected_lusr_props(app),
+        HitAction::LusrNode(n) => {
+            app.lusr_node = n;
+            app.lusr_scroll = 0;
+        }
+        HitAction::LusrRow(idx) => {
+            let now = Instant::now();
+            let dbl = app.last_click_row == Some(idx)
+                && now.duration_since(app.last_click_time) < Duration::from_millis(400);
+            app.last_click_time = now;
+            app.last_click_row = Some(idx);
+            if app.lusr_node == LusrNode::Users {
+                app.lusr_sel_user = idx;
+            } else {
+                app.lusr_sel_group = idx;
+            }
+            if dbl {
+                open_selected_lusr_props(app);
+            }
+        }
+        HitAction::LusrAction(key) => dispatch_lusr_action(app, &key),
+        HitAction::MenuBar(mut idx) => {
+            loop {
+                let Some(&(rx, ry, _rw, rh)) = app.menubar_rects.get(idx) else {
+                    break;
+                };
+                let (wx, wy) = window_origin(conn, win);
+                let items = build_menubar_items(app, idx);
+                let (mode, _) = app.effective_theme();
+                let light = mode == ThemeMode::Light;
+                let mb_rects: Vec<(i32, i32, i32, i32)> = app
+                    .menubar_rects
+                    .iter()
+                    .map(|&(x, y, w, h)| (wx + x, wy + y, w, h))
+                    .collect();
+                let mut repaint = || {
+                    let _ = surf.present(conn, win, gc, depth);
+                };
+                match show_menubar_menu_with_expose(
+                    conn,
+                    screen_num,
+                    text,
+                    icons,
+                    &items,
+                    wx + rx,
+                    wy + ry + rh,
+                    scale,
+                    None,
+                    Some(light),
+                    Some(&mut repaint),
+                    &mb_rects,
+                    idx,
+                ) {
+                    MenuOutcome::Picked(id) => {
+                        handle_menu_pick(app, &id, conn, screen_num, win, gc, depth, surf, text, scale);
+                        break;
+                    }
+                    MenuOutcome::SwitchMenu(next) => {
+                        idx = next;
+                    }
+                    MenuOutcome::Closed => break,
+                }
+            }
+        }
+        HitAction::NetTab(t) => app.net_tab = t,
+        HitAction::NetRow(i) => {
+            let now = Instant::now();
+            let dbl = app.last_click_row == Some(i)
+                && now.duration_since(app.last_click_time) < Duration::from_millis(400);
+            app.last_click_time = now;
+            app.last_click_row = Some(i);
+            app.net_sel = i;
+            if dbl {
+                if let Some(u) = app.state.users.get(i).cloned() {
+                    app.open_user_props(&u.name);
+                }
+            }
+        }
+        HitAction::NetToggleMust => {
+            app.net_must_sign_in = !app.net_must_sign_in;
+            let want_auto = !app.net_must_sign_in;
+            let cur_auto = !AL::effective().user.is_empty();
+            app.net_box_pending = if want_auto == cur_auto {
+                None
+            } else {
+                Some(want_auto)
+            };
+        }
+        HitAction::NetAdd => app.open_add_user_modal(),
+        HitAction::NetRemove => {
+            if let Some(u) = app.state.users.get(app.net_sel).cloned() {
+                app.open_delete_modal(&u.name);
+            }
+        }
+        HitAction::NetProps => {
+            if let Some(u) = app.state.users.get(app.net_sel).cloned() {
+                app.open_user_props(&u.name);
+            }
+        }
+        HitAction::NetPassword => {
+            if let Some(u) = app.state.users.get(app.net_sel).cloned() {
+                app.open_password_modal(&u.name);
+            }
+        }
+        HitAction::NetAdvancedLusrmgr => {
+            app.mode = ViewMode::Lusrmgr;
+            app.lusr_node = LusrNode::Users;
+        }
+        HitAction::NetApply => apply_netplwiz(app, false),
+        HitAction::NetOk => apply_netplwiz(app, true),
+        HitAction::NetCancel => app.should_quit = true,
+        HitAction::ModalTab(t) => {
+            if let Some(Modal::UserProps { tab, .. }) = &mut app.modal {
+                *tab = t;
+            }
+        }
+        HitAction::ModalCheck(k) => {
+            if let Some(Modal::UserProps {
+                must_change,
+                cannot_change,
+                never_expires,
+                disabled,
+                ..
+            }) = &mut app.modal
+            {
+                match k.as_str() {
+                    "must" => *must_change = !*must_change,
+                    "cant" => *cannot_change = !*cannot_change,
+                    "never" => *never_expires = !*never_expires,
+                    "disabled" => *disabled = !*disabled,
+                    _ => {}
+                }
+            }
+        }
+        HitAction::ModalRadio(v) => match &mut app.modal {
+            Some(Modal::AddUserModal { account_type, .. }) => *account_type = v,
+            Some(Modal::DeleteModal { choice, .. }) => *choice = v,
+            Some(Modal::AutologinModal { selected_idx, .. }) => *selected_idx = v.max(0) as usize,
+            _ => {}
+        },
+        HitAction::ModalToggleGroup(gname) => {
+            if let Some(Modal::UserProps {
+                members,
+                added,
+                removed,
+                ..
+            }) = &mut app.modal
+            {
+                if let Some(pos) = members.iter().position(|x| x == &gname) {
+                    members.remove(pos);
+                    if let Some(p) = added.iter().position(|x| x == &gname) {
+                        added.remove(p);
+                    } else {
+                        removed.push(gname);
+                    }
+                } else {
+                    members.push(gname.clone());
+                    if let Some(p) = removed.iter().position(|x| x == &gname) {
+                        removed.remove(p);
+                    } else {
+                        added.push(gname);
+                    }
+                }
+            }
+        }
+        HitAction::ModalToggleUser(uname) => {
+            if let Some(Modal::GroupProps {
+                members,
+                added,
+                removed,
+                ..
+            }) = &mut app.modal
+            {
+                if let Some(pos) = members.iter().position(|x| x == &uname) {
+                    members.remove(pos);
+                    if let Some(p) = added.iter().position(|x| x == &uname) {
+                        added.remove(p);
+                    } else {
+                        removed.push(uname);
+                    }
+                } else {
+                    members.push(uname.clone());
+                    if let Some(p) = removed.iter().position(|x| x == &uname) {
+                        removed.remove(p);
+                    } else {
+                        added.push(uname);
+                    }
+                }
+            }
+        }
+        HitAction::ModalReadExpiry => {
+            if let Some(Modal::UserProps { user_name, .. }) = &app.modal {
+                let u = user_name.clone();
+                if let Some(why) = app.gate_reason.clone() {
+                    app.modal = Some(Modal::Message {
+                        title: "Local Users and Groups".into(),
+                        body: why,
+                        is_error: false,
+                    });
+                } else {
+                    let mut ch = Changes::new(Bus::new(None), false);
+                    if let Ok(exp) = ch.get_expiry(&u, true) {
+                        if let Some(Modal::UserProps {
+                            expiry,
+                            must_change,
+                            cannot_change,
+                            never_expires,
+                            ..
+                        }) = &mut app.modal
+                        {
+                            *must_change = exp.must_change;
+                            *cannot_change = exp.cannot_change;
+                            *never_expires = exp.never_expires;
+                            *expiry = Some(exp);
+                        }
+                    }
+                }
+            }
+        }
+        HitAction::ModalCancel => {
+            app.modal = None;
+            app.focused_field = None;
+            if app.dialog_only {
+                app.should_quit = true;
+            }
+        }
+        HitAction::ModalOk => submit_modal(app),
+    }
+}
+
+fn apply_netplwiz(app: &mut AppState, close_if_clean: bool) {
+    let Some(want_auto) = app.net_box_pending.take() else {
+        if close_if_clean {
+            app.should_quit = true;
+        }
+        return;
+    };
+    if want_auto {
+        app.open_autologin_modal();
+    } else if let Err(why) = AL::can_turn_off() {
+        app.modal = Some(Modal::Message {
+            title: "User Accounts".into(),
+            body: why,
+            is_error: false,
+        });
+    } else {
+        let v = rules::autologin(&app.state, None, false);
+        app.open_warn(
+            "User Accounts",
+            v,
+            "Continue",
+            PendingOp::SetAutologin { login: None },
+        );
+    }
+}
+
+fn open_selected_lusr_props(app: &mut AppState) {
+    if app.lusr_node == LusrNode::Groups {
+        if let Some(g) = app.lusr_groups().get(app.lusr_sel_group).copied() {
+            let n = g.name.clone();
+            app.open_group_props(Some(&n));
+        }
+    } else if let Some(u) = app.lusr_users().get(app.lusr_sel_user).copied() {
+        let n = u.name.clone();
+        app.open_user_props(&n);
+    }
+}
+
+fn dispatch_lusr_action(app: &mut AppState, key: &str) {
+    match key {
+        "newUser" => app.open_add_user_modal(),
+        "newGroup" => app.open_group_props(None),
+        "properties" => open_selected_lusr_props(app),
+        "refresh" => app.refresh(),
+        "setPassword" => {
+            if let Some(u) = app.lusr_users().get(app.lusr_sel_user).copied() {
+                let n = u.name.clone();
+                app.open_password_modal(&n);
+            }
+        }
+        "delete" => {
+            if app.lusr_node == LusrNode::Users {
+                if let Some(u) = app.lusr_users().get(app.lusr_sel_user).copied() {
+                    let n = u.name.clone();
+                    app.open_delete_modal(&n);
+                }
+            } else if let Some(g) = app.lusr_groups().get(app.lusr_sel_group).copied() {
+                let n = g.name.clone();
+                let v = rules::group_delete(&app.state, &n, app.state.helper);
+                app.open_warn(
+                    "Local Users and Groups",
+                    v,
+                    "Yes",
+                    PendingOp::DeleteGroup { name: n },
+                );
+            }
+        }
+        "rename" => {
+            if app.lusr_node == LusrNode::Users {
+                if let Some(u) = app.lusr_users().get(app.lusr_sel_user).copied() {
+                    let n = u.name.clone();
+                    let v = rules::rename(&app.state, u);
+                    if !v.ok {
+                        app.modal = Some(Modal::Message {
+                            title: "Local Users and Groups".into(),
+                            body: v.reason.unwrap_or_default(),
+                            is_error: false,
+                        });
+                    } else {
+                        app.modal = Some(Modal::RenameModal {
+                            is_group: false,
+                            old_name: n.clone(),
+                            new_field: TextField::new(n, names::MAX_LEN),
+                            error: None,
+                        });
+                        app.focused_field = Some("modal_rename".into());
+                    }
+                }
+            } else if let Some(g) = app.lusr_groups().get(app.lusr_sel_group).copied() {
+                let n = g.name.clone();
+                let v = rules::group_rename(&app.state, &n, app.state.helper);
+                if !v.ok {
+                    app.modal = Some(Modal::Message {
+                        title: "Local Users and Groups".into(),
+                        body: v.reason.unwrap_or_default(),
+                        is_error: false,
+                    });
+                } else {
+                    app.modal = Some(Modal::RenameModal {
+                        is_group: true,
+                        old_name: n.clone(),
+                        new_field: TextField::new(n, names::MAX_LEN),
+                        error: None,
+                    });
+                    app.focused_field = Some("modal_rename".into());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn submit_cpl_form(app: &mut AppState) {
+    match app.page {
+        CplPage::Name => {
+            let Some(u) = app.current_cpl_user().cloned() else {
+                return;
+            };
+            let text = app.f_name.value.trim().to_string();
+            if let Some(p) = names::display_problem(&text) {
+                app.form_error = Some(p);
+                return;
+            }
+            if text == u.real_name {
+                app.go_up();
+                return;
+            }
+            app.form_error = None;
+            app.execute_pending(
+                PendingOp::ApplyUserProps {
+                    login: u.name,
+                    full: Some(text),
+                    desc: None,
+                    locked: None,
+                    expiry_chg: None,
+                    must_change: None,
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                },
+                None,
+            );
+        }
+        CplPage::Password => {
+            let Some(u) = app.current_cpl_user().cloned() else {
+                return;
+            };
+            if app.f_new_pw.value != app.f_confirm_pw.value {
+                app.form_error = Some(
+                    "The passwords you typed don't match. Please retype the new password in both \
+                     boxes."
+                        .into(),
+                );
+                app.f_new_pw.clear();
+                app.f_confirm_pw.clear();
+                return;
+            }
+            let pw = app.f_new_pw.value.clone();
+            let hint = app.f_hint.value.trim().to_string();
+            if !pw.is_empty() && !hint.is_empty() && hint.to_lowercase().contains(&pw.to_lowercase())
+            {
+                app.form_error = Some("The password hint can't contain the password.".into());
+                return;
+            }
+            app.f_new_pw.clear();
+            app.f_confirm_pw.clear();
+            app.form_error = None;
+            let v = rules::password(&app.state, &u, pw.is_empty(), None);
+            app.open_warn(
+                "Change password",
+                v,
+                "Change password",
+                PendingOp::SetPassword {
+                    login: u.name,
+                    pw,
+                    hint,
+                },
+            );
+        }
+        CplPage::Picture => {
+            let Some(u) = app.current_cpl_user().cloned() else {
+                return;
+            };
+            let Some(path) = app.picture_choice.clone() else {
+                return;
+            };
+            if let Some(why) = app.gate_reason.clone() {
+                app.form_error = Some(why);
+                return;
+            }
+            let mut ch = Changes::new(Bus::new(None), false);
+            match ch.set_picture(&u.name, &path) {
+                Ok(_) => {
+                    app.dialog_changed = true;
+                    app.refresh();
+                    if app.dialog_only {
+                        app.should_quit = true;
+                    } else {
+                        app.go_up();
+                    }
+                }
+                Err(e) => app.form_error = Some(e.to_string()),
+            }
+        }
+        CplPage::Type => {
+            let Some(u) = app.current_cpl_user().cloned() else {
+                return;
+            };
+            let cur = if u.admin() {
+                A::ADMINISTRATOR
+            } else {
+                A::STANDARD
+            };
+            if app.radio_type == cur {
+                app.go_up();
+                return;
+            }
+            let v = rules::set_type(&app.state, &u, app.radio_type);
+            let go = if app.radio_type == A::ADMINISTRATOR {
+                "Make administrator"
+            } else {
+                "Make standard user"
+            };
+            app.open_warn(
+                "Change Account Type",
+                v,
+                go,
+                PendingOp::SetType {
+                    login: u.name,
+                    account_type: app.radio_type,
+                },
+            );
+        }
+        CplPage::Create => {
+            let display = app.f_display.value.trim().to_string();
+            let login = app.f_login.value.trim().to_string();
+            let taken: Vec<String> = app
+                .state
+                .users
+                .iter()
+                .chain(app.state.system_users.iter())
+                .map(|u| u.name.clone())
+                .collect();
+            let groups: Vec<String> = app.state.groups.iter().map(|g| g.name.clone()).collect();
+            if let Some(p) =
+                names::display_problem(&display).or_else(|| names::problem(&login, &taken, &groups))
+            {
+                app.form_error = Some(p);
+                return;
+            }
+            if app.f_new_pw.value != app.f_confirm_pw.value {
+                app.form_error = Some(
+                    "The passwords you typed don't match. Please retype the password in both boxes."
+                        .into(),
+                );
+                app.f_new_pw.clear();
+                app.f_confirm_pw.clear();
+                return;
+            }
+            let pw = app.f_new_pw.value.clone();
+            let hint = app.f_hint.value.trim().to_string();
+            if !pw.is_empty() && !hint.is_empty() && hint.to_lowercase().contains(&pw.to_lowercase())
+            {
+                app.form_error = Some("The password hint can't contain the password.".into());
+                return;
+            }
+            app.f_new_pw.clear();
+            app.f_confirm_pw.clear();
+            app.form_error = None;
+            let v = rules::create(
+                &display,
+                &login,
+                app.radio_type == A::ADMINISTRATOR,
+                pw.is_empty(),
+            );
+            app.open_warn(
+                "Create New Account",
+                v,
+                "Create Account",
+                PendingOp::CreateUser {
+                    display,
+                    login,
+                    account_type: app.radio_type,
+                    pw,
+                    hint,
+                },
+            );
+        }
+        CplPage::Confirm => {
+            let Some(v) = app.confirm_verdict.clone() else {
+                return;
+            };
+            let typed = if v.level == Level::Typed {
+                Some(app.f_typed.value.as_str())
+            } else {
+                None
+            };
+            if let Some(why) = rules::confirm_problem(&app.state, &v, typed) {
+                app.modal = Some(Modal::Message {
+                    title: "Delete Account".into(),
+                    body: why,
+                    is_error: false,
+                });
+                return;
+            }
+            if let Some(u) = app.current_cpl_user().cloned() {
+                let target = v.target;
+                app.execute_pending(
+                    PendingOp::DeleteUser {
+                        login: u.name,
+                        files: app.delete_mode.clone(),
+                    },
+                    Some(target),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn submit_modal(app: &mut AppState) {
+    let Some(modal) = app.modal.clone() else {
+        return;
+    };
+    match modal {
+        Modal::Message { .. } => {
+            app.modal = None;
+        }
+        Modal::Warn {
+            verdict,
+            typed,
+            pending,
+            ..
+        } => {
+            let t_opt = if verdict.level == Level::Typed {
+                Some(typed.value.as_str())
+            } else {
+                None
+            };
+            if let Some(why) = rules::confirm_problem(&app.state, &verdict, t_opt) {
+                if let Some(Modal::Warn {
+                    problem,
+                    typed: ref mut tf,
+                    ..
+                }) = &mut app.modal
+                {
+                    *problem = Some(why);
+                    tf.clear();
+                }
+                return;
+            }
+            app.modal = None;
+            app.execute_pending(pending, Some(verdict.target));
+        }
+        Modal::UserProps {
+            user_name,
+            full,
+            desc,
+            must_change,
+            cannot_change,
+            never_expires,
+            disabled,
+            expiry,
+            added,
+            removed,
+            ..
+        } => {
+            let Some(u) = app.state.user(&user_name).cloned() else {
+                app.modal = None;
+                return;
+            };
+            let full_s = full.value.trim().to_string();
+            let full_chg = if full_s != u.real_name {
+                if let Some(p) = names::display_problem(&full_s) {
+                    if let Some(Modal::UserProps { error, .. }) = &mut app.modal {
+                        *error = Some(p);
+                    }
+                    return;
+                }
+                Some(full_s)
+            } else {
+                None
+            };
+            let desc_now = app
+                .state
+                .descriptions
+                .users
+                .get(&u.name)
+                .cloned()
+                .unwrap_or_default();
+            let desc_s = desc.value.trim().to_string();
+            let desc_chg = if app.state.helper && desc_s != desc_now {
+                Some(desc_s)
+            } else {
+                None
+            };
+            let lock_chg = if disabled != u.locked {
+                Some(disabled)
+            } else {
+                None
+            };
+            let expiry_chg = expiry.as_ref().and_then(|e| {
+                if never_expires != e.never_expires || cannot_change != e.cannot_change {
+                    Some((never_expires, cannot_change, e.clone()))
+                } else {
+                    None
+                }
+            });
+            let must_chg = expiry.as_ref().and_then(|e| {
+                if app.state.helper && must_change != e.must_change {
+                    Some(must_change)
+                } else {
+                    None
+                }
+            });
+            if full_chg.is_none()
+                && desc_chg.is_none()
+                && lock_chg.is_none()
+                && expiry_chg.is_none()
+                && must_chg.is_none()
+                && added.is_empty()
+                && removed.is_empty()
+            {
+                app.modal = None;
+                return;
+            }
+            let v = if let Some(l) = lock_chg {
+                rules::set_locked(&app.state, &u, l)
+            } else {
+                Verdict::plain()
+            };
+            app.modal = None;
+            app.open_warn(
+                &format!("{} Properties", u.name),
+                v,
+                "Continue",
+                PendingOp::ApplyUserProps {
+                    login: u.name,
+                    full: full_chg,
+                    desc: desc_chg,
+                    locked: lock_chg,
+                    expiry_chg,
+                    must_change: must_chg,
+                    added,
+                    removed,
+                },
+            );
+        }
+        Modal::GroupProps {
+            group_name,
+            name_field,
+            desc_field,
+            added,
+            removed,
+            ..
+        } => {
+            let name = name_field.value.trim().to_string();
+            let desc = desc_field.value.trim().to_string();
+            if group_name.is_none() {
+                let gnames: Vec<String> = app.state.groups.iter().map(|g| g.name.clone()).collect();
+                let unames: Vec<String> = app.state.users.iter().map(|u| u.name.clone()).collect();
+                if let Some(p) = names::group_problem(&name, &gnames, &unames) {
+                    if let Some(Modal::GroupProps { error, .. }) = &mut app.modal {
+                        *error = Some(p);
+                    }
+                    return;
+                }
+            }
+            app.modal = None;
+            app.execute_pending(
+                PendingOp::ApplyGroupProps {
+                    name,
+                    is_new: group_name.is_none(),
+                    desc,
+                    added,
+                    removed,
+                },
+                None,
+            );
+        }
+        Modal::PasswordModal {
+            user_name,
+            new_pw,
+            confirm_pw,
+            hint,
+            ..
+        } => {
+            if new_pw.value != confirm_pw.value {
+                if let Some(Modal::PasswordModal {
+                    new_pw: a,
+                    confirm_pw: b,
+                    error,
+                    ..
+                }) = &mut app.modal
+                {
+                    a.clear();
+                    b.clear();
+                    *error = Some("The passwords you typed don't match.".into());
+                }
+                return;
+            }
+            let Some(u) = app.state.user(&user_name).cloned() else {
+                return;
+            };
+            let v = rules::password(&app.state, &u, new_pw.value.is_empty(), None);
+            app.modal = None;
+            app.open_warn(
+                "Password",
+                v,
+                "Change password",
+                PendingOp::SetPassword {
+                    login: user_name,
+                    pw: new_pw.value,
+                    hint: hint.value.trim().into(),
+                },
+            );
+        }
+        Modal::AddUserModal {
+            display,
+            login,
+            new_pw,
+            confirm_pw,
+            hint,
+            account_type,
+            ..
+        } => {
+            let d = display.value.trim().to_string();
+            let l = login.value.trim().to_string();
+            let taken: Vec<String> = app
+                .state
+                .users
+                .iter()
+                .chain(app.state.system_users.iter())
+                .map(|u| u.name.clone())
+                .collect();
+            let groups: Vec<String> = app.state.groups.iter().map(|g| g.name.clone()).collect();
+            if let Some(p) = names::display_problem(&d).or_else(|| names::problem(&l, &taken, &groups))
+            {
+                if let Some(Modal::AddUserModal { error, .. }) = &mut app.modal {
+                    *error = Some(p);
+                }
+                return;
+            }
+            if new_pw.value != confirm_pw.value {
+                if let Some(Modal::AddUserModal { error, .. }) = &mut app.modal {
+                    *error = Some("The passwords you typed don't match.".into());
+                }
+                return;
+            }
+            let v = rules::create(&d, &l, account_type == A::ADMINISTRATOR, new_pw.value.is_empty());
+            app.modal = None;
+            app.open_warn(
+                "Add a user",
+                v,
+                "Create Account",
+                PendingOp::CreateUser {
+                    display: d,
+                    login: l,
+                    account_type,
+                    pw: new_pw.value,
+                    hint: hint.value.trim().into(),
+                },
+            );
+        }
+        Modal::DeleteModal {
+            user_name, choice, ..
+        } => {
+            let Some(u) = app.state.user(&user_name).cloned() else {
+                return;
+            };
+            let mode = match choice {
+                0 => "keep",
+                1 => "delete",
+                _ => "leave",
+            };
+            let v = if mode == "keep" {
+                rules::keep_files(&app.state, &u, app.state.helper)
+            } else {
+                rules::delete(&app.state, &u, mode == "delete")
+            };
+            app.modal = None;
+            app.open_warn(
+                "Delete Account",
+                v,
+                "Delete Account",
+                PendingOp::DeleteUser {
+                    login: user_name,
+                    files: mode.into(),
+                },
+            );
+        }
+        Modal::AutologinModal { selected_idx, .. } => {
+            if let Some(u) = app.state.users.get(selected_idx).cloned() {
+                let v = rules::autologin(&app.state, Some(&u), true);
+                app.modal = None;
+                app.open_warn(
+                    "Automatically sign in",
+                    v,
+                    "Sign in automatically",
+                    PendingOp::SetAutologin {
+                        login: Some(u.name),
+                    },
+                );
+            }
+        }
+        Modal::RenameModal {
+            is_group,
+            old_name,
+            new_field,
+            ..
+        } => {
+            let new_s = new_field.value.trim().to_string();
+            if new_s.is_empty() || new_s == old_name {
+                app.modal = None;
+                return;
+            }
+            if is_group {
+                let mut ch = Changes::new(Bus::new(None), false);
+                match ch.rename_group(&old_name, &new_s) {
+                    Ok(_) => {
+                        app.modal = None;
+                        app.refresh();
+                    }
+                    Err(e) => {
+                        if let Some(Modal::RenameModal { error, .. }) = &mut app.modal {
+                            *error = Some(e.to_string());
+                        }
+                    }
+                }
+            } else if let Some(u) = app.state.user(&old_name).cloned() {
+                let v = rules::rename(&app.state, &u);
+                app.modal = None;
+                app.open_warn(
+                    "Rename",
+                    v,
+                    "Rename",
+                    PendingOp::RenameUser {
+                        login: old_name,
+                        new_name: new_s,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn build_menubar_items(app: &AppState, idx: usize) -> Vec<MenuItem> {
+    match idx {
+        0 => vec![
+            MenuItem::action("switch_cpl", "User Accounts (Control Panel)"),
+            MenuItem::action("switch_netplwiz", "Advanced user accounts (netplwiz)"),
+            MenuItem::Separator,
+            MenuItem::action("exit", "Exit").with_shortcut("Alt+F4"),
+        ],
+        1 => lusr_actions(app)
+            .into_iter()
+            .map(|(k, lbl, _sh, en)| {
+                if k == "sep" {
+                    MenuItem::Separator
+                } else {
+                    MenuItem::action(format!("act:{k}"), lbl).with_enabled(en)
+                }
+            })
+            .collect(),
+        2 => vec![
+            MenuItem::action("toggle_all_groups", "Show all groups").with_mark(
+                if app.settings.show_all_groups {
+                    MenuMark::Check
+                } else {
+                    MenuMark::None
+                },
+            ),
+            MenuItem::action("toggle_sys_users", "Show system accounts").with_mark(
+                if app.settings.show_system_accounts {
+                    MenuMark::Check
+                } else {
+                    MenuMark::None
+                },
+            ),
+            MenuItem::Separator,
+            MenuItem::submenu(
+                "Theme",
+                vec![
+                    MenuItem::action("theme:follow", "Follow shell").with_mark(
+                        if app.settings.theme == "follow" {
+                            MenuMark::Radio
+                        } else {
+                            MenuMark::None
+                        },
+                    ),
+                    MenuItem::action("theme:dark", "Dark").with_mark(
+                        if app.settings.theme == "dark" {
+                            MenuMark::Radio
+                        } else {
+                            MenuMark::None
+                        },
+                    ),
+                    MenuItem::action("theme:light", "Light").with_mark(
+                        if app.settings.theme == "light" {
+                            MenuMark::Radio
+                        } else {
+                            MenuMark::None
+                        },
+                    ),
+                ],
+            ),
+            MenuItem::Separator,
+            MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+        ],
+        _ => vec![MenuItem::action("about", "About Local Users and Groups")],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_menu_pick(
+    app: &mut AppState,
+    id: &str,
+    conn: &RustConnection,
+    screen_num: usize,
+    win: Window,
+    gc: u32,
+    depth: u8,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    scale: f32,
+) {
+    if let Some(act) = id.strip_prefix("act:") {
+        dispatch_lusr_action(app, act);
+        return;
+    }
+    if let Some(th) = id.strip_prefix("theme:") {
+        app.theme_override = None;
+        app.settings.theme = th.into();
+        app.settings.save_key("theme", json!(th));
+        return;
+    }
+    match id {
+        "exit" => app.should_quit = true,
+        "switch_cpl" => app.mode = ViewMode::Cpl,
+        "switch_netplwiz" => app.mode = ViewMode::Netplwiz,
+        "toggle_all_groups" => {
+            app.settings.show_all_groups = !app.settings.show_all_groups;
+            app.settings
+                .save_key("show_all_groups", json!(app.settings.show_all_groups));
+        }
+        "toggle_sys_users" => {
+            app.settings.show_system_accounts = !app.settings.show_system_accounts;
+            app.settings.save_key(
+                "show_system_accounts",
+                json!(app.settings.show_system_accounts),
+            );
+        }
+        "refresh" => app.refresh(),
+        "about" => {
+            let (mode, _) = app.effective_theme();
+            let mut repaint = || {
+                let _ = surf.present(conn, win, gc, depth);
+            };
+            dialogs::show_about_dialog(
+                conn,
+                screen_num,
+                win,
+                text,
+                scale,
+                mode == ThemeMode::Light,
+                &AboutInfo {
+                    app_name: "Local Users and Groups",
+                    version: env!("CARGO_PKG_VERSION"),
+                    summary: "Manage local user accounts, groups, and group memberships on this PC.",
+                    bullets: &[
+                        "Create, rename, delete, and configure local user accounts (full name, description, account flags, group membership, and profile).",
+                        "Set or reset user passwords via AccountsService SetPassword (never PAM/passwd).",
+                        "Create, rename, and delete local groups and edit group members via the accounts helper.",
+                        "Toggle display of personal/daemon groups and system accounts from the View menu.",
+                    ],
+                    shortcuts: &[("F5", "Refresh users and groups")],
+                    footer: "NFUA OS — AccountsService + Polkit",
+                },
+                &mut repaint,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn window_origin(conn: &RustConnection, win: Window) -> (i32, i32) {
+    let root = conn.setup().roots[0].root;
+    conn.translate_coordinates(win, root, 0, 0)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| (i32::from(r.dst_x), i32::from(r.dst_y)))
+        .unwrap_or((0, 0))
+}
+
+fn keysym_to_char(ks: u32) -> Option<char> {
+    if (0x20..=0x7e).contains(&ks) {
+        return char::from_u32(ks);
+    }
+    if (0x0100_0000..=0x0110_ffff).contains(&ks) {
+        return char::from_u32(ks - 0x0100_0000);
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Public X11 entry point
+// ---------------------------------------------------------------------------
+
+pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
+    let (conn, screen_num) = match RustConnection::connect(None) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("nfua-accounts-rs: cannot open X11 display: {e}");
+            return 1;
+        }
+    };
+    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let mut app = AppState::new(&opts);
+    let (default_w, default_h, geom_key) = match app.mode {
+        ViewMode::Cpl => (px(900.0, scale) as u32, px(640.0, scale) as u32, "cpl"),
+        ViewMode::Lusrmgr => (px(900.0, scale) as u32, px(560.0, scale) as u32, "lusrmgr"),
+        ViewMode::Netplwiz => (px(436.0, scale) as u32, px(470.0, scale) as u32, "netplwiz"),
+    };
+
+    let store = WindowGeomStore::for_app("accounts").ok();
+    let saved = if opts.embed_into.is_none() && opts.shot_path.is_none() && !opts.standalone {
+        store.as_ref().and_then(|s| s.load(geom_key, scale))
+    } else {
+        None
+    };
+    let init_geom = saved.unwrap_or_else(|| {
+        SavedGeom::new(
+            px(100.0, scale),
+            px(80.0, scale),
+            default_w,
+            default_h,
+            false,
+            scale,
+        )
+    });
+    let min_w = px(400.0, scale) as u32;
+    let min_h = px(320.0, scale) as u32;
+    let (wx, wy, ww, wh) = window_geom::clamp_to_workarea(
+        &conn,
+        screen_num,
+        init_geom.x,
+        init_geom.y,
+        init_geom.w,
+        init_geom.h,
+        min_w,
+        min_h,
+    );
+
+    let ev_mask = EventMask::EXPOSURE
+        | EventMask::STRUCTURE_NOTIFY
+        | EventMask::KEY_PRESS
+        | EventMask::BUTTON_PRESS
+        | EventMask::BUTTON_RELEASE
+        | EventMask::POINTER_MOTION
+        | EventMask::LEAVE_WINDOW
+        | EventMask::PROPERTY_CHANGE;
+
+    let win = match window_geom::create_zero_flicker_window(
+        &conn,
+        screen_num,
+        wx,
+        wy,
+        ww,
+        wh,
+        min_w,
+        min_h,
+        None,
+        ev_mask,
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("nfua-accounts-rs: create window failed: {e}");
+            return 1;
+        }
+    };
+
+    let _ = window_geom::set_window_title(&conn, win.window, &app.window_title());
+    let _ = window_geom::set_wm_class(&conn, win.window, "nfua-accounts", "nfua-accounts");
+
+    // Optional XEMBED reparenting for Computer Management (`--embed-into SLOT`)
+    if let Some(slot_id) = opts.embed_into {
+        let _ = conn.reparent_window(win.window, slot_id, 0, 0);
+        if let Ok(Ok(rep)) = conn
+            .intern_atom(false, b"_XEMBED_INFO")
+            .map(|c| c.reply())
+        {
+            let info: [u32; 2] = [0, 1]; // version 0, XEMBED_MAPPED
+            let bytes: Vec<u8> = info.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            let _ = conn.change_property(
+                PropMode::REPLACE,
+                win.window,
+                rep.atom,
+                AtomEnum::CARDINAL,
+                32,
+                2,
+                &bytes,
+            );
+        }
+    }
+
+    let mut surf = ShmSurface::new(&conn);
+    surf.ensure_size(&conn, ww, wh);
+    let mut text = TextEngine::new(None).expect("FreeType text engine");
+    text.set_mode(TextMode::from(theme::font_smoothing()));
+    let mut icons = IconLoader::new();
+    let mut cursors = CursorManager::new(&conn, screen_num, scale);
+    let mut clip = ClipboardManager::new(&conn).ok();
+    let phys_keys = PhysicalKeys::from_connection(&conn);
+
+    // Zero-flash: paint first frame BEFORE mapping!
+    render(&mut app, &mut surf, &mut text, &mut icons, scale);
+
+    if let Some(ref shot_path) = opts.shot_path {
+        if let Some(parent) = shot_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = surf.save_png(shot_path) {
+            eprintln!("nfua-accounts-rs: save_png failed: {e}");
+            cursors.release(&conn);
+            surf.release(&conn);
+            return 1;
+        }
+        cursors.release(&conn);
+        surf.release(&conn);
+        return 0;
+    }
+
+    let _ = conn.map_window(win.window);
+    let _ = surf.present(&conn, win.window, win.gc, win.depth);
+    let _ = conn.flush();
+
+    let mut last_title = app.window_title();
+    let mut dirty = false;
+    let mut last_theme_poll = Instant::now();
+
+    while !app.should_quit {
+        // Poll IPC server if running in single-instance mode
+        if let Some(ref mut srv) = server {
+            if srv.poll_once(|line, _pid| {
+                dirty = true;
+                Some(app.handle_ipc_line(line))
+            }) {
+                dirty = true;
+            }
+        }
+
+        // Periodic theme/font-smoothing live reload
+        if last_theme_poll.elapsed() >= Duration::from_millis(500) {
+            last_theme_poll = Instant::now();
+            if app.theme_cache.refresh() {
+                text.set_mode(TextMode::from(app.theme_cache.snapshot().font_smoothing));
+                dirty = true;
+            }
+        }
+
+        // Drain all queued X11 events (coalesce motion!)
+        let mut last_motion: Option<(i32, i32)> = None;
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            match ev {
+                Event::Expose(e) if e.count == 0 => {
+                    let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                }
+                Event::ConfigureNotify(cfg) => {
+                    let nw = u32::from(cfg.width).max(1);
+                    let nh = u32::from(cfg.height).max(1);
+                    if nw != surf.width() || nh != surf.height() {
+                        surf.ensure_size(&conn, nw, nh);
+                        dirty = true;
+                    }
+                }
+                Event::ClientMessage(cm) => {
+                    if cm.type_ == win.wm_protocols
+                        && cm.data.as_data32().first() == Some(&win.wm_delete_window)
+                    {
+                        app.should_quit = true;
+                    }
+                }
+                Event::SelectionRequest(req) => {
+                    if let Some(ref c) = clip {
+                        c.handle_selection_request(&conn, &req);
+                    }
+                }
+                Event::SelectionClear(sc) => {
+                    if let Some(ref mut c) = clip {
+                        c.handle_selection_clear(&sc);
+                    }
+                }
+                Event::MotionNotify(m) => {
+                    last_motion = Some((i32::from(m.event_x), i32::from(m.event_y)));
+                }
+                Event::LeaveNotify(_) => {
+                    if app.hover_idx.take().is_some() {
+                        cursors.set(&conn, win.window, CursorKind::Arrow);
+                        dirty = true;
+                    }
+                }
+                Event::ButtonPress(bp) => {
+                    let mx = i32::from(bp.event_x);
+                    let my = i32::from(bp.event_y);
+                    if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
+                        let step = -dir; // +1 = up -> scroll up (-1), -1 = down -> scroll down (+1)
+                        if step != 0 {
+                            match app.mode {
+                                ViewMode::Cpl => {
+                                    app.cpl_scroll = (app.cpl_scroll + step * px(18.0, scale))
+                                        .clamp(0, px(600.0, scale));
+                                }
+                                ViewMode::Lusrmgr => {
+                                    app.lusr_scroll = (app.lusr_scroll + step).max(0);
+                                }
+                                ViewMode::Netplwiz => {}
+                            }
+                            dirty = true;
+                        }
+                    } else if bp.detail == 1 {
+                        let picked = app
+                            .hits
+                            .iter()
+                            .rev()
+                            .find(|h| h.enabled && h.rect.contains(mx, my))
+                            .map(|h| h.action.clone());
+                        if let Some(act) = picked {
+                            handle_action(
+                                &mut app,
+                                act,
+                                &conn,
+                                screen_num,
+                                win.window,
+                                win.gc,
+                                win.depth,
+                                &mut surf,
+                                &mut text,
+                                &mut icons,
+                                scale,
+                            );
+                            dirty = true;
+                        }
+                    } else if bp.detail == 3 && app.mode == ViewMode::Lusrmgr && app.modal.is_none()
+                    {
+                        // Select row under pointer first, then show native context menu
+                        if let Some(HitAction::LusrRow(idx)) = app
+                            .hits
+                            .iter()
+                            .find(|h| h.rect.contains(mx, my))
+                            .map(|h| h.action.clone())
+                        {
+                            if app.lusr_node == LusrNode::Users {
+                                app.lusr_sel_user = idx;
+                            } else {
+                                app.lusr_sel_group = idx;
+                            }
+                            render(&mut app, &mut surf, &mut text, &mut icons, scale);
+                            let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                        }
+                        let items: Vec<MenuItem> = lusr_actions(&app)
+                            .into_iter()
+                            .map(|(k, lbl, _sh, en)| {
+                                if k == "sep" {
+                                    MenuItem::Separator
+                                } else {
+                                    MenuItem::action(k, lbl).with_enabled(en)
+                                }
+                            })
+                            .collect();
+                        let (ox, oy) = window_origin(&conn, win.window);
+                        let (mode, _) = app.effective_theme();
+                        let mut repaint = || {
+                            let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                        };
+                        if let Some(id) = show_context_menu_with_expose(
+                            &conn,
+                            screen_num,
+                            &mut text,
+                            &mut icons,
+                            &items,
+                            ox + mx,
+                            oy + my,
+                            scale,
+                            None,
+                            Some(mode == ThemeMode::Light),
+                            Some(&mut repaint),
+                        ) {
+                            dispatch_lusr_action(&mut app, &id);
+                            dirty = true;
+                        }
+                    }
+                }
+                Event::KeyPress(kp) => {
+                    let shift = kp.state.contains(KeyButMask::SHIFT);
+                    let ctrl = kp.state.contains(KeyButMask::CONTROL);
+                    let alt = kp.state.contains(KeyButMask::MOD1);
+                    let ks = phys_keys.shifted_keysym(kp.detail, shift);
+                    let base_ks = phys_keys.group0_keysym(kp.detail);
+
+                    if ks == XK_F5 {
+                        app.refresh();
+                        dirty = true;
+                    } else if alt && base_ks == XK_LEFT && app.mode == ViewMode::Cpl {
+                        app.go_back();
+                        dirty = true;
+                    } else if alt && base_ks == XK_RIGHT && app.mode == ViewMode::Cpl {
+                        app.go_forward();
+                        dirty = true;
+                    } else if ks == XK_ESCAPE {
+                        if app.modal.is_some() {
+                            app.modal = None;
+                            app.focused_field = None;
+                            if app.dialog_only {
+                                app.should_quit = true;
+                            }
+                            dirty = true;
+                        } else if app.dialog_only || app.mode == ViewMode::Netplwiz {
+                            app.should_quit = true;
+                        }
+                    } else if ks == XK_RETURN {
+                        if app.modal.is_some() {
+                            submit_modal(&mut app);
+                            dirty = true;
+                        } else if app.mode == ViewMode::Cpl && app.page.is_form() {
+                            submit_cpl_form(&mut app);
+                            dirty = true;
+                        } else if app.mode == ViewMode::Lusrmgr {
+                            open_selected_lusr_props(&mut app);
+                            dirty = true;
+                        }
+                    } else if app.focused_field.is_some() {
+                        if ctrl && (base_ks == b'c' as u32 || base_ks == b'C' as u32) {
+                            if let Some(f) = app.active_field_mut() {
+                                if !f.masked {
+                                    let txt = f.value.clone();
+                                    if let Some(ref mut c) = clip {
+                                        c.set_text(&conn, win.window, txt);
+                                    }
+                                }
+                            }
+                        } else if ctrl && (base_ks == b'v' as u32 || base_ks == b'V' as u32) {
+                            if let Some(ref mut c) = clip {
+                                if let Some(pasted) =
+                                    c.read_text(&conn, win.window, false, Duration::from_millis(120))
+                                {
+                                    if let Some(f) = app.active_field_mut() {
+                                        if f.insert_str(&pasted) {
+                                            dirty = true;
+                                        }
+                                    }
+                                    app.sync_auto_login_suggestion();
+                                }
+                            }
+                        } else if ctrl && (base_ks == b'a' as u32 || base_ks == b'A' as u32) {
+                            if let Some(f) = app.active_field_mut() {
+                                f.end();
+                                dirty = true;
+                            }
+                        } else if base_ks == XK_BACKSPACE {
+                            if let Some(f) = app.active_field_mut() {
+                                if f.backspace() {
+                                    dirty = true;
+                                }
+                            }
+                            app.sync_auto_login_suggestion();
+                        } else if base_ks == XK_DELETE {
+                            if let Some(f) = app.active_field_mut() {
+                                if f.delete() {
+                                    dirty = true;
+                                }
+                            }
+                            app.sync_auto_login_suggestion();
+                        } else if base_ks == XK_LEFT {
+                            if let Some(f) = app.active_field_mut() {
+                                f.move_left();
+                                dirty = true;
+                            }
+                        } else if base_ks == XK_RIGHT {
+                            if let Some(f) = app.active_field_mut() {
+                                f.move_right();
+                                dirty = true;
+                            }
+                        } else if base_ks == XK_HOME {
+                            if let Some(f) = app.active_field_mut() {
+                                f.home();
+                                dirty = true;
+                            }
+                        } else if base_ks == XK_END {
+                            if let Some(f) = app.active_field_mut() {
+                                f.end();
+                                dirty = true;
+                            }
+                        } else if base_ks == XK_TAB {
+                            // Basic field focus cycling
+                            app.focused_field = None;
+                            dirty = true;
+                        } else if let Some(ch) = keysym_to_char(ks) {
+                            let is_login = matches!(
+                                app.focused_field.as_deref(),
+                                Some("login") | Some("modal_login")
+                            );
+                            if let Some(f) = app.active_field_mut() {
+                                if f.insert_char(ch) {
+                                    dirty = true;
+                                }
+                            }
+                            if is_login {
+                                app.login_edited = true;
+                                if let Some(Modal::AddUserModal { login_edited, .. }) =
+                                    &mut app.modal
+                                {
+                                    *login_edited = true;
+                                }
+                            } else {
+                                app.sync_auto_login_suggestion();
+                            }
+                        }
+                    } else if base_ks == XK_BACKSPACE && app.mode == ViewMode::Cpl {
+                        app.go_up();
+                        dirty = true;
+                    } else if base_ks == XK_UP {
+                        match app.mode {
+                            ViewMode::Lusrmgr => {
+                                if app.lusr_node == LusrNode::Users {
+                                    app.lusr_sel_user = app.lusr_sel_user.saturating_sub(1);
+                                } else {
+                                    app.lusr_sel_group = app.lusr_sel_group.saturating_sub(1);
+                                }
+                                dirty = true;
+                            }
+                            ViewMode::Netplwiz => {
+                                app.net_sel = app.net_sel.saturating_sub(1);
+                                dirty = true;
+                            }
+                            ViewMode::Cpl => {}
+                        }
+                    } else if base_ks == XK_DOWN {
+                        match app.mode {
+                            ViewMode::Lusrmgr => {
+                                if app.lusr_node == LusrNode::Users {
+                                    let max_i = app.lusr_users().len().saturating_sub(1);
+                                    app.lusr_sel_user = (app.lusr_sel_user + 1).min(max_i);
+                                } else {
+                                    let max_i = app.lusr_groups().len().saturating_sub(1);
+                                    app.lusr_sel_group = (app.lusr_sel_group + 1).min(max_i);
+                                }
+                                dirty = true;
+                            }
+                            ViewMode::Netplwiz => {
+                                let max_i = app.state.users.len().saturating_sub(1);
+                                app.net_sel = (app.net_sel + 1).min(max_i);
+                                dirty = true;
+                            }
+                            ViewMode::Cpl => {}
+                        }
+                    } else if base_ks == XK_PAGE_DOWN {
+                        app.cpl_scroll = (app.cpl_scroll + px(120.0, scale)).min(px(600.0, scale));
+                        dirty = true;
+                    } else if base_ks == XK_PAGE_UP {
+                        app.cpl_scroll = (app.cpl_scroll - px(120.0, scale)).max(0);
+                        dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((mx, my)) = last_motion {
+            let new_hov = app
+                .hits
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, h)| h.rect.contains(mx, my))
+                .map(|(i, _)| i);
+            let cur_kind = new_hov
+                .and_then(|i| app.hits.get(i))
+                .map(|h| h.cursor)
+                .unwrap_or(CursorKind::Arrow);
+            cursors.set(&conn, win.window, cur_kind);
+            if new_hov != app.hover_idx {
+                app.hover_idx = new_hov;
+                dirty = true;
+            }
+        }
+
+        if dirty {
+            dirty = false;
+            let new_title = app.window_title();
+            if new_title != last_title {
+                let _ = window_geom::set_window_title(&conn, win.window, &new_title);
+                last_title = new_title;
+            }
+            render(&mut app, &mut surf, &mut text, &mut icons, scale);
+            let _ = surf.present(&conn, win.window, win.gc, win.depth);
+            let _ = conn.flush();
+        }
+
+        std::thread::sleep(Duration::from_millis(8));
+    }
+
+    // Save exact outer geometry on clean close
+    if opts.embed_into.is_none() && !opts.standalone {
+        if let Some(ref st) = store {
+            if let Some((ox, oy, ow, oh)) =
+                window_geom::query_outer_geometry(&conn, win.root, win.window)
+            {
+                let max = window_geom::is_maximized(&conn, win.window);
+                let _ = st.save(geom_key, SavedGeom::new(ox, oy, ow, oh, max, scale));
+            }
+        }
+    }
+
+    cursors.release(&conn);
+    surf.release(&conn);
+    if app.dialog_only {
+        if app.dialog_changed { 0 } else { 1 }
+    } else {
+        0
+    }
+}

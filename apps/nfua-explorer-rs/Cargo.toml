@@ -1,0 +1,15 @@
+[package]
+name = "nfua-explorer-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Drop-in fast native Rust File Explorer with multi-tab, My PC, Trash, AppImage Allow & Run, and context menus"
+
+[dependencies]
+nfua-common-rs = { path = "../../crates/nfua-common-rs" }
+image.workspace = true
+libc.workspace = true
+png.workspace = true
+serde_json.workspace = true
+x11rb.workspace = true

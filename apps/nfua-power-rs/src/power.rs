@@ -1,0 +1,1483 @@
+//! Shared core of `nfua-power-rs`: settings table, per-plan timeouts, logind & UPower
+//! D-Bus helpers (`zbus`), `powerprofilesctl` plan management, local overrides, and IPC helpers.
+
+use crate::cooling;
+use nfua_common_rs::cli::{KeySpec, KeyTable};
+use nfua_common_rs::config;
+use nfua_common_rs::ipc;
+use nfua_common_rs::paths::{self, XdgKind};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
+use zbus::blocking::Connection;
+use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedValue};
+
+pub const APP: &str = "nfua-power";
+pub const UI_APP: &str = "nfua-power-ui";
+pub const ID: &str = "power";
+pub const WHO: &str = APP;
+pub const WHY: &str = "Power Options handles the power and sleep buttons";
+pub const KEYS_WHAT: &str =
+    "handle-power-key:handle-suspend-key:handle-hibernate-key:handle-lid-switch";
+pub const KEYS_NEEDED: &[&str] = &[
+    "handle-power-key",
+    "handle-suspend-key",
+    "handle-hibernate-key",
+    "handle-lid-switch",
+];
+pub const IDLE_WHY: &str = "Presentation mode: the PC is set never to sleep";
+pub const XFPM: &str = "xfce4-power-manager";
+pub const XFPM_COMM: &str = "xfce4-power-man";
+
+pub const UP_DEST: &str = "org.freedesktop.UPower";
+pub const UP_PATH: &str = "/org/freedesktop/UPower";
+pub const UP_DISPLAY: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
+const BATTERY_TYPE: u32 = 2;
+
+pub const ACTIONS: &[&str] = &[
+    "nothing",
+    "sleep",
+    "hibernate",
+    "shutdown",
+    "display_off",
+    "ask",
+];
+pub const LID_ACTIONS: &[&str] = &["nothing", "sleep", "hibernate", "shutdown", "display_off"];
+pub const TIMES: &[i64] = &[1, 2, 3, 5, 10, 15, 20, 25, 30, 45, 60, 120, 180, 240, 300, 0];
+pub const PLANS: &[&str] = &["balanced", "power-saver", "performance", "max-performance"];
+pub const TIMEOUT_KEYS: &[&str] = &[
+    "display_off",
+    "sleep_after",
+    "display_off_battery",
+    "sleep_after_battery",
+];
+pub const SAVER_LEVELS: &[i64] = &[0, 10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90, 100];
+pub const PER_SOURCE: &[&str] = &[
+    "button",
+    "sleep_button",
+    "lid",
+    "display_off",
+    "sleep_after",
+];
+
+pub fn action_text(action: &str) -> &'static str {
+    match action {
+        "nothing" => "Do nothing",
+        "sleep" => "Sleep",
+        "hibernate" => "Hibernate",
+        "shutdown" => "Shut down",
+        "display_off" => "Turn off the display",
+        "ask" => "Ask what to do (Shut Down box)",
+        _ => "Do nothing",
+    }
+}
+
+pub fn plan_text(plan: &str) -> &'static str {
+    match plan {
+        "balanced" => "Balanced",
+        "power-saver" => "Power saver",
+        "performance" => "High performance",
+        "max-performance" => "Maximum performance",
+        _ => "Balanced",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanDefaults {
+    pub display_off: i64,
+    pub sleep_after: i64,
+    pub display_off_battery: i64,
+    pub sleep_after_battery: i64,
+    pub lock_on_idle: bool,
+    pub hdd_spindown: i64,
+}
+
+pub fn plan_defaults(plan: &str) -> PlanDefaults {
+    match normalize_plan(plan).as_str() {
+        "max-performance" => PlanDefaults {
+            display_off: 0,
+            sleep_after: 0,
+            display_off_battery: 0,
+            sleep_after_battery: 0,
+            lock_on_idle: false,
+            hdd_spindown: 0,
+        },
+        "performance" => PlanDefaults {
+            display_off: 0,
+            sleep_after: 0,
+            display_off_battery: 30,
+            sleep_after_battery: 60,
+            lock_on_idle: false,
+            hdd_spindown: 0,
+        },
+        "power-saver" => PlanDefaults {
+            display_off: 5,
+            sleep_after: 15,
+            display_off_battery: 3,
+            sleep_after_battery: 10,
+            lock_on_idle: true,
+            hdd_spindown: 10,
+        },
+        _ => PlanDefaults {
+            display_off: 10,
+            sleep_after: 30,
+            display_off_battery: 5,
+            sleep_after_battery: 15,
+            lock_on_idle: true,
+            hdd_spindown: 20,
+        },
+    }
+}
+
+pub fn plan_timeout_defaults(plan: &str) -> [(&'static str, i64); 4] {
+    let d = plan_defaults(plan);
+    [
+        ("display_off", d.display_off),
+        ("sleep_after", d.sleep_after),
+        ("display_off_battery", d.display_off_battery),
+        ("sleep_after_battery", d.sleep_after_battery),
+    ]
+}
+
+pub fn power_env(name: &str) -> Option<String> {
+    env::var(format!("NFUA_POWER_{name}")).ok().filter(|s| !s.is_empty())
+}
+
+pub fn in_test() -> bool {
+    env::var("NFUA_COMMON_HIDDEN").ok().as_deref() == Some("1")
+}
+
+pub fn is_live_session() -> bool {
+    if power_env("TEST_LIVE").as_deref() == Some("1") {
+        return true;
+    }
+    fs::read_to_string("/proc/cmdline")
+        .map(|s| s.split_whitespace().any(|t| t == "boot=casper" || t == "boot=live"))
+        .unwrap_or(false)
+}
+
+pub fn packaged() -> bool {
+    if in_test() && power_env("TEST_PACKAGED").as_deref() == Some("1") {
+        return true;
+    }
+    paths::install_kind() == paths::InstallKind::System
+}
+
+pub fn config_dir() -> PathBuf {
+    paths::app_dir(XdgKind::Config, ID)
+        .unwrap_or_else(|_| paths::xdg_base(XdgKind::Config).join("nfua").join(ID))
+}
+
+pub fn cache_dir() -> PathBuf {
+    paths::app_dir(XdgKind::Cache, ID)
+        .unwrap_or_else(|_| paths::xdg_base(XdgKind::Cache).join("nfua").join(ID))
+}
+
+pub fn config_file() -> PathBuf {
+    config_dir().join("config.json")
+}
+
+pub fn daemon_socket_path() -> PathBuf {
+    if let Some(s) = power_env("SOCKET") {
+        return PathBuf::from(s);
+    }
+    ipc::socket_path(APP, false)
+}
+
+pub fn ui_socket_path() -> PathBuf {
+    ipc::socket_path(UI_APP, false)
+}
+
+pub fn key_for(key: &str, on_battery: bool) -> String {
+    if on_battery && PER_SOURCE.contains(&key) {
+        format!("{key}_battery")
+    } else {
+        key.to_string()
+    }
+}
+
+/// Format minutes identically to `power.py:time_text`:
+/// `0 -> "Never"`, `1 -> "1 minute"`, `90 -> "1 hour 30 minutes"`, `120 -> "2 hours"`.
+pub fn time_text(minutes: i64) -> String {
+    if minutes <= 0 {
+        return "Never".to_string();
+    }
+    let h = minutes / 60;
+    let m = minutes % 60;
+    let mut parts = Vec::new();
+    if h > 0 {
+        parts.push(if h == 1 {
+            "1 hour".to_string()
+        } else {
+            format!("{h} hours")
+        });
+    }
+    if m > 0 {
+        parts.push(if m == 1 {
+            "1 minute".to_string()
+        } else {
+            format!("{m} minutes")
+        });
+    }
+    parts.join(" ")
+}
+
+/// Classic `TIMES` list (`Never` last), with custom positive `current` inserted in numeric order.
+pub fn time_items(current: Option<i64>) -> Vec<(i64, String)> {
+    let mut vals: Vec<i64> = TIMES.to_vec();
+    if let Some(cur) = current {
+        if cur > 0 && !vals.contains(&cur) {
+            vals.push(cur);
+        }
+    }
+    vals.sort_by_key(|&v| (v == 0, v));
+    vals.into_iter().map(|v| (v, time_text(v))).collect()
+}
+
+pub fn normalize_plan(name: &str) -> String {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "max"
+        | "max-performance"
+        | "max_performance"
+        | "maximum"
+        | "maximum-performance"
+        | "maximum_performance"
+        | "ultimate"
+        | "ultimate-performance"
+        | "ultimate_performance" => "max-performance".into(),
+        "high-performance" | "high_performance" | "performance" => "performance".into(),
+        "saver" | "powersaver" | "power-saver" | "power_saver" => "power-saver".into(),
+        "balanced" => "balanced".into(),
+        other => other.into(),
+    }
+}
+
+pub fn key_table() -> KeyTable {
+    let mut t = KeyTable::new();
+    t.insert("button", KeySpec::word("ask", ACTIONS, "When I press the power button (plugged in)"));
+    t.insert("button_battery", KeySpec::word("ask", ACTIONS, "When I press the power button (on battery)"));
+    t.insert("sleep_button", KeySpec::word("nothing", ACTIONS, "When I press the sleep button (plugged in)"));
+    t.insert("sleep_button_battery", KeySpec::word("nothing", ACTIONS, "When I press the sleep button (on battery)"));
+    t.insert("lid", KeySpec::word("sleep", LID_ACTIONS, "When I close the lid (plugged in; laptops)"));
+    t.insert("lid_battery", KeySpec::word("sleep", LID_ACTIONS, "When I close the lid (on battery; laptops)"));
+    t.insert("display_off", KeySpec::int(10, 0, 300, "Turn off the display after N minutes (0 = Never; plugged in)"));
+    t.insert("display_off_battery", KeySpec::int(5, 0, 300, "Turn off the display after N minutes on battery (0 = Never)"));
+    t.insert(
+        "display_method",
+        KeySpec::word(
+            "dpms",
+            &["dpms", "brightness"],
+            "dpms = the X server turns the signal off (default); brightness = local screen-off-keyonly program",
+        ),
+    );
+    t.insert("sleep_after", KeySpec::int(30, 0, 300, "Put the computer to sleep after N minutes without input (0 = Never; plugged in)"));
+    t.insert("sleep_after_battery", KeySpec::int(15, 0, 300, "Put the computer to sleep after N minutes on battery (0 = Never)"));
+    t.insert("hdd_spindown", KeySpec::int(0, 0, 300, "Turn off hard disk after N minutes without I/O (0 = Never)"));
+    t.insert(
+        "lock_on_idle",
+        KeySpec::bool(
+            true,
+            "Lock the session after idle timeout (false = never return to the login screen automatically)",
+        ),
+    );
+    t.insert("saver_threshold", KeySpec::int(20, 0, 100, "Turn battery saver (plan Power saver) on automatically at N % battery (0 = Never)"));
+    t.insert(
+        "wakeup_password",
+        KeySpec::bool(
+            true,
+            "Require a password on wakeup: the lock screen locks before the PC sleeps",
+        ),
+    );
+    t.insert(
+        "ac_battery_auto_profile",
+        KeySpec::bool(
+            false,
+            "On battery-equipped PCs: drop refresh rate to 60 Hz and switch to Power saver / Balanced on AC unplug",
+        ),
+    );
+    t.insert(
+        "fan_boost",
+        KeySpec::word(
+            "auto",
+            &["auto", "on", "off"],
+            "Verified hwmon fan boost: auto (fallback on High performance), on, or off",
+        ),
+    );
+    t.insert(
+        "vendor_fan_mode",
+        KeySpec::word(
+            "auto",
+            &["auto", "normal", "silent", "performance", "no-noise"],
+            "Vendor laptop fan mode (auto follows power plan when lg-laptop fan_mode is exposed)",
+        ),
+    );
+    t.insert(
+        "theme",
+        KeySpec::word("follow", &["follow", "dark", "light"], "the Power Options window's look"),
+    );
+    t
+}
+
+/// Parse a setting value with the exact extra semantics of `power.py` (`never`/`off` -> `0`,
+/// `fan_boost` bool/words, logind `CanSuspend`/`CanHibernate` checks).
+pub fn parse_setting_value(key: &str, raw: &Value) -> Result<Value, String> {
+    let table = key_table();
+    let Some(spec) = table.get(key) else {
+        return Err(format!("unknown setting {key:?}"));
+    };
+    let as_str = match raw {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => return Err(format!("{key}: invalid value {raw}")),
+    };
+    let low = as_str.trim().to_ascii_lowercase();
+
+    match key {
+        "display_off" | "display_off_battery" | "saver_threshold" | "hdd_spindown" => {
+            if low == "never" || low == "off" {
+                return Ok(json!(0));
+            }
+            spec.parse_value(raw)
+        }
+        "sleep_after" | "sleep_after_battery" => {
+            let v = if low == "never" || low == "off" {
+                json!(0)
+            } else {
+                spec.parse_value(raw)?
+            };
+            if v.as_i64().unwrap_or(0) > 0 && !possible("sleep") {
+                return Err(format!(
+                    "this PC cannot sleep (logind CanSuspend = {})",
+                    can("suspend")
+                ));
+            }
+            Ok(v)
+        }
+        "button" | "button_battery" | "sleep_button" | "sleep_button_battery" | "lid" | "lid_battery" => {
+            let v = spec.parse_value(raw)?;
+            let act = v.as_str().unwrap_or("nothing");
+            if !possible(act) {
+                let (cap, meth) = if act == "sleep" {
+                    ("suspend", "Suspend")
+                } else {
+                    ("hibernate", "Hibernate")
+                };
+                return Err(format!(
+                    "{act} is not possible on this PC (logind Can{meth} = {})",
+                    can(cap)
+                ));
+            }
+            Ok(v)
+        }
+        "fan_boost" => {
+            if matches!(low.as_str(), "auto") {
+                Ok(json!("auto"))
+            } else if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
+                Ok(json!("on"))
+            } else if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+                Ok(json!("off"))
+            } else {
+                Err("fan_boost: must be auto, on, or off".into())
+            }
+        }
+        _ => spec.parse_value(raw),
+    }
+}
+
+pub fn parse_many_settings(values: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let mut out = Map::new();
+    for (k, v) in values {
+        out.insert(k.clone(), parse_setting_value(k, v)?);
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ logind (system bus)
+
+static CAN_CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// Safe system bus connection: refuses real system bus inside hidden test sessions unless
+/// `DBUS_SYSTEM_BUS_ADDRESS` points to a private test bus.
+pub fn safe_system_bus() -> Result<Connection, String> {
+    if in_test() {
+        let addr = env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap_or_default();
+        if addr.is_empty() || addr.contains("/run/dbus") {
+            return Err(
+                "nfua-power: a test session without private DBUS_SYSTEM_BUS_ADDRESS (refusing the real logind)"
+                    .into(),
+            );
+        }
+        return zbus::blocking::connection::Builder::address(addr.as_str())
+            .map_err(|e| format!("invalid DBUS_SYSTEM_BUS_ADDRESS: {e}"))?
+            .build()
+            .map_err(|e| format!("failed to connect to test system bus: {e}"));
+    }
+    if let Ok(addr) = env::var("DBUS_SYSTEM_BUS_ADDRESS") {
+        if !addr.is_empty() {
+            return zbus::blocking::connection::Builder::address(addr.as_str())
+                .map_err(|e| format!("invalid DBUS_SYSTEM_BUS_ADDRESS: {e}"))?
+                .build()
+                .map_err(|e| format!("failed to connect to DBUS_SYSTEM_BUS_ADDRESS: {e}"));
+        }
+    }
+    Connection::system().map_err(|e| format!("system bus unavailable: {e}"))
+}
+
+#[derive(Debug, Clone)]
+pub struct InhibitorRow {
+    pub what: String,
+    pub who: String,
+    pub mode: String,
+    pub pid: u32,
+}
+
+pub fn logind_inhibit(bus: &Connection, what: &str, why: &str, mode: &str) -> Result<ZOwnedFd, String> {
+    let reply = bus
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.login1.Manager"),
+            "Inhibit",
+            &(what, WHO, why, mode),
+        )
+        .map_err(|e| format!("Inhibit({what}) failed: {e}"))?;
+    reply
+        .body()
+        .deserialize::<ZOwnedFd>()
+        .map_err(|e| format!("Inhibit fd decode failed: {e}"))
+}
+
+pub fn logind_call_bool(bus: &Connection, method: &str, interactive: bool) -> Result<(), String> {
+    bus.call_method(
+        Some("org.freedesktop.login1"),
+        "/org/freedesktop/login1",
+        Some("org.freedesktop.login1.Manager"),
+        method,
+        &(interactive,),
+    )
+    .map_err(|e| format!("{method} failed: {e}"))?;
+    Ok(())
+}
+
+pub fn logind_prop_bool(bus: Option<&Connection>, name: &str) -> Option<bool> {
+    let owned;
+    let b = match bus {
+        Some(c) => c,
+        None => {
+            owned = safe_system_bus().ok()?;
+            &owned
+        }
+    };
+    let reply = b
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.login1.Manager", name),
+        )
+        .ok()?;
+    let val = reply.body().deserialize::<OwnedValue>().ok()?;
+    bool::try_from(&val).ok()
+}
+
+pub fn logind_prop_string(bus: Option<&Connection>, name: &str) -> Option<String> {
+    let owned;
+    let b = match bus {
+        Some(c) => c,
+        None => {
+            owned = safe_system_bus().ok()?;
+            &owned
+        }
+    };
+    let reply = b
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.login1.Manager", name),
+        )
+        .ok()?;
+    let val = reply.body().deserialize::<OwnedValue>().ok()?;
+    String::try_from(val).ok()
+}
+
+pub fn can(what: &str) -> String {
+    if let Ok(guard) = CAN_CACHE.lock() {
+        if let Some(v) = guard.as_ref().and_then(|m| m.get(what)) {
+            return v.clone();
+        }
+    }
+    let method = match what {
+        "suspend" => "CanSuspend",
+        "hibernate" => "CanHibernate",
+        _ => return "unknown".into(),
+    };
+    let val = safe_system_bus()
+        .ok()
+        .and_then(|bus| {
+            bus.call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                method,
+                &(),
+            )
+            .ok()
+        })
+        .and_then(|r| r.body().deserialize::<String>().ok())
+        .unwrap_or_else(|| "unknown".into());
+
+    if let Ok(mut guard) = CAN_CACHE.lock() {
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(what.to_string(), val.clone());
+    }
+    val
+}
+
+pub fn possible(action: &str) -> bool {
+    match action {
+        "sleep" => can("suspend") == "yes",
+        "hibernate" => can("hibernate") == "yes",
+        other => ACTIONS.contains(&other),
+    }
+}
+
+pub fn inhibitors(bus: Option<&Connection>) -> Option<Vec<InhibitorRow>> {
+    let owned;
+    let b = match bus {
+        Some(c) => c,
+        None => {
+            owned = safe_system_bus().ok()?;
+            &owned
+        }
+    };
+    let reply = b
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.login1.Manager"),
+            "ListInhibitors",
+            &(),
+        )
+        .ok()?;
+    let rows = reply
+        .body()
+        .deserialize::<Vec<(String, String, String, String, u32, u32)>>()
+        .ok()?;
+    Some(
+        rows.into_iter()
+            .map(|(what, who, _why, mode, _uid, pid)| InhibitorRow {
+                what,
+                who,
+                mode,
+                pid,
+            })
+            .collect(),
+    )
+}
+
+pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` checks existence without delivering a signal.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+        return false;
+    }
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some((_, rest)) = stat.rsplit_once(')') {
+            if rest.split_whitespace().next() == Some("Z") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn keys_holder(rows: Option<&[InhibitorRow]>, who_names: &[&str]) -> Option<u32> {
+    let rows = rows?;
+    for r in rows {
+        if r.mode != "block" || !who_names.contains(&r.who.as_str()) || !pid_alive(r.pid) {
+            continue;
+        }
+        let parts: HashSet<&str> = r.what.split(':').collect();
+        if KEYS_NEEDED.iter().all(|k| parts.contains(k)) {
+            return Some(r.pid);
+        }
+    }
+    None
+}
+
+pub fn keys_holders(rows: Option<&[InhibitorRow]>) -> Vec<&InhibitorRow> {
+    let Some(rows) = rows else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|r| {
+            r.mode == "block"
+                && r.what.split(':').any(|w| w == "handle-power-key")
+                && pid_alive(r.pid)
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------ local overrides
+
+pub fn which(name: &str) -> Option<PathBuf> {
+    if name.contains('/') {
+        let p = PathBuf::from(name);
+        return if is_executable(&p) { Some(p) } else { None };
+    }
+    if let Ok(path_var) = env::var("PATH") {
+        for d in path_var.split(':') {
+            let p = Path::new(if d.is_empty() { "." } else { d }).join(name);
+            if is_executable(&p) {
+                return Some(p);
+            }
+        }
+    }
+    if !in_test() {
+        let p = paths::home_dir().join(".local/bin").join(name);
+        if is_executable(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn is_executable(p: &Path) -> bool {
+    if !p.is_file() {
+        return false;
+    }
+    let Ok(cpath) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: Valid NUL-terminated path passed to POSIX `access`.
+    unsafe { libc::access(cpath.as_ptr(), libc::X_OK) == 0 }
+}
+
+pub fn override_prog(job: &str) -> Option<PathBuf> {
+    if power_env("NO_OVERRIDES").as_deref() == Some("1") {
+        return None;
+    }
+    let name = match job {
+        "display_off" => "screen-off-keyonly",
+        "shutdown" => "shutdown-countdown",
+        _ => return None,
+    };
+    which(name)
+}
+
+// ------------------------------------------------------------------ UPower
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatteryInfo {
+    pub present: bool,
+    pub percent: Option<f64>,
+    pub state: Option<String>,
+    pub time_to_empty: Option<i64>,
+    pub warning: String,
+}
+
+impl Default for BatteryInfo {
+    fn default() -> Self {
+        Self {
+            present: false,
+            percent: None,
+            state: None,
+            time_to_empty: None,
+            warning: "none".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UpowerState {
+    pub reachable: bool,
+    pub lid_present: bool,
+    pub lid_closed: bool,
+    pub on_battery: bool,
+    pub battery: BatteryInfo,
+}
+
+impl UpowerState {
+    pub fn is_laptop(&self) -> bool {
+        self.lid_present || self.battery.present
+    }
+
+    pub fn effective_on_battery(&self) -> bool {
+        self.on_battery && self.is_laptop()
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "reachable": self.reachable,
+            "lid_present": self.lid_present,
+            "lid_closed": self.lid_closed,
+            "on_battery": self.on_battery,
+            "battery": {
+                "present": self.battery.present,
+                "percent": self.battery.percent,
+                "state": self.battery.state,
+                "time_to_empty": self.battery.time_to_empty,
+                "warning": self.battery.warning,
+            }
+        })
+    }
+}
+
+pub fn upower(bus: Option<&Connection>) -> UpowerState {
+    let mut out = UpowerState::default();
+    let owned;
+    let b = match bus {
+        Some(c) => c,
+        None => match safe_system_bus() {
+            Ok(c) => {
+                owned = c;
+                &owned
+            }
+            Err(_) => return out,
+        },
+    };
+    let Ok(reply) = b.call_method(
+        Some(UP_DEST),
+        UP_PATH,
+        Some("org.freedesktop.DBus.Properties"),
+        "GetAll",
+        &(UP_DEST,),
+    ) else {
+        return out;
+    };
+    let Ok(props) = reply.body().deserialize::<HashMap<String, OwnedValue>>() else {
+        return out;
+    };
+    out.reachable = true;
+    out.lid_present = props
+        .get("LidIsPresent")
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false);
+    out.lid_closed = props
+        .get("LidIsClosed")
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false);
+    out.on_battery = props
+        .get("OnBattery")
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false);
+
+    if let Ok(drep) = b.call_method(
+        Some(UP_DEST),
+        UP_DISPLAY,
+        Some("org.freedesktop.DBus.Properties"),
+        "GetAll",
+        &("org.freedesktop.UPower.Device",),
+    ) {
+        if let Ok(dprops) = drep.body().deserialize::<HashMap<String, OwnedValue>>() {
+            let present = dprops
+                .get("IsPresent")
+                .and_then(|v| bool::try_from(v).ok())
+                .unwrap_or(false);
+            let dev_type = dprops
+                .get("Type")
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            if present && dev_type == BATTERY_TYPE {
+                let pct = dprops
+                    .get("Percentage")
+                    .and_then(|v| f64::try_from(v).ok())
+                    .map(|p| (p * 10.0).round() / 10.0);
+                let state_num = dprops
+                    .get("State")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let state = match state_num {
+                    1 => "charging",
+                    2 => "discharging",
+                    3 => "empty",
+                    4 => "fully charged",
+                    5 => "pending charge",
+                    6 => "pending discharge",
+                    _ => "unknown",
+                }
+                .to_string();
+                let tte = dprops
+                    .get("TimeToEmpty")
+                    .and_then(|v| i64::try_from(v).ok())
+                    .filter(|&v| v > 0);
+                let warn = dprops
+                    .get("WarningLevel")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let warning = match warn {
+                    1 => "none",
+                    2 => "discharging",
+                    3 => "low",
+                    4 => "critical",
+                    5 => "action",
+                    _ => "none",
+                }
+                .to_string();
+                out.battery = BatteryInfo {
+                    present: true,
+                    percent: pct,
+                    state: Some(state),
+                    time_to_empty: tte,
+                    warning,
+                };
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ xfce4-power-manager
+
+pub fn xfpm_pids() -> Vec<u32> {
+    let mut out = Vec::new();
+    let me = paths::real_uid();
+    let disp = env::var("DISPLAY").unwrap_or_default();
+    let Ok(rd) = fs::read_dir("/proc") else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Ok(pid) = s.parse::<u32>() else { continue };
+        let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            continue;
+        };
+        if comm.trim() != XFPM_COMM {
+            continue;
+        }
+        // Check uid
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = fs::metadata(format!("/proc/{pid}")) else {
+            continue;
+        };
+        if meta.uid() != me {
+            continue;
+        }
+        let Ok(raw_env) = fs::read(format!("/proc/{pid}/environ")) else {
+            continue;
+        };
+        let proc_disp = raw_env
+            .split(|&b| b == 0)
+            .find_map(|kv| kv.strip_prefix(b"DISPLAY="))
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .unwrap_or_default();
+        if proc_disp == disp {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ power plans
+
+#[derive(Debug, Clone, Default)]
+pub struct PlansInfo {
+    pub active: Option<String>,
+    pub offered: Vec<String>,
+    pub ppd_offered: Vec<String>,
+    pub drivers: HashMap<String, String>,
+    pub error: Option<String>,
+}
+
+impl PlansInfo {
+    pub fn only_placeholder(&self) -> bool {
+        !self.drivers.is_empty()
+            && self.drivers.values().all(|v| {
+                let first = v.split(',').next().unwrap_or("").trim();
+                first == "placeholder" && !v.contains(',')
+            })
+    }
+}
+
+pub fn ppd_tool() -> String {
+    power_env("PPCTL").unwrap_or_else(|| "powerprofilesctl".into())
+}
+
+pub fn saved_plan(data: Option<&Map<String, Value>>) -> Option<String> {
+    let owned;
+    let raw = match data {
+        Some(d) => d,
+        None => {
+            owned = config::read(&config_file());
+            &owned
+        }
+    };
+    raw.get("plan")
+        .and_then(Value::as_str)
+        .map(normalize_plan)
+        .filter(|p| PLANS.contains(&p.as_str()))
+}
+
+pub fn ppd_target_for_plan(plan: &str, ppd_offered: &[String]) -> Option<&'static str> {
+    match plan {
+        "max-performance" | "performance" => {
+            if ppd_offered.iter().any(|p| p == "performance") {
+                Some("performance")
+            } else if ppd_offered.iter().any(|p| p == "balanced") {
+                Some("balanced")
+            } else {
+                None
+            }
+        }
+        "power-saver" => {
+            if ppd_offered.iter().any(|p| p == "power-saver") {
+                Some("power-saver")
+            } else {
+                None
+            }
+        }
+        "balanced" => {
+            if ppd_offered.iter().any(|p| p == "balanced") {
+                Some("balanced")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn plans() -> PlansInfo {
+    let persisted = saved_plan(None);
+    let all_plans: Vec<String> = PLANS.iter().map(|s| (*s).to_string()).collect();
+    let tool = ppd_tool();
+    let out = match Command::new(&tool)
+        .arg("list")
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            return PlansInfo {
+                active: persisted,
+                offered: all_plans,
+                ppd_offered: Vec::new(),
+                drivers: HashMap::new(),
+                error: Some(e.to_string()),
+            };
+        }
+    };
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return PlansInfo {
+            active: persisted,
+            offered: all_plans,
+            ppd_offered: Vec::new(),
+            drivers: HashMap::new(),
+            error: Some(err.chars().take(200).collect()),
+        };
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut ppd_active = None;
+    let mut ppd_offered = Vec::new();
+    let mut drivers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut cur: Option<String> = None;
+
+    for line in stdout.lines() {
+        let s = line.trim();
+        if s.ends_with(':') && s.matches(':').count() == 1 {
+            let is_active = s.starts_with('*');
+            let name = s
+                .trim_start_matches(['*', ' '])
+                .trim_end_matches(':')
+                .trim()
+                .to_string();
+            if is_active {
+                ppd_active = Some(name.clone());
+            }
+            ppd_offered.push(name.clone());
+            cur = Some(name);
+        } else if let Some(ref c) = cur {
+            if let Some((k, v)) = s.split_once(':') {
+                let kt = k.trim();
+                if matches!(kt, "PlatformDriver" | "CpuDriver" | "Driver") {
+                    drivers.entry(c.clone()).or_default().push(v.trim().to_string());
+                }
+            }
+        }
+    }
+    let driver_map = drivers
+        .into_iter()
+        .map(|(k, v)| (k, v.join(", ")))
+        .collect();
+    PlansInfo {
+        active: persisted.or(ppd_active),
+        offered: all_plans,
+        ppd_offered,
+        drivers: driver_map,
+        error: None,
+    }
+}
+
+pub fn active_plan() -> String {
+    saved_plan(None)
+        .or_else(|| plans().active)
+        .unwrap_or_else(|| "balanced".into())
+}
+
+fn is_writable(p: &Path) -> bool {
+    if !p.exists() {
+        return false;
+    }
+    let Ok(cpath) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: Valid NUL-terminated path passed to POSIX `access`.
+    unsafe { libc::access(cpath.as_ptr(), libc::W_OK) == 0 }
+}
+
+fn apply_max_performance_xset() {
+    if cooling::in_automation() || in_test() {
+        return;
+    }
+    if env::var("DISPLAY").unwrap_or_default().is_empty() {
+        return;
+    }
+    if let Some(exe) = which("xset") {
+        let mut cmd = Command::new(exe);
+        cmd.args(["s", "off", "-dpms", "s", "noblank"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = paths::spawn_reaped(&mut cmd);
+    }
+}
+
+fn apply_hdd_keep_awake() {
+    if cooling::in_automation() || in_test() {
+        return;
+    }
+    let Some(hdparm) = which("hdparm") else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir("/sys/block") else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !s.starts_with("sd") {
+            continue;
+        }
+        let dev = PathBuf::from("/dev").join(s);
+        if !is_writable(&dev) {
+            continue;
+        }
+        let mut cmd = Command::new(&hdparm);
+        cmd.args(["-S", "0", "-B", "255"])
+            .arg(&dev)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = paths::spawn_reaped(&mut cmd);
+    }
+}
+
+pub fn set_plan(name: &str) -> (bool, String) {
+    let norm = normalize_plan(name);
+    if !PLANS.contains(&norm.as_str()) {
+        return (
+            false,
+            format!("unknown plan {norm:?} (balanced, power-saver, performance, max-performance)"),
+        );
+    }
+    let info = plans();
+    if let Some(ppd_target) = ppd_target_for_plan(&norm, &info.ppd_offered) {
+        let _ = Command::new(ppd_tool())
+            .args(["set", ppd_target])
+            .stdin(Stdio::null())
+            .output();
+    }
+
+    let cfg = config_file();
+    let raw = config::read(&cfg);
+    let pdef = plan_defaults(&norm);
+    let is_max = norm == "max-performance";
+    let mut delta = Map::new();
+    delta.insert("plan".into(), json!(norm));
+    delta.insert("presentation_mode".into(), json!(is_max));
+    delta.insert("lock_on_idle".into(), json!(pdef.lock_on_idle));
+    delta.insert("hdd_spindown".into(), json!(pdef.hdd_spindown));
+    if is_max {
+        let mut per_plan = raw
+            .get("plan_timeouts")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut pmap = per_plan
+            .get("max-performance")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for (k, v) in plan_timeout_defaults("max-performance") {
+            pmap.insert(k.to_string(), json!(v));
+        }
+        per_plan.insert("max-performance".into(), Value::Object(pmap));
+        delta.insert("plan_timeouts".into(), Value::Object(per_plan));
+    }
+    if let Err(e) = config::merge_write(&cfg, &delta, &[], true) {
+        return (false, format!("failed to save plan: {e}"));
+    }
+
+    if !cooling::in_automation() && !in_test() {
+        let st = settings(Some(&norm), None);
+        let fb = st
+            .get("fan_boost")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
+        let vf = st
+            .get("vendor_fan_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
+        let cooling_plan = if is_max { "performance" } else { norm.as_str() };
+        let fb_eff = if is_max && fb == "auto" { "on" } else { fb };
+        cooling::sync_for_plan(cooling_plan, None, true, fb_eff, vf);
+        if is_max {
+            apply_max_performance_xset();
+            apply_hdd_keep_awake();
+        }
+    }
+    let s = daemon_socket_path();
+    if s.exists() {
+        let _ = ipc::ask(&s, "PLAN_CHANGED", Duration::from_secs(1));
+    }
+    (true, norm)
+}
+
+// ------------------------------------------------------------------ per-plan timeouts & settings
+
+pub fn timeouts_for_plan(plan: Option<&str>, data: Option<&Map<String, Value>>) -> Map<String, Value> {
+    let owned;
+    let raw = match data {
+        Some(d) => d,
+        None => {
+            owned = config::read(&config_file());
+            &owned
+        }
+    };
+    let mut p = normalize_plan(plan.unwrap_or(&active_plan()));
+    if !PLANS.contains(&p.as_str()) {
+        p = "balanced".into();
+    }
+    let table = key_table();
+    let defaults = plan_timeout_defaults(&p);
+    let plan_map = raw
+        .get("plan_timeouts")
+        .and_then(Value::as_object)
+        .and_then(|pp| pp.get(&p))
+        .and_then(Value::as_object);
+
+    let mut out = Map::new();
+    for (k, def_v) in defaults {
+        let spec = table.get(k);
+        let val = if let Some(v) = plan_map.and_then(|pm| pm.get(k)) {
+            spec.map(|s| s.effective(Some(v))).unwrap_or_else(|| json!(def_v))
+        } else if p != "max-performance" {
+            if let Some(v) = raw.get(k) {
+                spec.map(|s| s.effective(Some(v))).unwrap_or_else(|| json!(def_v))
+            } else {
+                json!(def_v)
+            }
+        } else {
+            json!(def_v)
+        };
+        out.insert(k.to_string(), val);
+    }
+    out
+}
+
+pub fn all_plan_timeouts(data: Option<&Map<String, Value>>) -> Map<String, Value> {
+    let owned;
+    let raw = match data {
+        Some(d) => d,
+        None => {
+            owned = config::read(&config_file());
+            &owned
+        }
+    };
+    let mut out = Map::new();
+    for &p in PLANS {
+        out.insert(p.to_string(), Value::Object(timeouts_for_plan(Some(p), Some(raw))));
+    }
+    out
+}
+
+pub fn settings(plan: Option<&str>, data: Option<&Map<String, Value>>) -> Map<String, Value> {
+    let owned;
+    let raw = match data {
+        Some(d) => d,
+        None => {
+            owned = config::read(&config_file());
+            &owned
+        }
+    };
+    let table = key_table();
+    let mut eff = table.effective(raw);
+    let resolved_plan = match plan {
+        Some(p) => {
+            let n = normalize_plan(p);
+            if PLANS.contains(&n.as_str()) {
+                n
+            } else {
+                "balanced".into()
+            }
+        }
+        None => saved_plan(Some(raw)).unwrap_or_else(active_plan),
+    };
+    let pdef = plan_defaults(&resolved_plan);
+    for (k, v) in timeouts_for_plan(Some(&resolved_plan), Some(raw)) {
+        eff.insert(k, v);
+    }
+    if !raw.contains_key("hdd_spindown") {
+        eff.insert("hdd_spindown".into(), json!(pdef.hdd_spindown));
+    }
+    if !raw.contains_key("lock_on_idle") {
+        eff.insert("lock_on_idle".into(), json!(pdef.lock_on_idle));
+    }
+    eff
+}
+
+pub fn clear_active_plan_overrides(
+    raw: &Map<String, Value>,
+    values: &Map<String, Value>,
+    active: &str,
+) -> Option<Value> {
+    let per_plan = raw.get("plan_timeouts")?.as_object()?;
+    if !per_plan.get(active).and_then(Value::as_object).is_some() {
+        return None;
+    }
+    let mut new_per = per_plan.clone();
+    let mut changed = false;
+    if let Some(pmap) = new_per.get_mut(active).and_then(Value::as_object_mut) {
+        for &k in TIMEOUT_KEYS {
+            if values.contains_key(k) && pmap.remove(k).is_some() {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        Some(Value::Object(new_per))
+    } else {
+        None
+    }
+}
+
+pub fn write_offline(values: &Map<String, Value>) -> Result<(), String> {
+    let cfg = config_file();
+    let raw = config::read(&cfg);
+    let mut merge = values.clone();
+    if TIMEOUT_KEYS.iter().any(|&k| values.contains_key(k)) {
+        if let Some(new_per) = clear_active_plan_overrides(&raw, values, &active_plan()) {
+            merge.insert("plan_timeouts".into(), new_per);
+        }
+    }
+    config::merge_write(&cfg, &merge, &[], true).map(|_| ())
+}
+
+pub fn send_settings(values: &Map<String, Value>) -> (bool, String) {
+    let parsed = match parse_many_settings(values) {
+        Ok(p) => p,
+        Err(e) => return (false, e),
+    };
+    let s = daemon_socket_path();
+    let reply = if s.exists() {
+        let payload = serde_json::to_string(&parsed).unwrap_or_else(|_| "{}".into());
+        ipc::ask(&s, &format!("SETMANY {payload}"), Duration::from_secs(3))
+    } else {
+        ipc::AskResult::NoServer
+    };
+    match reply {
+        ipc::AskResult::NoServer | ipc::AskResult::NoReply => match write_offline(&parsed) {
+            Ok(()) => (true, "saved (handler not running)".into()),
+            Err(e) => (false, e),
+        },
+        ipc::AskResult::Reply(r) if r.starts_with("OK") => (true, "applied".into()),
+        ipc::AskResult::Reply(r) => (
+            false,
+            r.strip_prefix("ERR ")
+                .unwrap_or(&r)
+                .trim()
+                .to_string(),
+        ),
+    }
+}
+
+pub fn send_plan_timeouts(plan: &str, values: &Map<String, Value>) -> (bool, String) {
+    let norm = normalize_plan(plan);
+    if !PLANS.contains(&norm.as_str()) {
+        return (false, format!("unknown plan {norm:?}"));
+    }
+    let bad: Vec<&String> = values
+        .keys()
+        .filter(|k| !TIMEOUT_KEYS.contains(&k.as_str()))
+        .collect();
+    if !bad.is_empty() {
+        return (
+            false,
+            format!(
+                "invalid timeout key(s): {}",
+                bad.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+            ),
+        );
+    }
+    let parsed = match parse_many_settings(values) {
+        Ok(p) => p,
+        Err(e) => return (false, e),
+    };
+    let s = daemon_socket_path();
+    let reply = if s.exists() {
+        let payload = json!({"plan": norm, "values": parsed});
+        ipc::ask(
+            &s,
+            &format!("SET_PLAN_TIMEOUTS {}", payload),
+            Duration::from_secs(3),
+        )
+    } else {
+        ipc::AskResult::NoServer
+    };
+    match reply {
+        ipc::AskResult::NoServer | ipc::AskResult::NoReply => {
+            let cfg = config_file();
+            let raw = config::read(&cfg);
+            let mut per_plan = raw
+                .get("plan_timeouts")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mut pmap = per_plan
+                .get(&norm)
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for (k, v) in parsed {
+                pmap.insert(k, v);
+            }
+            per_plan.insert(norm, Value::Object(pmap));
+            let mut delta = Map::new();
+            delta.insert("plan_timeouts".into(), Value::Object(per_plan));
+            match config::merge_write(&cfg, &delta, &[], true) {
+                Ok(_) => (true, "saved (handler not running)".into()),
+                Err(e) => (false, e),
+            }
+        }
+        ipc::AskResult::Reply(r) if r.starts_with("OK") => (true, "applied".into()),
+        ipc::AskResult::Reply(r) => (
+            false,
+            r.strip_prefix("ERR ")
+                .unwrap_or(&r)
+                .trim()
+                .to_string(),
+        ),
+    }
+}
+
+pub fn cooling_state(probe: Option<bool>) -> cooling::CoolingState {
+    let do_probe = probe.unwrap_or_else(|| {
+        env::var_os(cooling::SYSROOT_ENV).is_some() && !cooling::in_automation()
+    });
+    cooling::inspect(None, do_probe)
+}
+
+pub fn minute_seconds() -> f64 {
+    power_env("MINUTE")
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|v| v.max(0.05))
+        .unwrap_or(60.0)
+}
+
+// ------------------------------------------------------------------ state for --status
+
+pub fn daemon_status(timeout: Duration) -> Option<Map<String, Value>> {
+    let s = daemon_socket_path();
+    if !s.exists() {
+        return None;
+    }
+    let ipc::AskResult::Reply(reply) = ipc::ask(&s, "STATUS", timeout) else {
+        return None;
+    };
+    serde_json::from_str::<Map<String, Value>>(&reply).ok()
+}
+
+pub fn outside_state() -> Map<String, Value> {
+    let rows = inhibitors(None);
+    let info = plans();
+    let ours = keys_holder(rows.as_deref(), &[WHO]);
+    let xf = xfpm_pids();
+    let xf_holds = keys_holder(rows.as_deref(), &[XFPM]).is_some();
+    let holders = keys_holders(rows.as_deref());
+
+    let handled: Option<String> = if ours.is_some() {
+        Some(APP.into())
+    } else if !xf.is_empty() || xf_holds {
+        Some(XFPM.into())
+    } else {
+        holders.first().map(|r| r.who.clone())
+    };
+
+    let mut m = Map::new();
+    m.insert("plan".into(), json!(info.active));
+    m.insert("plans_offered".into(), json!(info.offered));
+    m.insert("ppd_plans_offered".into(), json!(info.ppd_offered));
+    m.insert("plan_drivers".into(), json!(info.drivers));
+    m.insert("inhibitor_held".into(), json!(ours.is_some()));
+    m.insert("inhibitor_pid".into(), json!(ours));
+    m.insert("power_key_handled_by".into(), json!(handled));
+    m.insert(
+        "power_key_unhandled_means".into(),
+        if handled.is_some() {
+            Value::Null
+        } else {
+            json!("logind HandlePowerKey (default: poweroff at once)")
+        },
+    );
+    m.insert(
+        "xfce4_power_manager".into(),
+        json!({"pids": xf, "holds_keys": xf_holds}),
+    );
+    m.insert("can_suspend".into(), json!(can("suspend")));
+    m.insert("can_hibernate".into(), json!(can("hibernate")));
+    m.insert("upower".into(), upower(None).to_json());
+    m.insert("logind_reachable".into(), json!(rows.is_some()));
+    m
+}
+
+pub fn full_status() -> Map<String, Value> {
+    let mut st = if let Some(d) = daemon_status(Duration::from_secs(1)) {
+        d
+    } else {
+        let c = cooling_state(None);
+        let mut m = Map::new();
+        m.insert("running".into(), json!(false));
+        m.insert("pid".into(), Value::Null);
+        m.insert("settings".into(), Value::Object(settings(None, None)));
+        m.insert("cooling".into(), c.to_json());
+        m.insert("cooling_profile".into(), json!(c.profile));
+        m.insert("plan_timeouts".into(), Value::Object(all_plan_timeouts(None)));
+        m
+    };
+    for (k, v) in outside_state() {
+        st.insert(k, v);
+    }
+    let running = st.get("running").and_then(Value::as_bool).unwrap_or(false);
+    let hpid = if running {
+        st.get("pid").cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    st.insert("handler_pid".into(), hpid);
+    st
+}

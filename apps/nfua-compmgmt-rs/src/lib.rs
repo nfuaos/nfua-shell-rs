@@ -1,0 +1,651 @@
+//! Computer Management (`nfua-compmgmt-rs`) — native 1:1 X11 MMC console for NFUA OS.
+
+mod dialogs_local;
+mod draw_modern;
+mod embed;
+mod icons;
+mod perf;
+mod shares;
+mod snapins;
+mod theme_mmc;
+mod ui;
+mod users;
+
+use std::env;
+use std::io;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use nfua_common_rs::cli::{self, KeySpec, KeyTable};
+use nfua_common_rs::config;
+use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::paths;
+use nfua_common_rs::theme::{self, ThemeTarget};
+use serde_json::{json, Map, Value};
+
+use crate::ui::RunOptions;
+
+const HELP_TEXT: &str = "\
+Computer Management (compmgmt.msc) for NFUA OS.
+
+    nfua-compmgmt [SNAP-IN]          open Computer Management (or bring it to the front) on a
+                                     snap-in: taskschd, eventvwr, fsmgmt, lusrmgr, users, groups,
+                                     perfmon, devmgmt, diskmgmt, services, wmimgmt, compmgmt
+                                     (with or without .msc)
+    nfua-compmgmt --list [--json]    the console tree: every node, where it comes from and its
+                                     state (embed / window / not_installed / builtin / absent);
+                                     read-only, no window
+    nfua-compmgmt --status           JSON: running, pid, the node shown, the hosted apps and their
+                                     processes, theme fields (also when not running)
+    nfua-compmgmt --get KEY | --set KEY=VALUE | --do refresh
+    nfua-compmgmt --keys [--json]    list configurable settings and actions
+    nfua-compmgmt --standalone       run an isolated instance without single-instance handover
+    nfua-compmgmt --quit             close the window (and the apps shown in it)
+
+Exit codes: 0 done, 1 refused / not running / nothing matches, 2 usage.
+Nothing here changes the system. The snap-ins are the shell's own apps, each in its own process,
+each with its own change gate (an automation session stays read-only in every one of them).";
+
+pub fn build_keys() -> KeyTable {
+    let mut keys = KeyTable::new();
+    keys.insert(
+        "theme",
+        KeySpec::word(
+            "follow",
+            &["follow", "dark", "light"],
+            "View > Theme: follow the shell (apps key), or pin Dark / Light",
+        ),
+    );
+    keys.insert(
+        "actions_pane",
+        KeySpec::bool(true, "View > Customize > Action pane"),
+    );
+    keys.insert(
+        "console_tree",
+        KeySpec::bool(true, "View > Customize > Console tree"),
+    );
+    keys.insert(
+        "toolbar",
+        KeySpec::bool(true, "View > Customize > Standard toolbar"),
+    );
+    keys.insert(
+        "statusbar",
+        KeySpec::bool(true, "View > Customize > Status bar"),
+    );
+    keys.insert(
+        "refresh",
+        KeySpec::Action {
+            help: "read the shown page again (Refresh)".to_string(),
+        },
+    );
+    keys
+}
+
+fn settings_path() -> PathBuf {
+    paths::config_dir(snapins::FILES_APP)
+        .unwrap_or_else(|_| paths::safe_tmp_dir("compmgmt"))
+        .join("settings.json")
+}
+
+fn state_path() -> PathBuf {
+    paths::config_dir(snapins::FILES_APP)
+        .unwrap_or_else(|_| paths::safe_tmp_dir("compmgmt"))
+        .join("state.json")
+}
+
+fn stopped_state(cfg_path: &PathBuf) -> Map<String, Value> {
+    let mut st = Map::new();
+    st.insert("visible".into(), json!(false));
+    let setting = config::read(cfg_path)
+        .get("theme")
+        .and_then(Value::as_str)
+        .unwrap_or("follow")
+        .to_string();
+    let snap = theme::current_theme();
+    let eff = match setting.as_str() {
+        "dark" => "dark",
+        "light" => "light",
+        _ => snap.mode(ThemeTarget::Apps).as_str(),
+    };
+    st.insert("theme".into(), json!(eff));
+    st.insert("theme_which".into(), json!("apps"));
+    st.insert("theme_setting".into(), json!(setting));
+    st.insert("has_light".into(), json!(true));
+    st
+}
+
+fn run_cli(args: &[String]) -> i32 {
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+        println!("{HELP_TEXT}");
+        return cli::OK;
+    }
+
+    let keys = build_keys();
+    let cfg = settings_path();
+    let sock = ipc::socket_path(snapins::APP_NAME, false);
+
+    if let Some(first) = args.first() {
+        if cli::HOOKS.contains(&first.as_str()) {
+            let mut out = io::stdout();
+            let mut err = io::stderr();
+            if let Some(code) = cli::run_hooks(
+                args,
+                snapins::APP_NAME,
+                &keys,
+                Some(&sock),
+                &cfg,
+                true,
+                || stopped_state(&cfg),
+                || ipc::lock_pid(snapins::APP_NAME),
+                &mut out,
+                &mut err,
+            ) {
+                return code;
+            }
+        }
+    }
+
+    if args.first().map(String::as_str) == Some("--list") {
+        let mut as_json = false;
+        for a in &args[1..] {
+            if a == "--json" {
+                as_json = true;
+            } else {
+                eprintln!("{}: unknown option {a} for --list", snapins::APP_NAME);
+                return cli::USAGE;
+            }
+        }
+        if as_json {
+            let rows = snapins::listing();
+            let payload = json!({ "nodes": rows });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+            );
+        } else {
+            println!("{}", snapins::format_listing_text());
+        }
+        return cli::OK;
+    }
+
+    if args.first().map(String::as_str) == Some("--quit") {
+        let _ = ipc::ask(&sock, "QUIT", Duration::from_secs(3));
+        return cli::OK;
+    }
+
+    // Parse remaining GUI launch flags: [--standalone] [--shot PATH] [SNAP-IN]
+    let mut standalone = false;
+    let mut shot_path: Option<PathBuf> = None;
+    let mut select_word: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--standalone" {
+            standalone = true;
+        } else if a == "--shot" {
+            i += 1;
+            let Some(p) = args.get(i) else {
+                eprintln!("{}: --shot requires a file path", snapins::APP_NAME);
+                return cli::USAGE;
+            };
+            shot_path = Some(PathBuf::from(p));
+            standalone = true;
+        } else if a.starts_with('-') {
+            eprintln!(
+                "{}: unknown argument {a} (see --help)",
+                snapins::APP_NAME
+            );
+            return cli::USAGE;
+        } else if select_word.is_some() {
+            eprintln!(
+                "{}: unknown argument {a} (see --help)",
+                snapins::APP_NAME
+            );
+            return cli::USAGE;
+        } else {
+            if snapins::resolve(a).is_none() {
+                eprintln!(
+                    "{}: no snap-in called {a} (see --list)",
+                    snapins::APP_NAME
+                );
+                return cli::USAGE;
+            }
+            select_word = Some(a.clone());
+        }
+        i += 1;
+    }
+
+    if !standalone {
+        let msg = match select_word.as_deref() {
+            Some(s) => format!("SELECT\t{s}"),
+            None => "SHOW".to_string(),
+        };
+        match ipc::ask(&sock, &msg, Duration::from_secs(5)) {
+            AskResult::Reply(reply) => {
+                if let Some(err) = reply.strip_prefix("ERR ") {
+                    eprintln!("{}: {err}", snapins::APP_NAME);
+                    return cli::REFUSED;
+                }
+                return cli::OK;
+            }
+            AskResult::NoReply => {
+                eprintln!(
+                    "{}: the open Computer Management does not answer",
+                    snapins::APP_NAME
+                );
+                return cli::REFUSED;
+            }
+            AskResult::NoServer => {}
+        }
+
+        let _lock = match InstanceLock::acquire_app(snapins::APP_NAME) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                let handed = ipc::hand_over(
+                    &sock,
+                    &msg,
+                    Duration::from_secs(8),
+                    Duration::from_secs(2),
+                );
+                return if handed.is_some() {
+                    cli::OK
+                } else {
+                    cli::REFUSED
+                };
+            }
+            Err(_) => return cli::REFUSED,
+        };
+
+        let server = LineServer::bind(&sock).ok().flatten();
+        let code = ui::run_window(
+            cfg,
+            state_path(),
+            keys,
+            server,
+            RunOptions {
+                initial_node: select_word,
+                standalone: false,
+                shot_path,
+            },
+        );
+        drop(_lock);
+        code
+    } else {
+        ui::run_window(
+            cfg,
+            state_path(),
+            keys,
+            None,
+            RunOptions {
+                initial_node: select_word,
+                standalone: true,
+                shot_path,
+            },
+        )
+    }
+}
+
+pub fn __nfua_applet_main() -> std::process::ExitCode {
+    std::process::Termination::report(__nfua_orig_main())
+}
+
+fn __nfua_orig_main() -> ExitCode  {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let code = run_cli(&args);
+    ExitCode::from((code & 0xff) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn test_tree_structure_and_resolve() {
+        assert_eq!(snapins::NODES.len(), 18);
+        let top_ids: Vec<&str> = snapins::NODES.iter().take(3).map(|n| n.id).collect();
+        assert_eq!(top_ids, vec!["compmgmt", "systemtools", "taskschd"]);
+
+        let sys_names: Vec<&str> = snapins::children_of("systemtools")
+            .into_iter()
+            .map(|n| n.name)
+            .collect();
+        assert_eq!(
+            sys_names,
+            vec![
+                "Task Scheduler",
+                "Event Viewer",
+                "Shared Folders",
+                "Local Users and Groups",
+                "Performance",
+                "Device Manager",
+            ]
+        );
+        assert_eq!(
+            snapins::children_of("storage")
+                .into_iter()
+                .map(|n| n.name)
+                .collect::<Vec<_>>(),
+            vec!["Disk Management"]
+        );
+        assert_eq!(
+            snapins::children_of("servicesapps")
+                .into_iter()
+                .map(|n| n.name)
+                .collect::<Vec<_>>(),
+            vec!["Services", "WMI Control"]
+        );
+
+        let cases = [
+            ("devmgmt", Some("devmgmt")),
+            ("devmgmt.msc", Some("devmgmt")),
+            ("DISKMGMT.MSC", Some("diskmgmt")),
+            ("services.msc", Some("services")),
+            ("eventvwr", Some("eventvwr")),
+            ("taskschd.msc", Some("taskschd")),
+            ("fsmgmt", Some("fsmgmt")),
+            ("lusrmgr.msc", Some("lusrmgr")),
+            ("users", Some("lusrmgr/users")),
+            ("groups", Some("lusrmgr/groups")),
+            ("perfmon", Some("perfmon")),
+            ("Device Manager", Some("devmgmt")),
+            ("compmgmt.msc", Some("compmgmt")),
+            ("wmimgmt.msc", Some("wmimgmt")),
+            ("nonsense", None),
+            ("", None),
+        ];
+        for (w, want) in cases {
+            assert_eq!(snapins::resolve(w), want, "resolve({w:?})");
+        }
+    }
+
+    #[test]
+    fn test_hook_probe_and_app_states() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = env::temp_dir().join(format!("nfua-compmgmt-test-hooks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let apps = tmp.join("apps");
+        let bin = tmp.join("bin");
+        fs::create_dir_all(apps.join("nfua-services")).unwrap();
+        fs::create_dir_all(apps.join("nfua-devmgr")).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+
+        fs::write(
+            apps.join("nfua-services/run.py"),
+            "spec = embed.parse(sys.argv)\n",
+        )
+        .unwrap();
+        assert!(!snapins::has_hook(&apps.join("nfua-services")));
+
+        fs::write(
+            apps.join("nfua-services/app.py"),
+            "qembed.attach(win, spec)\n",
+        )
+        .unwrap();
+        assert!(snapins::has_hook(&apps.join("nfua-services")));
+
+        fs::write(apps.join("nfua-devmgr/run.py"), "print('hi')\n").unwrap();
+        assert!(!snapins::has_hook(&apps.join("nfua-devmgr")));
+
+        env::set_var("NFUA_COMPMGMT_APPS", &apps);
+        env::set_var("NFUA_COMPMGMT_BIN", &bin);
+
+        assert_eq!(snapins::node_state("services"), "embed");
+        assert_eq!(snapins::node_state("devmgmt"), "window");
+        assert_eq!(snapins::node_state("taskschd"), "missing");
+        assert_eq!(snapins::node_state("fsmgmt"), "not_installed");
+        assert_eq!(snapins::node_state("wmimgmt"), "absent");
+        assert_eq!(snapins::node_state("lusrmgr"), "builtin");
+
+        let sh_bin = bin.join("nfua-sharing");
+        fs::write(&sh_bin, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&sh_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(snapins::node_state("fsmgmt"), "builtin");
+        assert_eq!(snapins::node_state("fsmgmt/sessions"), "builtin");
+
+        // nfua-accounts with hook hides lusrmgr/users & lusrmgr/groups in listing
+        fs::create_dir_all(apps.join("nfua-accounts")).unwrap();
+        fs::write(
+            apps.join("nfua-accounts/run.py"),
+            "embed.parse(sys.argv)\nembed.attach(win, spec)\n",
+        )
+        .unwrap();
+        assert!(snapins::accounts_hosted());
+        assert_eq!(snapins::node_state("lusrmgr"), "embed");
+        let list = snapins::listing();
+        assert!(!list.iter().any(|r| r.id == "lusrmgr/users"));
+        assert_eq!(list.len(), 16);
+
+        env::remove_var("NFUA_COMPMGMT_APPS");
+        env::remove_var("NFUA_COMPMGMT_BIN");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_native_rust_snapins_embed_state() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = env::temp_dir().join(format!(
+            "nfua-compmgmt-test-native-embed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let bin = tmp.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for name in [
+            "nfua-tasksched",
+            "nfua-eventviewer",
+            "nfua-accounts",
+            "nfua-devmgr",
+            "nfua-diskmgmt",
+            "nfua-services",
+        ] {
+            let p = bin.join(name);
+            fs::write(&p, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        env::remove_var("NFUA_COMPMGMT_APPS");
+        env::set_var("NFUA_COMPMGMT_BIN", &bin);
+
+        for node_id in [
+            "taskschd",
+            "eventvwr",
+            "lusrmgr",
+            "devmgmt",
+            "diskmgmt",
+            "services",
+        ] {
+            let info = snapins::app_info(node_id).expect("app_info");
+            assert_eq!(info.state, "embed", "native snap-in {node_id} should embed");
+            assert_eq!(snapins::node_state(node_id), "embed");
+        }
+        assert!(snapins::accounts_hosted());
+
+        env::remove_var("NFUA_COMPMGMT_BIN");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_users_fixture_and_shares_fixture() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = env::temp_dir().join(format!("nfua-compmgmt-test-fx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let users_fx = tmp.join("users.json");
+        fs::write(
+            &users_fx,
+            serde_json::to_string(&json!({
+                "login_defs": {"UID_MIN": 1000, "UID_MAX": 60000},
+                "passwd": [
+                    "root:x:0:0:root:/root:/bin/bash",
+                    "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin",
+                    "alice:x:1000:1000:Alice Example,,,:/home/alice:/bin/bash",
+                    "bob:x:1001:1001:Bob Example,,,:/home/bob:/bin/bash",
+                    "kiosk:x:1002:1002:Kiosk,,,:/home/kiosk:/usr/sbin/nologin"
+                ],
+                "group": [
+                    "root:x:0:",
+                    "sudo:x:27:alice",
+                    "sambashare:x:120:alice,bob",
+                    "alice:x:1000:",
+                    "bob:x:1001:",
+                    "kiosk:x:1002:"
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        env::set_var("NFUA_COMPMGMT_USERS_FIXTURE", &users_fx);
+        let snap = users::UsersSnapshot::load();
+        let names: Vec<&str> = snap.accounts.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(&names[..3], &["alice", "bob", "kiosk"]);
+        let alice = snap.account("alice").unwrap();
+        assert!(alice.admin);
+        assert_eq!(alice.description(), "Administrator");
+        assert_eq!(alice.full, "Alice Example");
+        assert!(!snap.account("kiosk").unwrap().can_sign_in());
+        assert_eq!(snap.account("bob").unwrap().description(), "Standard user");
+        assert_eq!(snap.group("sambashare").unwrap().all_members(), vec!["alice", "bob"]);
+        env::remove_var("NFUA_COMPMGMT_USERS_FIXTURE");
+
+        // Stand-in samba tools
+        let samba_dir = tmp.join("samba");
+        fs::create_dir_all(&samba_dir).unwrap();
+        let tp = samba_dir.join("testparm");
+        fs::write(
+            &tp,
+            "#!/bin/sh\ncat <<'EOF'\n[global]\nworkgroup = WORKGROUP\n[printers]\npath = /var/tmp\nprintable = yes\ncomment = All Printers\nEOF\n",
+        )
+        .unwrap();
+        fs::set_permissions(&tp, fs::Permissions::from_mode(0o755)).unwrap();
+        let net = samba_dir.join("net");
+        fs::write(
+            &net,
+            "#!/bin/sh\ncat <<'EOF'\n[Documents]\npath=/tmp/docs\ncomment=Shared docs\nEOF\n",
+        )
+        .unwrap();
+        fs::set_permissions(&net, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sess_fx = tmp.join("smbstatus.json");
+        fs::write(
+            &sess_fx,
+            serde_json::to_string(&json!({
+                "sessions": {
+                    "1": {
+                        "session_id": "1",
+                        "username": "alice",
+                        "remote_machine": "192.0.2.10",
+                        "session_dialect": "SMB3_11",
+                        "auth_session_info": {"guest": false}
+                    }
+                },
+                "tcons": {
+                    "t1": {"service": "Documents"},
+                    "t2": {"service": "Documents"}
+                },
+                "open_files": {
+                    "f1": {
+                        "service_path": "/tmp/docs",
+                        "filename": "report.odt",
+                        "locks": [],
+                        "opens": {
+                            "o1": {"uid": "alice", "access_mask": {"READ_DATA": true, "WRITE_DATA": true}}
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        env::set_var("NFUA_COMPMGMT_SAMBA_BIN", &samba_dir);
+        env::set_var("NFUA_COMPMGMT_SMBD_RUNNING", "1");
+        env::set_var("NFUA_COMPMGMT_SESSIONS_FIXTURE", &sess_fx);
+        let sh = shares::SharesSnapshot::load();
+        assert!(sh.installed && sh.running);
+        assert_eq!(sh.why, "");
+        assert_eq!(sh.shares.len(), 2);
+        let doc = sh.share("Documents").unwrap();
+        assert!(doc.user_share);
+        assert_eq!(doc.connections, Some(2));
+        assert_eq!(sh.sessions.len(), 1);
+        assert_eq!(sh.sessions[0].open_files, 1);
+        assert_eq!(sh.open_files[0].mode, "Write + Read");
+
+        env::remove_var("NFUA_COMPMGMT_SAMBA_BIN");
+        env::remove_var("NFUA_COMPMGMT_SMBD_RUNNING");
+        env::remove_var("NFUA_COMPMGMT_SESSIONS_FIXTURE");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_perf_formatting_and_sample() {
+        assert_eq!(perf::fmt_uptime(0.0), "0:00:00:00");
+        assert_eq!(perf::fmt_uptime(90061.0), "1:01:01:01");
+        assert_eq!(perf::fmt_thousands(42054), "42,054");
+        assert_eq!(perf::fmt_thousands(594), "594");
+        let mut p = perf::PerfSampler::default();
+        p.sample();
+        assert!(p.total_mb.unwrap_or(0) > 0);
+        assert!(p.procs.unwrap_or(0) > 0);
+        assert_eq!(p.rows().len(), 7);
+    }
+
+    #[test]
+    fn test_hosted_env_preserves_automation_gates() {
+        let _g = ENV_LOCK.lock().unwrap();
+        env::set_var("CLAUDE_CODE_TEST_GATE", "1");
+        env::set_var("DESKTOP_STARTUP_ID", "strip-me");
+        let map = snapins::hosted_env();
+        assert_eq!(map.get("CLAUDE_CODE_TEST_GATE").map(String::as_str), Some("1"));
+        assert!(!map.contains_key("DESKTOP_STARTUP_ID"));
+        assert_eq!(map.get("NFUA_COMPMGMT_HOSTED").map(String::as_str), Some("1"));
+        env::remove_var("CLAUDE_CODE_TEST_GATE");
+        env::remove_var("DESKTOP_STARTUP_ID");
+    }
+
+    #[test]
+    fn test_icons_and_base64() {
+        let pal_d = theme_mmc::MmcPalette::for_mode(theme::ThemeMode::Dark, "#0078d7");
+        let pal_l = theme_mmc::MmcPalette::for_mode(theme::ThemeMode::Light, "#0078d7");
+        let mut ic = icons::MmcIcons::new();
+        for name in [
+            "computer",
+            "tools",
+            "taskschd",
+            "eventvwr",
+            "fsmgmt",
+            "lusrmgr",
+            "users",
+            "groups",
+            "perfmon",
+            "devmgmt",
+            "storage",
+            "diskmgmt",
+            "servicesapps",
+            "services",
+            "wmimgmt",
+            "back",
+            "forward",
+            "up",
+            "tree",
+            "properties",
+            "refresh",
+            "help",
+            "pane",
+        ] {
+            let p1 = ic.get(name, 32, &pal_d, false);
+            assert_eq!((p1.w, p1.h), (32, 32));
+            assert!(p1.rgba.chunks_exact(4).any(|px| px[3] > 0), "icon {name} empty");
+            let p2 = ic.get(name, 32, &pal_l, true);
+            assert_eq!((p2.w, p2.h), (32, 32));
+        }
+        assert_eq!(icons::decode_base64("SGVsbG8=").as_deref(), Some(b"Hello".as_slice()));
+    }
+}

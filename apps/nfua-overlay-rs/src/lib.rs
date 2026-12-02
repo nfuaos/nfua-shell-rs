@@ -1,0 +1,3585 @@
+//! `nfua-overlay-rs`: 1:1 native Rust `Alt+Z` NFUA Gaming Overlay Panel + click-through
+//! Corner Splash & Performance HUD (`0.00%` idle CPU, `< 5 MB` hidden RSS, `< 5 ms` open).
+
+mod bench;
+mod capture;
+mod corner;
+mod draw;
+mod gpu;
+mod hotkeys;
+mod hud;
+mod icons;
+mod panel;
+mod settings;
+mod settings_win;
+mod theme;
+
+use std::env;
+use std::fs;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use nfua_common_rs::cli;
+use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem};
+use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::lockwatch;
+use nfua_common_rs::modern_ui::ModernTokens;
+use nfua_common_rs::shm_surface::{
+    self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_ESCAPE, XK_LEFT,
+    XK_RETURN, XK_RIGHT, XK_SPACE, XK_TAB, XK_UP,
+};
+use nfua_common_rs::text::{TextEngine, TextMode};
+use nfua_common_rs::theme::{self as shell_theme, FontSmoothing};
+use nfua_common_rs::wheel::WheelCoalescer;
+use nfua_common_rs::window_geom;
+use nfua_common_rs::x11::{KeyboardGrabGuard, PointerGrabGuard};
+use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use serde_json::{json, Map, Value};
+use x11rb::connection::Connection;
+use x11rb::protocol::randr::ConnectionExt as RandrExt;
+use x11rb::protocol::shape::{self, ConnectionExt as ShapeExt};
+use x11rb::protocol::xproto::{
+    Arc, AtomEnum, BackPixmap, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux,
+    EventMask, Gravity, InputFocus, KeyButMask, Rectangle, StackMode, WindowClass,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::CURRENT_TIME;
+
+use crate::capture::{CaptureController, CaptureEvent};
+use crate::corner::{CornerHudState, SplashSpec, StatusPillSpec};
+use crate::gpu::SysSampler;
+use crate::icons::OverlayIcons;
+use crate::panel::{CaptureState, Drawer, PanelAction, PanelState, LEAVES};
+use crate::settings::{OverlaySettings, APP, DISPLAY_NAME, VERSION};
+use crate::theme::Palette;
+
+const XK_BACKSPACE: u32 = 0xff08;
+const XK_KP_ENTER: u32 = 0xff8d;
+const SPLASH_DURATION_MS: u64 = 2500;
+const IDLE_QUIT_DEFAULT_MS: u64 = 600_000;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sig(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// Detect active screen rect `(x, y, w, h)` and refresh rate Hz via RandR (read-only).
+fn query_screen_info(conn: &RustConnection, screen_num: usize) -> ((i32, i32, i32, i32), f32) {
+    let screen = &conn.setup().roots[screen_num];
+    let mut rect = (
+        0i32,
+        0i32,
+        screen.width_in_pixels as i32,
+        screen.height_in_pixels as i32,
+    );
+    let mut hz = 60.0f32;
+
+    if let Ok(cookie) = conn.randr_get_screen_resources_current(screen.root) {
+        if let Ok(res) = cookie.reply() {
+            let primary = conn
+                .randr_get_output_primary(screen.root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.output)
+                .unwrap_or(0);
+            let mut chosen_crtc = 0u32;
+            if primary != 0 {
+                if let Ok(oc) = conn.randr_get_output_info(primary, res.config_timestamp) {
+                    if let Ok(oi) = oc.reply() {
+                        chosen_crtc = oi.crtc;
+                    }
+                }
+            }
+            if chosen_crtc == 0 {
+                for &c in &res.crtcs {
+                    if let Ok(cc) = conn.randr_get_crtc_info(c, res.config_timestamp) {
+                        if let Ok(ci) = cc.reply() {
+                            if ci.width > 0 && ci.height > 0 {
+                                chosen_crtc = c;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if chosen_crtc != 0 {
+                if let Ok(cc) = conn.randr_get_crtc_info(chosen_crtc, res.config_timestamp) {
+                    if let Ok(ci) = cc.reply() {
+                        if ci.width > 0 && ci.height > 0 {
+                            rect = (ci.x as i32, ci.y as i32, ci.width as i32, ci.height as i32);
+                            for m in &res.modes {
+                                if m.id == ci.mode && m.htotal > 0 && m.vtotal > 0 {
+                                    let r = m.dot_clock as f64
+                                        / (m.htotal as f64 * m.vtotal as f64);
+                                    if r > 1.0 && r < 1000.0 {
+                                        hz = r as f32;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (rect, hz)
+}
+
+/// Apply empty `ShapeInput` so X11 routes all clicks straight through to the game below.
+fn apply_clickthrough(conn: &RustConnection, win: u32) -> bool {
+    conn.shape_rectangles(
+        shape::SO::SET,
+        shape::SK::INPUT,
+        x11rb::protocol::xproto::ClipOrdering::UNSORTED,
+        win,
+        0,
+        0,
+        &[],
+    )
+    .is_ok()
+}
+
+/// Apply rounded pill `ShapeBounding` + empty `ShapeInput` (zero black corners on uncomposited X11).
+fn apply_pill_shape(conn: &RustConnection, win: u32, w: u16, h: u16) -> bool {
+    let w = w.max(2);
+    let h = h.max(2);
+    let Ok(pm) = conn.generate_id() else {
+        return apply_clickthrough(conn, win);
+    };
+    let Ok(gc) = conn.generate_id() else {
+        return apply_clickthrough(conn, win);
+    };
+    if conn.create_pixmap(1, pm, win, w, h).is_err() {
+        return apply_clickthrough(conn, win);
+    }
+    let _ = conn.create_gc(gc, pm, &CreateGCAux::new().foreground(0));
+    let _ = conn.poly_fill_rectangle(
+        pm,
+        gc,
+        &[Rectangle {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        }],
+    );
+    let _ = conn.change_gc(
+        gc,
+        &x11rb::protocol::xproto::ChangeGCAux::new().foreground(1),
+    );
+    let d = h;
+    let _ = conn.poly_fill_arc(
+        pm,
+        gc,
+        &[
+            Arc {
+                x: 0,
+                y: 0,
+                width: d,
+                height: d,
+                angle1: 0,
+                angle2: 360 * 64,
+            },
+            Arc {
+                x: w.saturating_sub(d) as i16,
+                y: 0,
+                width: d,
+                height: d,
+                angle1: 0,
+                angle2: 360 * 64,
+            },
+        ],
+    );
+    if w > d {
+        let _ = conn.poly_fill_rectangle(
+            pm,
+            gc,
+            &[Rectangle {
+                x: (d / 2) as i16,
+                y: 0,
+                width: w - d,
+                height: h,
+            }],
+        );
+    }
+    let _ = conn.shape_mask(shape::SO::SET, shape::SK::BOUNDING, win, 0, 0, pm);
+    let _ = conn.free_gc(gc);
+    let _ = conn.free_pixmap(pm);
+    apply_clickthrough(conn, win)
+}
+
+/// Apply a rounded-rectangle `ShapeBounding` mask (zero square corners on uncomposited X11),
+/// optionally also setting empty `ShapeInput` for click-through overlays.
+fn apply_rounded_shape(
+    conn: &RustConnection,
+    win: u32,
+    w: u16,
+    h: u16,
+    radius: u16,
+    clickthrough: bool,
+) -> bool {
+    let w = w.max(2);
+    let h = h.max(2);
+    let r = radius.min(w / 2).min(h / 2);
+    if r == 0 {
+        return if clickthrough {
+            apply_clickthrough(conn, win)
+        } else {
+            true
+        };
+    }
+    let Ok(pm) = conn.generate_id() else {
+        return if clickthrough {
+            apply_clickthrough(conn, win)
+        } else {
+            false
+        };
+    };
+    let Ok(gc) = conn.generate_id() else {
+        return if clickthrough {
+            apply_clickthrough(conn, win)
+        } else {
+            false
+        };
+    };
+    if conn.create_pixmap(1, pm, win, w, h).is_err() {
+        return if clickthrough {
+            apply_clickthrough(conn, win)
+        } else {
+            false
+        };
+    }
+    let _ = conn.create_gc(gc, pm, &CreateGCAux::new().foreground(0));
+    let _ = conn.poly_fill_rectangle(
+        pm,
+        gc,
+        &[Rectangle {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        }],
+    );
+    let _ = conn.change_gc(
+        gc,
+        &x11rb::protocol::xproto::ChangeGCAux::new().foreground(1),
+    );
+    let d = (r.saturating_mul(2)).min(w).min(h);
+    let rx = w.saturating_sub(d) as i16;
+    let by = h.saturating_sub(d) as i16;
+    let _ = conn.poly_fill_arc(
+        pm,
+        gc,
+        &[
+            Arc { x: 0, y: 0, width: d, height: d, angle1: 0, angle2: 360 * 64 },
+            Arc { x: rx, y: 0, width: d, height: d, angle1: 0, angle2: 360 * 64 },
+            Arc { x: 0, y: by, width: d, height: d, angle1: 0, angle2: 360 * 64 },
+            Arc { x: rx, y: by, width: d, height: d, angle1: 0, angle2: 360 * 64 },
+        ],
+    );
+    let mut rects = Vec::with_capacity(2);
+    if w > d {
+        rects.push(Rectangle {
+            x: r as i16,
+            y: 0,
+            width: w - d,
+            height: h,
+        });
+    }
+    if h > d {
+        rects.push(Rectangle {
+            x: 0,
+            y: r as i16,
+            width: w,
+            height: h - d,
+        });
+    }
+    if !rects.is_empty() {
+        let _ = conn.poly_fill_rectangle(pm, gc, &rects);
+    }
+    let ok = conn
+        .shape_mask(shape::SO::SET, shape::SK::BOUNDING, win, 0, 0, pm)
+        .is_ok();
+    let _ = conn.free_gc(gc);
+    let _ = conn.free_pixmap(pm);
+    if clickthrough {
+        apply_clickthrough(conn, win) && ok
+    } else {
+        ok
+    }
+}
+
+/// Detect the active window's friendly app/game name via `_NET_ACTIVE_WINDOW` -> `WM_CLASS`,
+/// falling back cleanly to `"Desktop"`.
+fn active_game_name(conn: &RustConnection, screen_num: usize) -> String {
+    let root = conn.setup().roots[screen_num].root;
+    let Ok(atom_c) = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW") else {
+        return "Desktop".to_string();
+    };
+    let Ok(atom_r) = atom_c.reply() else {
+        return "Desktop".to_string();
+    };
+    let Ok(prop_c) = conn.get_property(false, root, atom_r.atom, AtomEnum::WINDOW, 0, 1) else {
+        return "Desktop".to_string();
+    };
+    let Some(win) = prop_c
+        .reply()
+        .ok()
+        .and_then(|r| r.value32().and_then(|mut it| it.next()))
+        .filter(|&w| w != 0 && w != root)
+    else {
+        return "Desktop".to_string();
+    };
+    if let Ok(cls_c) = conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 128) {
+        if let Ok(cls_r) = cls_c.reply() {
+            let parts: Vec<String> = cls_r
+                .value
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).trim().to_string())
+                .collect();
+            let cand = parts.get(1).or_else(|| parts.first()).cloned().unwrap_or_default();
+            let low = cand.to_ascii_lowercase();
+            if !cand.is_empty()
+                && !low.contains("nfua-overlay")
+                && !low.contains("xfdesktop")
+                && !low.contains("nfua-desktop")
+                && !low.contains("nfua-taskbar")
+            {
+                let clean: String = cand
+                    .chars()
+                    .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+                    .collect();
+                let trimmed = clean.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+    "Desktop".to_string()
+}
+
+/// Acquire RAII keyboard & pointer grabs with short retry for Desktop double-click / hotkey races
+/// (when the WM or desktop briefly holds an implicit button/key grab for ~50–150 ms).
+fn acquire_panel_grabs<'a>(
+    conn: &'a RustConnection,
+    win: u32,
+    no_grab: bool,
+) -> (
+    Option<KeyboardGrabGuard<'a, RustConnection>>,
+    Option<PointerGrabGuard<'a, RustConnection>>,
+) {
+    if no_grab {
+        let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, CURRENT_TIME);
+        let _ = conn.flush();
+        return (None, None);
+    }
+    let ptr_mask = EventMask::BUTTON_PRESS
+        | EventMask::BUTTON_RELEASE
+        | EventMask::POINTER_MOTION
+        | EventMask::ENTER_WINDOW
+        | EventMask::LEAVE_WINDOW;
+    let mut kb: Option<KeyboardGrabGuard<'a, RustConnection>> = None;
+    let mut ptr: Option<PointerGrabGuard<'a, RustConnection>> = None;
+    for attempt in 0..12 {
+        if kb.is_none() {
+            kb = KeyboardGrabGuard::acquire(conn, win, true).ok().flatten();
+        }
+        if ptr.is_none() {
+            ptr = PointerGrabGuard::acquire(conn, win, true, ptr_mask)
+                .ok()
+                .flatten();
+        }
+        if kb.is_some() && ptr.is_some() {
+            break;
+        }
+        if attempt + 1 < 12 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if kb.is_none() {
+        let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, CURRENT_TIME);
+        let _ = conn.flush();
+    }
+    (kb, ptr)
+}
+
+/// Create a zero-flicker override-redirect window with `BackPixmap::NONE` & `NorthWestGravity`.
+fn create_or_window(
+    conn: &RustConnection,
+    screen_num: usize,
+    x: i16,
+    y: i16,
+    w: u16,
+    h: u16,
+    mask: EventMask,
+) -> Option<(u32, u32)> {
+    let screen = &conn.setup().roots[screen_num];
+    let win = conn.generate_id().ok()?;
+    let gc = conn.generate_id().ok()?;
+    let aux = CreateWindowAux::new()
+        .background_pixmap(BackPixmap::NONE)
+        .override_redirect(1)
+        .bit_gravity(Gravity::NORTH_WEST)
+        .event_mask(mask);
+    conn.create_window(
+        screen.root_depth,
+        win,
+        screen.root,
+        x,
+        y,
+        w.max(1),
+        h.max(1),
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &aux,
+    )
+    .ok()?;
+    conn.create_gc(gc, win, &CreateGCAux::new()).ok()?;
+    window_geom::set_wm_class(conn, win, APP, DISPLAY_NAME);
+    window_geom::set_window_title(conn, win, DISPLAY_NAME);
+    Some((win, gc))
+}
+
+fn write_runtime_flag(path: &PathBuf, active: bool) {
+    if active {
+        if let Some(p) = path.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let _ = fs::write(path, std::process::id().to_string());
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Query capture daemon (`nfua-overlay` socket) STATUS, or fall back to local dry-run state.
+fn query_capture_daemon(dry_run: bool, cur: &CaptureState) -> CaptureState {
+    if dry_run {
+        return cur.clone();
+    }
+    let sock = ipc::socket_path(APP, false);
+    let mut out = CaptureState {
+        mic_muted: settings::mic_muted(),
+        ..Default::default()
+    };
+    if let AskResult::Reply(r) = ipc::ask(&sock, "STATUS", Duration::from_millis(350)) {
+        if let Ok(v) = serde_json::from_str::<Value>(&r) {
+            out.replay = v.get("replay").and_then(Value::as_bool).unwrap_or(false);
+            out.waiting = v.get("waiting").and_then(Value::as_bool).unwrap_or(false);
+            out.capturing = v.get("capturing").and_then(Value::as_bool).unwrap_or(false);
+            out.recording = v.get("recording").and_then(Value::as_bool).unwrap_or(false);
+            out.record_seconds = v
+                .get("record")
+                .and_then(|r| r.get("seconds"))
+                .and_then(Value::as_f64)
+                .map(|x| x as i64)
+                .unwrap_or(0);
+            out.ring_seconds = v
+                .get("ring_seconds")
+                .and_then(Value::as_f64)
+                .map(|x| x as i64)
+                .unwrap_or(0);
+            out.ring_bytes = v.get("ring_bytes").and_then(Value::as_u64).unwrap_or(0);
+            out.backend = v
+                .get("backend")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            out.mic_muted = v
+                .get("mic_muted")
+                .and_then(Value::as_bool)
+                .unwrap_or(out.mic_muted);
+            out.mic_open = v.get("mic_open").and_then(Value::as_bool).unwrap_or(false);
+            out.busy = v
+                .get("busy")
+                .and_then(Value::as_object)
+                .map(|m| !m.is_empty())
+                .unwrap_or(false);
+            out.last_saved = v
+                .get("last_saved")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            out.last_error = v
+                .get("last_error")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+        }
+    }
+    out
+}
+
+fn send_capture_cmd(line: &str) -> (bool, Value) {
+    let sock = ipc::socket_path(APP, false);
+    if let AskResult::Reply(r) = ipc::ask(&sock, line, Duration::from_secs(3)) {
+        if let Some(rest) = r.strip_prefix("OK") {
+            let body = rest.trim();
+            if body.is_empty() {
+                return (true, json!({"done": true}));
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(body) {
+                return (true, v);
+            }
+            return (true, json!({"done": true, "text": body}));
+        }
+        let why = r.strip_prefix("ERR ").unwrap_or(&r);
+        return (false, json!({"done": false, "why": why}));
+    }
+    (
+        false,
+        json!({"done": false, "why": "the capture daemon is not running"}),
+    )
+}
+
+/// Mutable UI resources separated from `RustConnection` so RAII grab guards can borrow
+/// `&RustConnection` continuously across the entire active panel lifetime.
+struct UiRes {
+    screen_num: usize,
+    scale: f32,
+    pkeys: PhysicalKeys,
+    text: TextEngine,
+    icons: OverlayIcons,
+    menu_icons: IconLoader,
+    cursors: CursorManager,
+    wheel: WheelCoalescer,
+    panel_win: u32,
+    panel_gc: u32,
+    panel_surf: ShmSurface,
+    panel_shape_key: (u32, u32, u16),
+    splash_win: u32,
+    splash_gc: u32,
+    splash_surf: ShmSurface,
+    splash_shaped: bool,
+    dot_win: u32,
+    dot_gc: u32,
+    dot_surf: ShmSurface,
+    dot_shaped: bool,
+    hud_win: u32,
+    hud_gc: u32,
+    hud_surf: ShmSurface,
+}
+
+impl UiRes {
+    fn connect() -> Option<(RustConnection, Self)> {
+        let (conn, screen_num) = RustConnection::connect(None).ok()?;
+        let scale = detect_scale_strict(Some(&conn), screen_num);
+        let pkeys = PhysicalKeys::from_connection(&conn);
+        let mut text = TextEngine::new(None)?;
+        text.set_mode(match shell_theme::font_smoothing() {
+            FontSmoothing::Off => TextMode::HardPixel,
+            FontSmoothing::On => TextMode::Smooth,
+        });
+        let panel_mask = EventMask::EXPOSURE
+            | EventMask::KEY_PRESS
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION
+            | EventMask::ENTER_WINDOW
+            | EventMask::LEAVE_WINDOW
+            | EventMask::FOCUS_CHANGE;
+        let (panel_win, panel_gc) = create_or_window(&conn, screen_num, 0, 0, 100, 100, panel_mask)?;
+        let (splash_win, splash_gc) =
+            create_or_window(&conn, screen_num, 0, 0, 100, 50, EventMask::EXPOSURE)?;
+        let splash_shaped = apply_clickthrough(&conn, splash_win);
+        let (dot_win, dot_gc) =
+            create_or_window(&conn, screen_num, 0, 0, 100, 32, EventMask::EXPOSURE)?;
+        let dot_shaped = apply_clickthrough(&conn, dot_win);
+        let (hud_win, hud_gc) =
+            create_or_window(&conn, screen_num, 0, 0, 100, 100, EventMask::EXPOSURE)?;
+        let _ = apply_clickthrough(&conn, hud_win);
+
+        let panel_surf = ShmSurface::new(&conn);
+        let splash_surf = ShmSurface::new(&conn);
+        let dot_surf = ShmSurface::new(&conn);
+        let hud_surf = ShmSurface::new(&conn);
+        let cursors = CursorManager::new(&conn, screen_num, scale);
+        Some((
+            conn,
+            Self {
+                screen_num,
+                scale,
+                pkeys,
+                text,
+                icons: OverlayIcons::new(),
+                menu_icons: IconLoader::new(),
+                cursors,
+                wheel: WheelCoalescer::new(),
+                panel_win,
+                panel_gc,
+                panel_surf,
+                panel_shape_key: (0, 0, 0),
+                splash_win,
+                splash_gc,
+                splash_surf,
+                splash_shaped,
+                dot_win,
+                dot_gc,
+                dot_surf,
+                dot_shaped,
+                hud_win,
+                hud_gc,
+                hud_surf,
+            },
+        ))
+    }
+
+    fn reload_theme_and_fonts(&mut self) -> Palette {
+        self.text.set_mode(match shell_theme::font_smoothing() {
+            FontSmoothing::Off => TextMode::HardPixel,
+            FontSmoothing::On => TextMode::Smooth,
+        });
+        Palette::load_now()
+    }
+
+    fn release_surfaces(&mut self, conn: &RustConnection) {
+        self.panel_surf.release(conn);
+        self.splash_surf.release(conn);
+        self.dot_surf.release(conn);
+        self.hud_surf.release(conn);
+        self.menu_icons.clear();
+        self.text.flush_cache();
+        let _ = conn.flush();
+        shm_surface::trim_heap();
+    }
+}
+
+struct DaemonCtx {
+    dry_run: bool,
+    standalone: bool,
+    panel_visible: bool,
+    splash_visible: bool,
+    splash_spec: Option<SplashSpec>,
+    splash_geom: [i32; 4],
+    splash_until: Option<Instant>,
+    dot_visible: bool,
+    dot_spec: Option<StatusPillSpec>,
+    dot_geom: [i32; 4],
+    hud_visible: bool,
+    hud_geom: [i32; 4],
+    hud_state: CornerHudState,
+    capture: CaptureController,
+    sys: SysSampler,
+    panel: PanelState,
+    pal: Palette,
+    last_refresh: Instant,
+    last_gpu: Instant,
+    last_hud_tick: Instant,
+    idle_since: Option<Instant>,
+    idle_quit_ms: u64,
+    no_grab: bool,
+    events: Vec<Value>,
+    event_seq: u64,
+}
+
+impl DaemonCtx {
+    fn new(dry_run: bool, standalone: bool) -> Self {
+        let cfg = OverlaySettings::load();
+        let readonly = settings::readonly_reason(dry_run);
+        let pal = Palette::load_now();
+        let mut panel = PanelState::new(cfg, readonly, 60.0);
+        panel.bench_running = capture::bench_is_running();
+        let idle_quit_ms = env::var("NFUA_OVERLAY_PANEL_IDLE_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(IDLE_QUIT_DEFAULT_MS);
+        let no_grab = env::var("NFUA_OVERLAY_NO_GRAB")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false);
+        Self {
+            dry_run,
+            standalone,
+            panel_visible: false,
+            splash_visible: false,
+            splash_spec: None,
+            splash_geom: [0; 4],
+            splash_until: None,
+            dot_visible: false,
+            dot_spec: None,
+            dot_geom: [0; 4],
+            hud_visible: false,
+            hud_geom: [0; 4],
+            hud_state: CornerHudState::new(160.0),
+            capture: CaptureController::new(),
+            sys: SysSampler::new(),
+            panel,
+            pal,
+            last_refresh: Instant::now(),
+            last_gpu: Instant::now(),
+            last_hud_tick: Instant::now(),
+            idle_since: None,
+            idle_quit_ms,
+            no_grab,
+            events: Vec::new(),
+            event_seq: 0,
+        }
+    }
+
+    fn push_event(&mut self, kind: &str, detail: Value) {
+        self.event_seq += 1;
+        self.events.push(json!({
+            "seq": self.event_seq,
+            "kind": kind,
+            "detail": detail,
+        }));
+        if self.events.len() > 100 {
+            self.events.remove(0);
+        }
+    }
+
+    fn splash_json(&self, res: Option<&UiRes>) -> Value {
+        let shaped = res.map(|u| u.splash_shaped).unwrap_or(false);
+        if let Some(ref sp) = self.splash_spec {
+            sp.state_json(self.splash_visible, shaped, self.splash_geom)
+        } else {
+            json!({
+                "visible": false,
+                "kind": null,
+                "title": "",
+                "subtitle": "",
+                "x11_shaped": false,
+                "geometry": [],
+            })
+        }
+    }
+
+    fn dot_json(&self, res: Option<&UiRes>) -> Value {
+        let shaped = res.map(|u| u.dot_shaped).unwrap_or(false);
+        if let Some(ref sp) = self.dot_spec {
+            sp.state_json(self.dot_visible, shaped, self.dot_geom)
+        } else {
+            json!({
+                "visible": false,
+                "mode": null,
+                "text": "",
+                "x11_shaped": false,
+                "geometry": [],
+            })
+        }
+    }
+
+    fn use_external_daemon(&self) -> bool {
+        if self.dry_run
+            || self.standalone
+            || settings::has_recorder_override()
+            || self.capture.is_busy()
+        {
+            return false;
+        }
+        let sock = ipc::socket_path(APP, false);
+        matches!(
+            ipc::ask(&sock, "PING", Duration::from_millis(120)),
+            AskResult::Reply(_)
+        )
+    }
+
+    fn refresh_capture_state(&mut self) {
+        if self.dry_run {
+            return;
+        }
+        if self.capture.is_busy() || self.standalone || settings::has_recorder_override() {
+            self.panel.cap = self.capture.snapshot(&self.panel.cfg);
+        } else if self.use_external_daemon() {
+            self.panel.cap = query_capture_daemon(false, &self.panel.cap);
+        } else {
+            self.panel.cap = self.capture.snapshot(&self.panel.cfg);
+        }
+        if let Some(ref saved) = self.panel.cap.last_saved {
+            self.panel.last_clip = Some(saved.clone());
+        } else {
+            self.panel.last_clip = settings::last_clip_on_disk();
+        }
+        self.panel.bench_running = capture::bench_is_running();
+    }
+
+    fn sync_status_pill(&mut self, conn: &RustConnection, res: &mut UiRes) {
+        if !self.dry_run && lockwatch::is_session_locked() {
+            self.hide_status_pill(conn, res);
+            return;
+        }
+        let spec_opt = StatusPillSpec::from_capture(
+            self.panel.cap.recording,
+            self.panel.cap.replay,
+            self.panel.cap.capturing,
+            self.panel.cap.record_seconds,
+            self.panel.cap.mic_open,
+            self.panel.cap.mic_muted,
+            &self.panel.cfg.dot,
+        );
+        let Some(spec) = spec_opt else {
+            self.hide_status_pill(conn, res);
+            return;
+        };
+        if self.dot_visible && self.dot_spec.as_ref() == Some(&spec) {
+            return;
+        }
+        let (scr, _) = query_screen_info(conn, res.screen_num);
+        let scale = detect_scale_strict(Some(conn), res.screen_num);
+        res.scale = scale;
+        let (w, h) = spec.measure(&mut res.text, scale);
+        let (x, y) = spec.place(
+            &self.panel.cfg.dot,
+            scr.0,
+            scr.1,
+            scr.2,
+            scr.3,
+            w as i32,
+            h as i32,
+            scale,
+        );
+        res.dot_surf.ensure_size(conn, w, h);
+        spec.render(
+            &mut res.dot_surf,
+            &mut res.text,
+            &mut res.icons,
+            &self.pal,
+            &self.panel.cfg,
+            scale,
+        );
+        res.dot_shaped = apply_pill_shape(conn, res.dot_win, w as u16, h as u16);
+        let _ = conn.configure_window(
+            res.dot_win,
+            &ConfigureWindowAux::new()
+                .x(x)
+                .y(y)
+                .width(w)
+                .height(h)
+                .stack_mode(StackMode::ABOVE),
+        );
+        if !self.dot_visible {
+            let _ = conn.map_window(res.dot_win);
+        }
+        let depth = conn.setup().roots[res.screen_num].root_depth;
+        let _ = res.dot_surf.present(conn, res.dot_win, res.dot_gc, depth);
+        let _ = conn.flush();
+        self.dot_spec = Some(spec);
+        self.dot_geom = [x, y, w as i32, h as i32];
+        self.dot_visible = true;
+        self.idle_since = None;
+    }
+
+    fn hide_status_pill(&mut self, conn: &RustConnection, res: &mut UiRes) {
+        if self.dot_visible {
+            let _ = conn.unmap_window(res.dot_win);
+            res.dot_surf.release(conn);
+            let _ = conn.flush();
+        }
+        self.dot_visible = false;
+        self.dot_spec = None;
+        if !self.panel_visible && !self.splash_visible && !self.hud_visible && !self.capture.is_busy()
+        {
+            res.release_surfaces(conn);
+        }
+    }
+
+    fn tick_capture_and_overlays(&mut self, conn: &RustConnection, res: &mut UiRes) -> bool {
+        let mut changed = false;
+        if !self.dry_run {
+            let events = self.capture.tick(&self.panel.cfg);
+            for ev in events {
+                changed = true;
+                match ev {
+                    CaptureEvent::RecordingSaved {
+                        path,
+                        seconds,
+                        game,
+                    } => {
+                        self.panel.last_clip = Some(path.clone());
+                        self.show_splash(
+                            conn,
+                            res,
+                            "recording_saved",
+                            &json!({"path": path, "seconds": seconds, "game": game}),
+                        );
+                    }
+                    CaptureEvent::ReplaySaved {
+                        path,
+                        seconds,
+                        game,
+                    } => {
+                        self.panel.last_clip = Some(path.clone());
+                        self.show_splash(
+                            conn,
+                            res,
+                            "replay_saved",
+                            &json!({"path": path, "seconds": seconds, "game": game}),
+                        );
+                    }
+                    CaptureEvent::ScreenshotSaved { path } => {
+                        self.panel.last_clip = Some(path.clone());
+                        self.show_splash(conn, res, "screenshot_saved", &json!({"path": path}));
+                    }
+                    CaptureEvent::Error { title, message } => {
+                        self.panel.cap.last_error = Some(message.clone());
+                        self.show_splash(
+                            conn,
+                            res,
+                            "error",
+                            &json!({"title": title, "subtitle": message, "tone": "warn", "icon": "record"}),
+                        );
+                    }
+                }
+            }
+            let prev_rec = self.panel.cap.recording;
+            let prev_secs = self.panel.cap.record_seconds;
+            let prev_rep = self.panel.cap.replay;
+            self.refresh_capture_state();
+            if self.panel.cap.recording != prev_rec
+                || self.panel.cap.record_seconds != prev_secs
+                || self.panel.cap.replay != prev_rep
+            {
+                changed = true;
+            }
+        }
+        self.sync_status_pill(conn, res);
+        changed
+    }
+
+    fn paint_panel(&mut self, conn: &RustConnection, res: &mut UiRes, map_and_raise: bool) {
+        let (scr, hz) = query_screen_info(conn, res.screen_num);
+        self.panel.monitor_hz = hz;
+        let scale = detect_scale_strict(Some(conn), res.screen_num);
+        res.scale = scale;
+        let (pw, ph) = self.panel.compute_size(scale, true);
+        let (raw_x, raw_y) = self
+            .panel
+            .compute_position(scr.0, scr.1, scr.2, scr.3, pw as i32, ph as i32, scale);
+        let (wx, wy, cw, ch) = window_geom::clamp_to_workarea(
+            conn,
+            res.screen_num,
+            raw_x,
+            raw_y,
+            pw,
+            ph,
+            pw,
+            ph,
+        );
+        self.panel.win_x = wx;
+        self.panel.win_y = wy;
+        self.panel.win_w = cw;
+        self.panel.win_h = ch;
+
+        res.panel_surf.ensure_size(conn, cw, ch);
+        self.panel.render(
+            &mut res.panel_surf,
+            &mut res.text,
+            &mut res.icons,
+            &self.pal,
+            scale,
+            true,
+        );
+
+        let r_win = ModernTokens::radius_px(
+            self.pal.tok.r_window,
+            cw as i32,
+            ch as i32,
+            scale,
+        ) as u16;
+        let shape_key = (cw, ch, r_win);
+        if res.panel_shape_key != shape_key {
+            let _ = apply_rounded_shape(conn, res.panel_win, cw as u16, ch as u16, r_win, false);
+            res.panel_shape_key = shape_key;
+        }
+
+        let mut cfg_aux = ConfigureWindowAux::new()
+            .x(wx)
+            .y(wy)
+            .width(cw)
+            .height(ch);
+        if map_and_raise {
+            cfg_aux = cfg_aux.stack_mode(StackMode::ABOVE);
+        }
+        let _ = conn.configure_window(res.panel_win, &cfg_aux);
+        if map_and_raise {
+            let _ = conn.map_window(res.panel_win);
+        }
+        let depth = conn.setup().roots[res.screen_num].root_depth;
+        let _ = res
+            .panel_surf
+            .present(conn, res.panel_win, res.panel_gc, depth);
+        let _ = conn.flush();
+    }
+
+    fn show_splash(&mut self, conn: &RustConnection, res: &mut UiRes, kind: &str, data: &Value) {
+        self.pal = res.reload_theme_and_fonts();
+        let spec = SplashSpec::from_event(kind, data, &self.panel.cfg);
+        let (scr, _) = query_screen_info(conn, res.screen_num);
+        let scale = res.scale;
+        let (w, h) = spec.measure(&mut res.text, scale);
+        let corner = data
+            .get("corner")
+            .and_then(Value::as_str)
+            .unwrap_or(&self.panel.cfg.dot);
+        let (x, y) = spec.place(corner, scr.0, scr.1, scr.2, scr.3, w as i32, h as i32, scale);
+
+        res.splash_surf.ensure_size(conn, w, h);
+        spec.render(
+            &mut res.splash_surf,
+            &mut res.text,
+            &mut res.icons,
+            &self.pal,
+            scale,
+        );
+        let r_splash =
+            ModernTokens::radius_px(self.pal.tok.r_card, w as i32, h as i32, scale) as u16;
+        res.splash_shaped =
+            apply_rounded_shape(conn, res.splash_win, w as u16, h as u16, r_splash, true);
+
+        let _ = conn.configure_window(
+            res.splash_win,
+            &ConfigureWindowAux::new()
+                .x(x)
+                .y(y)
+                .width(w)
+                .height(h)
+                .stack_mode(StackMode::ABOVE),
+        );
+        let _ = conn.map_window(res.splash_win);
+        let depth = conn.setup().roots[res.screen_num].root_depth;
+        let _ = res
+            .splash_surf
+            .present(conn, res.splash_win, res.splash_gc, depth);
+        let _ = conn.flush();
+
+        let dur = data
+            .get("duration_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(SPLASH_DURATION_MS);
+        self.splash_spec = Some(spec);
+        self.splash_geom = [x, y, w as i32, h as i32];
+        self.splash_visible = true;
+        self.splash_until = Some(Instant::now() + Duration::from_millis(dur));
+        write_runtime_flag(&settings::splash_flag_path(), true);
+    }
+
+    fn hide_splash(&mut self, conn: &RustConnection, res: &mut UiRes) {
+        if self.splash_visible {
+            let _ = conn.unmap_window(res.splash_win);
+            res.splash_surf.release(conn);
+            let _ = conn.flush();
+        }
+        self.splash_visible = false;
+        self.splash_until = None;
+        write_runtime_flag(&settings::splash_flag_path(), false);
+        if !self.panel_visible && !self.hud_visible && !self.dot_visible && !self.capture.is_busy()
+        {
+            res.release_surfaces(conn);
+        }
+    }
+
+    fn paint_corner_hud(&mut self, conn: &RustConnection, res: &mut UiRes, map_and_raise: bool) {
+        let (scr, hz) = query_screen_info(conn, res.screen_num);
+        self.hud_state.step(hz);
+        self.sys.sample();
+        let scale = res.scale;
+        let (w, h) = corner::measure_corner_hud(&self.panel.cfg, scale);
+        let (x, y) = corner::place_corner_hud(
+            &self.panel.cfg,
+            scr.0,
+            scr.1,
+            scr.2,
+            scr.3,
+            w as i32,
+            h as i32,
+            scale,
+        );
+        res.hud_surf.ensure_size(conn, w, h);
+        corner::render_corner_hud(
+            &mut res.hud_surf,
+            &mut res.text,
+            &self.panel.cfg,
+            &self.pal,
+            self.panel.gpu.as_ref(),
+            &self.sys,
+            &self.hud_state,
+            scale,
+        );
+        let r_hud =
+            ModernTokens::radius_px(self.pal.tok.r_card, w as i32, h as i32, scale) as u16;
+        let _ = apply_rounded_shape(conn, res.hud_win, w as u16, h as u16, r_hud, true);
+        let mut aux = ConfigureWindowAux::new().x(x).y(y).width(w).height(h);
+        if map_and_raise {
+            aux = aux.stack_mode(StackMode::ABOVE);
+        }
+        let _ = conn.configure_window(res.hud_win, &aux);
+        if map_and_raise {
+            let _ = conn.map_window(res.hud_win);
+        }
+        let depth = conn.setup().roots[res.screen_num].root_depth;
+        let _ = res.hud_surf.present(conn, res.hud_win, res.hud_gc, depth);
+        let _ = conn.flush();
+        self.hud_geom = [x, y, w as i32, h as i32];
+        self.hud_visible = true;
+        self.panel.hud_visible = true;
+    }
+
+    fn hide_corner_hud(&mut self, conn: &RustConnection, res: &mut UiRes) {
+        if self.hud_visible {
+            let _ = conn.unmap_window(res.hud_win);
+            res.hud_surf.release(conn);
+            let _ = conn.flush();
+        }
+        self.hud_visible = false;
+        self.panel.hud_visible = false;
+        if !self.panel_visible
+            && !self.splash_visible
+            && !self.dot_visible
+            && !self.capture.is_busy()
+        {
+            res.release_surfaces(conn);
+        }
+    }
+
+    fn open_panel(&mut self, conn: &RustConnection, res: &mut UiRes) {
+        if !self.dry_run && lockwatch::is_session_locked() {
+            return;
+        }
+        self.idle_since = None;
+        self.pal = res.reload_theme_and_fonts();
+        self.panel.cfg = OverlaySettings::load();
+        self.panel.bench_cfg = settings::BenchSettings::load();
+        self.refresh_capture_state();
+        self.panel.gpu = gpu::probe_gpu();
+        self.panel.set_drawer(None);
+        self.panel.select_key("replay");
+        self.panel_visible = true;
+        self.last_refresh = Instant::now();
+        self.last_gpu = Instant::now();
+        self.paint_panel(conn, res, true);
+        self.sync_status_pill(conn, res);
+        write_runtime_flag(&settings::panel_flag_path(), true);
+    }
+
+    fn close_panel(&mut self, conn: &RustConnection, res: &mut UiRes) {
+        self.panel_visible = false;
+        self.panel.grabbed = false;
+        self.panel.mouse_grabbed = false;
+        self.panel.hover_key = None;
+        self.panel.active_drag_slider = None;
+        self.panel.set_drawer(None);
+        let _ = conn.unmap_window(res.panel_win);
+        res.panel_surf.release(conn);
+        let _ = conn.flush();
+        write_runtime_flag(&settings::panel_flag_path(), false);
+        if !self.splash_visible
+            && !self.hud_visible
+            && !self.dot_visible
+            && !self.capture.is_busy()
+        {
+            res.release_surfaces(conn);
+            if !self.standalone && self.idle_quit_ms > 0 {
+                self.idle_since = Some(Instant::now());
+            }
+        }
+    }
+
+    fn execute_action(
+        &mut self,
+        conn: &RustConnection,
+        res: &mut UiRes,
+        action: PanelAction,
+        close_if_leaf_key: Option<&str>,
+    ) {
+        if let Some(k) = close_if_leaf_key {
+            if LEAVES.contains(&k) && self.panel_visible {
+                self.close_panel(conn, res);
+            }
+        }
+        let disp = env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
+        let (scr_i, _) = query_screen_info(conn, res.screen_num);
+        let scr_u = (scr_i.0, scr_i.1, scr_i.2.max(2) as u32, scr_i.3.max(2) as u32);
+        let game = active_game_name(conn, res.screen_num);
+
+        match action {
+            PanelAction::None => {}
+            PanelAction::ClosePanel => {
+                self.close_panel(conn, res);
+            }
+            PanelAction::ToggleReplay => {
+                if self.dry_run {
+                    self.panel.cap.replay = !self.panel.cap.replay;
+                    self.panel.cap.capturing = self.panel.cap.replay;
+                    self.panel.cap.ring_seconds = if self.panel.cap.replay { 45 } else { 0 };
+                    self.panel.cap.ring_bytes = if self.panel.cap.replay {
+                        180 * 1024 * 1024
+                    } else {
+                        0
+                    };
+                    let kind = if self.panel.cap.replay {
+                        "replay_on"
+                    } else {
+                        "replay_off"
+                    };
+                    self.show_splash(
+                        conn,
+                        res,
+                        kind,
+                        &json!({"seconds": self.panel.cfg.replay_seconds}),
+                    );
+                    self.sync_status_pill(conn, res);
+                } else if self.use_external_daemon() {
+                    let (ok, ans) = send_capture_cmd("REPLAY toggle");
+                    if ok {
+                        let on = ans.get("replay").and_then(Value::as_bool).unwrap_or(false);
+                        self.show_splash(
+                            conn,
+                            res,
+                            if on { "replay_on" } else { "replay_off" },
+                            &ans,
+                        );
+                    } else {
+                        let why = ans
+                            .get("why")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Instant Replay failed");
+                        self.panel.cap.last_error = Some(why.to_string());
+                        self.show_splash(
+                            conn,
+                            res,
+                            "error",
+                            &json!({"title": "Instant Replay failed", "subtitle": why, "tone": "warn", "icon": "replay"}),
+                        );
+                    }
+                    self.refresh_capture_state();
+                    self.sync_status_pill(conn, res);
+                } else {
+                    match self.capture.toggle_replay(&self.panel.cfg, &disp, scr_u) {
+                        Ok((on, ans)) => {
+                            self.refresh_capture_state();
+                            self.show_splash(
+                                conn,
+                                res,
+                                if on { "replay_on" } else { "replay_off" },
+                                &ans,
+                            );
+                            self.sync_status_pill(conn, res);
+                        }
+                        Err(e) => {
+                            self.panel.cap.last_error = Some(e.clone());
+                            self.show_splash(
+                                conn,
+                                res,
+                                "error",
+                                &json!({"title": "Instant Replay failed", "subtitle": e, "tone": "warn", "icon": "replay"}),
+                            );
+                        }
+                    }
+                }
+            }
+            PanelAction::SaveReplay(secs) => {
+                if self.dry_run {
+                    let dur = secs.unwrap_or(self.panel.cfg.replay_seconds);
+                    self.show_splash(
+                        conn,
+                        res,
+                        "replay_saved",
+                        &json!({"seconds": dur, "filename": "Replay_clip.mkv"}),
+                    );
+                } else if self.use_external_daemon() {
+                    let cmd = match secs {
+                        Some(s) => format!("SAVE {s}"),
+                        None => "SAVE".to_string(),
+                    };
+                    let (ok, ans) = send_capture_cmd(&cmd);
+                    if ok {
+                        self.show_splash(conn, res, "replay_saved", &ans);
+                    } else {
+                        let why = ans
+                            .get("why")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Replay save failed");
+                        self.show_splash(
+                            conn,
+                            res,
+                            "error",
+                            &json!({"title": "Replay not saved", "subtitle": why, "tone": "warn", "icon": "replay"}),
+                        );
+                    }
+                } else {
+                    match self.capture.save_replay(&self.panel.cfg, secs, &game) {
+                        Ok(ans) => {
+                            self.refresh_capture_state();
+                            self.show_splash(conn, res, "replay_saved", &ans);
+                        }
+                        Err(e) => {
+                            self.panel.cap.last_error = Some(e.clone());
+                            self.show_splash(
+                                conn,
+                                res,
+                                "error",
+                                &json!({"title": "Replay not saved", "subtitle": e, "tone": "warn", "icon": "replay"}),
+                            );
+                        }
+                    }
+                }
+            }
+            PanelAction::ToggleRecord => {
+                if self.dry_run {
+                    self.panel.cap.recording = !self.panel.cap.recording;
+                    if self.panel.cap.recording {
+                        self.panel.cap.record_seconds = 1;
+                        self.show_splash(conn, res, "recording_started", &json!({"game": game}));
+                    } else {
+                        let dur = self.panel.cap.record_seconds;
+                        self.panel.cap.record_seconds = 0;
+                        self.show_splash(
+                            conn,
+                            res,
+                            "recording_saved",
+                            &json!({"seconds": dur, "filename": "Recording.mkv"}),
+                        );
+                    }
+                    self.sync_status_pill(conn, res);
+                } else if self.use_external_daemon() {
+                    let (ok, ans) = send_capture_cmd("RECORD toggle");
+                    if ok {
+                        let rec = ans.get("recording").and_then(Value::as_bool).unwrap_or(false);
+                        self.show_splash(
+                            conn,
+                            res,
+                            if rec {
+                                "recording_started"
+                            } else {
+                                "recording_saved"
+                            },
+                            &ans,
+                        );
+                    } else {
+                        let why = ans
+                            .get("why")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Recording failed");
+                        self.panel.cap.last_error = Some(why.to_string());
+                        self.show_splash(
+                            conn,
+                            res,
+                            "error",
+                            &json!({"title": "Recording failed", "subtitle": why, "tone": "warn", "icon": "record"}),
+                        );
+                    }
+                    self.refresh_capture_state();
+                    self.sync_status_pill(conn, res);
+                } else {
+                    match self
+                        .capture
+                        .toggle_record(&self.panel.cfg, &disp, scr_u, &game)
+                    {
+                        Ok((rec, ans)) => {
+                            self.refresh_capture_state();
+                            self.show_splash(
+                                conn,
+                                res,
+                                if rec {
+                                    "recording_started"
+                                } else {
+                                    "recording_saved"
+                                },
+                                &ans,
+                            );
+                            self.sync_status_pill(conn, res);
+                        }
+                        Err(e) => {
+                            self.panel.cap.last_error = Some(e.clone());
+                            self.show_splash(
+                                conn,
+                                res,
+                                "error",
+                                &json!({"title": "Recording failed", "subtitle": e, "tone": "warn", "icon": "record"}),
+                            );
+                        }
+                    }
+                }
+            }
+            PanelAction::ToggleMic => {
+                if self.dry_run {
+                    self.panel.cap.mic_muted = !self.panel.cap.mic_muted;
+                    settings::set_mic_muted(self.panel.cap.mic_muted);
+                    let kind = if self.panel.cap.mic_muted {
+                        "mic_muted"
+                    } else {
+                        "mic_live"
+                    };
+                    self.show_splash(conn, res, kind, &json!({}));
+                    self.sync_status_pill(conn, res);
+                } else if self.use_external_daemon() {
+                    let (ok, ans) = send_capture_cmd("MIC toggle");
+                    let muted = if ok {
+                        ans.get("mic_muted").and_then(Value::as_bool).unwrap_or(false)
+                    } else {
+                        self.capture.toggle_mic(&self.panel.cfg)
+                    };
+                    self.panel.cap.mic_muted = muted;
+                    self.show_splash(
+                        conn,
+                        res,
+                        if muted { "mic_muted" } else { "mic_live" },
+                        &json!({"mic_muted": muted}),
+                    );
+                    self.sync_status_pill(conn, res);
+                } else {
+                    let muted = self.capture.toggle_mic(&self.panel.cfg);
+                    self.refresh_capture_state();
+                    self.show_splash(
+                        conn,
+                        res,
+                        if muted { "mic_muted" } else { "mic_live" },
+                        &json!({"mic_muted": muted}),
+                    );
+                    self.sync_status_pill(conn, res);
+                }
+            }
+            PanelAction::Screenshot => {
+                if self.dry_run {
+                    self.show_splash(
+                        conn,
+                        res,
+                        "screenshot_saved",
+                        &json!({"filename": "Screenshot.png"}),
+                    );
+                } else if let Err(e) = self.capture.spawn_screenshot(&self.panel.cfg, &game) {
+                    self.show_splash(
+                        conn,
+                        res,
+                        "error",
+                        &json!({"title": "Screenshot failed", "subtitle": e, "tone": "warn", "icon": "shot"}),
+                    );
+                }
+            }
+            PanelAction::OpenSettings(page) => {
+                let _ = settings_win::open_settings_window(page.as_deref(), self.dry_run);
+                self.panel.cfg = OverlaySettings::load();
+                if self.hud_visible {
+                    self.paint_corner_hud(conn, res, false);
+                }
+                self.push_event("settings_closed", json!({"page": page}));
+            }
+            PanelAction::OpenBenchmarks => {
+                let _ = bench::open_benchmarks_window(self.dry_run);
+                self.push_event("benchmarks_closed", json!({}));
+            }
+            PanelAction::OpenHudPreview => {
+                let _ = settings_win::open_hud_preview_window(self.dry_run);
+                self.panel.cfg = OverlaySettings::load();
+                if self.hud_visible {
+                    self.paint_corner_hud(conn, res, false);
+                }
+                self.push_event("hud_preview_closed", json!({}));
+            }
+            PanelAction::OpenLastClip => {
+                if !self.dry_run {
+                    if let Some(ref p) = self.panel.last_clip {
+                        let opener =
+                            env::var("NFUA_OVERLAY_OPEN").unwrap_or_else(|_| "xdg-open".into());
+                        let mut cmd = Command::new(opener);
+                        cmd.arg(p)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        let _ = nfua_common_rs::paths::spawn_reaped(&mut cmd);
+                    }
+                }
+            }
+            PanelAction::OpenFolder => {
+                if !self.dry_run {
+                    let folder = self
+                        .panel
+                        .last_clip
+                        .as_deref()
+                        .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+                        .unwrap_or_else(|| settings::clips_root(&self.panel.cfg));
+                    let _ = fs::create_dir_all(&folder);
+                    let opener =
+                        env::var("NFUA_OVERLAY_OPEN").unwrap_or_else(|_| "xdg-open".into());
+                    let mut cmd = Command::new(opener);
+                    cmd.arg(folder)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    let _ = nfua_common_rs::paths::spawn_reaped(&mut cmd);
+                }
+            }
+            PanelAction::ToggleHud => {
+                if self.hud_visible {
+                    self.hide_corner_hud(conn, res);
+                } else {
+                    self.paint_corner_hud(conn, res, true);
+                }
+                let mut m = Map::new();
+                m.insert(
+                    "hud_start".into(),
+                    json!(if self.hud_visible { "shown" } else { "hidden" }),
+                );
+                let _ = settings::apply_settings(m);
+                self.panel.cfg = OverlaySettings::load();
+            }
+            PanelAction::ToggleBench => {
+                if self.dry_run {
+                    self.panel.bench_running = !self.panel.bench_running;
+                    if self.panel.bench_running {
+                        self.show_splash(
+                            conn,
+                            res,
+                            "bench_started",
+                            &json!({"label": "Live run"}),
+                        );
+                    } else {
+                        self.show_splash(
+                            conn,
+                            res,
+                            "bench_saved",
+                            &json!({"avg_fps": self.hud_state.avg_fps.to_string(), "low1_fps": self.hud_state.low1_fps.to_string()}),
+                        );
+                    }
+                } else {
+                    let (started, label) =
+                        capture::toggle_bench_state(&self.panel.bench_cfg, &game);
+                    self.panel.bench_running = started;
+                    if started {
+                        self.show_splash(conn, res, "bench_started", &json!({"label": label}));
+                    } else {
+                        self.show_splash(
+                            conn,
+                            res,
+                            "bench_saved",
+                            &json!({"subtitle": label}),
+                        );
+                    }
+                }
+            }
+            PanelAction::HudPreset(preset) => {
+                let mut m = Map::new();
+                m.insert("hud_preset".into(), json!(preset));
+                let _ = settings::apply_settings(m);
+                self.panel.cfg = OverlaySettings::load();
+                if self.hud_visible {
+                    self.paint_corner_hud(conn, res, false);
+                }
+            }
+            PanelAction::ApplyFpsCap(val) => {
+                let v = val.clamp(0, 1000);
+                let cur = self.panel.bench_cfg.fps_limit;
+                let mut m = Map::new();
+                if v == 0 && cur > 0 {
+                    m.insert("fps_cap_last".into(), json!(cur));
+                } else if v > 0 {
+                    m.insert("fps_cap_last".into(), json!(v));
+                }
+                if !m.is_empty() {
+                    let _ = settings::apply_settings(m);
+                    self.panel.cfg = OverlaySettings::load();
+                }
+                self.panel.bench_cfg.fps_limit = v;
+                self.panel.bench_cfg.save_and_sync();
+                if v > 0 {
+                    self.panel.fps_spin_val = v;
+                }
+            }
+            PanelAction::ToggleFpsCap => {
+                let cur = self.panel.bench_cfg.fps_limit;
+                if cur > 0 {
+                    let mut m = Map::new();
+                    m.insert("fps_cap_last".into(), json!(cur));
+                    let _ = settings::apply_settings(m);
+                    self.panel.bench_cfg.fps_limit = 0;
+                    self.panel.bench_cfg.save_and_sync();
+                } else {
+                    let last = self.panel.cfg.fps_cap_last as i32;
+                    let target = if last > 0 {
+                        last
+                    } else {
+                        self.panel.auto_fps_cap()
+                    };
+                    if last <= 0 {
+                        let mut m = Map::new();
+                        m.insert("fps_cap_last".into(), json!(target));
+                        let _ = settings::apply_settings(m);
+                    }
+                    self.panel.bench_cfg.fps_limit = target;
+                    self.panel.bench_cfg.save_and_sync();
+                    self.panel.fps_spin_val = target;
+                }
+                self.panel.cfg = OverlaySettings::load();
+            }
+            PanelAction::CycleVsync => {
+                let next = match self.panel.bench_cfg.vsync.as_str() {
+                    "game" => "off",
+                    "off" => "on",
+                    _ => "game",
+                };
+                self.panel.bench_cfg.vsync = next.to_string();
+                self.panel.bench_cfg.save_and_sync();
+            }
+            PanelAction::SetHudOpacity(pct) => {
+                let v = pct.clamp(0, 100);
+                let mut m = Map::new();
+                m.insert("hud_opacity".into(), json!(v));
+                let _ = settings::apply_settings(m);
+                self.panel.cfg = OverlaySettings::load();
+                if self.hud_visible {
+                    self.paint_corner_hud(conn, res, false);
+                }
+            }
+            PanelAction::SetHudScale(pct) => {
+                let v = pct.clamp(50, 300);
+                let mut m = Map::new();
+                m.insert("hud_scale".into(), json!(v));
+                let _ = settings::apply_settings(m);
+                self.panel.cfg = OverlaySettings::load();
+                if self.hud_visible {
+                    self.paint_corner_hud(conn, res, false);
+                }
+            }
+            PanelAction::SetMicGain(db) => {
+                let v = db.clamp(0, 20);
+                let mut m = Map::new();
+                m.insert("mic_gain_db".into(), json!(v));
+                let _ = settings::apply_settings(m);
+                self.panel.cfg = OverlaySettings::load();
+                self.capture.set_mic_gain(v);
+            }
+        }
+        if self.panel_visible {
+            self.paint_panel(conn, res, false);
+        }
+    }
+    fn dispatch_hotkey_action(
+        &mut self,
+        conn: &RustConnection,
+        res: &mut UiRes,
+        action: &str,
+    ) {
+        self.push_event("hotkey", json!({"action": action}));
+        match action {
+            "panel" => {
+                if self.panel_visible {
+                    self.close_panel(conn, res);
+                } else {
+                    self.open_panel(conn, res);
+                }
+            }
+            "save_replay" => self.execute_action(conn, res, PanelAction::SaveReplay(None), None),
+            "replay" => self.execute_action(conn, res, PanelAction::ToggleReplay, None),
+            "replay_off" => {
+                if self.panel.cap.replay {
+                    self.execute_action(conn, res, PanelAction::ToggleReplay, None);
+                }
+            }
+            "record" => self.execute_action(conn, res, PanelAction::ToggleRecord, None),
+            "mic" => self.execute_action(conn, res, PanelAction::ToggleMic, None),
+            "screenshot" => self.execute_action(conn, res, PanelAction::Screenshot, None),
+            "open_last" => self.execute_action(conn, res, PanelAction::OpenLastClip, None),
+            "fps" => self.execute_action(conn, res, PanelAction::ToggleHud, None),
+            "hud_reset" => {
+                self.hud_state = CornerHudState::new(160.0);
+                if self.hud_visible {
+                    self.paint_corner_hud(conn, res, false);
+                }
+            }
+            "bench" => self.execute_action(conn, res, PanelAction::ToggleBench, None),
+            _ => {}
+        }
+    }
+}
+
+fn build_plan_json(cfg: &OverlaySettings) -> Value {
+    let gsr = capture::gsr_binary();
+    let ffmpeg = capture::ffmpeg_binary();
+    let eff_backend = if cfg.backend == "gsr" {
+        "gsr"
+    } else if cfg.backend == "ffmpeg" {
+        "ffmpeg"
+    } else if gsr.is_some() {
+        "gsr"
+    } else {
+        "ffmpeg"
+    };
+    let (ow, oh) = cfg.out_size(3840, 2160);
+    let clips = settings::clips_root(cfg);
+    let sample_out = clips.join(format!("Sample.{}", cfg.container));
+    let mut audio_tracks = Vec::new();
+    if cfg.desktop_audio {
+        audio_tracks.push(if cfg.desktop_source.is_empty() {
+            "default_output".to_string()
+        } else {
+            cfg.desktop_source.clone()
+        });
+    }
+    if cfg.mic {
+        audio_tracks.push(if cfg.mic_source.is_empty() {
+            "default_input".to_string()
+        } else {
+            cfg.mic_source.clone()
+        });
+    }
+    let gsr_argv = capture::build_gsr_argv(
+        cfg,
+        (ow, oh),
+        &clips,
+        &clips,
+        &audio_tracks,
+        cfg.replay_seconds,
+    );
+    let ffmpeg_argv = capture::build_ffmpeg_record_argv(
+        cfg,
+        &env::var("DISPLAY").unwrap_or_else(|_| ":0".into()),
+        (0, 0, ow, oh),
+        &sample_out,
+    );
+    json!({
+        "backend": eff_backend,
+        "configured_backend": cfg.backend,
+        "gsr_path": gsr.map(|p| p.to_string_lossy().into_owned()),
+        "ffmpeg_path": ffmpeg.map(|p| p.to_string_lossy().into_owned()),
+        "resolution": cfg.resolution,
+        "output_size": [ow, oh],
+        "fps": cfg.fps,
+        "codec": cfg.codec,
+        "quality": cfg.quality,
+        "bitrate_mbps": cfg.bitrate_now(),
+        "container": cfg.container,
+        "replay_seconds": cfg.replay_seconds,
+        "desktop_audio": cfg.desktop_audio,
+        "mic": cfg.mic,
+        "separate_tracks": cfg.separate_tracks,
+        "desktop_capture": cfg.desktop_capture,
+        "folder": clips.to_string_lossy(),
+        "gsr_argv": gsr_argv,
+        "ffmpeg_argv": ffmpeg_argv,
+    })
+}
+
+fn keysym_to_nav_name(ks: u32) -> Option<String> {
+    match ks {
+        XK_ESCAPE => Some("Escape".into()),
+        XK_LEFT => Some("Left".into()),
+        XK_RIGHT => Some("Right".into()),
+        XK_UP => Some("Up".into()),
+        XK_DOWN => Some("Down".into()),
+        XK_TAB => Some("Tab".into()),
+        XK_RETURN | XK_KP_ENTER => Some("Return".into()),
+        XK_SPACE => Some("space".into()),
+        XK_BACKSPACE => Some("BackSpace".into()),
+        XK_DELETE => Some("Delete".into()),
+        0x002b => Some("plus".into()),
+        0x003d => Some("equal".into()),
+        0x002d => Some("minus".into()),
+        0x0030..=0x0039 => Some(((ks as u8) as char).to_string()),
+        _ => None,
+    }
+}
+
+fn poll_fds(server: &Option<LineServer>, conn: Option<&RustConnection>, timeout_ms: libc::c_int) {
+    let mut pfds = Vec::new();
+    if let Some(ref srv) = server {
+        pfds.push(libc::pollfd {
+            fd: srv.listener_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for cfd in srv.client_fds() {
+            pfds.push(libc::pollfd {
+                fd: cfd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+    }
+    if let Some(c) = conn {
+        pfds.push(libc::pollfd {
+            fd: c.stream().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
+    if !pfds.is_empty() {
+        unsafe {
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+        }
+    } else {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn handle_ipc_line(
+    line: &str,
+    ctx: &mut DaemonCtx,
+    conn: Option<&RustConnection>,
+    res: Option<&mut UiRes>,
+    pending_settings: &mut Option<Option<String>>,
+) -> String {
+    let trimmed = line.trim();
+    let (verb, rest) = match trimmed.split_once(' ') {
+        Some((v, r)) => (v, r.trim()),
+        None => (trimmed, ""),
+    };
+    match verb {
+        "PING" => "PONG".to_string(),
+        "QUIT" => {
+            STOP.store(true, Ordering::SeqCst);
+            "OK".to_string()
+        }
+        "SHOW" => {
+            if let (Some(c), Some(r)) = (conn, res) {
+                ctx.open_panel(c, r);
+            }
+            "OK".to_string()
+        }
+        "HIDE" => {
+            if let (Some(c), Some(r)) = (conn, res) {
+                ctx.close_panel(c, r);
+            }
+            "OK".to_string()
+        }
+        "TOGGLE" => {
+            if let (Some(c), Some(r)) = (conn, res) {
+                if ctx.panel_visible {
+                    ctx.close_panel(c, r);
+                } else {
+                    ctx.open_panel(c, r);
+                }
+            }
+            "OK".to_string()
+        }
+        "DRAWER" => {
+            let d = if rest.is_empty() || rest == "none" {
+                None
+            } else {
+                Drawer::from_str(rest)
+            };
+            ctx.panel.set_drawer(d);
+            if ctx.panel_visible {
+                if let (Some(c), Some(r)) = (conn, res) {
+                    ctx.paint_panel(c, r, false);
+                }
+            }
+            "OK".to_string()
+        }
+        "KEY" => {
+            if ctx.panel_visible {
+                let focus_before = ctx.panel.focus_key.clone();
+                let act = ctx.panel.handle_key_name(rest);
+                if let (Some(c), Some(r)) = (conn, res) {
+                    if act != PanelAction::None {
+                        ctx.execute_action(c, r, act, Some(&focus_before));
+                    } else {
+                        ctx.paint_panel(c, r, false);
+                    }
+                }
+            }
+            "OK".to_string()
+        }
+        "SPLASH" => {
+            if let Ok(v) = serde_json::from_str::<Value>(if rest.is_empty() { "{}" } else { rest })
+            {
+                let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
+                if kind.is_empty() {
+                    "ERR missing splash kind".to_string()
+                } else {
+                    if let (Some(c), Some(r)) = (conn, res) {
+                        ctx.show_splash(c, r, kind, &v);
+                    }
+                    "OK".to_string()
+                }
+            } else {
+                "ERR invalid json".to_string()
+            }
+        }
+        "HUD_SHOW" => {
+            if let (Some(c), Some(r)) = (conn, res) {
+                ctx.pal = r.reload_theme_and_fonts();
+                ctx.panel.gpu = gpu::probe_gpu();
+                ctx.paint_corner_hud(c, r, true);
+            }
+            "OK".to_string()
+        }
+        "HUD_HIDE" => {
+            if let (Some(c), Some(r)) = (conn, res) {
+                ctx.hide_corner_hud(c, r);
+            }
+            "OK".to_string()
+        }
+        "HUD_TOGGLE" => {
+            if let (Some(c), Some(r)) = (conn, res) {
+                if ctx.hud_visible {
+                    ctx.hide_corner_hud(c, r);
+                } else {
+                    ctx.pal = r.reload_theme_and_fonts();
+                    ctx.panel.gpu = gpu::probe_gpu();
+                    ctx.paint_corner_hud(c, r, true);
+                }
+            }
+            "OK".to_string()
+        }
+        "RECORD" => {
+            if let Some(why) = settings::readonly_reason(ctx.dry_run) {
+                return format!("ERR {why}");
+            }
+            if let (Some(c), Some(r)) = (conn, res) {
+                let want = match rest {
+                    "start" => Some(true),
+                    "stop" => Some(false),
+                    "" | "toggle" => Some(!ctx.panel.cap.recording),
+                    _ => None,
+                };
+                if let Some(w) = want {
+                    if w != ctx.panel.cap.recording {
+                        ctx.execute_action(c, r, PanelAction::ToggleRecord, None);
+                    }
+                    return format!(
+                        "OK {}",
+                        json!({
+                            "recording": ctx.panel.cap.recording,
+                            "record_seconds": ctx.panel.cap.record_seconds,
+                            "file": ctx.panel.last_clip,
+                        })
+                    );
+                }
+            }
+            "ERR usage: RECORD start|stop|toggle".to_string()
+        }
+        "REPLAY" => {
+            if let Some(why) = settings::readonly_reason(ctx.dry_run) {
+                return format!("ERR {why}");
+            }
+            if let (Some(c), Some(r)) = (conn, res) {
+                let want = match rest {
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    "" | "toggle" => Some(!ctx.panel.cap.replay),
+                    _ => None,
+                };
+                if let Some(w) = want {
+                    if w != ctx.panel.cap.replay {
+                        ctx.execute_action(c, r, PanelAction::ToggleReplay, None);
+                    }
+                    return format!("OK {}", json!({"replay": ctx.panel.cap.replay}));
+                }
+            }
+            "ERR usage: REPLAY on|off|toggle".to_string()
+        }
+        "SAVE" => {
+            if let Some(why) = settings::readonly_reason(ctx.dry_run) {
+                return format!("ERR {why}");
+            }
+            if let (Some(c), Some(r)) = (conn, res) {
+                let secs = if rest.is_empty() {
+                    None
+                } else {
+                    rest.parse::<f64>().ok().map(|v| v.round() as i64)
+                };
+                ctx.execute_action(c, r, PanelAction::SaveReplay(secs), None);
+                return "OK".to_string();
+            }
+            "ERR no display".to_string()
+        }
+        "MIC" => {
+            if let Some(why) = settings::readonly_reason(ctx.dry_run) {
+                return format!("ERR {why}");
+            }
+            if let (Some(c), Some(r)) = (conn, res) {
+                let want_muted = match rest {
+                    "mute" => Some(true),
+                    "unmute" => Some(false),
+                    "" | "toggle" => Some(!ctx.panel.cap.mic_muted),
+                    _ => None,
+                };
+                if let Some(m) = want_muted {
+                    if m != ctx.panel.cap.mic_muted {
+                        ctx.execute_action(c, r, PanelAction::ToggleMic, None);
+                    }
+                    return format!("OK {}", json!({"mic_muted": ctx.panel.cap.mic_muted}));
+                }
+            }
+            "ERR usage: MIC mute|unmute|toggle".to_string()
+        }
+        "STATE" => {
+            let sp = ctx.splash_json(res.as_deref());
+            let dt = ctx.dot_json(res.as_deref());
+            ctx.panel
+                .state_json(ctx.panel_visible, sp, dt, ctx.hud_visible)
+                .to_string()
+        }
+        "STATUS" => json!({
+            "running": true,
+            "visible": ctx.panel_visible,
+            "hud_visible": ctx.hud_visible,
+            "splash_visible": ctx.splash_visible,
+            "dot_visible": ctx.dot_visible,
+            "fps": ctx.hud_state.fps,
+            "replay": ctx.panel.cap.replay,
+            "recording": ctx.panel.cap.recording,
+            "record_seconds": ctx.panel.cap.record_seconds,
+            "mic_muted": ctx.panel.cap.mic_muted,
+        })
+        .to_string(),
+        "SETTINGS" => {
+            *pending_settings = Some(if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            });
+            "OK".to_string()
+        }
+        "BENCH" => {
+            if let (Some(c), Some(r)) = (conn, res) {
+                ctx.execute_action(c, r, PanelAction::OpenBenchmarks, None);
+            }
+            "OK".to_string()
+        }
+        "HOTKEY" => {
+            if let Some(why) = settings::readonly_reason(ctx.dry_run) {
+                return format!("ERR {why}");
+            }
+            if let (Some(c), Some(r)) = (conn, res) {
+                ctx.dispatch_hotkey_action(c, r, rest);
+                return "OK".to_string();
+            }
+            "ERR no display".to_string()
+        }
+        "EVENTS" => {
+            let after: u64 = rest.parse().unwrap_or(0);
+            let list: Vec<Value> = ctx
+                .events
+                .iter()
+                .filter(|ev| ev.get("seq").and_then(Value::as_u64).unwrap_or(0) > after)
+                .cloned()
+                .collect();
+            format!("OK {}", Value::Array(list))
+        }
+        _ => "ERR unknown command".to_string(),
+    }
+}
+
+/// Active panel loop holding RAII keyboard & pointer grabs CONTINUOUSLY while panel is visible.
+/// Returning from this function guarantees both grabs are released via `Drop`.
+fn run_panel_active_session(
+    conn: &RustConnection,
+    res: &mut UiRes,
+    ctx: &mut DaemonCtx,
+    server: &mut Option<LineServer>,
+) {
+    let (mut kb_guard, mut ptr_guard) = acquire_panel_grabs(conn, res.panel_win, ctx.no_grab);
+    ctx.panel.grabbed = kb_guard.is_some();
+    ctx.panel.mouse_grabbed = ptr_guard.is_some();
+    let mut last_grab_retry = Instant::now();
+
+    while !STOP.load(Ordering::SeqCst) && ctx.panel_visible {
+        // Retry transiently refused grabs (e.g. desktop double-click release still in flight).
+        if !ctx.no_grab
+            && (kb_guard.is_none() || ptr_guard.is_none())
+            && last_grab_retry.elapsed() >= Duration::from_millis(120)
+        {
+            last_grab_retry = Instant::now();
+            if kb_guard.is_none() {
+                kb_guard = KeyboardGrabGuard::acquire(conn, res.panel_win, true)
+                    .ok()
+                    .flatten();
+            }
+            if ptr_guard.is_none() {
+                ptr_guard = PointerGrabGuard::acquire(
+                    conn,
+                    res.panel_win,
+                    true,
+                    EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        | EventMask::POINTER_MOTION
+                        | EventMask::ENTER_WINDOW
+                        | EventMask::LEAVE_WINDOW,
+                )
+                .ok()
+                .flatten();
+            }
+            ctx.panel.grabbed = kb_guard.is_some();
+            ctx.panel.mouse_grabbed = ptr_guard.is_some();
+        }
+
+        // 1. ALWAYS drain & apply all pending X11 events FIRST before answering IPC `STATE`
+        //    (prevents one-event lag when x11rb buffers events during flush/reply).
+        let mut need_close = false;
+        let mut open_ctx_menu: Option<(i32, i32)> = None;
+        let mut pending_action: Option<(PanelAction, Option<String>)> = None;
+        let mut dirty_panel = false;
+        let mut latest_motion: Option<(i32, i32)> = None;
+
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            match ev {
+                Event::Expose(ex) if ex.count == 0 => {
+                    let depth = conn.setup().roots[res.screen_num].root_depth;
+                    if ex.window == res.panel_win && ctx.panel_visible {
+                        let _ = res
+                            .panel_surf
+                            .present(conn, res.panel_win, res.panel_gc, depth);
+                        let _ = conn.flush();
+                    } else if ex.window == res.splash_win && ctx.splash_visible {
+                        let _ = res
+                            .splash_surf
+                            .present(conn, res.splash_win, res.splash_gc, depth);
+                        let _ = conn.flush();
+                    } else if ex.window == res.dot_win && ctx.dot_visible {
+                        let _ = res.dot_surf.present(conn, res.dot_win, res.dot_gc, depth);
+                        let _ = conn.flush();
+                    } else if ex.window == res.hud_win && ctx.hud_visible {
+                        let _ = res.hud_surf.present(conn, res.hud_win, res.hud_gc, depth);
+                        let _ = conn.flush();
+                    }
+                }
+                Event::MotionNotify(mn) => {
+                    let mx = (mn.root_x as i32) - ctx.panel.win_x;
+                    let my = (mn.root_y as i32) - ctx.panel.win_y;
+                    latest_motion = Some((mx, my));
+                }
+                Event::LeaveNotify(ln) if ln.event == res.panel_win => {
+                    if ctx.panel.hover_key.is_some() {
+                        ctx.panel.hover_key = None;
+                        res.cursors.set(conn, res.panel_win, CursorKind::Arrow);
+                        dirty_panel = true;
+                    }
+                }
+                Event::KeyPress(kp) => {
+                    let shift = kp.state.contains(KeyButMask::SHIFT);
+                    let ks = res.pkeys.shifted_keysym(kp.detail, shift);
+                    if let Some(name) = keysym_to_nav_name(ks) {
+                        let focus_before = ctx.panel.focus_key.clone();
+                        let act = ctx.panel.handle_key_name(&name);
+                        if act == PanelAction::ClosePanel {
+                            need_close = true;
+                        } else if act != PanelAction::None {
+                            pending_action = Some((act, Some(focus_before)));
+                        } else {
+                            dirty_panel = true;
+                        }
+                    }
+                }
+                Event::ButtonPress(bp) => {
+                    let px = (bp.root_x as i32) - ctx.panel.win_x;
+                    let py = (bp.root_y as i32) - ctx.panel.win_y;
+                    let inside = px >= 0
+                        && py >= 0
+                        && px < ctx.panel.win_w as i32
+                        && py < ctx.panel.win_h as i32;
+                    if !inside {
+                        if bp.detail == 1 || bp.detail == 3 {
+                            need_close = true;
+                        }
+                        continue;
+                    }
+                    if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
+                        if ctx.panel.readonly.is_none() && res.wheel.accept(dir, bp.time) {
+                            let hit = ctx.panel.hit_test(px, py);
+                            match hit.as_deref() {
+                                Some("fps_cap_spin") => {
+                                    let step = if bp.state.contains(KeyButMask::SHIFT) {
+                                        5
+                                    } else {
+                                        1
+                                    };
+                                    if dir > 0 {
+                                        ctx.panel.fps_spin_val =
+                                            (ctx.panel.fps_spin_val + step).min(1000);
+                                    } else {
+                                        ctx.panel.fps_spin_val =
+                                            (ctx.panel.fps_spin_val - step).max(0);
+                                    }
+                                    ctx.panel.select_key("fps_cap_spin");
+                                    dirty_panel = true;
+                                }
+                                Some("hud_opacity_slider") => {
+                                    let delta = if dir > 0 { 5 } else { -5 };
+                                    let next = (ctx.panel.cfg.hud_opacity + delta).clamp(0, 100);
+                                    ctx.panel.cfg.hud_opacity = next;
+                                    pending_action =
+                                        Some((PanelAction::SetHudOpacity(next), None));
+                                    dirty_panel = true;
+                                }
+                                Some("mic_gain_slider") => {
+                                    let delta = if dir > 0 { 1 } else { -1 };
+                                    let next = (ctx.panel.cfg.mic_gain_db + delta).clamp(0, 20);
+                                    ctx.panel.cfg.mic_gain_db = next;
+                                    pending_action = Some((PanelAction::SetMicGain(next), None));
+                                    dirty_panel = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    if bp.detail == 3 {
+                        open_ctx_menu = Some((bp.root_x as i32, bp.root_y as i32));
+                        continue;
+                    }
+                    if bp.detail == 1 {
+                        if let Some(r) = ctx.panel.opacity_slider_rect {
+                            if r.contains(px, py) && ctx.panel.readonly.is_none() {
+                                let frac = ((px - r.x) as f32 / r.w.max(1) as f32).clamp(0.0, 1.0);
+                                ctx.panel.cfg.hud_opacity = (frac * 100.0).round() as i64;
+                                ctx.panel.active_drag_slider = Some("hud_opacity");
+                                dirty_panel = true;
+                                continue;
+                            }
+                        }
+                        if let Some(r) = ctx.panel.mic_gain_slider_rect {
+                            if r.contains(px, py) && ctx.panel.readonly.is_none() {
+                                let frac = ((px - r.x) as f32 / r.w.max(1) as f32).clamp(0.0, 1.0);
+                                ctx.panel.cfg.mic_gain_db = (frac * 20.0).round() as i64;
+                                ctx.panel.active_drag_slider = Some("mic_gain");
+                                dirty_panel = true;
+                                continue;
+                            }
+                        }
+                        if let Some(r) = ctx.panel.spin_up_rect {
+                            if r.contains(px, py) && ctx.panel.readonly.is_none() {
+                                ctx.panel.select_key("fps_cap_spin");
+                                ctx.panel.fps_spin_val = (ctx.panel.fps_spin_val + 1).min(1000);
+                                dirty_panel = true;
+                                continue;
+                            }
+                        }
+                        if let Some(r) = ctx.panel.spin_down_rect {
+                            if r.contains(px, py) && ctx.panel.readonly.is_none() {
+                                ctx.panel.select_key("fps_cap_spin");
+                                ctx.panel.fps_spin_val = (ctx.panel.fps_spin_val - 1).max(0);
+                                dirty_panel = true;
+                                continue;
+                            }
+                        }
+                        if let Some(hit) = ctx.panel.hit_test(px, py) {
+                            if hit == "close" {
+                                need_close = true;
+                            } else if hit == "fps_cap_spin" {
+                                ctx.panel.select_key("fps_cap_spin");
+                                dirty_panel = true;
+                            } else {
+                                ctx.panel.select_key(&hit);
+                                let act = ctx.panel.press(&hit);
+                                if act == PanelAction::ClosePanel {
+                                    need_close = true;
+                                } else if act != PanelAction::None {
+                                    pending_action = Some((act, Some(hit)));
+                                } else {
+                                    dirty_panel = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Event::ButtonRelease(br) => {
+                    if br.detail == 1 {
+                        if let Some(which) = ctx.panel.active_drag_slider.take() {
+                            match which {
+                                "hud_opacity" => {
+                                    pending_action = Some((
+                                        PanelAction::SetHudOpacity(ctx.panel.cfg.hud_opacity),
+                                        None,
+                                    ));
+                                }
+                                "mic_gain" => {
+                                    pending_action = Some((
+                                        PanelAction::SetMicGain(ctx.panel.cfg.mic_gain_db),
+                                        None,
+                                    ));
+                                }
+                                _ => {}
+                            }
+                            dirty_panel = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((mx, my)) = latest_motion {
+            if let Some(which) = ctx.panel.active_drag_slider {
+                match which {
+                    "hud_opacity" => {
+                        if let Some(r) = ctx.panel.opacity_slider_rect {
+                            let frac = ((mx - r.x) as f32 / r.w.max(1) as f32).clamp(0.0, 1.0);
+                            let pct = (frac * 100.0).round() as i64;
+                            if pct != ctx.panel.cfg.hud_opacity {
+                                ctx.panel.cfg.hud_opacity = pct;
+                                dirty_panel = true;
+                                if ctx.hud_visible {
+                                    ctx.paint_corner_hud(conn, res, false);
+                                }
+                            }
+                        }
+                    }
+                    "mic_gain" => {
+                        if let Some(r) = ctx.panel.mic_gain_slider_rect {
+                            let frac = ((mx - r.x) as f32 / r.w.max(1) as f32).clamp(0.0, 1.0);
+                            let db = (frac * 20.0).round() as i64;
+                            if db != ctx.panel.cfg.mic_gain_db {
+                                ctx.panel.cfg.mic_gain_db = db;
+                                dirty_panel = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                let next_hover = ctx.panel.hit_test(mx, my);
+                if next_hover != ctx.panel.hover_key {
+                    let kind = match next_hover.as_deref() {
+                        Some("fps_cap_spin") => CursorKind::Text,
+                        Some(_) => CursorKind::Pointer,
+                        None => CursorKind::Arrow,
+                    };
+                    res.cursors.set(conn, res.panel_win, kind);
+                    ctx.panel.hover_key = next_hover;
+                    dirty_panel = true;
+                }
+            }
+        }
+
+        if need_close {
+            ctx.close_panel(conn, res);
+            break;
+        }
+
+        // 2. Apply any X11-triggered action/repaint immediately before answering IPC `STATE`
+        if let Some((rx, ry)) = open_ctx_menu {
+            drop(kb_guard.take());
+            drop(ptr_guard.take());
+            let items = vec![
+                MenuItem::action(
+                    "toggle_hud",
+                    if ctx.hud_visible {
+                        "Hide Performance HUD"
+                    } else {
+                        "Show Performance HUD"
+                    },
+                )
+                .with_shortcut(&ctx.panel.cfg.key_for("fps")),
+                MenuItem::action("hotkeys", "Hotkeys Reference\u{2026}"),
+                MenuItem::Separator,
+                MenuItem::action("about", "About NFUA Overlay\u{2026}"),
+                MenuItem::Separator,
+                MenuItem::action("close", "Close Panel").with_shortcut("Esc"),
+            ];
+            let depth = conn.setup().roots[res.screen_num].root_depth;
+            let mut repaint = || {
+                let _ = res
+                    .panel_surf
+                    .present(conn, res.panel_win, res.panel_gc, depth);
+                let _ = conn.flush();
+            };
+            if let Some(pick) = show_context_menu_with_expose(
+                conn,
+                res.screen_num,
+                &mut res.text,
+                &mut res.menu_icons,
+                &items,
+                rx,
+                ry,
+                res.scale,
+                Some(Duration::from_secs(15)),
+                Some(ctx.pal.light),
+                Some(&mut repaint),
+            ) {
+                match pick.as_str() {
+                    "toggle_hud" => ctx.execute_action(conn, res, PanelAction::ToggleHud, None),
+                    "hotkeys" => {
+                        ctx.execute_action(conn, res, PanelAction::OpenSettings(None), None)
+                    }
+                    "about" => {
+                        let mut rep2 = || {};
+                        dialogs::show_about_dialog(
+                            conn,
+                            res.screen_num,
+                            res.panel_win,
+                            &mut res.text,
+                            res.scale,
+                            ctx.pal.light,
+                            &AboutInfo {
+                                app_name: DISPLAY_NAME,
+                                version: VERSION,
+                                summary: "Native zero-overhead Alt+Z gaming overlay, replay strip, and performance HUD.",
+                                bullets: &[
+                                    "Zero-flicker uncomposited 160 Hz MIT-SHM rendering",
+                                    "Click-through X11 XShape corner splash & performance HUD",
+                                    "RAII leak-proof keyboard/pointer grabs & < 5 MB hidden RSS",
+                                ],
+                                shortcuts: &[
+                                    ("Alt+Z", "Toggle overlay panel"),
+                                    ("Alt+F10", "Save instant replay"),
+                                    ("Alt+F9", "Start / stop recording"),
+                                    ("Alt+R", "Toggle performance HUD"),
+                                ],
+                                footer: "NFUA OS",
+                            },
+                            &mut rep2,
+                        );
+                    }
+                    "close" => ctx.close_panel(conn, res),
+                    _ => {}
+                }
+            }
+            if !ctx.panel_visible {
+                break;
+            }
+            let (k, p) = acquire_panel_grabs(conn, res.panel_win, ctx.no_grab);
+            kb_guard = k;
+            ptr_guard = p;
+            ctx.panel.grabbed = kb_guard.is_some();
+            ctx.panel.mouse_grabbed = ptr_guard.is_some();
+        } else if let Some((act, key)) = pending_action {
+            let needs_modal = matches!(
+                act,
+                PanelAction::OpenSettings(_)
+                    | PanelAction::OpenBenchmarks
+                    | PanelAction::OpenHudPreview
+            );
+            if needs_modal {
+                drop(kb_guard.take());
+                drop(ptr_guard.take());
+            }
+            ctx.execute_action(conn, res, act, key.as_deref());
+            if !ctx.panel_visible {
+                break;
+            }
+            if needs_modal {
+                let (k, p) = acquire_panel_grabs(conn, res.panel_win, ctx.no_grab);
+                kb_guard = k;
+                ptr_guard = p;
+                ctx.panel.grabbed = kb_guard.is_some();
+                ctx.panel.mouse_grabbed = ptr_guard.is_some();
+            }
+        } else if dirty_panel {
+            ctx.paint_panel(conn, res, false);
+        }
+
+        // 3. Poll IPC socket commands AFTER applying all X11 input
+        let mut pending_settings: Option<Option<String>> = None;
+        if let Some(ref mut srv) = server {
+            srv.poll_once(|line, _pid| {
+                Some(handle_ipc_line(
+                    line,
+                    ctx,
+                    Some(conn),
+                    Some(res),
+                    &mut pending_settings,
+                ))
+            });
+        }
+        if !ctx.panel_visible || STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Some(page) = pending_settings {
+            drop(kb_guard.take());
+            drop(ptr_guard.take());
+            ctx.execute_action(conn, res, PanelAction::OpenSettings(page), None);
+            if !ctx.panel_visible {
+                break;
+            }
+            let (k, p) = acquire_panel_grabs(conn, res.panel_win, ctx.no_grab);
+            kb_guard = k;
+            ptr_guard = p;
+            ctx.panel.grabbed = kb_guard.is_some();
+            ctx.panel.mouse_grabbed = ptr_guard.is_some();
+        }
+
+        // Timers while panel is open
+        let now = Instant::now();
+        if let Some(until) = ctx.splash_until {
+            if now >= until {
+                ctx.hide_splash(conn, res);
+            }
+        }
+        if !ctx.dry_run && lockwatch::is_session_locked() {
+            ctx.close_panel(conn, res);
+            break;
+        }
+        let mut repaint_needed = false;
+        if now.duration_since(ctx.last_refresh) >= Duration::from_millis(500) {
+            ctx.last_refresh = now;
+            if ctx.dry_run && ctx.panel.cap.recording {
+                ctx.panel.cap.record_seconds += 1;
+                ctx.sync_status_pill(conn, res);
+                repaint_needed = true;
+            } else if !ctx.dry_run && ctx.tick_capture_and_overlays(conn, res) {
+                repaint_needed = true;
+            }
+        }
+        if ctx.panel.cfg.gpu_stats && now.duration_since(ctx.last_gpu) >= Duration::from_secs(1) {
+            ctx.last_gpu = now;
+            ctx.panel.gpu = gpu::probe_gpu();
+            repaint_needed = true;
+        }
+        if repaint_needed {
+            ctx.paint_panel(conn, res, false);
+        }
+        if ctx.hud_visible
+            && now.duration_since(ctx.last_hud_tick)
+                >= Duration::from_millis(ctx.panel.cfg.hud_sampling_ms.clamp(100, 2000) as u64)
+        {
+            ctx.last_hud_tick = now;
+            ctx.paint_corner_hud(conn, res, false);
+        }
+
+        if dirty_panel || open_ctx_menu.is_some() {
+            continue;
+        }
+        poll_fds(server, Some(conn), 250);
+    }
+    // Both kb_guard and ptr_guard are automatically dropped here!
+    ctx.panel.grabbed = false;
+    ctx.panel.mouse_grabbed = false;
+}
+
+fn run_shot_mode(
+    shot_panel: Option<PathBuf>,
+    drawer_arg: Option<String>,
+    shot_splash: Option<PathBuf>,
+    shot_hud: Option<PathBuf>,
+    dry_run: bool,
+) -> i32 {
+    let t0 = Instant::now();
+    shm_surface::configure_glibc_allocator();
+    let Some((conn, mut res)) = UiRes::connect() else {
+        eprintln!("{APP}: failed to connect to X11 display");
+        return 1;
+    };
+    let mut ctx = DaemonCtx::new(dry_run, true);
+    ctx.pal = res.reload_theme_and_fonts();
+    ctx.panel.gpu = gpu::probe_gpu();
+    if let Some(ref d) = drawer_arg {
+        if let Some(dr) = Drawer::from_str(d) {
+            ctx.panel.set_drawer(Some(dr));
+            ctx.panel.select_key(dr.opener_key());
+        }
+    }
+
+    if let Some(ref sp) = shot_panel {
+        ctx.paint_panel(&conn, &mut res, true);
+        let open_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
+        let _ = res.panel_surf.save_png(sp);
+        println!(
+            "{}",
+            json!({
+                "open_ms": open_ms,
+                "shot": sp,
+                "geometry": [ctx.panel.win_x, ctx.panel.win_y, ctx.panel.win_w, ctx.panel.win_h],
+            })
+        );
+    }
+    if let Some(ref sp) = shot_splash {
+        let data = json!({
+            "seconds": 120,
+            "path": "/tmp/Game_Clip_2026.mkv",
+        });
+        ctx.show_splash(&conn, &mut res, "replay_saved", &data);
+        let open_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
+        let _ = res.splash_surf.save_png(sp);
+        println!(
+            "{}",
+            json!({
+                "open_ms": open_ms,
+                "shot": sp,
+                "geometry": ctx.splash_geom,
+                "x11_shaped": res.splash_shaped,
+            })
+        );
+        ctx.hide_splash(&conn, &mut res);
+    }
+    if let Some(ref sp) = shot_hud {
+        ctx.paint_corner_hud(&conn, &mut res, true);
+        let open_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
+        let _ = res.hud_surf.save_png(sp);
+        println!(
+            "{}",
+            json!({
+                "open_ms": open_ms,
+                "shot": sp,
+                "geometry": ctx.hud_geom,
+            })
+        );
+        ctx.hide_corner_hud(&conn, &mut res);
+    }
+    res.cursors.release(&conn);
+    res.release_surfaces(&conn);
+    0
+}
+
+fn run_daemon(
+    start_visible: bool,
+    start_hud: bool,
+    enable_hotkeys: bool,
+    dry_run: bool,
+    standalone: bool,
+) -> i32 {
+    shm_surface::configure_glibc_allocator();
+    unsafe {
+        libc::signal(libc::SIGTERM, on_sig as *const () as usize as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_sig as *const () as usize as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, on_sig as *const () as usize as libc::sighandler_t);
+    }
+
+    let custom_server = env::var("NFUA_OVERLAY_PANEL_SERVER")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let sock_app = if standalone && !custom_server {
+        "nfua-overlay-rs-standalone"
+    } else {
+        "nfua-overlay-panel"
+    };
+    let panel_sock = ipc::socket_path(sock_app, false);
+    let _lock = if standalone && custom_server {
+        None
+    } else {
+        match InstanceLock::acquire_app(sock_app) {
+            Ok(Some(lk)) => Some(lk),
+            Ok(None) => {
+                let cmd = if start_hud {
+                    "HUD_TOGGLE"
+                } else if start_visible {
+                    "SHOW"
+                } else {
+                    return 0;
+                };
+                return if ipc::hand_over(
+                    &panel_sock,
+                    cmd,
+                    Duration::from_secs(3),
+                    Duration::from_secs(2),
+                )
+                .is_some()
+                {
+                    0
+                } else {
+                    1
+                };
+            }
+            Err(_) => None,
+        }
+    };
+
+    let mut server = LineServer::bind(&panel_sock).ok().flatten();
+    let mut ctx = DaemonCtx::new(dry_run, standalone);
+
+    // Lazy X11 + FreeType + SHM: hidden `--daemon` allocates ZERO X11/SHM/FreeType until shown
+    // (unless global X11 hotkey listening is active via `--key-helper` or `hotkeys_enabled`).
+    let mut ui_opt: Option<(RustConnection, UiRes)> = None;
+    let mut global_keys: Option<hotkeys::GlobalHotkeyListener> = None;
+
+    let ensure_ui = |ui_opt: &mut Option<(RustConnection, UiRes)>| -> bool {
+        if ui_opt.is_some() {
+            return true;
+        }
+        if let Some(pair) = UiRes::connect() {
+            *ui_opt = Some(pair);
+            true
+        } else {
+            false
+        }
+    };
+
+    let want_hotkeys = enable_hotkeys || ctx.panel.cfg.hotkeys_enabled;
+    if want_hotkeys && ensure_ui(&mut ui_opt) {
+        if let Some((ref conn, ref res)) = ui_opt {
+            let root = conn.setup().roots[res.screen_num].root;
+            if let Ok(hk) = hotkeys::GlobalHotkeyListener::start(conn, root, &ctx.panel.cfg, dry_run) {
+                ctx.push_event(
+                    "hotkeys_ready",
+                    json!({"xi2": hk.xi2_active(), "bindings": hk.binding_count()}),
+                );
+                global_keys = Some(hk);
+            }
+        }
+    }
+
+    if start_visible && ensure_ui(&mut ui_opt) {
+        if let Some((ref conn, ref mut res)) = ui_opt {
+            ctx.open_panel(conn, res);
+        }
+    } else if start_hud && ensure_ui(&mut ui_opt) {
+        if let Some((ref conn, ref mut res)) = ui_opt {
+            ctx.pal = res.reload_theme_and_fonts();
+            ctx.panel.gpu = gpu::probe_gpu();
+            ctx.paint_corner_hud(conn, res, true);
+        }
+    } else {
+        shm_surface::trim_heap();
+    }
+
+    while !STOP.load(Ordering::SeqCst) {
+        if ctx.panel_visible {
+            if let Some((ref conn, ref mut res)) = ui_opt {
+                run_panel_active_session(conn, res, &mut ctx, &mut server);
+            }
+            if STOP.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+
+        let mut pending_settings: Option<Option<String>> = None;
+        if let Some(ref mut srv) = server {
+            srv.poll_once(|line, _pid| {
+                let verb = line.trim().split_whitespace().next().unwrap_or("");
+                let needs_ui = matches!(
+                    verb,
+                    "SHOW"
+                        | "TOGGLE"
+                        | "SPLASH"
+                        | "HUD_SHOW"
+                        | "HUD_TOGGLE"
+                        | "SETTINGS"
+                        | "BENCH"
+                        | "HOTKEY"
+                        | "RECORD"
+                        | "REPLAY"
+                        | "SAVE"
+                        | "MIC"
+                );
+                if needs_ui {
+                    let _ = ensure_ui(&mut ui_opt);
+                }
+                let (c_opt, r_opt) = match ui_opt.as_mut() {
+                    Some((c, r)) => (Some(&*c), Some(r)),
+                    None => (None, None),
+                };
+                Some(handle_ipc_line(
+                    line,
+                    &mut ctx,
+                    c_opt,
+                    r_opt,
+                    &mut pending_settings,
+                ))
+            });
+        }
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
+
+        if let Some(page) = pending_settings {
+            if ensure_ui(&mut ui_opt) {
+                if let Some((ref conn, ref mut res)) = ui_opt {
+                    ctx.execute_action(conn, res, PanelAction::OpenSettings(page), None);
+                }
+            }
+        }
+
+        if ctx.panel_visible {
+            continue;
+        }
+
+        if let Some((ref conn, ref mut res)) = ui_opt {
+            let mut fired_actions: Vec<String> = Vec::new();
+            while let Ok(Some(ev)) = conn.poll_for_event() {
+                if let Some(ref mut hk) = global_keys {
+                    if let Some(act) = hk.handle_event(conn, &ev) {
+                        fired_actions.push(act);
+                    }
+                }
+                if let Event::Expose(ex) = ev {
+                    if ex.count == 0 {
+                        let depth = conn.setup().roots[res.screen_num].root_depth;
+                        if ex.window == res.splash_win && ctx.splash_visible {
+                            let _ = res
+                                .splash_surf
+                                .present(conn, res.splash_win, res.splash_gc, depth);
+                            let _ = conn.flush();
+                        } else if ex.window == res.dot_win && ctx.dot_visible {
+                            let _ = res.dot_surf.present(conn, res.dot_win, res.dot_gc, depth);
+                            let _ = conn.flush();
+                        } else if ex.window == res.hud_win && ctx.hud_visible {
+                            let _ = res.hud_surf.present(conn, res.hud_win, res.hud_gc, depth);
+                            let _ = conn.flush();
+                        }
+                    }
+                }
+            }
+            for act in fired_actions {
+                ctx.dispatch_hotkey_action(conn, res, &act);
+            }
+            let now = Instant::now();
+            if let Some(until) = ctx.splash_until {
+                if now >= until {
+                    ctx.hide_splash(conn, res);
+                }
+            }
+            if now.duration_since(ctx.last_refresh) >= Duration::from_millis(250) {
+                ctx.last_refresh = now;
+                if ctx.dry_run && ctx.panel.cap.recording {
+                    ctx.panel.cap.record_seconds += 1;
+                    ctx.sync_status_pill(conn, res);
+                } else {
+                    let _ = ctx.tick_capture_and_overlays(conn, res);
+                }
+            }
+            if ctx.hud_visible
+                && now.duration_since(ctx.last_hud_tick)
+                    >= Duration::from_millis(ctx.panel.cfg.hud_sampling_ms.clamp(100, 2000) as u64)
+            {
+                ctx.last_hud_tick = now;
+                ctx.panel.gpu = gpu::probe_gpu();
+                ctx.paint_corner_hud(conn, res, false);
+            }
+        }
+
+        let active_work = ctx.panel_visible
+            || ctx.splash_visible
+            || ctx.hud_visible
+            || ctx.dot_visible
+            || ctx.capture.is_busy();
+        if active_work {
+            ctx.idle_since = None;
+        }
+        if let Some(since) = ctx.idle_since {
+            if !active_work && since.elapsed() >= Duration::from_millis(ctx.idle_quit_ms) {
+                break;
+            }
+        }
+
+        let timeout_ms: libc::c_int = if ctx.hud_visible
+            || ctx.splash_visible
+            || ctx.dot_visible
+            || ctx.capture.is_busy()
+        {
+            250
+        } else if let Some(since) = ctx.idle_since {
+            let rem = Duration::from_millis(ctx.idle_quit_ms)
+                .saturating_sub(since.elapsed())
+                .as_millis()
+                .min(60_000) as libc::c_int;
+            rem.max(50)
+        } else {
+            -1 // Infinite wait: 0 wakeups/sec and 0.00% idle CPU!
+        };
+        poll_fds(&server, ui_opt.as_ref().map(|(c, _)| c), timeout_ms);
+    }
+
+    // Always cleanly finalize active recordings & stop child capture processes before exit!
+    ctx.capture.shutdown(&ctx.panel.cfg);
+    if let Some((ref conn, ref mut res)) = ui_opt {
+        if let Some(ref mut hk) = global_keys {
+            hk.ungrab_all(conn);
+        }
+        ctx.hide_status_pill(conn, res);
+        ctx.hide_splash(conn, res);
+        ctx.hide_corner_hud(conn, res);
+        res.cursors.release(conn);
+        res.release_surfaces(conn);
+    }
+    write_runtime_flag(&settings::panel_flag_path(), false);
+    write_runtime_flag(&settings::splash_flag_path(), false);
+    0
+}
+
+fn print_help() {
+    println!(
+        "{DISPLAY_NAME} ({APP} {VERSION}) — instant replay, recording, screenshots, and performance HUD.\n\n\
+        Usage:\n\
+          nfua-overlay-rs                      open the overlay panel\n\
+          nfua-overlay-rs --daemon [--restart] run hidden resident panel daemon\n\
+          nfua-overlay-rs --key-helper [--restart] run global X11 hotkey helper (XI2 + XGrabKey)\n\
+          nfua-overlay-rs --hotkey ACTION      dispatch hotkey action (panel|save_replay|replay|record|mic|screenshot|open_last|fps|hud_reset|bench)\n\
+          nfua-overlay-rs --settings [PAGE]    open multi-page C6 Overlay Settings (capture|audio|hud|hotkeys|storage|privacy)\n\
+          nfua-overlay-rs --benchmarks         open C6 Benchmarks Viewer window\n\
+          nfua-overlay-rs --bench start|stop|toggle  start/stop/toggle a benchmark run\n\
+          nfua-overlay-rs --results            print analyzed benchmark runs as JSON (read-only)\n\
+          nfua-overlay-rs --hud-preview        open interactive HUD Live Preview window\n\
+          nfua-overlay-rs --plan               print capture backend & command plan JSON (read-only)\n\
+          nfua-overlay-rs --events [SEQ]       print recent daemon events after SEQ as JSON\n\
+          nfua-overlay-rs --save-replay [S] [--wait] save instant replay (optionally wait until written)\n\
+          nfua-overlay-rs --toggle             toggle running overlay panel\n\
+          nfua-overlay-rs --show | --hide      show or hide running overlay panel\n\
+          nfua-overlay-rs --hud                print Performance HUD configuration JSON (read-only)\n\
+          nfua-overlay-rs --hud-items          list every Performance HUD item as JSON (read-only)\n\
+          nfua-overlay-rs --hud-env [PRESET]   print MANGOHUD_CONFIG fragment (current|minimal|pro|detailed|custom)\n\
+          nfua-overlay-rs --hud-window         toggle live click-through Corner Performance HUD\n\
+          nfua-overlay-rs --hotkeys            list hotkeys as JSON (read-only)\n\
+          nfua-overlay-rs --launch-option      print launch option line (read-only)\n\
+          nfua-overlay-rs --status [--json]    daemon + settings status JSON\n\
+          nfua-overlay-rs --get KEY            read one setting\n\
+          nfua-overlay-rs --set KEY=VALUE ...  update setting(s) and sync MangoHud.conf\n\
+          nfua-overlay-rs --keys [--json]      list all setting keys\n\
+          nfua-overlay-rs --quit               quit running panel / daemon\n\
+          nfua-overlay-rs --standalone         isolated single-process mode\n\
+          nfua-overlay-rs --dry-run            safe dry-run mode (never mutates live capture)\n\
+          nfua-overlay-rs --shot PNG [--drawer NAME]  render 200% HiDPI panel PNG\n\
+          nfua-overlay-rs --shot-splash PNG    render 200% HiDPI corner splash PNG\n\
+          nfua-overlay-rs --shot-hud PNG       render 200% HiDPI corner performance HUD PNG"
+    );
+}
+
+fn wait_for_save_completion(sock: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let AskResult::Reply(r) = ipc::ask(sock, "STATUS", Duration::from_secs(2)) {
+            if let Ok(v) = serde_json::from_str::<Value>(&r) {
+                let busy = v
+                    .get("busy")
+                    .and_then(Value::as_object)
+                    .map(|m| !m.is_empty())
+                    .unwrap_or(false);
+                if !busy {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        } else {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    false
+}
+
+pub fn __nfua_applet_main() -> std::process::ExitCode {
+    std::process::Termination::report(__nfua_orig_main())
+}
+
+fn __nfua_orig_main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return;
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{APP} {VERSION}");
+        return;
+    }
+
+    let dry_run = settings::is_dry_run(args.iter().any(|a| a == "--dry-run"));
+    let standalone = args.iter().any(|a| a == "--standalone");
+
+    if args.first().map(String::as_str) == Some("--hud") {
+        let s = OverlaySettings::load();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&hud::hud_json(&s)).unwrap_or_default()
+        );
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--hud-items") {
+        let s = OverlaySettings::load();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&hud::hud_items_json(&s)).unwrap_or_default()
+        );
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--hud-env") {
+        let s = OverlaySettings::load();
+        let preset = args.get(1).map(String::as_str).unwrap_or("current");
+        match hud::env_line(&s, preset) {
+            Ok(line) => {
+                println!("{line}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("{APP}: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if args.first().map(String::as_str) == Some("--hotkeys") {
+        let s = OverlaySettings::load();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&hud::hotkeys_json(&s)).unwrap_or_default()
+        );
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--launch-option") {
+        println!("{}", hud::launch_option());
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--plan") {
+        let s = OverlaySettings::load();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&build_plan_json(&s)).unwrap_or_default()
+        );
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--results") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&bench::results_json()).unwrap_or_default()
+        );
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--settings") {
+        let page = args
+            .get(1)
+            .filter(|a| !a.starts_with('-'))
+            .map(String::as_str);
+        std::process::exit(settings_win::open_settings_window(page, dry_run));
+    }
+    if args.first().map(String::as_str) == Some("--benchmarks") {
+        std::process::exit(bench::open_benchmarks_window(dry_run));
+    }
+    if args.first().map(String::as_str) == Some("--hud-preview") {
+        std::process::exit(settings_win::open_hud_preview_window(dry_run));
+    }
+    if args.first().map(String::as_str) == Some("--bench") {
+        if let Some(why) = settings::readonly_reason(dry_run) {
+            println!("{}", json!({"done": false, "why": why}));
+            std::process::exit(1);
+        }
+        let how = args.get(1).map(String::as_str).unwrap_or("toggle");
+        if !matches!(how, "start" | "stop" | "toggle") {
+            eprintln!("{APP}: --bench takes start|stop|toggle");
+            std::process::exit(2);
+        }
+        let cur = capture::bench_is_running();
+        let running = if how == "toggle" || (how == "start") != cur {
+            let bcfg = settings::BenchSettings::load();
+            capture::toggle_bench_state(&bcfg, "Desktop").0
+        } else {
+            cur
+        };
+        println!("{}", json!({"running": running}));
+        return;
+    }
+
+    let cap_sock = ipc::socket_path(APP, false);
+    let panel_sock = ipc::socket_path("nfua-overlay-panel", false);
+    let standalone_sock = ipc::socket_path("nfua-overlay-rs-standalone", false);
+
+    if args.first().map(String::as_str) == Some("--events") {
+        let seq: u64 = args
+            .get(1)
+            .filter(|a| !a.starts_with('-'))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let cmd = format!("EVENTS {seq}");
+        for sock in [&panel_sock, &standalone_sock, &cap_sock] {
+            if let AskResult::Reply(r) = ipc::ask(sock, &cmd, Duration::from_secs(2)) {
+                if let Some(json_part) = r.strip_prefix("OK ") {
+                    println!("{json_part}");
+                } else {
+                    println!("[]");
+                }
+                return;
+            }
+        }
+        println!("[]");
+        return;
+    }
+
+    if args.first().map(String::as_str) == Some("--hotkey") {
+        if let Some(why) = settings::readonly_reason(dry_run) {
+            println!("{}", json!({"done": false, "why": why}));
+            std::process::exit(1);
+        }
+        if lockwatch::is_session_locked() {
+            eprintln!("{APP}: session is locked");
+            std::process::exit(1);
+        }
+        let Some(action) = args.get(1).filter(|a| !a.starts_with('-')).map(String::as_str) else {
+            eprintln!("{APP}: --hotkey requires an action name");
+            std::process::exit(2);
+        };
+        if !settings::HOTKEY_ACTIONS.contains(&action) && !matches!(action, "replay_off" | "hud_help") {
+            eprintln!("{APP}: unknown hotkey action {action:?}");
+            std::process::exit(2);
+        }
+        let cmd = format!("HOTKEY {action}");
+        for sock in [&panel_sock, &standalone_sock, &cap_sock] {
+            if let AskResult::Reply(r) = ipc::ask(sock, &cmd, Duration::from_secs(3)) {
+                println!("{}", json!({"ok": r.starts_with("OK"), "action": action, "reply": r}));
+                std::process::exit(if r.starts_with("OK") { 0 } else { 1 });
+            }
+        }
+        if action == "panel" {
+            std::process::exit(run_daemon(true, false, false, dry_run, standalone));
+        }
+        if action == "fps" {
+            std::process::exit(run_daemon(false, true, false, dry_run, standalone));
+        }
+        if action == "bench" {
+            let bcfg = settings::BenchSettings::load();
+            let (running, label) = capture::toggle_bench_state(&bcfg, "Desktop");
+            println!("{}", json!({"ok": true, "running": running, "label": label}));
+            return;
+        }
+        println!("{}", json!({"ok": false, "why": "nfua-overlay daemon is not running"}));
+        std::process::exit(1);
+    }
+
+    let cfg_path = settings::settings_path();
+    let keys = settings::key_table();
+    let hook_args: Vec<String> = if args.len() == 2 && args[0] == "--status" && args[1] == "--json" {
+        vec!["--status".to_string()]
+    } else {
+        args.clone()
+    };
+    if matches!(
+        hook_args.first().map(String::as_str),
+        Some("--status" | "--get" | "--set" | "--keys")
+    ) {
+        if hook_args[0] == "--set" {
+            if let Some(why) = settings::readonly_reason(dry_run) {
+                println!("{}", json!({"done": false, "why": why}));
+                std::process::exit(1);
+            }
+        }
+        let mut out = std::io::stdout();
+        let mut err = std::io::stderr();
+        let rc = cli::run_hooks(
+            &hook_args,
+            APP,
+            &keys,
+            Some(&cap_sock),
+            &cfg_path,
+            true,
+            || {
+                settings::stopped_state_json()
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default()
+            },
+            || None,
+            &mut out,
+            &mut err,
+        )
+        .unwrap_or(0);
+        if hook_args[0] == "--set" && rc == 0 {
+            let touches_hud = hook_args[1..].iter().any(|a| {
+                let k = a.split('=').next().unwrap_or("");
+                k.starts_with("hud_") || matches!(k, "key_fps" | "key_hud_reset" | "key_bench")
+            });
+            if touches_hud {
+                let _ = settings::write_mango_conf(None);
+            }
+        }
+        std::process::exit(rc);
+    }
+
+    if args.first().map(String::as_str) == Some("--quit") {
+        let _ = ipc::ask(&panel_sock, "QUIT", Duration::from_secs(2));
+        let _ = ipc::ask(&standalone_sock, "QUIT", Duration::from_secs(2));
+        let _ = ipc::ask(&cap_sock, "QUIT", Duration::from_secs(2));
+        return;
+    }
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--record" | "--replay" | "--save-replay" | "--mic")
+    ) {
+        if let Some(why) = settings::readonly_reason(dry_run) {
+            println!("{}", json!({"done": false, "why": why}));
+            std::process::exit(1);
+        }
+        let want_wait = args.iter().any(|a| a == "--wait");
+        let cmd = match args[0].as_str() {
+            "--record" => format!(
+                "RECORD {}",
+                args.get(1)
+                    .filter(|a| !a.starts_with("--"))
+                    .map(String::as_str)
+                    .unwrap_or("toggle")
+            ),
+            "--replay" => format!(
+                "REPLAY {}",
+                args.get(1)
+                    .filter(|a| !a.starts_with("--"))
+                    .map(String::as_str)
+                    .unwrap_or("toggle")
+            ),
+            "--save-replay" => match args.get(1).filter(|a| !a.starts_with("--")) {
+                Some(s) => format!("SAVE {s}"),
+                None => "SAVE".to_string(),
+            },
+            "--mic" => format!(
+                "MIC {}",
+                args.get(1)
+                    .filter(|a| !a.starts_with("--"))
+                    .map(String::as_str)
+                    .unwrap_or("toggle")
+            ),
+            _ => unreachable!(),
+        };
+        for sock in [&panel_sock, &standalone_sock, &cap_sock] {
+            if let AskResult::Reply(r) = ipc::ask(sock, &cmd, Duration::from_secs(5)) {
+                println!("{r}");
+                if want_wait && args[0] == "--save-replay" {
+                    let ok = wait_for_save_completion(sock, Duration::from_secs(60));
+                    if !ok {
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+        }
+        println!(
+            "{}",
+            json!({"done": false, "why": "nfua-overlay-rs daemon is not running"})
+        );
+        std::process::exit(1);
+    }
+
+    let arg_val = |flag: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let shot_panel = arg_val("--shot").map(PathBuf::from);
+    let shot_splash = arg_val("--shot-splash").map(PathBuf::from);
+    let shot_hud = arg_val("--shot-hud").map(PathBuf::from);
+    let drawer_arg = arg_val("--drawer");
+    if shot_panel.is_some() || shot_splash.is_some() || shot_hud.is_some() {
+        std::process::exit(run_shot_mode(
+            shot_panel,
+            drawer_arg,
+            shot_splash,
+            shot_hud,
+            dry_run,
+        ));
+    }
+
+    let is_key_helper = args.iter().any(|a| a == "--key-helper");
+    let is_restart = args.iter().any(|a| a == "--restart");
+    let is_daemon = args.iter().any(|a| a == "--daemon") || is_key_helper;
+
+    if is_restart {
+        let _ = ipc::ask(&panel_sock, "QUIT", Duration::from_secs(2));
+        let _ = ipc::ask(&standalone_sock, "QUIT", Duration::from_secs(2));
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl {
+            if !matches!(
+                ipc::ask(&panel_sock, "PING", Duration::from_millis(100)),
+                AskResult::Reply(_)
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    if !standalone && !is_daemon {
+        if args.iter().any(|a| a == "--toggle")
+            && matches!(
+                ipc::ask(&panel_sock, "TOGGLE", Duration::from_millis(800)),
+                AskResult::Reply(_)
+            )
+        {
+            return;
+        }
+        if args.iter().any(|a| a == "--show")
+            && matches!(
+                ipc::ask(&panel_sock, "SHOW", Duration::from_millis(800)),
+                AskResult::Reply(_)
+            )
+        {
+            return;
+        }
+        if args.iter().any(|a| a == "--hide") {
+            let _ = ipc::ask(&panel_sock, "HIDE", Duration::from_millis(800));
+            return;
+        }
+        if args.iter().any(|a| a == "--hud-window")
+            && matches!(
+                ipc::ask(&panel_sock, "HUD_TOGGLE", Duration::from_millis(800)),
+                AskResult::Reply(_)
+            )
+        {
+            return;
+        }
+        if args.is_empty()
+            && matches!(
+                ipc::ask(&panel_sock, "SHOW", Duration::from_millis(800)),
+                AskResult::Reply(_)
+            )
+        {
+            return;
+        }
+    }
+
+    let start_hud = args.iter().any(|a| a == "--hud-window");
+    let start_vis = !is_daemon && !start_hud;
+    std::process::exit(run_daemon(
+        start_vis,
+        start_hud,
+        is_key_helper,
+        dry_run,
+        standalone,
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{BenchSettings, OverlaySettings};
+    use std::path::Path;
+
+    #[test]
+    fn test_settings_defaults_and_key_table() {
+        let kt = settings::key_table();
+        assert!(kt.get("replay_seconds").is_some());
+        assert!(kt.get("hud_preset").is_some());
+        assert!(kt.get("key_panel").is_some());
+        assert!(kt.get("key_save_replay").is_some());
+        assert!(kt.get("panel_corner").is_some());
+        assert!(kt.get("hotkeys_enabled").is_some());
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        assert_eq!(s.replay_seconds, 120);
+        assert_eq!(s.hud_preset, "pro");
+        assert_eq!(s.key_for("panel"), "Alt+Z");
+        assert_eq!(s.key_for("save_replay"), "Alt+F10");
+        assert_eq!(s.key_for("record"), "Alt+F9");
+        assert_eq!(s.key_for("fps"), "Alt+R");
+    }
+
+    #[test]
+    fn test_hud_presets_and_env_line() {
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        let env_pro = hud::env_line(&s, "pro").expect("pro env line");
+        assert!(env_pro.contains("fps"));
+        assert!(env_pro.contains("gpu_stats"));
+        assert!(!env_pro
+            .split(',')
+            .any(|p| p == "no_display" || p.starts_with("fps_limit=")));
+        let env_min = hud::env_line(&s, "minimal").expect("minimal env line");
+        assert!(env_min.contains("fps_only"));
+        assert!(hud::env_line(&s, "bogus").is_err());
+    }
+
+    #[test]
+    fn test_mango_conf_merge_preserves_user_keys() {
+        let old = "# user comment\nfps_limit=144\ncustom_key=42\n";
+        let ours = vec!["fps".into(), "fps_limit=60".into(), "gpu_stats".into()];
+        let live = BenchSettings {
+            fps_limit: 120,
+            vsync: "off".into(),
+        };
+        let merged = settings::merge_mango_text(old, &ours, Some(&live));
+        assert!(merged.contains("custom_key=42"));
+        assert!(merged.contains("fps_limit=120"));
+        assert!(merged.contains("vsync=1"));
+        assert!(merged.contains("gl_vsync=0"));
+        assert!(!merged.contains("fps_limit=60"));
+        assert!(merged.contains("gpu_stats"));
+    }
+
+    #[test]
+    fn test_panel_keyboard_navigation_and_drawers() {
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        let mut p = PanelState::new(s, None, 160.0);
+        assert_eq!(p.focus_key, "replay");
+        assert_eq!(p.auto_fps_cap(), 157);
+        assert_eq!(p.open_drawer, None);
+
+        let act = p.handle_key_name("Return");
+        assert_eq!(act, PanelAction::None);
+        assert_eq!(p.open_drawer, Some(Drawer::Replay));
+
+        let act2 = p.handle_key_name("Escape");
+        assert_eq!(act2, PanelAction::None);
+        assert_eq!(p.open_drawer, None);
+
+        let act3 = p.handle_key_name("Escape");
+        assert_eq!(act3, PanelAction::ClosePanel);
+
+        p.select_key("replay");
+        p.handle_key_name("Right");
+        assert_eq!(p.focus_key, "record");
+        p.handle_key_name("Right");
+        assert_eq!(p.focus_key, "fps_cap");
+        p.handle_key_name("Right");
+        assert_eq!(p.focus_key, "fps_cap_menu");
+        p.handle_key_name("Return");
+        assert_eq!(p.open_drawer, Some(Drawer::FpsCap));
+
+        p.select_key("fps_cap_spin");
+        p.fps_spin_val = 0;
+        p.handle_key_name("1");
+        p.handle_key_name("4");
+        p.handle_key_name("4");
+        assert_eq!(p.fps_spin_val, 144);
+        p.handle_key_name("BackSpace");
+        assert_eq!(p.fps_spin_val, 14);
+        p.handle_key_name("plus");
+        assert_eq!(p.fps_spin_val, 15);
+        p.handle_key_name("minus");
+        assert_eq!(p.fps_spin_val, 14);
+    }
+
+    #[test]
+    fn test_panel_readonly_gate() {
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        let mut p = PanelState::new(s, Some("Read-only test".into()), 60.0);
+        assert!(!p.is_enabled("fps_cap"));
+        assert!(!p.is_enabled("vsync"));
+        assert!(!p.is_enabled("mic"));
+        assert!(!p.is_enabled("hud_opacity_slider"));
+        assert!(!p.is_enabled("mic_gain_slider"));
+        assert!(!p.is_enabled("hud_scale_100"));
+        assert!(p.is_enabled("replay"));
+        assert!(p.is_enabled("settings"));
+        assert_eq!(p.press("vsync"), PanelAction::None);
+        assert_eq!(p.press("hud_scale_125"), PanelAction::None);
+    }
+
+    #[test]
+    fn test_c6_titanium_neon_palette_tokens() {
+        let dark = Palette::from_tokens(ModernTokens::from_mode_accent(false, "#3898ff"));
+        assert!(!dark.light);
+        assert_eq!(dark.tok.canvas, (0x06, 0x07, 0x09));
+        assert_eq!(dark.tok.sidebar, (0x0c, 0x0e, 0x13));
+        assert_eq!(dark.tok.card, (0x12, 0x15, 0x1c));
+        assert_eq!(dark.tok.card2, (0x1b, 0x20, 0x2b));
+        assert_eq!(dark.tok.border, (0x2c, 0x34, 0x45));
+        assert_eq!(dark.tok.border_strong, (0x4a, 0x57, 0x72));
+        assert_eq!(dark.tok.r_window, 14);
+        assert_eq!(dark.tok.r_card, 12);
+        assert_eq!(dark.tok.r_input, 10);
+        assert_eq!(dark.tok.r_pill, 999);
+
+        let light = Palette::from_tokens(ModernTokens::from_mode_accent(true, "#0078d7"));
+        assert!(light.light);
+        assert_eq!(light.tok.canvas, (0xf5, 0xf6, 0xf9));
+        assert_eq!(light.tok.card, (0xff, 0xff, 0xff));
+    }
+
+    #[test]
+    fn test_panel_exact_200pct_dimensions() {
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        let mut p = PanelState::new(s, None, 160.0);
+        let (w0, h0) = p.compute_size(2.0, true);
+        assert_eq!(w0, 1680);
+        assert!((380..=410).contains(&h0));
+        p.set_drawer(Some(Drawer::Replay));
+        let (w1, h1) = p.compute_size(2.0, true);
+        assert_eq!(w1, 1680);
+        assert_eq!(h1 - h0, 104);
+        p.set_drawer(Some(Drawer::Hud));
+        let (_, h2) = p.compute_size(2.0, true);
+        assert_eq!(h2 - h0, 172);
+    }
+
+    #[test]
+    fn test_splash_spec_all_kinds() {
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        let sp = SplashSpec::from_event(
+            "replay_saved",
+            &json!({"seconds": 120, "path": "/tmp/Game_Clip.mkv"}),
+            &s,
+        );
+        assert_eq!(sp.title, "Instant Replay saved");
+        assert_eq!(sp.subtitle, "Last 2 min \u{00b7} Game_Clip.mkv");
+        assert_eq!(sp.tone, "good");
+
+        let sp2 = SplashSpec::from_event("mic_muted", &json!({}), &s);
+        assert_eq!(sp2.title, "Mic muted");
+        assert_eq!(sp2.icon, "mic_off");
+        assert!(sp2.subtitle.contains("Alt+F8"));
+    }
+
+    #[test]
+    fn test_gpu_compact_text_format() {
+        let g = gpu::GpuStats {
+            name: "GeForce RTX 4070 Ti".into(),
+            temp: Some(52),
+            load: Some(24),
+            power: Some(115),
+            ..Default::default()
+        };
+        assert_eq!(
+            g.compact_text(),
+            "GeForce RTX 4070 Ti \u{00b7} 52 \u{00b0}C \u{00b7} 24 % \u{00b7} 115 W"
+        );
+    }
+
+    #[test]
+    fn test_format_helpers() {
+        assert_eq!(settings::format_mmss(0), "0:00");
+        assert_eq!(settings::format_mmss(125), "2:05");
+        assert_eq!(settings::format_short_len(120), "2m");
+        assert_eq!(settings::format_short_len(90), "1m 30s");
+        assert_eq!(settings::format_length_text(30), "30 s");
+        assert_eq!(settings::format_length_text(120), "2 min");
+        assert_eq!(settings::mango_key("Alt+Shift+F2"), "Alt_L+Shift_L+F2");
+        assert_eq!(settings::mango_key("Alt+R"), "Alt_L+r");
+    }
+
+    #[test]
+    fn test_gsr_argv_and_save_signals_parity() {
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        let argv = capture::build_gsr_argv(
+            &s,
+            (3840, 2160),
+            Path::new("/tmp/replay"),
+            Path::new("/tmp/rec"),
+            &["default_output|nfua-overlay-mic".into()],
+            120,
+        );
+        assert!(argv.windows(2).any(|w| w == ["-w", "focused"]));
+        assert!(argv.windows(2).any(|w| w == ["-s", "3840x2160"]));
+        assert!(argv.windows(2).any(|w| w == ["-f", "60"]));
+        assert!(argv.windows(2).any(|w| w == ["-k", "hevc"]));
+        assert!(argv.windows(2).any(|w| w == ["-bm", "cbr"]));
+        assert!(argv.windows(2).any(|w| w == ["-q", "35000"]));
+        assert!(argv.windows(2).any(|w| w == ["-c", "mkv"]));
+        assert!(argv.windows(2).any(|w| w == ["-r", "120"]));
+        assert!(argv.windows(2).any(|w| w == ["-o", "/tmp/replay"]));
+        assert!(argv.windows(2).any(|w| w == ["-ro", "/tmp/rec"]));
+        assert!(argv.windows(2).any(|w| w == ["-cursor", "yes"]));
+        assert!(argv.windows(2).any(|w| w == ["-ac", "aac"]));
+
+        assert_eq!(capture::gsr_save_signal(None, 120), libc::SIGUSR1);
+        assert_eq!(capture::gsr_save_signal(Some(120), 120), libc::SIGUSR1);
+        assert_eq!(capture::gsr_save_signal(Some(30), 120), libc::SIGRTMIN() + 2);
+        assert_eq!(capture::gsr_save_signal(Some(60), 120), libc::SIGRTMIN() + 3);
+    }
+
+    #[test]
+    fn test_ffmpeg_record_argv_parity() {
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        let argv = capture::build_ffmpeg_record_argv(
+            &s,
+            ":235",
+            (0, 0, 1920, 1080),
+            Path::new("/tmp/out.mkv"),
+        );
+        assert!(argv.windows(2).any(|w| w == ["-f", "x11grab"]));
+        assert!(argv.windows(2).any(|w| w == ["-video_size", "1920x1080"]));
+        assert!(argv.windows(2).any(|w| w == ["-i", ":235+0,0"]));
+        assert_eq!(argv.last().map(String::as_str), Some("/tmp/out.mkv"));
+    }
+
+    #[test]
+    fn test_status_pill_spec_recording_and_replay() {
+        assert!(StatusPillSpec::from_capture(false, false, false, 0, false, false, "top-right").is_none());
+        assert!(StatusPillSpec::from_capture(true, false, true, 5, false, false, "off").is_none());
+        let rec = StatusPillSpec::from_capture(true, false, true, 65, true, false, "top-right")
+            .expect("recording pill");
+        assert_eq!(rec.mode_str(), "recording");
+        assert_eq!(rec.status_text(), "REC 1:05");
+        assert_eq!(rec.full_label(), "REC 1:05 \u{00b7} MIC");
+
+        let rec_muted = StatusPillSpec::from_capture(true, false, true, 12, true, true, "top-right")
+            .expect("recording muted pill");
+        assert_eq!(rec_muted.full_label(), "REC 0:12 \u{00b7} MIC OFF");
+
+        let rep = StatusPillSpec::from_capture(false, true, true, 0, false, false, "top-right")
+            .expect("replay pill");
+        assert_eq!(rep.mode_str(), "replay");
+        assert_eq!(rep.full_label(), "REPLAY");
+    }
+
+    #[test]
+    fn test_plan_json_and_privacy_storage_settings() {
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        assert!(s.desktop_capture);
+        assert_eq!(s.max_disk_gb, 0);
+        let plan = build_plan_json(&s);
+        assert_eq!(plan["fps"], 60);
+        assert_eq!(plan["codec"], "hevc");
+        assert_eq!(plan["desktop_capture"], true);
+        assert!(plan["gsr_argv"].is_array());
+        assert!(plan["ffmpeg_argv"].is_array());
+    }
+}

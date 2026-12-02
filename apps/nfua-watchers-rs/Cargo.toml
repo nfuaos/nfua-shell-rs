@@ -1,0 +1,42 @@
+[package]
+name = "nfua-watchers-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Six drop-in Rust headless background watchers for NFUA OS"
+
+[lib]
+name = "nfua_watchers_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nfua-fmproxy-rs"
+path = "src/bin/nfua-fmproxy-rs.rs"
+
+[[bin]]
+name = "nfua-powerd-rs"
+path = "src/bin/nfua-powerd-rs.rs"
+
+[[bin]]
+name = "nfua-lockscreend-rs"
+path = "src/bin/nfua-lockscreend-rs.rs"
+
+[[bin]]
+name = "nfua-devicesd-rs"
+path = "src/bin/nfua-devicesd-rs.rs"
+
+[[bin]]
+name = "nfua-steamwatch-rs"
+path = "src/bin/nfua-steamwatch-rs.rs"
+
+[[bin]]
+name = "nfua-evtwatch-rs"
+path = "src/bin/nfua-evtwatch-rs.rs"
+
+[dependencies]
+nfua-common-rs = { path = "../../crates/nfua-common-rs" }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zbus.workspace = true

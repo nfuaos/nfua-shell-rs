@@ -1,0 +1,127 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nfua-common-rs",
+    "apps/nfua-osd-rs",
+    "apps/nfua-searchd-rs",
+    "apps/nfua-watchers-rs",
+    "apps/nfua-alttab-rs",
+    "apps/nfua-cad-rs",
+    "apps/nfua-presets-rs",
+    "apps/nfua-snip-rs",
+    "apps/nfua-clipboard-rs",
+    "apps/nfua-desktop-rs",
+    "apps/nfua-actioncenter-rs",
+    "apps/nfua-startmenu-rs",
+    "apps/nfua-taskbar-rs",
+    "apps/nfua-taskmgr-rs",
+    "apps/nfua-photoviewer-rs",
+    "apps/nfua-project-rs",
+    "apps/nfua-search-ui-rs",
+    "apps/nfua-polkit-agent-rs",
+    "apps/nfua-network-agent-rs",
+    "apps/nfua-phonelink-rs",
+    "apps/nfua-explorer-rs",
+    "apps/nfua-settings-rs",
+    "apps/nfua-terminal-rs",
+    "apps/nfua-filedialog-rs",
+    "apps/nfua-run-rs",
+    "apps/nfua-notepad-rs",
+    "apps/nfua-calc-rs",
+    "apps/nfua-overlay-rs",
+    "apps/nfua-gamemode-rs",
+    "apps/nfua-games-rs",
+    "apps/nfua-install-rs",
+    "apps/nfua-greeter-rs",
+    "apps/nfua-paint-rs",
+    "apps/nfua-clock-rs",
+    "apps/nfua-sticky-rs",
+    "apps/nfua-sound-rs",
+    "apps/nfua-commander-rs",
+    "apps/nfua-resmon-rs",
+    "apps/nfua-programs-rs",
+    "apps/nfua-services-rs",
+    "apps/nfua-devmgr-rs",
+    "apps/nfua-diskmgmt-rs",
+    "apps/nfua-eventviewer-rs",
+    "apps/nfua-regedit-rs",
+    "apps/nfua-msinfo-rs",
+    "apps/nfua-sysprop-rs",
+    "apps/nfua-accounts-rs",
+    "apps/nfua-firewall-rs",
+    "apps/nfua-sharing-rs",
+    "apps/nfua-tasksched-rs",
+    "apps/nfua-fontmgr-rs",
+    "apps/nfua-compmgmt-rs",
+    "apps/nfua-power-rs",
+    "apps/nfua-cleanup-rs",
+    "apps/nfua-backup-rs",
+    "apps/nfua-restore-rs",
+    "apps/nfua-welcome-rs",
+    "apps/nfua-edge-grab-rs",
+    "apps/nfua-window-memory-rs",
+    "apps/nfua-macros-rs",
+    "apps/nfua-devices-rs",
+    "apps/nfua-network-rs",
+    "apps/nfua-security-rs",
+    "apps/nfua-startup-rs",
+    "apps/nfua-studio-rs",
+    "apps/nfua-keybinder-rs",
+    "apps/nfua-import-rs",
+    "apps/nfua-hwsetup-rs",
+    "apps/nfua-syscheck-rs",
+    "apps/nfua-shell-rs",
+    "apps/nfua-shell-bin",
+    "apps/nfua-bench-rs",
+    "apps/nfua-voice-rs",
+    "apps/nfua-lockscreen-rs",
+    "apps/nfua-tray-rs",
+    "apps/nfua-recorder-rs",
+    "apps/nfua-pdf-rs",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["NFUA OS Contributors"]
+
+[workspace.dependencies]
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+x11rb = { version = "0.13", default-features = false, features = ["randr", "shm", "composite", "damage", "render", "shape", "xtest", "xinput", "res", "xfixes"] }
+tiny-skia = "0.11"
+swash = "0.2"
+png = "0.17"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico"] }
+resvg = { version = "0.46", default-features = false }
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.release.package.nfua-desktop-rs]
+opt-level = 3
+
+[profile.release.package.nfua-photoviewer-rs]
+opt-level = 3
+
+[profile.release.package.nfua-taskmgr-rs]
+opt-level = 3
+
+[profile.release.package.nfua-explorer-rs]
+opt-level = 3
+
+[profile.release.package.nfua-settings-rs]
+opt-level = 3
+
+[profile.release.package.nfua-terminal-rs]
+opt-level = 3
+
+[profile.release.package.nfua-pdf-rs]
+opt-level = 3

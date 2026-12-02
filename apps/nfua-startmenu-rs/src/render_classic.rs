@@ -1,0 +1,1200 @@
+//! Exact 1:1 Classic 2-Column Start Menu renderer (Dark + Light + Black left-pane modes).
+
+use nfua_common_rs::scrollbar::VScrollbar;
+use nfua_common_rs::shm_surface::ShmSurface;
+use nfua_common_rs::text::{FontRole, TextEngine};
+use nfua_common_rs::theme::{self, ThemeMode};
+
+use crate::catalog::{
+    app_has_sub, ordered_all_categories, ordered_folder_apps, DesktopApp, IconCache, NfuaOsLink,
+    Rgb, SearchHit, NFUA_OS_LINKS,
+};
+use crate::flyout::FlyoutKind;
+use crate::gfx::{
+    blend_rgb, draw_app_icon, draw_category_icon, draw_classic_magnifier, draw_link_icon,
+    draw_rounded_rect, draw_search_input_text, draw_stops_vgradient, draw_text_centered_v,
+    draw_triangle, draw_vertical_gradient, SearchTextMetrics,
+};
+use crate::settings::{display_user_raw, MenuSettings};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageMode {
+    Home,
+    AllPrograms,
+    Search,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitCursor {
+    Arrow,
+    Pointer,
+    Text,
+}
+
+#[derive(Debug, Clone)]
+pub enum HitAction {
+    LaunchApp(String),
+    LaunchSearch(SearchHit),
+    OpenRecentFile(String),
+    ToggleAllPrograms,
+    ToggleFullGrid,
+    ToggleCategory(String),
+    OpenLink(&'static str),
+    OpenFolder(String),
+    CloseFolder,
+    UngroupFolder(String),
+    FocusFolderRename,
+    RightItem(String),
+    RecentItemsMenu,
+    ControlPanelMenu,
+    PowerMain,
+    PowerMenu,
+    FocusSearch,
+    AccountButton,
+    Scrollbar,
+}
+
+#[derive(Debug, Clone)]
+pub struct HitBox {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub action: HitAction,
+    pub cursor: HitCursor,
+    /// Optional tile index on Modern Pinned Grid for drag-reorder/group
+    pub tile_idx: Option<usize>,
+    /// Optional folder id when inside FolderOverlay
+    pub folder_id: Option<String>,
+    /// Optional hover tooltip text (Modern tiles, footer icons, recent files)
+    pub tooltip: Option<String>,
+}
+
+impl HitBox {
+    pub fn new(x: i32, y: i32, w: i32, h: i32, action: HitAction, cursor: HitCursor) -> Self {
+        Self {
+            x,
+            y,
+            w,
+            h,
+            action,
+            cursor,
+            tile_idx: None,
+            folder_id: None,
+            tooltip: None,
+        }
+    }
+
+    pub fn with_tooltip(mut self, tip: impl Into<String>) -> Self {
+        let s = tip.into();
+        if !s.is_empty() {
+            self.tooltip = Some(s);
+        }
+        self
+    }
+
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ClassicPalette {
+    pub is_light_left: bool,
+    pub left_bg: Rgb,
+    pub left_text: Rgb,
+    pub left_dim: Rgb,
+    pub left_arrow: Rgb,
+    pub left_line: Rgb,
+    pub left_border: Rgb,
+    pub left_sel: Rgb,
+    pub left_sel_border: Rgb,
+    pub hl_top: Rgb,
+    pub hl_bottom: Rgb,
+    pub hl_border: Rgb,
+    pub field_bg: Rgb,
+    pub field_text: Rgb,
+    pub field_dk: Rgb,
+    pub field_lt: Rgb,
+    pub field_focus: Option<Rgb>,
+    pub field_placeholder: Rgb,
+    pub ring: Rgb,
+    pub glyph_handle: Rgb,
+    pub band: Option<(Rgb, Rgb)>,
+    pub right_bg: Rgb,
+    pub right_text: Rgb,
+    pub right_hot: Rgb,
+    pub right_hot_border: Rgb,
+    pub right_sep: Rgb,
+    pub small_arrow: Rgb,
+    pub frame_out: Rgb,
+    pub frame_in: Rgb,
+    pub pane_rim: Rgb,
+    pub btn_stops: [(f32, u8); 4],
+    pub btn_hot_stops: [(f32, u8); 4],
+    pub btn_side: Rgb,
+    pub btn_side_hot: Rgb,
+    pub btn_top: Rgb,
+    pub btn_top_hot: Rgb,
+    pub btn_bottom: Rgb,
+    pub btn_box: Rgb,
+}
+
+pub fn build_classic_palette(mode: ThemeMode, left_setting: &str, accent: Rgb) -> ClassicPalette {
+    let dark_shell = mode == ThemeMode::Dark;
+    let left_mode = match left_setting {
+        "light" => "light",
+        "dark" => "dark",
+        "black" => "black",
+        _ => {
+            if dark_shell {
+                "dark"
+            } else {
+                "light"
+            }
+        }
+    };
+
+    let (
+        is_light_left,
+        left_bg,
+        left_text,
+        left_dim,
+        left_arrow,
+        left_line,
+        left_border,
+        left_sel,
+        left_sel_border,
+        field_bg,
+        field_text,
+        field_dk,
+        field_lt,
+        field_focus,
+        field_placeholder,
+        ring,
+        glyph_handle,
+        band,
+    ) = match left_mode {
+        "light" => (
+            true,
+            (0xff, 0xff, 0xff),
+            (0x14, 0x14, 0x14),
+            (0x60, 0x60, 0x60),
+            (0x46, 0x46, 0x46),
+            (0xc3, 0xdc, 0xf6),
+            (0x3a, 0x3a, 0x3a),
+            (0xd3, 0xe5, 0xfa),
+            (0x7d, 0xa2, 0xce),
+            (0xff, 0xff, 0xff),
+            (0x14, 0x14, 0x14),
+            (0x64, 0x64, 0x64),
+            (0x93, 0x93, 0x93),
+            None,
+            (0x6d, 0x6d, 0x6d),
+            (0x1c, 0x83, 0xc9),
+            (0x21, 0x4c, 0x8d),
+            Some(((0xcc, 0xd9, 0xea), (0xf1, 0xf5, 0xfb))),
+        ),
+        "black" => (
+            false,
+            (0x00, 0x00, 0x00),
+            (0xff, 0xff, 0xff),
+            (0xc8, 0xc8, 0xc8),
+            (0xff, 0xff, 0xff),
+            (0x3a, 0x3a, 0x3a),
+            (0x4a, 0x4a, 0x4a),
+            (0x2b, 0x2b, 0x2b),
+            (0x6a, 0x6a, 0x6a),
+            (0x00, 0x00, 0x00),
+            (0xff, 0xff, 0xff),
+            (0x6a, 0x6a, 0x6a),
+            (0x6a, 0x6a, 0x6a),
+            None,
+            (0xcd, 0xcd, 0xcd),
+            (0xff, 0xff, 0xff),
+            (0xff, 0xff, 0xff),
+            None,
+        ),
+        _ => {
+            let safe_accent = theme::ensure_visible_on_bg(accent, (0x2b, 0x2b, 0x2b), 3.5);
+            (
+                false,
+                (0x2b, 0x2b, 0x2b),
+                (0xff, 0xff, 0xff),
+                (0xb9, 0xb9, 0xb9),
+                (0xd6, 0xd6, 0xd6),
+                (0x3d, 0x3d, 0x3d),
+                (0x46, 0x46, 0x46),
+                blend_rgb(safe_accent, (0x2b, 0x2b, 0x2b), 0.25),
+                blend_rgb(safe_accent, (0x2b, 0x2b, 0x2b), 0.75),
+                (0x1f, 0x1f, 0x1f),
+                (0xff, 0xff, 0xff),
+                (0x6b, 0x6b, 0x6b),
+                (0x6b, 0x6b, 0x6b),
+                Some(blend_rgb((0xff, 0xff, 0xff), safe_accent, 0.15)),
+                (0xa9, 0xa9, 0xa9),
+                (0xd6, 0xd6, 0xd6),
+                (0xd6, 0xd6, 0xd6),
+                None,
+            )
+        }
+    };
+
+    if dark_shell {
+        ClassicPalette {
+            is_light_left,
+            left_bg,
+            left_text,
+            left_dim,
+            left_arrow,
+            left_line,
+            left_border,
+            left_sel,
+            left_sel_border,
+            hl_top: (0xec, 0xf4, 0xfd),
+            hl_bottom: (0xd3, 0xe5, 0xfa),
+            hl_border: (0x7d, 0xa2, 0xce),
+            field_bg,
+            field_text,
+            field_dk,
+            field_lt,
+            field_focus,
+            field_placeholder,
+            ring,
+            glyph_handle,
+            band,
+            right_bg: (0x22, 0x22, 0x22),
+            right_text: (0xff, 0xff, 0xff),
+            right_hot: (0x11, 0x11, 0x11),
+            right_hot_border: (0x96, 0x96, 0x96),
+            right_sep: (0x70, 0x70, 0x70),
+            small_arrow: (0xe6, 0xe6, 0xe6),
+            frame_out: (0x12, 0x12, 0x12),
+            frame_in: (0x61, 0x61, 0x61),
+            pane_rim: (0x7c, 0x7c, 0x7c),
+            btn_stops: [(0.0, 80), (0.06, 63), (0.55, 24), (1.0, 27)],
+            btn_hot_stops: [(0.0, 120), (0.06, 96), (0.55, 52), (1.0, 58)],
+            btn_side: (0x57, 0x57, 0x57),
+            btn_side_hot: (0x96, 0x96, 0x96),
+            btn_top: (0x8a, 0x8a, 0x8a),
+            btn_top_hot: (0xbe, 0xbe, 0xbe),
+            btn_bottom: (0x3c, 0x3c, 0x3c),
+            btn_box: (0x14, 0x14, 0x14),
+        }
+    } else {
+        ClassicPalette {
+            is_light_left,
+            left_bg,
+            left_text,
+            left_dim,
+            left_arrow,
+            left_line,
+            left_border,
+            left_sel,
+            left_sel_border,
+            hl_top: (0xec, 0xf4, 0xfd),
+            hl_bottom: (0xd3, 0xe5, 0xfa),
+            hl_border: (0x7d, 0xa2, 0xce),
+            field_bg,
+            field_text,
+            field_dk,
+            field_lt,
+            field_focus,
+            field_placeholder,
+            ring,
+            glyph_handle,
+            band,
+            right_bg: (0xe6, 0xe6, 0xe6),
+            right_text: (0x00, 0x00, 0x00),
+            right_hot: (0xcc, 0xe8, 0xff),
+            right_hot_border: (0x99, 0xd1, 0xff),
+            right_sep: (0xb4, 0xb4, 0xb4),
+            small_arrow: (0x30, 0x30, 0x30),
+            frame_out: (0x8a, 0x8a, 0x8a),
+            frame_in: (0xff, 0xff, 0xff),
+            pane_rim: (0xc0, 0xc0, 0xc0),
+            btn_stops: [(0.0, 252), (0.06, 245), (0.55, 230), (1.0, 224)],
+            btn_hot_stops: [(0.0, 236), (0.06, 228), (0.55, 208), (1.0, 212)],
+            btn_side: (0xad, 0xad, 0xad),
+            btn_side_hot: (0x7a, 0x7a, 0x7a),
+            btn_top: (0xff, 0xff, 0xff),
+            btn_top_hot: (0xf0, 0xf0, 0xf0),
+            btn_bottom: (0xbc, 0xbc, 0xbc),
+            btn_box: (0x7a, 0x7a, 0x7a),
+        }
+    }
+}
+
+fn draw_left_highlight(surface: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, pal: &ClassicPalette, scale: f32) {
+    if pal.is_light_left {
+        draw_vertical_gradient(surface, x + 1, y + 1, (w - 2).max(1), (h - 2).max(1), pal.hl_top, pal.hl_bottom);
+        draw_rounded_rect(surface, x, y, w, h, 3.0 * scale, pal.hl_bottom, Some((pal.hl_border, 1.0)));
+        // Overpaint smooth vertical gradient inside the rounded highlight
+        draw_vertical_gradient(surface, x + 2, y + 2, (w - 4).max(1), (h - 4).max(1), pal.hl_top, pal.hl_bottom);
+    } else {
+        surface.fill_rect(x, y, w, h, pal.left_sel);
+        surface.stroke_rect(x, y, w, h, 1, pal.left_sel_border);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_classic(
+    surface: &mut ShmSurface,
+    engine: &mut Option<TextEngine>,
+    icons: &mut IconCache,
+    cfg: &MenuSettings,
+    theme_mode: ThemeMode,
+    accent: Rgb,
+    scale: f32,
+    page: PageMode,
+    search_query: &str,
+    search_cursor: usize,
+    search_sel: Option<(usize, usize)>,
+    search_hits: &[SearchHit],
+    pinned_apps: &[DesktopApp],
+    recent_apps: &[DesktopApp],
+    all_apps: &[DesktopApp],
+    expanded_category: Option<&str>,
+    scroll_offset: usize,
+    selected_idx: Option<usize>,
+    hover_idx: Option<usize>,
+    active_flyout: Option<&FlyoutKind>,
+    dragging_scrollbar: bool,
+    hit_boxes: &mut Vec<HitBox>,
+    search_metrics: &mut SearchTextMetrics,
+    out_scrollbar: &mut Option<VScrollbar>,
+) {
+    let pal = build_classic_palette(theme_mode, &cfg.left_theme, accent);
+    let w = surface.width() as i32;
+    let h = surface.height() as i32;
+    let p = |v: i32| (v as f32 * scale).round() as i32;
+
+    let h_log = (h as f32 / scale).round() as i32;
+    let dh_log = h_log - 443;
+    let right_w_log = cfg.right_width;
+    let left_w_log = (cfg.width - right_w_log - 6).max(200);
+    let rx_log = 4 + left_w_log + 1;
+
+    // Exact Python `_layout(H)` coordinates in logical px:
+    let lp_x = p(4);
+    let lp_y = p(4);
+    let lp_w = p(left_w_log);
+    let lp_h = p(436 + dh_log).min(h - p(7));
+
+    let allp_h_log = cfg.row_height;
+    let list_x = p(5);
+    let list_y = p(5);
+    let list_w = p(left_w_log - 2);
+    let list_h_log = (356 + dh_log - (allp_h_log - 30)).max(120);
+    let allp_y_log = 5 + list_h_log + 1;
+    let allp_y = p(allp_y_log);
+    let allp_h = p(allp_h_log);
+    let band_y = p(allp_y_log + allp_h_log);
+    let bottom_y_log = 405 + dh_log;
+    let bottom_y = p(bottom_y_log);
+
+    // 1. Right pane & outer frame (exact 1-device-px cosmetic borders)
+    surface.clear(pal.right_bg);
+    surface.stroke_rect(0, 0, w, h, 1, pal.frame_out);
+    surface.stroke_rect(1, 1, w - 2, h - 2, 1, pal.frame_in);
+
+    // 2. Left pane background + exact 1-device-px double border (`pane_rim` outside + `left_border` inside)
+    surface.fill_rect(lp_x, lp_y, lp_w, lp_h, pal.left_bg);
+    surface.stroke_rect(lp_x - 1, lp_y - 1, lp_w + 2, lp_h + 2, 1, pal.pane_rim);
+    surface.stroke_rect(lp_x, lp_y, lp_w, lp_h, 1, pal.left_border);
+
+    // 3. Light theme bottom strip behind search box (5 device px fade + band), or 1px separator line in dark/black
+    if let Some((b_top, b_col)) = pal.band {
+        let fade_h = (2.5 * scale).round().max(3.0) as i32;
+        draw_vertical_gradient(surface, lp_x + 1, band_y, lp_w - 2, fade_h, b_top, b_col);
+        let rem_h = (lp_y + lp_h - 1 - (band_y + fade_h)).max(0);
+        if rem_h > 0 {
+            surface.fill_rect(lp_x + 1, band_y + fade_h, lp_w - 2, rem_h, b_col);
+        }
+    } else {
+        surface.fill_rect(list_x + p(4), band_y, list_w - p(9), 1, pal.left_line);
+    }
+
+    // Horizontal 1-device-px line above All Programs
+    surface.fill_rect(list_x + p(4), allp_y - 1, list_w - p(9), 1, pal.left_line);
+
+    let f_lpx = cfg.font_px as f32;
+    let sm_lpx = (cfg.font_px - 2).max(10) as f32;
+
+    // 4. Left Pane List Content (Home / All Programs / Search)
+    let list_bottom = allp_y - 2;
+
+    match page {
+        PageMode::Home => {
+            let row_h = p(cfg.row_height);
+            let ico = p(cfg.icon_size);
+            let mut cy = list_y;
+
+            for app in pinned_apps {
+                if cy + row_h > list_bottom {
+                    break;
+                }
+                let idx = hit_boxes.len();
+                let is_fly_owner = active_flyout == Some(&FlyoutKind::AppJumpList(app.id.clone()));
+                let hot = hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner;
+                if hot {
+                    draw_left_highlight(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
+                }
+                let ix = list_x + p(4);
+                let iy = cy + (row_h - ico) / 2;
+                draw_app_icon(surface, icons, engine, &app.icon, &app.name, ix, iy, ico, scale);
+                let has_sub = app_has_sub(app, all_apps);
+                let tx_max = list_x + list_w - p(if has_sub { 18 } else { 6 });
+                draw_text_centered_v(
+                    surface,
+                    engine,
+                    ix + ico + p(6),
+                    cy,
+                    row_h,
+                    tx_max,
+                    &app.name,
+                    f_lpx,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.left_text,
+                );
+                if has_sub {
+                    draw_triangle(
+                        surface,
+                        (list_x + list_w - p(11)) as f32,
+                        cy as f32 + row_h as f32 * 0.5,
+                        true,
+                        4.0 * scale,
+                        pal.left_arrow,
+                    );
+                }
+                hit_boxes.push(HitBox::new(
+                    list_x,
+                    cy,
+                    list_w,
+                    row_h,
+                    HitAction::LaunchApp(app.id.clone()),
+                    HitCursor::Arrow,
+                ));
+                cy += row_h;
+            }
+
+            if !pinned_apps.is_empty() && !recent_apps.is_empty() && cy + p(3) < list_bottom {
+                surface.fill_rect(list_x + p(4), cy + p(1), list_w - p(9), 1, pal.left_line);
+                cy += p(3);
+            }
+
+            for app in recent_apps {
+                if cy + row_h > list_bottom {
+                    break;
+                }
+                let idx = hit_boxes.len();
+                let is_fly_owner = active_flyout == Some(&FlyoutKind::AppJumpList(app.id.clone()));
+                let hot = hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner;
+                if hot {
+                    draw_left_highlight(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
+                }
+                let ix = list_x + p(4);
+                let iy = cy + (row_h - ico) / 2;
+                draw_app_icon(surface, icons, engine, &app.icon, &app.name, ix, iy, ico, scale);
+                let has_sub = app_has_sub(app, all_apps);
+                let tx_max = list_x + list_w - p(if has_sub { 18 } else { 6 });
+                draw_text_centered_v(
+                    surface,
+                    engine,
+                    ix + ico + p(6),
+                    cy,
+                    row_h,
+                    tx_max,
+                    &app.name,
+                    f_lpx,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.left_text,
+                );
+                if has_sub {
+                    draw_triangle(
+                        surface,
+                        (list_x + list_w - p(11)) as f32,
+                        cy as f32 + row_h as f32 * 0.5,
+                        true,
+                        4.0 * scale,
+                        pal.left_arrow,
+                    );
+                }
+                hit_boxes.push(HitBox::new(
+                    list_x,
+                    cy,
+                    list_w,
+                    row_h,
+                    HitAction::LaunchApp(app.id.clone()),
+                    HitCursor::Arrow,
+                ));
+                cy += row_h;
+            }
+        }
+        PageMode::AllPrograms => {
+            let row_h = p(cfg.row_list);
+            let ico = p(cfg.icon_list);
+
+            // Build flat rows list matching Python `startmenu.menu` + `all_order` + `folder_order`,
+            // while ALWAYS keeping `NFUA OS Links` pinned at the very bottom above Back!
+            let ordered_cats = ordered_all_categories(all_apps, &cfg.all_order);
+
+            enum AllRow<'a> {
+                Cat(String),
+                App(&'a DesktopApp),
+                LinksHeader,
+                Link(&'static NfuaOsLink),
+            }
+
+            let mut rows: Vec<AllRow<'_>> = Vec::new();
+            for cat in &ordered_cats {
+                rows.push(AllRow::Cat(cat.clone()));
+                if expanded_category == Some(cat.as_str()) {
+                    for a in ordered_folder_apps(cat, all_apps, &cfg.folder_order) {
+                        rows.push(AllRow::App(a));
+                    }
+                }
+            }
+            // NFUA OS Links ALWAYS pinned at bottom above Back
+            rows.push(AllRow::LinksHeader);
+            if expanded_category == Some("NFUA OS Links") {
+                for lk in NFUA_OS_LINKS {
+                    rows.push(AllRow::Link(lk));
+                }
+            }
+
+            let max_vis = ((list_bottom - list_y) / row_h).max(1) as usize;
+            let clamped_off = scroll_offset.min(rows.len().saturating_sub(max_vis));
+            let need_sb = rows.len() > max_vis;
+            let eff_w = if need_sb { list_w - p(10) } else { list_w };
+
+            let mut cy = list_y;
+            for row in rows.iter().skip(clamped_off).take(max_vis) {
+                let idx = hit_boxes.len();
+                let is_fly_owner = match (row, active_flyout) {
+                    (AllRow::Cat(cat), Some(FlyoutKind::AllProgramsFolder(fc))) => cat == fc,
+                    (AllRow::LinksHeader, Some(FlyoutKind::AllProgramsFolder(fc))) => {
+                        fc == "NFUA OS Links"
+                    }
+                    _ => false,
+                };
+                let hot = hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner;
+                if hot {
+                    draw_left_highlight(surface, list_x + 1, cy, eff_w - 2, row_h, &pal, scale);
+                }
+                match row {
+                    AllRow::Cat(cat) => {
+                        let ix = list_x + p(4);
+                        let iy = cy + (row_h - ico) / 2;
+                        draw_category_icon(surface, icons, cat, &cfg.category_icons, ix, iy, ico);
+                        draw_text_centered_v(
+                            surface,
+                            engine,
+                            ix + ico + p(6),
+                            cy,
+                            row_h,
+                            list_x + eff_w - p(16),
+                            cat,
+                            f_lpx,
+                            scale,
+                            FontRole::UiRegular,
+                            pal.left_text,
+                        );
+                        draw_triangle(
+                            surface,
+                            (list_x + eff_w - p(11)) as f32,
+                            cy as f32 + row_h as f32 * 0.5,
+                            true,
+                            3.5 * scale,
+                            pal.left_arrow,
+                        );
+                        hit_boxes.push(HitBox::new(
+                            list_x,
+                            cy,
+                            eff_w,
+                            row_h,
+                            HitAction::ToggleCategory(cat.clone()),
+                            HitCursor::Arrow,
+                        ));
+                    }
+                    AllRow::App(app) => {
+                        let ix = list_x + p(20);
+                        let iy = cy + (row_h - ico) / 2;
+                        draw_app_icon(surface, icons, engine, &app.icon, &app.name, ix, iy, ico, scale);
+                        draw_text_centered_v(
+                            surface,
+                            engine,
+                            ix + ico + p(6),
+                            cy,
+                            row_h,
+                            list_x + eff_w - p(6),
+                            &app.name,
+                            f_lpx,
+                            scale,
+                            FontRole::UiRegular,
+                            pal.left_text,
+                        );
+                        hit_boxes.push(HitBox::new(
+                            list_x,
+                            cy,
+                            eff_w,
+                            row_h,
+                            HitAction::LaunchApp(app.id.clone()),
+                            HitCursor::Arrow,
+                        ));
+                    }
+                    AllRow::LinksHeader => {
+                        let ix = list_x + p(4);
+                        let iy = cy + (row_h - ico) / 2;
+                        // Strict 90-degree sharp NFUA 3x3 emblem!
+                        surface.draw_nfua_logo_3x3(ix, iy, ico);
+                        draw_text_centered_v(
+                            surface,
+                            engine,
+                            ix + ico + p(6),
+                            cy,
+                            row_h,
+                            list_x + eff_w - p(16),
+                            "NFUA OS Links",
+                            f_lpx,
+                            scale,
+                            FontRole::UiRegular,
+                            pal.left_text,
+                        );
+                        draw_triangle(
+                            surface,
+                            (list_x + eff_w - p(11)) as f32,
+                            cy as f32 + row_h as f32 * 0.5,
+                            true,
+                            3.5 * scale,
+                            pal.left_arrow,
+                        );
+                        hit_boxes.push(HitBox::new(
+                            list_x,
+                            cy,
+                            eff_w,
+                            row_h,
+                            HitAction::ToggleCategory("NFUA OS Links".into()),
+                            HitCursor::Arrow,
+                        ));
+                    }
+                    AllRow::Link(link) => {
+                        let ix = list_x + p(20);
+                        let iy = cy + (row_h - ico) / 2;
+                        draw_link_icon(surface, icons, engine, link, ix, iy, ico, scale);
+                        draw_text_centered_v(
+                            surface,
+                            engine,
+                            ix + ico + p(6),
+                            cy,
+                            row_h,
+                            list_x + eff_w - p(6),
+                            link.label,
+                            f_lpx,
+                            scale,
+                            FontRole::UiRegular,
+                            pal.left_text,
+                        );
+                        hit_boxes.push(HitBox::new(
+                            list_x,
+                            cy,
+                            eff_w,
+                            row_h,
+                            HitAction::OpenLink(link.url),
+                            HitCursor::Arrow,
+                        ));
+                    }
+                }
+                cy += row_h;
+            }
+
+            if need_sb {
+                let sb_w = p(8).max(6);
+                let sb_x = list_x + list_w - sb_w;
+                let track_h = (list_bottom - list_y).max(20);
+                let min_hit_w = p(14).max(14);
+                if let Some(sb) = VScrollbar::from_counts(
+                    sb_x,
+                    list_y,
+                    sb_w,
+                    track_h,
+                    max_vis as i32,
+                    rows.len() as i32,
+                    clamped_off as i32,
+                    p(24),
+                    min_hit_w,
+                ) {
+                    let sb_idx = hit_boxes.len();
+                    let active = dragging_scrollbar || hover_idx == Some(sb_idx);
+                    let track_col = if pal.is_light_left { (0xf0, 0xf0, 0xf0) } else { pal.left_bg };
+                    let handle_col = if active {
+                        if pal.is_light_left { (0x98, 0x98, 0x98) } else { (0x7a, 0x7a, 0x7a) }
+                    } else if pal.is_light_left {
+                        (0xcd, 0xcd, 0xcd)
+                    } else {
+                        (0x4f, 0x4f, 0x4f)
+                    };
+                    surface.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, track_col);
+                    surface.fill_rect(sb.track_x + 1, sb.thumb_y, sb.track_w - 2, sb.thumb_h, handle_col);
+                    hit_boxes.push(HitBox::new(
+                        sb.hit_x,
+                        sb.track_y,
+                        sb.hit_w,
+                        sb.track_h,
+                        HitAction::Scrollbar,
+                        HitCursor::Pointer,
+                    ));
+                    *out_scrollbar = Some(sb);
+                }
+            }
+        }
+        PageMode::Search => {
+            let row_h = p(cfg.row_list.max(26));
+            let hdr_h = p(22);
+            let ico = p(cfg.icon_list);
+            let hdr_col = if pal.is_light_left { (0x1e, 0x32, 0x87) } else { pal.left_dim };
+
+            if search_hits.is_empty() {
+                draw_text_centered_v(
+                    surface,
+                    engine,
+                    list_x + p(6),
+                    list_y,
+                    hdr_h,
+                    list_x + list_w - p(6),
+                    &format!("No matches for \"{search_query}\""),
+                    sm_lpx,
+                    scale,
+                    FontRole::UiBold,
+                    hdr_col,
+                );
+            } else {
+                enum SearchRow<'a> {
+                    Header(String),
+                    Hit(&'a SearchHit),
+                }
+                let mut rows: Vec<SearchRow<'_>> = Vec::new();
+                let mut i = 0usize;
+                while i < search_hits.len() {
+                    let g = search_hits[i].group.as_str();
+                    let mut end = i + 1;
+                    while end < search_hits.len() && search_hits[end].group.as_str() == g {
+                        end += 1;
+                    }
+                    let g_label = if g.is_empty() { "Results" } else { g };
+                    rows.push(SearchRow::Header(format!("{g_label} ({})", end - i)));
+                    for hit in &search_hits[i..end] {
+                        rows.push(SearchRow::Hit(hit));
+                    }
+                    i = end;
+                }
+
+                let max_vis = ((list_bottom - list_y) / row_h).max(1) as usize;
+                let clamped_off = scroll_offset.min(rows.len().saturating_sub(max_vis));
+                let need_sb = rows.len() > max_vis;
+                let eff_w = if need_sb { list_w - p(10) } else { list_w };
+                let mut cy = list_y;
+
+                for row in rows.iter().skip(clamped_off) {
+                    match row {
+                        SearchRow::Header(label) => {
+                            if cy + hdr_h + row_h > list_bottom {
+                                break;
+                            }
+                            draw_text_centered_v(
+                                surface,
+                                engine,
+                                list_x + p(6),
+                                cy,
+                                hdr_h,
+                                list_x + eff_w - p(6),
+                                label,
+                                sm_lpx,
+                                scale,
+                                FontRole::UiBold,
+                                hdr_col,
+                            );
+                            surface.fill_rect(
+                                list_x + p(6),
+                                cy + hdr_h - 1,
+                                (eff_w - p(12)).max(8),
+                                1,
+                                pal.left_line,
+                            );
+                            cy += hdr_h;
+                        }
+                        SearchRow::Hit(hit) => {
+                            if cy + row_h > list_bottom {
+                                break;
+                            }
+                            let idx = hit_boxes.len();
+                            let hot = hover_idx == Some(idx) || selected_idx == Some(idx);
+                            if hot {
+                                draw_left_highlight(
+                                    surface,
+                                    list_x + 1,
+                                    cy,
+                                    eff_w - 2,
+                                    row_h,
+                                    &pal,
+                                    scale,
+                                );
+                            }
+                            let ix = list_x + p(6);
+                            let iy = cy + (row_h - ico) / 2;
+                            draw_app_icon(
+                                surface,
+                                icons,
+                                engine,
+                                hit.fallback_icon(),
+                                &hit.title,
+                                ix,
+                                iy,
+                                ico,
+                                scale,
+                            );
+                            draw_text_centered_v(
+                                surface,
+                                engine,
+                                ix + ico + p(6),
+                                cy,
+                                row_h,
+                                list_x + eff_w - p(6),
+                                &hit.title,
+                                f_lpx,
+                                scale,
+                                FontRole::UiRegular,
+                                pal.left_text,
+                            );
+                            let tip = if !hit.subtitle.is_empty() {
+                                format!("{} — {}", hit.title, hit.subtitle)
+                            } else {
+                                hit.title.clone()
+                            };
+                            hit_boxes.push(
+                                HitBox::new(
+                                    list_x,
+                                    cy,
+                                    eff_w,
+                                    row_h,
+                                    HitAction::LaunchSearch((*hit).clone()),
+                                    HitCursor::Arrow,
+                                )
+                                .with_tooltip(tip),
+                            );
+                            cy += row_h;
+                        }
+                    }
+                }
+
+                if need_sb {
+                    let sb_w = p(8).max(6);
+                    let sb_x = list_x + list_w - sb_w;
+                    let track_h = (list_bottom - list_y).max(20);
+                    let min_hit_w = p(14).max(14);
+                    if let Some(sb) = VScrollbar::from_counts(
+                        sb_x,
+                        list_y,
+                        sb_w,
+                        track_h,
+                        max_vis as i32,
+                        rows.len() as i32,
+                        clamped_off as i32,
+                        p(24),
+                        min_hit_w,
+                    ) {
+                        let sb_idx = hit_boxes.len();
+                        let active = dragging_scrollbar || hover_idx == Some(sb_idx);
+                        let track_col = if pal.is_light_left {
+                            (0xf0, 0xf0, 0xf0)
+                        } else {
+                            pal.left_bg
+                        };
+                        let handle_col = if active {
+                            if pal.is_light_left { (0x98, 0x98, 0x98) } else { (0x7a, 0x7a, 0x7a) }
+                        } else if pal.is_light_left {
+                            (0xcd, 0xcd, 0xcd)
+                        } else {
+                            (0x4f, 0x4f, 0x4f)
+                        };
+                        surface.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, track_col);
+                        surface.fill_rect(sb.track_x + 1, sb.thumb_y, sb.track_w - 2, sb.thumb_h, handle_col);
+                        hit_boxes.push(HitBox::new(
+                            sb.hit_x,
+                            sb.track_y,
+                            sb.hit_w,
+                            sb.track_h,
+                            HitAction::Scrollbar,
+                            HitCursor::Pointer,
+                        ));
+                        *out_scrollbar = Some(sb);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. `▸ All Programs` / `◂ Back` row (exact pad=31, triangle at x=LIST.x + 7, size=5)
+    let all_idx = hit_boxes.len();
+    let all_hot = hover_idx == Some(all_idx) || selected_idx == Some(all_idx);
+    if all_hot {
+        draw_left_highlight(surface, list_x + 1, allp_y, list_w - 2, allp_h, &pal, scale);
+    }
+    let is_home = page == PageMode::Home;
+    draw_triangle(
+        surface,
+        (list_x + p(7)) as f32,
+        allp_y as f32 + allp_h as f32 * 0.5,
+        is_home,
+        5.0 * scale,
+        pal.left_arrow,
+    );
+    draw_text_centered_v(
+        surface,
+        engine,
+        list_x + p(31),
+        allp_y,
+        allp_h,
+        list_x + list_w - p(4),
+        if is_home { "All Programs" } else { "Back" },
+        f_lpx,
+        scale,
+        FontRole::UiRegular,
+        pal.left_text,
+    );
+    hit_boxes.push(HitBox::new(
+        list_x,
+        allp_y,
+        list_w,
+        allp_h,
+        HitAction::ToggleAllPrograms,
+        HitCursor::Arrow,
+    ));
+
+    // 6. Classic Search Box inside LP (`SEARCH_BOX = (10.75, BOTTOM_Y + 0.75, LEFT_W - 1.75, BOTTOM_Y + 28.25)`)
+    let sb_x0 = p(10) + 1;
+    let sb_y0 = bottom_y + 1;
+    let sb_x1 = p(left_w_log - 2) + 1;
+    let sb_y1 = bottom_y + p(28);
+    let sb_w = (sb_x1 - sb_x0).max(40);
+    let sb_h = (sb_y1 - sb_y0).max(20);
+
+    surface.fill_rect(sb_x0 + 1, sb_y0 + 1, sb_w - 2, sb_h - 2, pal.field_bg);
+    let (dk, lt) = match (pal.field_focus, search_query.is_empty()) {
+        (Some(fc), false) => (fc, fc),
+        _ => (pal.field_dk, pal.field_lt),
+    };
+    // Exact 1-device-px bevel border: dark top/left, lighter bottom/right
+    surface.fill_rect(sb_x0, sb_y0, sb_w, 1, dk);
+    surface.fill_rect(sb_x0, sb_y0, 1, sb_h, dk);
+    surface.fill_rect(sb_x0, sb_y0 + sb_h - 1, sb_w, 1, lt);
+    surface.fill_rect(sb_x0 + sb_w - 1, sb_y0, 1, sb_h, lt);
+
+    let stx = sb_x0 + p(6);
+    let st_max_x = sb_x0 + sb_w - p(22);
+    let scroll_x = draw_search_input_text(
+        surface,
+        engine,
+        stx,
+        sb_y0,
+        sb_h,
+        st_max_x,
+        search_query,
+        "Search programs and files",
+        search_cursor,
+        search_sel,
+        f_lpx,
+        scale,
+        pal.field_text,
+        pal.field_placeholder,
+        accent,
+        true,
+        5,
+    );
+    *search_metrics = SearchTextMetrics {
+        text_x: stx,
+        scroll_x,
+        logical_px: f_lpx,
+    };
+    draw_classic_magnifier(
+        surface,
+        sb_x0 + sb_w - p(12),
+        sb_y0 + sb_h / 2,
+        scale,
+        pal.ring,
+        pal.glyph_handle,
+    );
+    hit_boxes.push(HitBox::new(
+        sb_x0,
+        sb_y0,
+        sb_w,
+        sb_h,
+        HitAction::FocusSearch,
+        HitCursor::Text,
+    ));
+
+    // 7. Right Pane (exact 10 rows + 2 separators matching `StartMenu.__init__`)
+    let rx = p(rx_log);
+    let rw = p(right_w_log).min(w - rx - 1);
+    let user_raw = display_user_raw();
+    let entries: Vec<Option<(&str, bool, HitAction)>> = vec![
+        Some((user_raw.as_str(), false, HitAction::RightItem("user".into()))),
+        Some(("Documents", false, HitAction::RightItem("Documents".into()))),
+        Some(("Pictures", false, HitAction::RightItem("Pictures".into()))),
+        Some(("Downloads", false, HitAction::RightItem("Downloads".into()))),
+        None,
+        Some(("Recent Items", true, HitAction::RecentItemsMenu)),
+        Some(("My PC", false, HitAction::RightItem("My PC".into()))),
+        None,
+        Some(("Control Panel", true, HitAction::ControlPanelMenu)),
+        Some(("Settings", false, HitAction::RightItem("Settings".into()))),
+        Some(("Uninstall a program", false, HitAction::RightItem("Uninstall a program".into()))),
+        Some(("Run...", false, HitAction::RightItem("Run...".into()))),
+    ];
+
+    let n_rows = 10i32;
+    let n_seps = 2i32;
+    let avail_right_log = (bottom_y_log - 6 - n_seps * 4 - 2).max(n_rows * 20);
+    let r_row_log = (cfg.row_height.min(36).max(32))
+        .min(avail_right_log / n_rows)
+        .max(20);
+    let mut ry_log = 6i32;
+
+    for entry in entries {
+        match entry {
+            None => {
+                let sy = p(ry_log + 1);
+                surface.fill_rect(rx, sy, rw, 1, pal.right_sep);
+                ry_log += 4;
+            }
+            Some((label, has_sub, act)) => {
+                let ry = p(ry_log);
+                let rh = p(r_row_log);
+                let idx = hit_boxes.len();
+                let is_fly_owner = active_flyout
+                    .map(|fk| fk.matches_hit_action(&act, page))
+                    .unwrap_or(false);
+                let hot = hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner;
+                if hot {
+                    surface.fill_rect(rx, ry, rw - 1, rh - 1, pal.right_hot);
+                    surface.stroke_rect(rx, ry, rw - 1, rh - 1, 1, pal.right_hot_border);
+                }
+                draw_text_centered_v(
+                    surface,
+                    engine,
+                    rx + p(9),
+                    ry,
+                    rh,
+                    rx + rw - p(if has_sub { 16 } else { 4 }),
+                    label,
+                    f_lpx,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.right_text,
+                );
+                if has_sub {
+                    draw_triangle(
+                        surface,
+                        (rx + rw - p(12)) as f32,
+                        ry as f32 + rh as f32 * 0.5,
+                        true,
+                        4.0 * scale,
+                        pal.right_text,
+                    );
+                }
+                hit_boxes.push(HitBox::new(rx, ry, rw, rh, act, HitCursor::Arrow));
+                ry_log += r_row_log;
+            }
+        }
+    }
+
+    // 8. Exact Framed Split Power Button (`Shut down | ▸`)
+    let shut_w_log = (right_w_log - 66).max(85);
+    let p_x = p(rx_log + 1);
+    let p_y = p(bottom_y_log + 1);
+    let main_w = p(shut_w_log);
+    let arr_x = p(rx_log + shut_w_log);
+    let arr_w = p(21);
+    let p_h = p(29);
+
+    let main_idx = hit_boxes.len();
+    let main_hot = hover_idx == Some(main_idx) || selected_idx == Some(main_idx);
+    draw_glass_button(surface, p_x, p_y, main_w, p_h, main_hot, &pal);
+    let p_label = match cfg.power_button.as_str() {
+        "restart" => "Restart",
+        "sleep" => "Sleep",
+        "lock" => "Lock",
+        "logoff" => "Log off",
+        _ => "Shut down",
+    };
+    draw_text_centered_v(
+        surface,
+        engine,
+        p_x + p(11),
+        p_y,
+        p_h,
+        p_x + main_w - p(4),
+        p_label,
+        f_lpx,
+        scale,
+        FontRole::UiRegular,
+        pal.right_text,
+    );
+    hit_boxes.push(HitBox::new(
+        p_x,
+        p_y,
+        main_w,
+        p_h,
+        HitAction::PowerMain,
+        HitCursor::Arrow,
+    ));
+
+    let arr_idx = hit_boxes.len();
+    let arr_fly_owner = matches!(active_flyout, Some(FlyoutKind::Power { .. }));
+    let arr_hot = hover_idx == Some(arr_idx) || selected_idx == Some(arr_idx) || arr_fly_owner;
+    draw_glass_button(surface, arr_x, p_y, arr_w, p_h, arr_hot, &pal);
+    draw_triangle(
+        surface,
+        (arr_x + p(9)) as f32,
+        p_y as f32 + p_h as f32 * 0.5,
+        true,
+        2.25 * scale,
+        pal.small_arrow,
+    );
+    hit_boxes.push(HitBox::new(
+        arr_x,
+        p_y,
+        arr_w,
+        p_h,
+        HitAction::PowerMenu,
+        HitCursor::Arrow,
+    ));
+}
+
+fn draw_glass_button(
+    surface: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    hot: bool,
+    pal: &ClassicPalette,
+) {
+    let x0 = x + 1;
+    let y0 = y + 1;
+    let bw = (w - 2).max(4);
+    let bh = (h - 2).max(4);
+    let stops = if hot { &pal.btn_hot_stops } else { &pal.btn_stops };
+    draw_stops_vgradient(surface, x0, y0, bw, bh, stops);
+    let side = if hot { pal.btn_side_hot } else { pal.btn_side };
+    let top = if hot { pal.btn_top_hot } else { pal.btn_top };
+    // Inner 1-device-px glass bevel rim
+    surface.fill_rect(x0 + 1, y0, 1, bh, side);
+    surface.fill_rect(x0 + bw - 2, y0, 1, bh, side);
+    surface.fill_rect(x0, y0 + 1, bw, 1, top);
+    surface.fill_rect(x0, y0 + bh - 2, bw, 1, pal.btn_bottom);
+    // Outer 1-device-px box
+    surface.stroke_rect(x0, y0, bw, bh, 1, pal.btn_box);
+}

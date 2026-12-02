@@ -1,0 +1,321 @@
+# What the Run box understands besides paths, URLs, launchers and commands.
+# ONE data file: add a line, nothing else to change. Read by resolver.py (tomllib).
+#
+# "~" in [apps] is the user's real home (from the password database). Other apps of the shell
+# are named by their NEW names only and found through nfua_common.apps (the new command or
+# folder if it exists, else the former one): "@cmd:nfua-notepad" = that app's command,
+# "@dir:nfua-explorer/run.py" = a file in that app's folder.
+# Your own additions / overrides go in ~/.config/nfua/run/names.toml (same layout, laid over this).
+# An entry whose app has no existing program is skipped (the line falls through to the next
+# step: URLs, launchers, PATH, then "'...' was not found").
+
+# ---------------------------------------------------------------- programs
+# name -> candidate command lines; the first whose program exists is used.
+[apps]
+terminal     = [["xfce4-terminal"], ["x-terminal-emulator"]]
+# console programs typed into Run: the window stays open after the program ends
+terminal_run = [["xfce4-terminal", "--hold", "-x"], ["x-terminal-emulator", "-e"]]
+# .desktop entries with Terminal=true
+terminal_app = [["xfce4-terminal", "-x"], ["x-terminal-emulator", "-e"]]
+explorer     = [["/usr/bin/python3", "@dir:nfua-explorer/run.py"]]
+# the Explorer's own Folder Options dialog (control folders)
+folderopts   = [["/usr/bin/python3", "@dir:nfua-explorer/run.py", "--options"]]
+notepad      = [["@cmd:nfua-notepad"], ["@dir:nfua-notepad/notepad.py"]]
+paint        = [["@cmd:nfua-paint"]]
+calc         = [["@cmd:nfua-calc"]]
+taskmgr      = [["@cmd:nfua-taskmgr", "--show"]]
+settings     = [["@cmd:nfua-settings"]]
+# the classic Control Panel (control, control panel, control.exe)
+controlpanel = [["@cmd:nfua-settings", "--control"]]
+# the classic Control Panel > System window (sysdm.cpl, control system)
+sysprops     = [["@cmd:nfua-settings", "--system"]]
+# System Properties (nfua-sysprop); while it is missing: the classic System window above
+sysdm        = [["@cmd:nfua-sysprop"], ["@cmd:nfua-settings", "--system"]]
+sysdm_name   = [["@cmd:nfua-sysprop", "--tab", "name"], ["@cmd:nfua-settings", "--system"]]
+sysdm_hw     = [["@cmd:nfua-sysprop", "--tab", "hardware"], ["@cmd:nfua-settings", "--system"]]
+sysdm_adv    = [["@cmd:nfua-sysprop", "--tab", "advanced"], ["@cmd:nfua-settings", "--system"]]
+sysdm_prot   = [["@cmd:nfua-sysprop", "--tab", "protection"], ["@cmd:nfua-settings", "--system"]]
+sysdm_remote = [["@cmd:nfua-sysprop", "--tab", "remote"], ["@cmd:nfua-settings", "--system"]]
+sysdm_perf   = [["@cmd:nfua-sysprop", "--performance"], ["@cmd:nfua-settings", "--system"]]
+devmgr       = [["@cmd:nfua-devmgr"]]
+tasksched    = [["@cmd:nfua-tasksched"]]
+msinfo       = [["@cmd:nfua-msinfo"]]
+services     = [["@cmd:nfua-services"]]
+diskmgmt     = [["@cmd:nfua-diskmgmt"]]
+regedit      = [["@cmd:nfua-regedit"]]
+sharing_adv  = [["@cmd:nfua-sharing", "--advanced", "shares"]]
+firewall_adv = [["@cmd:nfua-firewall", "--page", "advanced"]]
+# User Accounts (nfua-accounts); while it is missing: Settings' User Accounts item
+accounts     = [["@cmd:nfua-accounts"], ["@cmd:nfua-settings", "--page", "nusrmgr.cpl"]]
+netplwiz     = [["@cmd:nfua-accounts", "--netplwiz"], ["@cmd:nfua-settings", "--page", "netplwiz"]]
+# Computer Management and its snap-ins
+compmgmt     = [["@cmd:nfua-compmgmt"]]
+lusrmgr      = [["@cmd:nfua-accounts", "--lusrmgr"], ["@cmd:nfua-compmgmt", "lusrmgr"]]
+perfmon      = [["@cmd:nfua-compmgmt", "perfmon"]]
+# the Fonts folder and the Font Viewer (fontview <file>)
+fontmgr      = [["@cmd:nfua-fontmgr"]]
+fontview     = [["@cmd:nfua-fontmgr", "--view"]]
+programs     = [["@cmd:nfua-programs"]]
+mouseprops   = [["@cmd:nfua-settings", "--mouse"]]
+eventviewer  = [["/usr/bin/python3", "@dir:nfua-eventviewer/eventviewer.py"]]
+autoruns     = [["@cmd:nfua-startup"]]
+snip         = [["@cmd:snip"]]
+photoviewer  = [["/usr/bin/python3", "@dir:nfua-photoviewer/run.py"]]
+twincmd      = [["@cmd:nfua-commander"]]
+search       = [["@cmd:nfua-search", "--show"]]
+clipboard    = [["@cmd:nfua-clipboard"]]
+actioncenter = [["@cmd:nfua-actioncenter"]]
+charmap      = [["gucharmap"]]
+osk          = [["onboard"]]
+# the classic Volume Mixer (the taskbar's), else PulseAudio's
+mixer        = [["@cmd:nfua-taskbar", "--mixer"], ["pavucontrol"]]
+sound        = [["@cmd:nfua-sound"]]
+display      = [["xfce4-display-settings"]]
+# programs born under the new names (no former name)
+network_adapters = [["@cmd:nfua-network", "--page", "adapters"], ["@cmd:nfua-settings", "--page", "ncpa.cpl"]]
+cleanup      = [["@cmd:nfua-cleanup"]]
+resmon       = [["@cmd:nfua-resmon"], ["@cmd:nfua-taskmgr", "--show"]]
+printers     = [["@cmd:nfua-devices", "--printers"]]
+keybinder    = [["@cmd:nfua-keybinder"]]
+installer    = [["@cmd:nfua-install"]]
+sticky       = [["@cmd:nfua-sticky"]]
+backup       = [["@cmd:nfua-backup"]]
+restore      = [["@cmd:nfua-restore"]]
+# sdclt: Backup and Restore; while it is missing: the Settings item sdclt opened before
+backup_sdclt = [["@cmd:nfua-backup"], ["@cmd:nfua-settings", "--page", "sdclt"]]
+# files and URLs: the default app (mimeapps / helpers.rc)
+opener       = [["xdg-open"]]
+# power: the Shut Down box, and the Alt+Pause shutdown with its 5 s notice + Cancel
+shutdown_box = [["@cmd:nfua-taskbar", "--shutdown-dialog"]]
+shutdown_now = [["~/.local/bin/shutdown-countdown"]]
+
+# ---------------------------------------------------------------- familiar names
+# Typed from habit (the user-typed words of the familiar desktop: aliases only, never commands). ".exe", ".msc", ".cpl" may be added (calc.exe, eventvwr.msc).
+# args: "none" (ignored), "files" (each one a path, relative to home), "path" (all of them
+#       one path: explorer My Folder), "raw" (passed as typed)
+# page: a page of the Settings app;  power: "shutdown" (the shutdown rules) or "box"
+# with: { "<args>" = "<app>" } these exact arguments start another [apps] entry instead
+# unavailable: the reason shown instead of running anything
+[names]
+cmd          = { app = "terminal" }
+command      = { app = "terminal" }
+powershell   = { app = "terminal" }
+pwsh         = { app = "terminal" }
+wt           = { app = "terminal" }
+explorer     = { app = "explorer", args = "path" }
+notepad      = { app = "notepad", args = "files" }
+write        = { app = "notepad", args = "files" }
+wordpad      = { app = "notepad", args = "files" }
+mspaint      = { app = "paint", args = "files" }
+pbrush       = { app = "paint", args = "files" }
+calc         = { app = "calc" }
+calculator   = { app = "calc" }
+taskmgr      = { app = "taskmgr" }
+resmon       = { app = "resmon" }
+perfmon      = { app = "perfmon", with = { "/res" = "resmon" } }
+cleanmgr     = { app = "cleanup" }
+keybinder    = { app = "keybinder" }
+install      = { app = "installer" }
+sticky       = { app = "sticky" }
+backup       = { app = "backup" }
+rstrui       = { app = "restore" }
+control      = { app = "settings", applet = true }
+winver       = { app = "settings", page = "about" }
+sysdm        = { app = "sysdm" }
+systempropertiescomputername = { app = "sysdm_name" }
+systempropertieshardware     = { app = "sysdm_hw" }
+systempropertiesadvanced     = { app = "sysdm_adv" }
+systempropertiesprotection   = { app = "sysdm_prot" }
+systempropertiesremote       = { app = "sysdm_remote" }
+systempropertiesperformance  = { app = "sysdm_perf" }
+systempropertiesdataexecutionprevention = { app = "sysdm_perf" }
+system       = { app = "sysprops" }
+eventvwr     = { app = "eventviewer" }
+msconfig     = { app = "autoruns" }
+snippingtool = { app = "snip" }
+charmap      = { app = "charmap" }
+osk          = { app = "osk" }
+sndvol       = { app = "mixer" }
+"mmsys"      = { app = "sound" }
+# classic Control Panel items of the Settings app (--page takes the familiar names themselves)
+"ncpa"       = { app = "network_adapters" }
+"intl"       = { app = "settings", page = "intl.cpl" }
+"timedate"   = { app = "settings", page = "timedate.cpl" }
+"powercfg"   = { app = "settings", page = "powercfg.cpl" }
+"access"     = { app = "settings", page = "access.cpl" }
+"srchadmin.dll" = { app = "settings", page = "srchadmin.dll" }
+admintools   = { app = "settings", page = "admintools" }
+folders      = { app = "folderopts" }
+fonts        = { app = "fontmgr" }
+fontview     = { app = "fontview", args = "files" }
+sdclt        = { app = "backup_sdclt" }
+"desk"       = { app = "settings", page = "display" }
+regedit      = { app = "regedit" }
+regedt32     = { app = "regedit" }
+gpedit       = { unavailable = "There is no Group Policy here." }
+services     = { app = "services" }
+devmgmt      = { app = "devmgr" }
+hdwwiz       = { app = "devmgr" }
+taskschd     = { app = "tasksched" }
+msinfo32     = { app = "msinfo" }
+fsmgmt       = { app = "sharing_adv" }
+# Settings' Control Panel items, by the familiar name (its --page resolves it: --list-pages)
+firewall     = { app = "settings", page = "firewall.cpl" }
+netplwiz     = { app = "netplwiz" }
+nusrmgr      = { app = "accounts" }
+wf           = { app = "firewall_adv" }
+compmgmt     = { app = "compmgmt" }
+lusrmgr      = { app = "lusrmgr" }
+appwiz       = { app = "programs" }
+"main"       = { app = "mouseprops" }
+diskmgmt     = { app = "diskmgmt" }
+shutdown     = { power = "shutdown" }
+logoff       = { power = "signout" }
+restart      = { power = "restart" }
+
+# control <applet> -> settings page, "@app" = that program (anything else: the Settings home page)
+[control]
+"firewall.cpl" = "firewall.cpl"
+firewall       = "firewall.cpl"
+userpasswords2 = "@netplwiz"
+userpasswords  = "@accounts"
+"nusrmgr.cpl"  = "@accounts"
+nusrmgr        = "@accounts"
+panel          = "@controlpanel"
+"timedate.cpl" = "timedate.cpl"
+timedate       = "timedate.cpl"
+"powercfg.cpl" = "powercfg.cpl"
+powercfg       = "powercfg.cpl"
+"access.cpl"   = "access.cpl"
+access         = "access.cpl"
+"srchadmin.dll" = "srchadmin.dll"
+admintools     = "admintools"
+folders        = "@folderopts"
+fonts          = "@fontmgr"
+sdclt          = "@backup_sdclt"
+desktop        = "background"
+color          = "colours"
+"desk.cpl"     = "display"
+date           = "dateandtime"
+"sysdm.cpl"    = "@sysdm"
+sysdm          = "@sysdm"
+system         = "@sysprops"
+"hdwwiz.cpl"   = "@devmgr"
+hdwwiz         = "@devmgr"
+"main.cpl"     = "@mouseprops"
+main           = "@mouseprops"
+mouse          = "@mouseprops"
+"appwiz.cpl"   = "@programs"
+appwiz         = "@programs"
+programs       = "@programs"
+keyboard       = "typing"
+"intl.cpl"     = "intl.cpl"
+intl           = "intl.cpl"
+international  = "intl.cpl"
+"mmsys.cpl"    = "@sound"
+mmsys          = "@sound"
+"ncpa.cpl"     = "@network_adapters"
+ncpa           = "@network_adapters"
+netconnections = "@network_adapters"
+printers       = "@printers"
+
+# ms-settings:<page>: familiar page names (as typed; some carry the old product words) that are
+# not page names or aliases of the Settings app
+[ms_settings]
+mousetouchpad              = "typing"
+"devices-touchpad"         = "typing"
+personalization            = "background"
+"personalization-colors"   = "colours"
+"personalization-start"    = "start"
+"personalization-background" = "background"
+themes                     = "window-frames"
+"taskbar"                  = "taskbar"
+regionlanguage             = "language"
+"regionformatting"         = "language"
+appsfeatures               = "app-options"
+"appsforwebsites"          = "defaultapps"
+"easeofaccess-keyboard"    = "typing"
+screenrotation             = "display"
+nightlight                 = "display"
+"display-advanced"         = "display"
+"storagepolicies"          = "storage"
+"search"                   = "search-index"
+"privacy"                  = "search-permissions"
+
+# Page names and aliases the Settings app knows (`--list-pages`, 2026-11-15; its own names).
+[settings]
+pages = ["display", "storage", "storagesense", "disks", "notifications", "quiethours",
+         "focusassist", "actioncenter", "clipboard", "events", "eventviewer", "multitasking",
+         "alttab", "alt-tab", "taskswitcher", "multitasking-alttab", "about", "typing", "keyboard",
+         "mouse", "background", "personalization-background", "wallpaper", "desktop-icons",
+         "desktopicons", "desktop", "colours", "colors", "personalization-colors", "taskbar",
+         "start", "personalization-start", "window-frames", "themes", "frames", "defaultapps",
+         "default-apps", "startupapps", "startup", "explorer", "folderoptions", "app-options",
+         "dateandtime", "datetime", "language", "regionlanguage", "search-index",
+         "search", "search-permissions", "search-privacy",
+         "update", "network", "network-status", "ethernet"]
+
+# shell:<folder>. "xdg:NAME" = that folder of user-dirs.dirs, "@app" = that program,
+# "~/..." = in the home folder, "" = the Explorer's start page (This PC)
+[shell]
+desktop            = "xdg:DESKTOP"
+downloads          = "xdg:DOWNLOAD"
+personal           = "xdg:DOCUMENTS"
+documents          = "xdg:DOCUMENTS"
+"my pictures"      = "xdg:PICTURES"
+pictures           = "xdg:PICTURES"
+"my music"         = "xdg:MUSIC"
+music              = "xdg:MUSIC"
+"my video"         = "xdg:VIDEOS"
+videos             = "xdg:VIDEOS"
+templates          = "xdg:TEMPLATES"
+public             = "xdg:PUBLICSHARE"
+profile            = "~"
+userprofiles       = "/home"
+appdata            = "~/.config"
+"local appdata"    = "~/.local/share"
+fonts              = "~/.local/share/fonts"
+programs           = "~/.local/share/applications"
+"start menu"       = "~/.local/share/applications"
+startup            = "@autoruns"
+"common startup"   = "@autoruns"
+mycomputerfolder   = ""
+"::{20d04fe0-3aea-1069-a2d8-08002b30309d}" = ""
+
+# familiar %NAME% variables -> what they mean here ("~" = home; else another variable or text).
+# A %NAME% not listed is taken from the environment when it exists there.
+[variables]
+userprofile  = "~"
+homepath     = "~"
+homedrive    = ""
+appdata      = "$XDG_CONFIG_HOME|~/.config"
+localappdata = "$XDG_DATA_HOME|~/.local/share"
+temp         = "$TMPDIR|/tmp"
+tmp          = "$TMPDIR|/tmp"
+username     = "$USER|$LOGNAME"
+public       = "xdg:PUBLICSHARE"
+onedrive     = "~"
+
+# \\server\share and //server/share: the CIFS lines of /etc/fstab say which share is mounted
+# where; these names (and the Host lines of ~/.ssh/config) also mean the same server.
+# Empty here: a user's own names go in ~/.config/nfua/run/names.toml, e.g.
+#   [smb]
+#   aliases = { nas = "10.0.0.5", fileserver = "10.0.0.5" }
+[smb]
+aliases = {}
+
+# Bare domains (example.com) open in the browser only with one of these endings (a file name such
+# as notes.md or run.py must not become a web address). Also: localhost, *.local, IP addresses.
+[url]
+tlds = ["com", "net", "org", "io", "dev", "app", "info", "biz", "co", "uk", "ua", "de", "eu",
+        "us", "ru", "fr", "it", "es", "nl", "pl", "cz", "ca", "au", "jp", "cn", "in", "br", "ch",
+        "se", "no", "fi", "dk", "at", "be", "tv", "me", "gg", "ai", "xyz", "online", "site",
+        "tech", "edu", "gov", "mil", "int", "wiki", "news", "blog", "store", "shop", "cloud",
+        "ly", "to", "fm", "cc", "ws", "lt", "lv", "ee", "kz", "by"]
+schemes = ["http", "https", "ftp", "mailto"]
+
+# Programs that never need a terminal although nothing in them says "window".
+[gui]
+commands = ["xdg-open", "exo-open", "gio", "notify-send", "zenity", "yad", "systemd-run",
+            "xfce4-terminal", "x-terminal-emulator", "xterm", "google-chrome", "chromium",
+            "firefox", "steam", "code", "thunar", "mpv"]

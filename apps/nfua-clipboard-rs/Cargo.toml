@@ -1,0 +1,15 @@
+[package]
+name = "nfua-clipboard-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Drop-in Rust XFixes clipboard history manager and searchable dual-mode FreeType flyout"
+
+[dependencies]
+nfua-common-rs = { path = "../../crates/nfua-common-rs" }
+libc.workspace = true
+png.workspace = true
+serde_json.workspace = true
+x11rb.workspace = true
+zbus.workspace = true

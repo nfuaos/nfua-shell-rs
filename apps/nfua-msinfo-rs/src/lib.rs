@@ -1,0 +1,1760 @@
+//! Native Rust System Information (`nfua-msinfo-rs`) — 100% 1:1 parity with `nfua-msinfo`.
+//!
+//! Strictly read-only: never writes to system files, never requires root, hides secret-looking
+//! environment variables and agent-session UUIDs everywhere.
+
+mod hw;
+mod info;
+mod secrets;
+mod ui;
+
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use nfua_common_rs::cli::{self, KeySpec, KeyTable};
+use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::config;
+use nfua_common_rs::context_menu;
+use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
+use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::paths;
+use nfua_common_rs::shm_surface::{
+    self, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN,
+    XK_RIGHT, XK_TAB, XK_UP,
+};
+use nfua_common_rs::text::{FontRole, TextEngine};
+use nfua_common_rs::theme::{self, ThemeTarget};
+use nfua_common_rs::wheel::WheelCoalescer;
+use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
+use nfua_common_rs::xcursor::CursorManager;
+use serde_json::{json, Map, Value};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    ConnectionExt, EventMask, KeyButMask,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+
+use crate::info::{PageId, Src};
+use crate::ui::{AppState, DragKind, FocusZone, HoverTarget, FONT_LOGICAL_PX, TITLE};
+
+const APP: &str = "nfua-msinfo";
+const FILES: &str = "msinfo";
+
+const XK_BACKSPACE: u32 = 0xff08;
+const XK_DELETE: u32 = 0xffff;
+const XK_KP_ENTER: u32 = 0xff8d;
+const XK_PAGE_UP: u32 = 0xff55;
+const XK_PAGE_DOWN: u32 = 0xff56;
+const XK_F5: u32 = 0xffc2;
+
+const HELP_TEXT: &str = "\
+System Information, read-only.
+
+    nfua-msinfo                      open System Information, or bring the open window up
+    nfua-msinfo --category NAME      open (or switch the open window) at a category, e.g.
+                                     \"Components\", \"Display\", \"Environment Variables\"
+    nfua-msinfo --export FILE|- [--category NAME] [--json]
+                                     write the report as text (or JSON) without a window;
+                                     the whole tree or one category
+    nfua-msinfo --list [--json]      the category tree
+    nfua-msinfo --json [--category NAME]
+                                     write the report as JSON to stdout without a window
+    nfua-msinfo --status             JSON: running or not, pid, category shown, theme
+    nfua-msinfo --do refresh         View > Refresh in the open window
+    nfua-msinfo --quit               close the open window
+    nfua-msinfo --standalone         run without single-instance socket/lock
+
+Never changes anything: no root, no network, secret-looking environment values hidden.";
+
+fn key_table() -> KeyTable {
+    let mut t = KeyTable::new();
+    t.insert(
+        "refresh",
+        KeySpec::Action {
+            help: "read everything again (View > Refresh)".to_string(),
+        },
+    );
+    t
+}
+
+fn state_file() -> PathBuf {
+    paths::config_dir(FILES)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+        .join("state.json")
+}
+
+fn stopped_state() -> Map<String, Value> {
+    let mut st = Map::new();
+    st.insert("visible".into(), json!(false));
+    for (k, v) in theme::status_fields(ThemeTarget::Apps) {
+        st.insert(k, v);
+    }
+    st
+}
+
+fn opt_value<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>, i32> {
+    if let Some(i) = args.iter().position(|a| a == name) {
+        if i + 1 >= args.len() {
+            eprintln!("{APP}: {name} needs a value");
+            return Err(2);
+        }
+        Ok(Some(args[i + 1].as_str()))
+    } else {
+        Ok(None)
+    }
+}
+
+fn run_do_hook(args: &[String], sock: &Path) -> i32 {
+    if args.len() < 2 {
+        eprintln!("{APP}: usage: {APP} --do ACTION");
+        return cli::USAGE;
+    }
+    let action = args[1].as_str();
+    if action != "refresh" {
+        eprintln!("{APP}: unknown action {action:?} (known: refresh)");
+        return cli::REFUSED;
+    }
+    match ipc::ask(sock, "DO refresh", Duration::from_secs(5)) {
+        AskResult::Reply(r) if r.starts_with("OK") => {
+            let tail = r[2..].trim();
+            if !tail.is_empty() {
+                println!("{tail}");
+            }
+            cli::OK
+        }
+        AskResult::Reply(r) => {
+            eprintln!("{APP}: {}", r.trim().strip_prefix("ERR ").unwrap_or(r.trim()));
+            cli::REFUSED
+        }
+        AskResult::NoServer => {
+            eprintln!("{APP}: not running");
+            cli::REFUSED
+        }
+        AskResult::NoReply => {
+            eprintln!("{APP}: the running app did not answer");
+            cli::REFUSED
+        }
+    }
+}
+
+pub fn __nfua_applet_main() -> std::process::ExitCode {
+    std::process::Termination::report(__nfua_orig_main())
+}
+
+fn __nfua_orig_main() {
+    shm_surface::configure_glibc_allocator();
+    let code = run_cli();
+    std::process::exit(code);
+}
+
+fn run_cli() -> i32 {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+        println!("{HELP_TEXT}");
+        return 0;
+    }
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        println!("{APP} 0.1.0");
+        return 0;
+    }
+
+    let sock = ipc::socket_path(APP, false);
+    let keys = key_table();
+    let cfg = state_file();
+
+    if args.first().map(String::as_str) == Some("--do") {
+        return run_do_hook(&args, &sock);
+    }
+
+    if let Some(first) = args.first() {
+        if cli::HOOKS.contains(&first.as_str()) {
+            let mut out = io::stdout();
+            let mut err = io::stderr();
+            if let Some(rc) = cli::run_hooks(
+                &args,
+                APP,
+                &keys,
+                Some(&sock),
+                &cfg,
+                true,
+                stopped_state,
+                || ipc::lock_pid(APP),
+                &mut out,
+                &mut err,
+            ) {
+                return rc;
+            }
+        }
+    }
+
+    let has_json = args.iter().any(|a| a == "--json");
+    let standalone = args.iter().any(|a| a == "--standalone");
+
+    if args.first().map(String::as_str) == Some("--list") {
+        let flat = info::walk_tree(&info::tree());
+        if has_json {
+            let arr: Vec<Value> = flat
+                .iter()
+                .map(|fp| {
+                    json!({
+                        "name": fp.name,
+                        "path": fp.path.join(" > "),
+                        "depth": fp.depth,
+                        "columns": fp.columns,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&arr).unwrap_or_else(|_| "[]".into())
+            );
+        } else {
+            for fp in &flat {
+                println!("{}{}", "  ".repeat(fp.depth), fp.name);
+            }
+        }
+        return 0;
+    }
+
+    if args.first().map(String::as_str) == Some("--quit") {
+        let _ = ipc::ask(&sock, "QUIT", Duration::from_secs(3));
+        return 0;
+    }
+
+    let category = match opt_value(&args, "--category") {
+        Ok(v) => v.map(ToString::to_string),
+        Err(rc) => return rc,
+    };
+    let export_fn = match opt_value(&args, "--export") {
+        Ok(v) => v.map(ToString::to_string),
+        Err(rc) => return rc,
+    };
+    let shot_path = match opt_value(&args, "--shot") {
+        Ok(v) => v.map(PathBuf::from),
+        Err(rc) => return rc,
+    };
+    let find_init = match opt_value(&args, "--find") {
+        Ok(v) => v.map(ToString::to_string),
+        Err(rc) => return rc,
+    };
+
+    // Validate unknown flags
+    let mut skip_next = false;
+    for a in &args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(
+            a.as_str(),
+            "--category" | "--export" | "--shot" | "--find"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if matches!(a.as_str(), "--json" | "--standalone" | "--list" | "--quit") {
+            continue;
+        }
+        if a.starts_with('-') {
+            eprintln!("{APP}: unknown argument {a} (see --help)");
+            return 2;
+        }
+    }
+
+    let cat_page = if let Some(ref cat) = category {
+        match info::find_page_by_name(cat) {
+            Some(fp) => Some(fp),
+            None => {
+                eprintln!("{APP}: no category {cat:?} (see --list)");
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref fn_str) = export_fn {
+        let mut src = Src::new(None);
+        let start = cat_page.as_ref().map(|fp| fp.path.as_slice());
+        let text = if has_json {
+            info::export_json(&mut src, start)
+        } else {
+            info::export_text(&mut src, start)
+        };
+        if fn_str == "-" {
+            let _ = io::stdout().write_all(text.as_bytes());
+        } else if let Err(e) = fs::write(fn_str, text) {
+            eprintln!("{APP}: cannot write {fn_str}: {e}");
+            return 1;
+        }
+        return 0;
+    }
+
+    if has_json && shot_path.is_none() {
+        let mut src = Src::new(None);
+        let start = cat_page.as_ref().map(|fp| fp.path.as_slice());
+        let text = info::export_json(&mut src, start);
+        let _ = io::stdout().write_all(text.as_bytes());
+        return 0;
+    }
+
+    // Single-instance hand-over when not standalone and not taking an offline shot
+    let _lock = if !standalone && shot_path.is_none() {
+        let show_msg = format!("SHOW\t{}", category.as_deref().unwrap_or(""));
+        match ipc::ask(&sock, &show_msg, Duration::from_secs(5)) {
+            AskResult::Reply(_) => return 0,
+            AskResult::NoReply => {
+                eprintln!("{APP}: the open System Information does not answer");
+                return 1;
+            }
+            AskResult::NoServer => {}
+        }
+        match InstanceLock::acquire_at(&ipc::lock_path(APP), Duration::from_millis(60)) {
+            Ok(Some(lk)) => Some(lk),
+            Ok(None) => {
+                return if ipc::hand_over(
+                    &sock,
+                    &show_msg,
+                    Duration::from_secs(8),
+                    Duration::from_secs(3),
+                )
+                .is_some()
+                {
+                    0
+                } else {
+                    1
+                };
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    run_gui(
+        cat_page.map(|p| p.id),
+        find_init,
+        standalone,
+        shot_path,
+        &sock,
+    )
+}
+
+fn load_splitter_width() -> f32 {
+    let st = config::read(&state_file());
+    if let Some(arr) = st.get("splitter").and_then(Value::as_array) {
+        if let Some(first) = arr.first().and_then(Value::as_f64) {
+            if first >= 80.0 {
+                // Saved as logical pixels in Rust state (or physical; clamp cleanly)
+                let scale = shm_surface::detect_scale_strict(None, 0).max(1.0) as f64;
+                let logical = if first > 320.0 && scale >= 1.5 {
+                    first / scale
+                } else {
+                    first
+                };
+                return (logical as f32).clamp(150.0, 440.0);
+            }
+        }
+    }
+    232.0
+}
+
+fn save_splitter_width(tree_w_logical: f32, right_w_logical: f32) {
+    let mut changes = Map::new();
+    changes.insert(
+        "splitter".into(),
+        json!([tree_w_logical.round() as i32, right_w_logical.round() as i32]),
+    );
+    let _ = config::merge_write(&state_file(), &changes, &[], false);
+}
+
+fn run_gui(
+    initial_page: Option<PageId>,
+    find_init: Option<String>,
+    standalone: bool,
+    shot_path: Option<PathBuf>,
+    sock_path: &Path,
+) -> i32 {
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        eprintln!("{APP}: cannot connect to X11 display");
+        return 1;
+    };
+    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let (light, accent) = ui::current_theme_mode();
+
+    let Some(mut text) = TextEngine::new(None) else {
+        eprintln!("{APP}: failed to initialize FreeType text engine");
+        return 1;
+    };
+    let mut icons = IconLoader::new();
+
+    let mut state = AppState::new(Src::new(None), scale, light, accent);
+    state.tree_width_logical = load_splitter_width();
+    if let Some(pid) = initial_page {
+        state.show_page(pid);
+    }
+    if let Some(ref q) = find_init {
+        state.find_visible = true;
+        state.find_text = q.clone();
+        state.find_cursor = q.len();
+        state.find_next();
+    }
+
+    // Geometry store + zero-flicker window creation
+    let geom_store = WindowGeomStore::for_app(FILES).ok();
+    let def_w = ((960.0 * scale).round() as u32).max(560);
+    let def_h = ((640.0 * scale).round() as u32).max(380);
+    let min_w = ((560.0 * scale).round() as u32).max(360);
+    let min_h = ((380.0 * scale).round() as u32).max(260);
+
+    let saved = if shot_path.is_some() {
+        SavedGeom::new(
+            80,
+            60,
+            (1040.0 * scale).round() as u32,
+            (680.0 * scale).round() as u32,
+            false,
+            scale,
+        )
+    } else {
+        geom_store
+            .as_ref()
+            .and_then(|s| s.load("main", scale))
+            .unwrap_or_else(|| SavedGeom::new(120, 80, def_w, def_h, false, scale))
+    };
+    let (wx, wy, ww, wh) = window_geom::clamp_to_workarea(
+        &conn,
+        screen_num,
+        saved.x,
+        saved.y,
+        saved.w,
+        saved.h,
+        min_w,
+        min_h,
+    );
+
+    let event_mask = EventMask::EXPOSURE
+        | EventMask::STRUCTURE_NOTIFY
+        | EventMask::KEY_PRESS
+        | EventMask::BUTTON_PRESS
+        | EventMask::BUTTON_RELEASE
+        | EventMask::POINTER_MOTION
+        | EventMask::LEAVE_WINDOW
+        | EventMask::FOCUS_CHANGE
+        | EventMask::PROPERTY_CHANGE;
+
+    let zwin = match window_geom::create_zero_flicker_window(
+        &conn, screen_num, wx, wy, ww, wh, min_w, min_h, None, event_mask,
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{APP}: {e}");
+            return 1;
+        }
+    };
+    window_geom::set_window_title(&conn, zwin.window, TITLE);
+    window_geom::set_wm_class(&conn, zwin.window, APP, APP);
+
+    let mut surf = ShmSurface::new(&conn);
+    surf.ensure_size(&conn, ww, wh);
+    state.render(&mut surf, &mut text);
+
+    // Offline/direct screenshot mode (renders exact X11 SHM surface and exits cleanly)
+    if let Some(ref out_png) = shot_path {
+        if let Some(parent) = out_png.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let rc = match surf.save_png(out_png) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{APP}: save_png failed: {e}");
+                1
+            }
+        };
+        surf.release(&conn);
+        let _ = conn.destroy_window(zwin.window);
+        let _ = conn.free_gc(zwin.gc);
+        return rc;
+    }
+
+    // Paint initial frame BEFORE mapping -> zero white flash / zero (0,0) jump!
+    let _ = conn.map_window(zwin.window);
+    let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
+    window_geom::raise_and_activate(&conn, zwin.root, zwin.window);
+
+    let pkeys = PhysicalKeys::from_connection(&conn);
+    let mut cursors = CursorManager::new(&conn, screen_num, scale);
+    let mut clipboard = ClipboardManager::new(&conn).ok();
+    let mut server = if !standalone {
+        LineServer::bind(sock_path).ok().flatten()
+    } else {
+        None
+    };
+
+    // Watch ~/.config/nfua/shell/theme.json & fonts.json for live updates
+    let mut watcher = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+
+    let keys = key_table();
+    let mut cur_w = ww;
+    let mut cur_h = wh;
+    let mut running = true;
+    let mut dirty = false;
+    let mut need_present = false;
+
+    while running {
+        // 1. Poll IPC commands
+        if let Some(ref mut srv) = server {
+            let mut should_quit = false;
+            let mut do_refresh = false;
+            let mut show_cat: Option<String> = None;
+
+            srv.poll_once(|line, _pid| {
+                let status_fn = || {
+                    let mut st = Map::new();
+                    st.insert("visible".into(), json!(true));
+                    st.insert("category".into(), json!(state.current_path_string()));
+                    st.insert("rows".into(), json!(state.current_rows.len()));
+                    st.insert("cached".into(), json!(state.cache.len()));
+                    for (k, v) in theme::status_fields(ThemeTarget::Apps) {
+                        st.insert(k, v);
+                    }
+                    st
+                };
+                if let Some(r) = cli::serve_hook(line, &keys, Map::new, |_k, _v| Ok(()), status_fn) {
+                    return Some(r);
+                }
+                if line == "DO refresh" {
+                    do_refresh = true;
+                    return Some("OK".to_string());
+                }
+                if line.starts_with("SHOW") {
+                    let cat = line.split_once('\t').map(|(_, c)| c).unwrap_or("");
+                    show_cat = Some(cat.to_string());
+                    return Some("OK".to_string());
+                }
+                if line == "QUIT" {
+                    should_quit = true;
+                    return Some("OK".to_string());
+                }
+                if line == "PING" {
+                    return Some("OK".to_string());
+                }
+                Some("ERR unknown command".to_string())
+            });
+
+            if do_refresh {
+                state.refresh();
+                dirty = true;
+            }
+            if let Some(cat) = show_cat {
+                if !cat.is_empty() {
+                    state.show_page_by_name(&cat);
+                }
+                window_geom::raise_and_activate(&conn, zwin.root, zwin.window);
+                dirty = true;
+            }
+            if should_quit {
+                break;
+            }
+        }
+
+        // 2. Poll live theme.json / fonts.json changes
+        if let Some(ref mut w) = watcher {
+            if !w.drain_changes().is_empty() {
+                let (new_light, new_accent) = ui::current_theme_mode();
+                text.reload_smoothing();
+                if new_light != state.light || new_accent != state.accent {
+                    state.light = new_light;
+                    state.accent = new_accent;
+                }
+                dirty = true;
+            }
+        }
+
+        // 3. Drain all queued X11 events (coalescing motion & resize)
+        let mut last_motion: Option<(i32, i32)> = None;
+        let mut resize_to: Option<(u32, u32)> = None;
+        let mut pending_action: Option<String> = None;
+
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            match ev {
+                Event::Expose(e) if e.window == zwin.window && e.count == 0 => {
+                    need_present = true;
+                }
+                Event::ConfigureNotify(c) if c.window == zwin.window => {
+                    let nw = (c.width as u32).max(1);
+                    let nh = (c.height as u32).max(1);
+                    if nw != cur_w || nh != cur_h {
+                        resize_to = Some((nw, nh));
+                    }
+                }
+                Event::ClientMessage(cm) if cm.window == zwin.window => {
+                    if cm.type_ == zwin.wm_protocols {
+                        let d = cm.data.as_data32();
+                        if d[0] == zwin.wm_delete_window {
+                            running = false;
+                        }
+                    }
+                }
+                Event::SelectionRequest(req) => {
+                    if let Some(ref mut cb) = clipboard {
+                        cb.handle_selection_request(&conn, &req);
+                    }
+                }
+                Event::SelectionClear(ev) => {
+                    if let Some(ref mut cb) = clipboard {
+                        cb.handle_selection_clear(&ev);
+                    }
+                }
+                Event::LeaveNotify(_) => {
+                    if state.hover != HoverTarget::None {
+                        state.hover = HoverTarget::None;
+                        dirty = true;
+                    }
+                }
+                Event::MotionNotify(m) if m.event == zwin.window => {
+                    last_motion = Some((m.event_x as i32, m.event_y as i32));
+                }
+                Event::ButtonPress(b) if b.event == zwin.window => {
+                    let (bx, by) = (b.event_x as i32, b.event_y as i32);
+                    // Mouse wheel
+                    if WheelCoalescer::dir_from_button(b.detail).is_some() {
+                        let shift = b.state.contains(KeyButMask::SHIFT);
+                        if state.layout.tree_outer.contains(bx, by) {
+                            let step = state.tree_row_h();
+                            match b.detail {
+                                4 => state.tree_scroll_y = (state.tree_scroll_y - step).max(0),
+                                5 => state.tree_scroll_y += step,
+                                _ => {}
+                            }
+                            dirty = true;
+                        } else if state.layout.table_outer.contains(bx, by)
+                            || state.layout.main_canvas.contains(bx, by)
+                        {
+                            let step = state.table_row_h();
+                            match b.detail {
+                                4 if !shift => state.table_scroll_y = (state.table_scroll_y - step).max(0),
+                                5 if !shift => state.table_scroll_y += step,
+                                4 | 6 => state.table_scroll_x = (state.table_scroll_x - step).max(0),
+                                5 | 7 => state.table_scroll_x += step,
+                                _ => {}
+                            }
+                            dirty = true;
+                        }
+                        continue;
+                    }
+
+                    // Right-click in table -> context menu
+                    if b.detail == 3 && state.layout.table_body.contains(bx, by) {
+                        let row_h = state.table_row_h();
+                        let ri = ((by - state.layout.table_body.y + state.table_scroll_y) / row_h) as usize;
+                        let hit_row = if ri < state.current_rows.len() {
+                            if !state.selected_rows.contains(&ri) {
+                                state.selected_rows.clear();
+                                state.selected_rows.insert(ri);
+                                state.current_row = Some(ri);
+                                state.anchor_row = Some(ri);
+                            }
+                            state.focus = FocusZone::Table;
+                            state.render(&mut surf, &mut text);
+                            let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
+                            let _ = conn.flush();
+                            Some(ri)
+                        } else {
+                            None
+                        };
+                        let items = state.table_context_items(hit_row);
+                        let mut repaint = || {
+                            let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
+                            let _ = conn.flush();
+                        };
+                        if let Some(act) = context_menu::show_context_menu_with_expose(
+                            &conn,
+                            screen_num,
+                            &mut text,
+                            &mut icons,
+                            &items,
+                            b.root_x as i32,
+                            b.root_y as i32,
+                            state.scale,
+                            None,
+                            Some(state.light),
+                            Some(&mut repaint),
+                        ) {
+                            pending_action = Some(act);
+                        }
+                        dirty = true;
+                        continue;
+                    }
+
+                    if b.detail == 1 {
+                        // 1. Header Bar buttons & live search input
+                        if state.layout.btn_more.contains(bx, by) {
+                            state.pressed_btn = HoverTarget::MoreBtn;
+                            state.render(&mut surf, &mut text);
+                            let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
+                            let _ = conn.flush();
+                            if let Some(act) = state.open_more_menu(
+                                &conn,
+                                screen_num,
+                                zwin.window,
+                                zwin.gc,
+                                zwin.depth,
+                                &mut surf,
+                                &mut text,
+                                &mut icons,
+                            ) {
+                                pending_action = Some(act);
+                            }
+                            state.pressed_btn = HoverTarget::None;
+                            dirty = true;
+                            continue;
+                        }
+                        if state.layout.btn_copy.contains(bx, by) {
+                            state.pressed_btn = HoverTarget::CopyBtn;
+                            dirty = true;
+                            continue;
+                        }
+                        if state.layout.btn_export.contains(bx, by) {
+                            state.pressed_btn = HoverTarget::ExportBtn;
+                            dirty = true;
+                            continue;
+                        }
+                        if state.layout.btn_refresh.contains(bx, by) {
+                            state.pressed_btn = HoverTarget::RefreshBtn;
+                            dirty = true;
+                            continue;
+                        }
+                        if state.layout.find_clear_btn.contains(bx, by) {
+                            state.find_text.clear();
+                            state.find_cursor = 0;
+                            state.find_sel_anchor = None;
+                            state.reset_find();
+                            state.focus = FocusZone::FindEdit;
+                            dirty = true;
+                            continue;
+                        }
+                        if state.layout.find_edit.contains(bx, by) {
+                            state.find_visible = true;
+                            state.focus = FocusZone::FindEdit;
+                            let pos = find_char_index_at_x(&state, &mut text, bx);
+                            if b.state.contains(KeyButMask::SHIFT) {
+                                if state.find_sel_anchor.is_none() {
+                                    state.find_sel_anchor = Some(state.find_cursor);
+                                }
+                            } else {
+                                state.find_sel_anchor = Some(pos);
+                            }
+                            state.find_cursor = pos;
+                            state.drag = DragKind::FindSelect;
+                            dirty = true;
+                            continue;
+                        }
+                        // 2. Search filter strip controls (when visible)
+                        if state.find_visible {
+                            if state.layout.find_btn.contains(bx, by) {
+                                state.pressed_btn = HoverTarget::FindBtn;
+                                dirty = true;
+                                continue;
+                            } else if state.layout.close_find_btn.contains(bx, by) {
+                                state.pressed_btn = HoverTarget::CloseFindBtn;
+                                dirty = true;
+                                continue;
+                            } else if state.layout.chk_selected.contains(bx, by) {
+                                state.find_only_selected = !state.find_only_selected;
+                                state.reset_find();
+                                dirty = true;
+                                continue;
+                            } else if state.layout.chk_names.contains(bx, by) {
+                                state.find_only_names = !state.find_only_names;
+                                state.reset_find();
+                                dirty = true;
+                                continue;
+                            }
+                        }
+                        // 3. Splitter drag
+                        if state.layout.splitter.contains(bx, by) {
+                            state.drag = DragKind::Splitter;
+                            continue;
+                        }
+                        // 4. Hero Hardware Card click-to-copy
+                        if state.layout.has_hero_cards {
+                            if let Some(ci) = state
+                                .layout
+                                .hero_cards
+                                .iter()
+                                .position(|r| r.contains(bx, by))
+                            {
+                                state.pressed_btn = HoverTarget::HeroCard(ci);
+                                dirty = true;
+                                continue;
+                            }
+                        }
+                        // 5. Column divider drag
+                        if let Some(col_idx) = state.col_divider_at(bx, by) {
+                            let ws = state.rendered_col_widths();
+                            state.col_widths = ws.clone();
+                            state.drag = DragKind::ColResize {
+                                col: col_idx,
+                                start_x: bx,
+                                start_w: ws[col_idx],
+                            };
+                            continue;
+                        }
+                        // 6. Scrollbar clicks
+                        if state.layout.tree_vscroll.contains(bx, by) {
+                            let tv = state.layout.tree_vscroll;
+                            let content_h = (state.visible_tree_nodes().len() as i32) * state.tree_row_h();
+                            let max_s = (content_h - state.layout.tree_inner.h).max(1);
+                            let frac = ((by - tv.y) as f64 / tv.h.max(1) as f64).clamp(0.0, 1.0);
+                            state.tree_scroll_y = (frac * max_s as f64).round() as i32;
+                            state.drag = DragKind::TreeVScroll { grab_offset: 0 };
+                            dirty = true;
+                            continue;
+                        }
+                        if state.layout.table_vscroll.contains(bx, by) {
+                            let tv = state.layout.table_vscroll;
+                            let content_h = (state.current_rows.len() as i32) * state.table_row_h();
+                            let max_s = (content_h - state.layout.table_body.h).max(1);
+                            let frac = ((by - tv.y) as f64 / tv.h.max(1) as f64).clamp(0.0, 1.0);
+                            state.table_scroll_y = (frac * max_s as f64).round() as i32;
+                            state.drag = DragKind::TableVScroll { grab_offset: 0 };
+                            dirty = true;
+                            continue;
+                        }
+                        if state.layout.table_hscroll.contains(bx, by) {
+                            let th = state.layout.table_hscroll;
+                            let total_w: i32 = state.rendered_col_widths().iter().sum();
+                            let max_s = (total_w - state.layout.table_body.w).max(1);
+                            let frac = ((bx - th.x) as f64 / th.w.max(1) as f64).clamp(0.0, 1.0);
+                            state.table_scroll_x = (frac * max_s as f64).round() as i32;
+                            state.drag = DragKind::TableHScroll { grab_offset: 0 };
+                            dirty = true;
+                            continue;
+                        }
+                        // 7. Tree click
+                        if state.layout.tree_inner.contains(bx, by) {
+                            state.focus = FocusZone::Tree;
+                            let row_h = state.tree_row_h();
+                            let idx = ((by - state.layout.tree_inner.y + state.tree_scroll_y) / row_h) as usize;
+                            let vis = state.visible_tree_nodes();
+                            if let Some(&pid) = vis.get(idx) {
+                                let has_ch = state.page(pid).has_children;
+                                if state.tree_chevron_hit(pid, bx) {
+                                    if state.expanded.contains(&pid) {
+                                        state.expanded.remove(&pid);
+                                    } else {
+                                        state.expanded.insert(pid);
+                                    }
+                                } else {
+                                    let is_dbl = state
+                                        .last_tree_click
+                                        .map(|(lp, t)| lp == pid && t.elapsed() < Duration::from_millis(400))
+                                        .unwrap_or(false);
+                                    state.last_tree_click = Some((pid, Instant::now()));
+                                    if is_dbl && has_ch {
+                                        if state.expanded.contains(&pid) {
+                                            state.expanded.remove(&pid);
+                                        } else {
+                                            state.expanded.insert(pid);
+                                        }
+                                    }
+                                    if state.current_page != pid {
+                                        state.show_page(pid);
+                                    }
+                                }
+                            }
+                            dirty = true;
+                            continue;
+                        }
+                        // 8. Table row click (single = select, double = copy value)
+                        if state.layout.table_body.contains(bx, by) {
+                            state.focus = FocusZone::Table;
+                            let row_h = state.table_row_h();
+                            let ri = ((by - state.layout.table_body.y + state.table_scroll_y) / row_h) as usize;
+                            if ri < state.current_rows.len() {
+                                let ctrl = b.state.contains(KeyButMask::CONTROL);
+                                let shift = b.state.contains(KeyButMask::SHIFT);
+                                if shift {
+                                    let anc = state.anchor_row.unwrap_or(ri);
+                                    let (lo, hi) = (anc.min(ri), anc.max(ri));
+                                    if !ctrl {
+                                        state.selected_rows.clear();
+                                    }
+                                    for r in lo..=hi {
+                                        state.selected_rows.insert(r);
+                                    }
+                                    state.current_row = Some(ri);
+                                } else if ctrl {
+                                    if state.selected_rows.contains(&ri) {
+                                        state.selected_rows.remove(&ri);
+                                    } else {
+                                        state.selected_rows.insert(ri);
+                                    }
+                                    state.current_row = Some(ri);
+                                    state.anchor_row = Some(ri);
+                                } else {
+                                    let is_dbl = state
+                                        .last_table_click
+                                        .map(|(lr, t)| lr == ri && t.elapsed() < Duration::from_millis(400))
+                                        .unwrap_or(false);
+                                    state.last_table_click = Some((ri, Instant::now()));
+                                    state.selected_rows.clear();
+                                    state.selected_rows.insert(ri);
+                                    state.current_row = Some(ri);
+                                    state.anchor_row = Some(ri);
+                                    if is_dbl {
+                                        pending_action = Some("copy_value".to_string());
+                                    }
+                                }
+                            }
+                            dirty = true;
+                            continue;
+                        }
+                    }
+                }
+                Event::ButtonRelease(b) if b.event == zwin.window && b.detail == 1 => {
+                    let (bx, by) = (b.event_x as i32, b.event_y as i32);
+                    match state.pressed_btn {
+                        HoverTarget::CopyBtn if state.layout.btn_copy.contains(bx, by) => {
+                            pending_action = Some("copy_header".to_string());
+                        }
+                        HoverTarget::ExportBtn if state.layout.btn_export.contains(bx, by) => {
+                            pending_action = Some("export".to_string());
+                        }
+                        HoverTarget::RefreshBtn if state.layout.btn_refresh.contains(bx, by) => {
+                            pending_action = Some("refresh".to_string());
+                        }
+                        HoverTarget::HeroCard(ci)
+                            if state.layout.has_hero_cards
+                                && state.layout.hero_cards[ci].contains(bx, by) =>
+                        {
+                            pending_action = Some(format!("copy_hero:{ci}"));
+                        }
+                        HoverTarget::FindBtn if state.layout.find_btn.contains(bx, by) => {
+                            state.find_next();
+                        }
+                        HoverTarget::CloseFindBtn if state.layout.close_find_btn.contains(bx, by) => {
+                            state.close_find();
+                        }
+                        _ => {}
+                    }
+                    state.pressed_btn = HoverTarget::None;
+                    if matches!(state.drag, DragKind::FindSelect)
+                        && state.find_sel_anchor == Some(state.find_cursor)
+                    {
+                        state.find_sel_anchor = None;
+                    }
+                    state.drag = DragKind::None;
+                    dirty = true;
+                }
+                Event::KeyPress(k) if k.event == zwin.window => {
+                    let ctrl = k.state.contains(KeyButMask::CONTROL);
+                    let shift = k.state.contains(KeyButMask::SHIFT);
+                    let alt = k.state.contains(KeyButMask::MOD1);
+                    let g0 = pkeys.group0_keysym(k.detail);
+                    let ks = pkeys.shifted_keysym(k.detail, shift);
+
+                    if alt && g0 == 0xffc1 {
+                        // Alt+F4
+                        running = false;
+                        continue;
+                    }
+                    if ctrl && !alt {
+                        let ch_low = char::from_u32(g0).map(|c| c.to_ascii_lowercase());
+                        match ch_low {
+                            Some('f') => {
+                                state.open_find();
+                                dirty = true;
+                                continue;
+                            }
+                            Some('c') => {
+                                pending_action = Some("copy".to_string());
+                                continue;
+                            }
+                            Some('a') => {
+                                pending_action = Some("selectall".to_string());
+                                continue;
+                            }
+                            Some('x') if state.focus == FocusZone::FindEdit => {
+                                let txt = state.copy_text();
+                                if !txt.is_empty() {
+                                    if let Some(ref mut cb) = clipboard {
+                                        cb.set_text(&conn, zwin.window, txt);
+                                    }
+                                    state.find_delete_selection();
+                                    dirty = true;
+                                }
+                                continue;
+                            }
+                            Some('v') if state.focus == FocusZone::FindEdit => {
+                                if let Some(ref mut cb) = clipboard {
+                                    if let Some(pasted) =
+                                        cb.read_text(&conn, zwin.window, false, Duration::from_millis(200))
+                                    {
+                                        state.find_insert_str(&pasted);
+                                        dirty = true;
+                                    }
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if g0 == XK_F5 {
+                        state.refresh();
+                        dirty = true;
+                        continue;
+                    }
+
+                    if g0 == XK_TAB {
+                        state.focus = match state.focus {
+                            FocusZone::Tree => FocusZone::Table,
+                            FocusZone::Table => FocusZone::FindEdit,
+                            FocusZone::FindEdit => FocusZone::Tree,
+                        };
+                        dirty = true;
+                        continue;
+                    }
+
+                    match state.focus {
+                        FocusZone::FindEdit => {
+                            if ks == XK_ESCAPE {
+                                state.close_find();
+                                dirty = true;
+                            } else if ks == XK_RETURN || ks == XK_KP_ENTER {
+                                state.find_next();
+                                dirty = true;
+                            } else if ks == XK_BACKSPACE {
+                                if !state.find_delete_selection() && state.find_cursor > 0 {
+                                    if let Some((prev, _)) = state.find_text[..state.find_cursor].char_indices().next_back() {
+                                        state.find_text.replace_range(prev..state.find_cursor, "");
+                                        state.find_cursor = prev;
+                                        state.reset_find();
+                                    }
+                                }
+                                dirty = true;
+                            } else if ks == XK_DELETE {
+                                if !state.find_delete_selection() && state.find_cursor < state.find_text.len() {
+                                    if let Some(ch) = state.find_text[state.find_cursor..].chars().next() {
+                                        state.find_text.replace_range(
+                                            state.find_cursor..state.find_cursor + ch.len_utf8(),
+                                            "",
+                                        );
+                                        state.reset_find();
+                                    }
+                                }
+                                dirty = true;
+                            } else if ks == XK_LEFT {
+                                if shift {
+                                    if state.find_sel_anchor.is_none() {
+                                        state.find_sel_anchor = Some(state.find_cursor);
+                                    }
+                                } else {
+                                    state.find_sel_anchor = None;
+                                }
+                                if let Some((prev, _)) = state.find_text[..state.find_cursor].char_indices().next_back() {
+                                    state.find_cursor = prev;
+                                }
+                                dirty = true;
+                            } else if ks == XK_RIGHT {
+                                if shift {
+                                    if state.find_sel_anchor.is_none() {
+                                        state.find_sel_anchor = Some(state.find_cursor);
+                                    }
+                                } else {
+                                    state.find_sel_anchor = None;
+                                }
+                                if let Some(ch) = state.find_text[state.find_cursor..].chars().next() {
+                                    state.find_cursor += ch.len_utf8();
+                                }
+                                dirty = true;
+                            } else if ks == XK_HOME {
+                                if shift {
+                                    if state.find_sel_anchor.is_none() {
+                                        state.find_sel_anchor = Some(state.find_cursor);
+                                    }
+                                } else {
+                                    state.find_sel_anchor = None;
+                                }
+                                state.find_cursor = 0;
+                                dirty = true;
+                            } else if ks == XK_END {
+                                if shift {
+                                    if state.find_sel_anchor.is_none() {
+                                        state.find_sel_anchor = Some(state.find_cursor);
+                                    }
+                                } else {
+                                    state.find_sel_anchor = None;
+                                }
+                                state.find_cursor = state.find_text.len();
+                                dirty = true;
+                            } else if !ctrl && !alt {
+                                if let Some(ch) = ui::keysym_to_char(ks) {
+                                    let mut buf = [0u8; 4];
+                                    state.find_insert_str(ch.encode_utf8(&mut buf));
+                                    dirty = true;
+                                }
+                            }
+                        }
+                        FocusZone::Tree => {
+                            let vis = state.visible_tree_nodes();
+                            let cur_idx = vis.iter().position(|&id| id == state.current_page).unwrap_or(0);
+                            match ks {
+                                XK_UP if cur_idx > 0 => {
+                                    state.show_page(vis[cur_idx - 1]);
+                                    dirty = true;
+                                }
+                                XK_DOWN if cur_idx + 1 < vis.len() => {
+                                    state.show_page(vis[cur_idx + 1]);
+                                    dirty = true;
+                                }
+                                XK_HOME if !vis.is_empty() => {
+                                    state.show_page(vis[0]);
+                                    dirty = true;
+                                }
+                                XK_END if !vis.is_empty() => {
+                                    state.show_page(*vis.last().unwrap());
+                                    dirty = true;
+                                }
+                                XK_RIGHT => {
+                                    let pid = state.current_page;
+                                    if state.page(pid).has_children {
+                                        if !state.expanded.contains(&pid) {
+                                            state.expanded.insert(pid);
+                                        } else if cur_idx + 1 < vis.len() {
+                                            state.show_page(vis[cur_idx + 1]);
+                                        }
+                                        dirty = true;
+                                    }
+                                }
+                                XK_LEFT => {
+                                    let pid = state.current_page;
+                                    if state.page(pid).has_children && state.expanded.contains(&pid) {
+                                        state.expanded.remove(&pid);
+                                        dirty = true;
+                                    } else if let Some(par) = state.page(pid).parent_id {
+                                        state.show_page(par);
+                                        dirty = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        FocusZone::Table => {
+                            let n = state.current_rows.len();
+                            if n > 0 {
+                                let page_rows = (state.layout.table_body.h / state.table_row_h()).max(1) as usize;
+                                let next_row = match ks {
+                                    XK_UP => Some(state.current_row.unwrap_or(0).saturating_sub(1)),
+                                    XK_DOWN => Some((state.current_row.map(|r| r + 1).unwrap_or(0)).min(n - 1)),
+                                    XK_PAGE_UP => Some(state.current_row.unwrap_or(0).saturating_sub(page_rows)),
+                                    XK_PAGE_DOWN => Some((state.current_row.unwrap_or(0) + page_rows).min(n - 1)),
+                                    XK_HOME => Some(0),
+                                    XK_END => Some(n - 1),
+                                    _ => None,
+                                };
+                                if let Some(nr) = next_row {
+                                    if !shift {
+                                        state.selected_rows.clear();
+                                        state.selected_rows.insert(nr);
+                                        state.anchor_row = Some(nr);
+                                    } else {
+                                        let anc = state.anchor_row.unwrap_or(nr);
+                                        state.selected_rows = (anc.min(nr)..=anc.max(nr)).collect();
+                                    }
+                                    state.current_row = Some(nr);
+                                    state.ensure_table_row_visible(nr);
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Apply coalesced resize
+        if let Some((nw, nh)) = resize_to {
+            cur_w = nw;
+            cur_h = nh;
+            surf.ensure_size(&conn, nw, nh);
+            dirty = true;
+        }
+
+        // Apply coalesced motion
+        if let Some((mx, my)) = last_motion {
+            match state.drag {
+                DragKind::Splitter => {
+                    let logical = (mx as f32 / state.scale)
+                        .clamp(150.0, (cur_w as f32 / state.scale - 260.0).max(150.0));
+                    if (logical - state.tree_width_logical).abs() >= 0.5 {
+                        state.tree_width_logical = logical;
+                        dirty = true;
+                    }
+                }
+                DragKind::ColResize { col, start_x, start_w } => {
+                    let nw = (start_w + (mx - start_x)).max(state.px(60.0));
+                    if let Some(slot) = state.col_widths.get_mut(col) {
+                        if *slot != nw {
+                            *slot = nw;
+                            dirty = true;
+                        }
+                    }
+                }
+                DragKind::TreeVScroll { .. } => {
+                    let tv = state.layout.tree_vscroll;
+                    let content_h = (state.visible_tree_nodes().len() as i32) * state.tree_row_h();
+                    let max_s = (content_h - state.layout.tree_inner.h).max(1);
+                    let frac = ((my - tv.y) as f64 / tv.h.max(1) as f64).clamp(0.0, 1.0);
+                    state.tree_scroll_y = (frac * max_s as f64).round() as i32;
+                    dirty = true;
+                }
+                DragKind::TableVScroll { .. } => {
+                    let tv = state.layout.table_vscroll;
+                    let content_h = (state.current_rows.len() as i32) * state.table_row_h();
+                    let max_s = (content_h - state.layout.table_body.h).max(1);
+                    let frac = ((my - tv.y) as f64 / tv.h.max(1) as f64).clamp(0.0, 1.0);
+                    state.table_scroll_y = (frac * max_s as f64).round() as i32;
+                    dirty = true;
+                }
+                DragKind::TableHScroll { .. } => {
+                    let th = state.layout.table_hscroll;
+                    let total_w: i32 = state.rendered_col_widths().iter().sum();
+                    let max_s = (total_w - state.layout.table_body.w).max(1);
+                    let frac = ((mx - th.x) as f64 / th.w.max(1) as f64).clamp(0.0, 1.0);
+                    state.table_scroll_x = (frac * max_s as f64).round() as i32;
+                    dirty = true;
+                }
+                DragKind::FindSelect => {
+                    let pos = find_char_index_at_x(&state, &mut text, mx);
+                    if pos != state.find_cursor {
+                        state.find_cursor = pos;
+                        dirty = true;
+                    }
+                }
+                DragKind::None => {
+                    if state.update_hover(mx, my) {
+                        dirty = true;
+                    }
+                }
+            }
+            cursors.set(&conn, zwin.window, state.cursor_for(mx, my));
+        }
+
+        // Execute menu / shortcut action
+        if let Some(act) = pending_action {
+            match act.as_str() {
+                "close" => running = false,
+                "copy" => {
+                    let txt = state.copy_text();
+                    if !txt.is_empty() {
+                        if let Some(ref mut cb) = clipboard {
+                            cb.set_text(&conn, zwin.window, txt);
+                        }
+                        state.set_toast("Copied to clipboard");
+                        dirty = true;
+                    }
+                }
+                "copy_header" => {
+                    let mut txt = state.copy_text();
+                    if txt.is_empty() {
+                        txt = state.copy_page_summary();
+                    }
+                    if !txt.is_empty() {
+                        if let Some(ref mut cb) = clipboard {
+                            cb.set_text(&conn, zwin.window, txt);
+                        }
+                        state.set_toast("Copied to clipboard");
+                        dirty = true;
+                    }
+                }
+                "copy_value" => {
+                    let txt = state.copy_selected_value();
+                    if !txt.is_empty() {
+                        if let Some(ref mut cb) = clipboard {
+                            cb.set_text(&conn, zwin.window, txt);
+                        }
+                        state.set_toast("Copied value");
+                        dirty = true;
+                    }
+                }
+                "selectall" => {
+                    state.select_all();
+                    dirty = true;
+                }
+                "find" => {
+                    state.open_find();
+                    dirty = true;
+                }
+                "summary" => {
+                    state.show_page(PageId::SystemSummary);
+                    dirty = true;
+                }
+                "refresh" => {
+                    state.refresh();
+                    state.set_toast("Refreshed");
+                    dirty = true;
+                }
+                "about" => {
+                    state.show_about(
+                        &conn,
+                        screen_num,
+                        zwin.window,
+                        zwin.gc,
+                        zwin.depth,
+                        &surf,
+                        &mut text,
+                    );
+                    dirty = true;
+                }
+                "export" => {
+                    let def = paths::home_dir().join("msinfo.txt");
+                    let def_str = def.to_string_lossy().into_owned();
+                    let mut repaint = || {
+                        let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
+                        let _ = conn.flush();
+                    };
+                    if let Some(dest) = ui::show_export_dialog(
+                        &conn,
+                        screen_num,
+                        zwin.window,
+                        &mut text,
+                        state.scale,
+                        state.light,
+                        &state.accent,
+                        &def_str,
+                        &mut repaint,
+                    ) {
+                        let start = state.current_page_def().path.clone();
+                        let report = info::export_text(&mut state.src, Some(&start));
+                        if fs::write(&dest, report).is_ok() {
+                            state.set_toast("Report exported");
+                        }
+                    }
+                    dirty = true;
+                }
+                other => {
+                    if let Some(pid) = other.strip_prefix("modules:") {
+                        state.show_modules_for_pid(pid.to_string());
+                        dirty = true;
+                    } else if let Some(idx_s) = other.strip_prefix("copy_hero:") {
+                        if let Ok(idx) = idx_s.parse::<usize>() {
+                            let txt = state.hero_copy_text(idx);
+                            if !txt.is_empty() {
+                                if let Some(ref mut cb) = clipboard {
+                                    cb.set_text(&conn, zwin.window, txt);
+                                }
+                                state.set_toast("Copied spec");
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if state.expire_toast() {
+            dirty = true;
+        }
+
+        if dirty {
+            state.render(&mut surf, &mut text);
+            let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
+            let _ = conn.flush();
+            dirty = false;
+            need_present = false;
+        } else if need_present {
+            let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
+            let _ = conn.flush();
+            need_present = false;
+        }
+
+        if !running {
+            break;
+        }
+
+        // Wait on X11 + IPC + inotify fds with 50ms timeout (0% idle CPU!)
+        let mut pfds = Vec::with_capacity(6);
+        pfds.push(libc::pollfd {
+            fd: conn.stream().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        if let Some(ref srv) = server {
+            pfds.push(libc::pollfd {
+                fd: srv.listener_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for cfd in srv.client_fds() {
+                pfds.push(libc::pollfd {
+                    fd: cfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+        }
+        if let Some(ref w) = watcher {
+            pfds.push(libc::pollfd {
+                fd: w.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        unsafe {
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 50);
+        }
+    }
+
+    // Save window geometry & splitter state cleanly on exit
+    if let Some(ref store) = geom_store {
+        if let Some((ox, oy, ow, oh)) = window_geom::query_outer_geometry(&conn, zwin.root, zwin.window) {
+            let maxd = window_geom::is_maximized(&conn, zwin.window);
+            let _ = store.save("main", SavedGeom::new(ox, oy, ow, oh, maxd, scale));
+        }
+    }
+    let right_logical = ((cur_w as f32 / scale) - state.tree_width_logical).max(160.0);
+    save_splitter_width(state.tree_width_logical, right_logical);
+
+    cursors.release(&conn);
+    surf.release(&conn);
+    let _ = conn.destroy_window(zwin.window);
+    let _ = conn.free_gc(zwin.gc);
+    let _ = conn.flush();
+    0
+}
+
+fn find_char_index_at_x(state: &AppState, text: &mut TextEngine, click_x: i32) -> usize {
+    let base_x = state.find_text_origin_x();
+    let rel = click_x - base_x;
+    if rel <= 0 {
+        return 0;
+    }
+    let mut best = 0usize;
+    let mut best_dist = rel;
+    for (idx, ch) in state.find_text.char_indices() {
+        let end = idx + ch.len_utf8();
+        let w = text.measure_width(&state.find_text[..end], FONT_LOGICAL_PX, state.scale, FontRole::UiRegular);
+        let d = (rel - w).abs();
+        if d <= best_dist {
+            best_dist = d;
+            best = end;
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+    fn fake_root(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "nfua-rust-lab-msinfo-test-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_rel(root: &Path, rel: &str, body: &str) {
+        let p = root.join(rel.trim_start_matches('/'));
+        if let Some(par) = p.parent() {
+            fs::create_dir_all(par).unwrap();
+        }
+        fs::write(p, body).unwrap();
+    }
+
+    #[test]
+    fn test_secrets_and_session_scrubbing() {
+        let cases = [
+            ("GITHUB_TOKEN", "x", true),
+            ("DB_PASSWORD", "x", true),
+            ("XAUTHORITY", "/run/x", true),
+            ("AWS_SECRET_ACCESS_KEY", "x", true),
+            ("KEYBOARD", "us", false),
+            ("EDITOR", "vim", false),
+            ("RANDOM", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", true),
+            ("PATH", "/usr/bin:/bin:/usr/local/bin:/home/user/.local/bin", false),
+            ("URL", "https://x/?token=1", true),
+            ("HA", "~/.config/homeassistant/token", true),
+            ("LANG", "en_US.UTF-8", false),
+            ("SSH_AUTH_SOCK", "/run/ssh", true),
+            ("CLAUDE_CODE_SESSION_ID", "e85df423-fb32", true),
+            ("XDG_SESSION_ID", "2", true),
+            ("SESSIONID", "abc", true),
+            ("XDG_SESSION_TYPE", "x11", false),
+            ("CLAUDE_CODE_USER_EMAIL", "someone@example.org", true),
+            ("BAGGAGE", "a=b", true),
+            ("INVOCATION_ID", "0123", true),
+            ("APP_ACCOUNT_UUID", "x", true),
+            ("NOTES", "mail me at someone@example.org", true),
+            ("HDR", "env=prod,trace_id=ab12", true),
+            ("MAIL", "/var/mail/user", false),
+            ("UNIT", "getty@tty1.service", false),
+            ("KEYMAP", "us", false),
+            ("UUID_TOOL", "/usr/bin/uuidgen", true),
+        ];
+        for (k, v, want) in cases {
+            assert_eq!(secrets::is_secret(k, v), want, "is_secret({k}, {v})");
+        }
+
+        assert!(secrets::session_var("CLAUDE_CODE_SESSION_ID"));
+        assert!(secrets::session_var("CLAUDECODE"));
+        assert!(secrets::session_var("claude_x"));
+        assert!(secrets::session_var("ANTIGRAVITY_AGENT"));
+        assert!(secrets::session_var("AGY_SESSION"));
+        assert!(!secrets::session_var("XCLAUDE"));
+        assert!(!secrets::session_var("EDITOR"));
+
+        let sid = "e85df423-fb32-4cdc-8f00-e1cf98d0a930";
+        let mut env = BTreeMap::new();
+        env.insert("APP_SESSION_ID".into(), sid.into());
+        env.insert("APP_NOTES_DIR".into(), format!("/tmp/app/{sid}/started"));
+        env.insert("XDG_SESSION_ID".into(), "2".into());
+        env.insert("PATH".into(), "/usr/2/bin".into());
+        env.insert("EDITOR".into(), "vim".into());
+        let shown = secrets::hide_secrets(&env);
+        assert_eq!(shown["APP_SESSION_ID"], secrets::HIDDEN);
+        assert_eq!(shown["APP_NOTES_DIR"], "/tmp/app/(hidden)/started");
+        assert_eq!(shown["XDG_SESSION_ID"], secrets::HIDDEN);
+        assert_eq!(shown["PATH"], "/usr/2/bin");
+        assert_eq!(shown["EDITOR"], "vim");
+
+        let u1 = "e85df423-fb32-4cdc-8f00-e1cf98d0a930";
+        let u2 = "22ffd2cb-fd7a-487a-85ff-c5bb97fb38c5";
+        let u3 = "0a1b2c3d-1111-2222-3333-444455556666";
+        assert_eq!(
+            secrets::scrub_paths(&format!("/tmp/x-1000/-home-u-proj/{u1}/scratchpad/app")),
+            "/tmp/x-1000/-home-u-proj/(hidden)/scratchpad/app"
+        );
+        assert_eq!(
+            secrets::scrub_paths(&format!("~/.tool/brain/{u2}/scratch/probe and /var/tmp/run-{u3}.log")),
+            "~/.tool/brain/(hidden)/scratch/probe and /var/tmp/run-(hidden).log"
+        );
+        for keep in [
+            format!("/run/media/user/{u3}"),
+            format!("/dev/disk/by-uuid/{u3}"),
+            format!("/media/user/{u3}/x"),
+            format!("root=UUID={u3} ro"),
+            format!("/mnt/{u3}"),
+            u3.to_string(),
+        ] {
+            assert_eq!(secrets::scrub_paths(&keep), keep);
+        }
+    }
+
+    #[test]
+    fn test_cpu_flags_and_x86_levels() {
+        let old_laptop = "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx rdtscp lm constant_tsc pni pclmulqdq monitor vmx est ssse3 cx16 pcid sse4_1 sse4_2 x2apic popcnt xsave avx f16c lahf_lm fsgsbase smep erms xsaveopt";
+        let v3 = format!("{old_laptop} fma movbe abm bmi1 bmi2 avx2 aes sha_ni");
+        let v4 = format!("{v3} avx512f avx512dq avx512cd avx512bw avx512vl avx512_vnni");
+
+        let mk = |lines: &[&str]| -> String {
+            lines
+                .iter()
+                .enumerate()
+                .map(|(i, f)| format!("processor\t: {i}\nmodel name\t: Test CPU\nflags\t\t: {f}\n\n"))
+                .collect()
+        };
+
+        let f2 = info::parse_cpu_flags(&mk(&[old_laptop, old_laptop])).unwrap();
+        assert_eq!(info::x86_level(&f2), 2);
+        let (have, miss, lvl) = info::cpu_features(Some(&f2));
+        assert!(have.contains("SSE4.2") && have.contains("AVX") && !have.contains("AVX2"));
+        assert_eq!(miss, "AVX2, FMA3, AVX-512");
+        assert_eq!(
+            lvl,
+            "x86-64-v2: programs built for x86-64-v3 (AVX2) or newer will not start"
+        );
+
+        let f3 = info::parse_cpu_flags(&mk(&[&v3])).unwrap();
+        let (have3, miss3, lvl3) = info::cpu_features(Some(&f3));
+        assert_eq!(miss3, "AVX-512");
+        assert_eq!(lvl3, "x86-64-v3");
+        assert!(have3.contains("AVX2") && have3.contains("SHA") && have3.contains("AES-NI"));
+
+        let f4 = info::parse_cpu_flags(&mk(&[&v4])).unwrap();
+        let (have4, miss4, lvl4) = info::cpu_features(Some(&f4));
+        assert_eq!(miss4, "None");
+        assert_eq!(lvl4, "x86-64-v4");
+        assert!(have4.ends_with("AVX-512 (F, CD, BW, DQ, VL, VNNI)"));
+
+        // Intersection across CPUs
+        let f_mix = info::parse_cpu_flags(&mk(&[&v3, old_laptop])).unwrap();
+        assert_eq!(info::x86_level(&f_mix), 2);
+
+        // Made-up flags without full baseline -> level 0 / Not Available
+        let made_up: BTreeSet<String> = "lm cx16 lahf_lm popcnt pni sse4_1 sse4_2 ssse3"
+            .split_whitespace()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(info::x86_level(&made_up), 0);
+        assert_eq!(info::cpu_features(Some(&made_up)).2, secrets::NOT_AVAILABLE);
+
+        // Non-x86 (no flags line)
+        assert_eq!(
+            info::cpu_features(info::parse_cpu_flags("processor\t: 0\nFeatures\t: fp asimd\n\n").as_ref()),
+            (
+                secrets::NOT_AVAILABLE.to_string(),
+                secrets::NOT_AVAILABLE.to_string(),
+                secrets::NOT_AVAILABLE.to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_tree_has_exact_39_unique_categories() {
+        let flat = info::walk_tree(&info::tree());
+        assert_eq!(flat.len(), 39);
+        let unique: BTreeSet<&str> = flat.iter().map(|p| p.name).collect();
+        assert_eq!(unique.len(), 39);
+        assert_eq!(
+            info::find_page_by_name("display").unwrap().path,
+            vec!["System Summary", "Components", "Display"]
+        );
+        assert_eq!(
+            info::find_page_by_name("System Summary > Components").unwrap().path,
+            vec!["System Summary", "Components"]
+        );
+    }
+
+    #[test]
+    fn test_standin_machine_and_find_state() {
+        let root = fake_root("standin");
+        write_rel(&root, "/etc/os-release", "PRETTY_NAME=\"Testix 1.0 LTS\"\nNAME=\"Testix\"\nVERSION=\"1.0 LTS\"\nID=testix\n");
+        write_rel(&root, "/etc/hostname", "test-pc\n");
+        write_rel(&root, "/etc/timezone", "Europe/Kyiv\n");
+        write_rel(&root, "/proc/sys/kernel/osrelease", "6.99.0-test\n");
+        write_rel(&root, "/proc/sys/kernel/arch", "x86_64\n");
+        write_rel(&root, "/proc/cmdline", "BOOT_IMAGE=/vmlinuz ro mitigations=off\n");
+        write_rel(&root, "/proc/meminfo", "MemTotal: 65798144 kB\nMemAvailable: 50000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n");
+        write_rel(&root, "/proc/cpuinfo", "processor\t: 0\nmodel name\t: Test CPU 3000\ncore id\t\t: 0\nphysical id\t: 0\ncpu MHz\t\t: 4000.0\nflags\t\t: fpu svm sse2\n\n");
+        write_rel(&root, "/sys/devices/system/cpu/online", "0-2\n");
+        write_rel(&root, "/sys/devices/system/cpu/smt/control", "notsupported\n");
+        write_rel(&root, "/sys/class/dmi/id/sys_vendor", "Test Maker Inc.\n");
+        write_rel(&root, "/sys/class/dmi/id/product_name", "TP-1000\n");
+        write_rel(&root, "/sys/class/dmi/id/product_sku", "Default string\n");
+        write_rel(&root, "/sys/class/dmi/id/bios_vendor", "Test BIOS Co.\n");
+        write_rel(&root, "/sys/class/dmi/id/bios_version", "1.23\n");
+        write_rel(&root, "/sys/class/dmi/id/bios_date", "09/09/2025\n");
+        write_rel(&root, "/sys/class/dmi/id/chassis_type", "3\n");
+        write_rel(&root, "/proc/interrupts", "           CPU0       CPU1\n  0:        100          0   IO-APIC   2-edge      timer\n  8:          1          0   IO-APIC   8-edge      rtc0\n 27:         50          0   PCI-MSI 32768-edge    PME, aerdrv\n");
+        write_rel(&root, "/proc/dma", " 4: cascade\n");
+        write_rel(&root, "/proc/iomem", "00000000-00000000 : System RAM\n");
+        write_rel(&root, "/proc/modules", "testgpu 1048576 1 - Live 0x0\nr8169 65536 0 - Live 0x0\n");
+        write_rel(&root, "/proc/net/tcp", "  sl  local_address rem_address   st\n   0: 0100007F:1F90 00000000:0000 0A\n");
+        write_rel(&root, "/proc/4242/maps", "7f00-7f10 r-xp 0 08:01 1 /usr/lib/libtest.so.1\n7f10-7f20 r-xp 0 08:01 2 /usr/lib/libc.so.6\n");
+        write_rel(&root, "/cmd/lsblk.txt", r#"{"blockdevices":[{"name":"nvme0n1","type":"disk","size":1000000000000,"model":"FASTDISK NVME 1TB","rm":false,"children":[{"name":"nvme0n1p1","type":"part","size":500000000000,"fstype":"ext4","mountpoint":"/","label":"root"}]}]}"#);
+        write_rel(&root, "/cmd/coredumpctl.txt", "Mon 2026-11-16 09:00:00 EET 777 1000 1000 SIGSEGV present /usr/bin/crashy 1.2M\n");
+        write_rel(&root, "/cmd/lpstat-jobs.txt", "Office_Laser-12 user 2048 Mon 16 Nov 2026 10:00:00\n");
+
+        let mut src = Src::new(Some(&root));
+        let sum = info::rows_of(&mut src, PageId::SystemSummary);
+        let map: HashMap<String, String> = sum.into_iter().map(|r| (r[0].clone(), r[1].clone())).collect();
+        assert_eq!(map["OS Name"], "Testix 1.0 LTS");
+        assert_eq!(map["System Name"], "test-pc");
+        assert_eq!(map["System SKU"], secrets::NOT_AVAILABLE);
+        assert_eq!(map["BIOS Version/Date"], "Test BIOS Co. 1.23, 09/09/2025");
+
+        assert_eq!(
+            info::rows_of(&mut src, PageId::ConflictsSharing),
+            vec![vec!["IRQ 27".to_string(), "PME | aerdrv".to_string()]]
+        );
+        assert_eq!(
+            info::rows_of(&mut src, PageId::Dma),
+            vec![vec!["Channel 4".to_string(), "cascade".to_string(), "OK".to_string()]]
+        );
+        assert_eq!(info::rows_of(&mut src, PageId::Memory)[0][0], secrets::NEEDS_ROOT);
+        assert_eq!(info::rows_of(&mut src, PageId::SystemDrivers)[0][0], "r8169");
+        assert!(info::rows_of(&mut src, PageId::NetworkConnections)
+            .iter()
+            .any(|r| r[0] == "TCP" && r[1] == "127.0.0.1:8080" && r[3] == "Listening"));
+        assert_eq!(
+            info::loaded_modules(&mut src, Some("4242"))
+                .iter()
+                .map(|r| r[0].as_str())
+                .collect::<Vec<_>>(),
+            vec!["libtest.so.1", "libc.so.6"]
+        );
+
+        let txt = info::export_text(&mut src, None);
+        assert!(txt.contains("[System Summary]"));
+        assert!(txt.contains("[Error Reporting]"));
+        let js = info::export_json(&mut src, Some(&["System Summary", "Hardware Resources"]));
+        assert!(js.contains("\"Conflicts/Sharing\""));
+
+        // UI state machine: Find / Find Next / Close Find / Copy / Select All
+        let mut app = AppState::new(Src::new(Some(&root)), 2.0, false, "#0078d7".into());
+        app.find_text = "aerdrv".into();
+        let h1 = app.find_next().unwrap();
+        assert_eq!(h1.0, PageId::ConflictsSharing);
+        assert_eq!(app.find_btn_label(), "Find Next");
+        let h2 = app.find_next().unwrap();
+        assert_eq!(h2.0, PageId::Irqs);
+        assert!(app.find_next().is_none());
+
+        app.find_only_names = true;
+        app.find_text = "display".into();
+        app.reset_find();
+        assert_eq!(app.find_next(), Some((PageId::Display, None)));
+        assert_eq!(app.find_next(), None);
+
+        // Copy & Select All in Find box vs Table
+        app.open_find();
+        app.find_text = "hello".into();
+        app.select_all();
+        assert_eq!(app.copy_text(), "hello");
+        app.close_find();
+        assert!(!app.find_visible);
+        assert!(app.find_text.is_empty());
+
+        // Contrast checks (WCAG >= 4.5 in Dark & Light)
+        for light in [false, true] {
+            let pal = ui::Palette::for_mode(light, "#0078d7");
+            let hex = |c: (u8, u8, u8)| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
+            assert!(theme::wcag_contrast(&hex(pal.table_text), &hex(pal.table)) >= 4.5);
+            assert!(theme::wcag_contrast(&hex(pal.text), &hex(pal.window)) >= 4.5);
+            assert!(theme::wcag_contrast(&hex(pal.text), &hex(pal.find_bar)) >= 4.5);
+            assert!(theme::wcag_contrast(&hex(pal.field_text), &hex(pal.field)) >= 4.5);
+            assert!(theme::wcag_contrast(&hex(pal.text_dim), &hex(pal.table)) >= 4.5);
+            if light {
+                assert!(theme::wcag_contrast(&hex(pal.row_sel_text), &hex(pal.row_sel)) >= 4.5);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_real_machine_read_only_no_secrets_leaked() {
+        let mut src = Src::new(Some(Path::new("/")));
+        let txt = info::export_text(&mut src, Some(&["System Summary", "Software Environment", "Environment Variables"]));
+        assert!(txt.contains("[Environment Variables]"));
+        for (k, v) in env::vars() {
+            if secrets::session_var(&k) {
+                assert!(
+                    !txt.lines().any(|ln| ln.starts_with(&format!("{k}\t"))),
+                    "session var {k} leaked"
+                );
+            } else if secrets::is_secret(&k, &v) && v.len() >= secrets::EMBED_MIN {
+                assert!(!txt.contains(&v), "secret value of {k} leaked");
+            }
+        }
+        let sum = info::rows_of(&mut src, PageId::SystemSummary);
+        assert!(sum.iter().any(|r| r[0] == "OS Name" && !r[1].is_empty()));
+        assert!(sum.iter().any(|r| r[0] == "x86-64 Level" && r[1].starts_with("x86-64")));
+    }
+}

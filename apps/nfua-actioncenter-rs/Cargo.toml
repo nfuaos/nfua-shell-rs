@@ -1,0 +1,16 @@
+[package]
+name = "nfua-actioncenter-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Drop-in Rust org.freedesktop.Notifications server, toasts, and Action Center panel"
+
+[dependencies]
+nfua-common-rs = { path = "../../crates/nfua-common-rs" }
+libc.workspace = true
+png.workspace = true
+serde_json.workspace = true
+tiny-skia.workspace = true
+x11rb.workspace = true
+zbus.workspace = true

@@ -1,0 +1,1830 @@
+//! Native zero-flicker 200% HiDPI X11 modal dialogs for `nfua-taskmgr-rs`:
+//! 1. `Processor affinity` dialog (matching C++ `actions.cpp:chooseAffinity`)
+//! 2. `<name> Properties` dialog with General + Environment tabs (matching C++ `actions.cpp:showProperties`)
+
+use std::path::Path;
+use std::process::Command;
+
+use nfua_common_rs::shm_surface::{
+    self, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN,
+};
+use nfua_common_rs::text::{FontRole, TextEngine};
+use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    Atom, AtomEnum, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask,
+    Gravity, PropMode, StackMode, Window, WindowClass,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
+
+use crate::render::PT_TO_PX;
+use crate::telemetry::{
+    analyze_wait_chain, get_process_affinity, set_process_affinity, ProcEntry, ProcessDetails,
+    StartupItem, WaitChainNode,
+};
+use crate::theme_tm::TmPalette;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AffHit {
+    AllBox,
+    CpuBox(usize),
+    OkBtn,
+    CancelBtn,
+}
+
+#[derive(Debug, Clone)]
+struct RectHit<T> {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    tag: T,
+}
+
+impl<T: Clone> RectHit<T> {
+    fn hit_at(hits: &[Self], x: i32, y: i32) -> Option<T> {
+        hits.iter()
+            .rev()
+            .find(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+            .map(|r| r.tag.clone())
+    }
+}
+
+fn pt_in(x: i32, y: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
+    x >= rx && x < rx + rw && y >= ry && y < ry + rh
+}
+
+fn copy_clipboard(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let payload = text.to_string();
+    let _ = std::thread::Builder::new()
+        .name("nfua-taskmgr-clip".into())
+        .spawn(move || {
+            if let Ok(mut child) = Command::new("xclip")
+                .args(["-selection", "clipboard"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(payload.as_bytes());
+                }
+                let _ = child.wait();
+            }
+        });
+}
+
+fn draw_checkbox(
+    surf: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    sz: i32,
+    checked: bool,
+    hovered: bool,
+    pal: &TmPalette,
+) {
+    let sz = sz.max(10);
+    let fill = if checked {
+        pal.link
+    } else if hovered {
+        pal.hover
+    } else {
+        pal.field_bg
+    };
+    let border = if checked || hovered { pal.link } else { pal.btn_border };
+    surf.fill_rect(x, y, sz, sz, fill);
+    surf.stroke_rect(x, y, sz, sz, 1, border);
+    if checked {
+        let s = sz as f32;
+        if let Some(mut pm) = Pixmap::new(sz as u32, sz as u32) {
+            let mut pb = PathBuilder::new();
+            pb.move_to(s * 0.22, s * 0.52);
+            pb.line_to(s * 0.42, s * 0.72);
+            pb.line_to(s * 0.78, s * 0.28);
+            if let Some(path) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(255, 255, 255, 255));
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: (s * 0.145).max(1.8),
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
+            let src = pm.data();
+            let bw = surf.width() as usize;
+            let bh = surf.height() as usize;
+            let dst = surf.pixels_mut();
+            let sw = sz as usize;
+            for py in 0..sw {
+                let dy = y + py as i32;
+                if dy < 0 || (dy as usize) >= bh {
+                    continue;
+                }
+                for px in 0..sw {
+                    let dx = x + px as i32;
+                    if dx < 0 || (dx as usize) >= bw {
+                        continue;
+                    }
+                    let si = (py * sw + px) * 4;
+                    let a = src[si + 3] as u32;
+                    if a == 0 {
+                        continue;
+                    }
+                    let di = ((dy as usize) * bw + (dx as usize)) * 4;
+                    if di + 2 < dst.len() {
+                        let inv = 255 - a;
+                        dst[di] = ((src[si + 2] as u32 * 255 + dst[di] as u32 * inv) / 255).min(255) as u8;
+                        dst[di + 1] = ((src[si + 1] as u32 * 255 + dst[di + 1] as u32 * inv) / 255).min(255) as u8;
+                        dst[di + 2] = ((src[si] as u32 * 255 + dst[di + 2] as u32 * inv) / 255).min(255) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_button(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: &str,
+    primary: bool,
+    hovered: bool,
+    scale: f32,
+    pal: &TmPalette,
+) {
+    let bg = if hovered { pal.btn_hover } else { pal.btn_bg };
+    let bdr = if primary || hovered { pal.link } else { pal.btn_border };
+    surf.fill_rect(x, y, w, h, bg);
+    surf.stroke_rect(x, y, w, h, if primary { 2 } else { 1 }, bdr);
+    let (a, _, lh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
+    let tw = text.measure_width(label, 9.0, scale * PT_TO_PX, FontRole::UiRegular);
+    surf.draw_text(
+        text,
+        x + (w - tw) / 2,
+        y + (h - lh) / 2 + a,
+        x + w - 4,
+        label,
+        9.0,
+        scale * PT_TO_PX,
+        FontRole::UiRegular,
+        pal.text,
+    );
+}
+
+fn ellipsize(text: &mut TextEngine, s: &str, max_w: i32, pt: f32, scale: f32) -> String {
+    if text.measure_width(s, pt, scale, FontRole::UiRegular) <= max_w {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        let mut cand = out.clone();
+        cand.push(ch);
+        cand.push_str("...");
+        if text.measure_width(&cand, pt, scale, FontRole::UiRegular) > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push_str("...");
+    out
+}
+
+fn wrap_lines(text: &mut TextEngine, s: &str, max_w: i32, pt: f32, scale: f32) -> Vec<String> {
+    if s.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    for para in s.split('\n') {
+        let mut cur = String::new();
+        for ch in para.chars() {
+            let mut cand = cur.clone();
+            cand.push(ch);
+            if !cur.is_empty() && text.measure_width(&cand, pt, scale, FontRole::UiRegular) > max_w {
+                lines.push(cur);
+                cur = ch.to_string();
+            } else {
+                cur.push(ch);
+            }
+        }
+        lines.push(cur);
+    }
+    lines
+}
+
+struct DialogAtoms {
+    wm_protocols: Atom,
+    wm_delete: Atom,
+    net_wm_name: Atom,
+    utf8_string: Atom,
+    net_wm_window_type: Atom,
+    net_wm_window_type_dialog: Atom,
+}
+
+impl DialogAtoms {
+    fn intern(conn: &RustConnection) -> Option<Self> {
+        let a = |name: &[u8]| -> Option<Atom> {
+            conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom)
+        };
+        Some(Self {
+            wm_protocols: a(b"WM_PROTOCOLS")?,
+            wm_delete: a(b"WM_DELETE_WINDOW")?,
+            net_wm_name: a(b"_NET_WM_NAME")?,
+            utf8_string: a(b"UTF8_STRING")?,
+            net_wm_window_type: a(b"_NET_WM_WINDOW_TYPE")?,
+            net_wm_window_type_dialog: a(b"_NET_WM_WINDOW_TYPE_DIALOG")?,
+        })
+    }
+}
+
+fn create_modal_window(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    title: &str,
+    w: u32,
+    h: u32,
+    atoms: &DialogAtoms,
+) -> Option<(Window, u32, u8)> {
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let depth = screen.root_depth;
+    let sw = screen.width_in_pixels as i32;
+    let sh = screen.height_in_pixels as i32;
+
+    // Center over parent window when available, clamped to screen
+    let (mut wx, mut wy) = ((sw - w as i32) / 2, (sh - h as i32) / 2);
+    if let (Ok(gc), Ok(tc)) = (
+        conn.get_geometry(parent),
+        conn.translate_coordinates(parent, root, 0, 0),
+    ) {
+        if let (Ok(gr), Ok(tr)) = (gc.reply(), tc.reply()) {
+            wx = tr.dst_x as i32 + (gr.width as i32 - w as i32) / 2;
+            wy = tr.dst_y as i32 + (gr.height as i32 - h as i32) / 2;
+        }
+    }
+    wx = wx.clamp(0, (sw - w as i32).max(0));
+    wy = wy.clamp(0, (sh - h as i32).max(0));
+
+    let win = conn.generate_id().ok()?;
+    let gc = conn.generate_id().ok()?;
+    conn.create_window(
+        depth,
+        win,
+        root,
+        wx as i16,
+        wy as i16,
+        w as u16,
+        h as u16,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new()
+            .background_pixmap(x11rb::NONE)
+            .bit_gravity(Gravity::NORTH_WEST)
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::STRUCTURE_NOTIFY
+                    | EventMask::KEY_PRESS
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::POINTER_MOTION
+                    | EventMask::LEAVE_WINDOW,
+            ),
+    )
+    .ok()?;
+    conn.create_gc(gc, win, &CreateGCAux::new()).ok()?;
+
+    let _ = conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, title.as_bytes());
+    let _ = conn.change_property8(PropMode::REPLACE, win, atoms.net_wm_name, atoms.utf8_string, title.as_bytes());
+    let _ = conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"nfua-taskmgr\0nfua-taskmgr\0");
+    let _ = conn.change_property32(PropMode::REPLACE, win, atoms.wm_protocols, AtomEnum::ATOM, &[atoms.wm_delete]);
+    let _ = conn.change_property32(PropMode::REPLACE, win, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, &[parent]);
+    let _ = conn.change_property32(
+        PropMode::REPLACE,
+        win,
+        atoms.net_wm_window_type,
+        AtomEnum::ATOM,
+        &[atoms.net_wm_window_type_dialog],
+    );
+    // WM_NORMAL_HINTS with USPosition | PPosition | USSize | PSize | PWinGravity (NorthWest)
+    let mut hints = [0u32; 18];
+    hints[0] = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 9);
+    hints[1] = wx as u32;
+    hints[2] = wy as u32;
+    hints[3] = w;
+    hints[4] = h;
+    hints[17] = 1; // NorthWestGravity
+    let _ = conn.change_property32(PropMode::REPLACE, win, AtomEnum::WM_NORMAL_HINTS, AtomEnum::WM_SIZE_HINTS, &hints);
+
+    let _ = conn.map_window(win);
+    let _ = conn.configure_window(
+        win,
+        &ConfigureWindowAux::new()
+            .x(wx)
+            .y(wy)
+            .width(w)
+            .height(h)
+            .stack_mode(StackMode::ABOVE),
+    );
+    let _ = conn.flush();
+    Some((win, gc, depth))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Processor Affinity Dialog
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn render_affinity_frame(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    proc_name: &str,
+    checked: &[bool],
+    scroll_row: usize,
+    error_msg: Option<&str>,
+    hover_xy: (i32, i32),
+    scale: f32,
+    pal: &TmPalette,
+) -> Vec<RectHit<AffHit>> {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let pw = surf.width() as i32;
+    let ph = surf.height() as i32;
+    let mut hits = Vec::with_capacity(checked.len() + 8);
+    surf.fill_rect(0, 0, pw, ph, pal.bg);
+
+    let pad = s(16);
+    let (a, _, lh) = text.line_metrics(9.2, scale * PT_TO_PX, FontRole::UiRegular);
+    let mut y = pad;
+
+    let prompt = format!("Which processors are allowed to run \"{proc_name}\"?");
+    let prompt_ell = ellipsize(text, &prompt, pw - pad * 2, 9.2, scale * PT_TO_PX);
+    surf.draw_text(text, pad, y + a, pw - pad, &prompt_ell, 9.2, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+    y += lh + s(12);
+
+    // Master `<All Processors>` checkbox
+    let all_on = !checked.is_empty() && checked.iter().all(|&b| b);
+    let box_sz = s(15).max(12);
+    let row_h = s(24);
+    let all_w = pw - pad * 2;
+    let all_hov = pt_in(hover_xy.0, hover_xy.1, pad, y, all_w, row_h);
+    draw_checkbox(surf, pad, y + (row_h - box_sz) / 2, box_sz, all_on, all_hov, pal);
+    surf.draw_text(
+        text,
+        pad + box_sz + s(8),
+        y + (row_h - lh) / 2 + a,
+        pw - pad,
+        "<All Processors>",
+        9.2,
+        scale * PT_TO_PX,
+        FontRole::UiRegular,
+        pal.text,
+    );
+    hits.push(RectHit { x: pad, y, w: all_w, h: row_h, tag: AffHit::AllBox });
+    y += row_h + s(6);
+    surf.fill_rect(pad, y, pw - pad * 2, 1, pal.line);
+    y += s(8);
+
+    // 4-column column-major CPU grid matching C++ `actions.cpp:305`!
+    let n = checked.len();
+    let cols = 4usize.min(n.max(1));
+    let total_rows = n.div_ceil(cols);
+    let err_h = if error_msg.is_some() { s(26) } else { 0 };
+    let foot_h = s(44);
+    let grid_h = (ph - y - foot_h - err_h - s(8)).max(row_h);
+    let vis_rows = (grid_h / row_h).max(1) as usize;
+    let clamped_scroll = scroll_row.min(total_rows.saturating_sub(vis_rows));
+    let col_w = ((pw - pad * 2) / cols as i32).max(s(96));
+    let (ca, _, clh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
+
+    for i in 0..n {
+        let r = i % total_rows;
+        let c = i / total_rows;
+        if r < clamped_scroll || r >= clamped_scroll + vis_rows {
+            continue;
+        }
+        let vis_r = r - clamped_scroll;
+        let cx = pad + (c as i32) * col_w;
+        let cy = y + (vis_r as i32) * row_h;
+        let hov = pt_in(hover_xy.0, hover_xy.1, cx, cy, col_w - s(4), row_h);
+        draw_checkbox(surf, cx, cy + (row_h - box_sz) / 2, box_sz, checked[i], hov, pal);
+        let lbl = format!("CPU {i}");
+        surf.draw_text(
+            text,
+            cx + box_sz + s(8),
+            cy + (row_h - clh) / 2 + ca,
+            cx + col_w - s(4),
+            &lbl,
+            9.0,
+            scale * PT_TO_PX,
+            FontRole::UiRegular,
+            pal.text,
+        );
+        hits.push(RectHit {
+            x: cx,
+            y: cy,
+            w: col_w - s(4),
+            h: row_h,
+            tag: AffHit::CpuBox(i),
+        });
+    }
+
+    // Optional error banner
+    if let Some(err) = error_msg {
+        let ey = ph - foot_h - err_h - s(2);
+        let bg = if pal.light { (0xfd, 0xe7, 0xe9) } else { (0x44, 0x1d, 0x20) };
+        let fg = if pal.light { (0xa4, 0x26, 0x2c) } else { (0xff, 0x99, 0xa4) };
+        surf.fill_rect(pad, ey, pw - pad * 2, err_h - s(2), bg);
+        surf.stroke_rect(pad, ey, pw - pad * 2, err_h - s(2), 1, fg);
+        let err_ell = ellipsize(text, err, pw - pad * 2 - s(14), 8.6, scale * PT_TO_PX);
+        let (ea, _, elh) = text.line_metrics(8.6, scale * PT_TO_PX, FontRole::UiRegular);
+        surf.draw_text(
+            text,
+            pad + s(7),
+            ey + (err_h - s(2) - elh) / 2 + ea,
+            pw - pad - s(4),
+            &err_ell,
+            8.6,
+            scale * PT_TO_PX,
+            FontRole::UiRegular,
+            fg,
+        );
+    }
+
+    // Bottom button bar
+    let fy = ph - foot_h;
+    surf.fill_rect(0, fy, pw, foot_h, pal.panel);
+    surf.fill_rect(0, fy, pw, 1, pal.line);
+    let bw = s(84);
+    let bh = s(26);
+    let by = fy + (foot_h - bh) / 2;
+    let cancel_x = pw - pad - bw;
+    let ok_x = cancel_x - s(10) - bw;
+    let ok_hov = pt_in(hover_xy.0, hover_xy.1, ok_x, by, bw, bh);
+    let cancel_hov = pt_in(hover_xy.0, hover_xy.1, cancel_x, by, bw, bh);
+    draw_button(surf, text, ok_x, by, bw, bh, "OK", true, ok_hov, scale, pal);
+    draw_button(surf, text, cancel_x, by, bw, bh, "Cancel", false, cancel_hov, scale, pal);
+    hits.push(RectHit { x: ok_x, y: by, w: bw, h: bh, tag: AffHit::OkBtn });
+    hits.push(RectHit { x: cancel_x, y: by, w: bw, h: bh, tag: AffHit::CancelBtn });
+    hits
+}
+
+pub fn affinity_dialog_logical_size(ncpus: usize) -> (i32, i32) {
+    let cols = 4usize.min(ncpus.max(1));
+    let rows = ncpus.div_ceil(cols).clamp(1, 10);
+    let w = (cols as i32 * 112 + 48).clamp(440, 560);
+    let h = 136 + rows as i32 * 24 + 28;
+    (w, h)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_affinity_dialog(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    pkeys: &PhysicalKeys,
+    text: &mut TextEngine,
+    scale: f32,
+    light: bool,
+    pid: u32,
+    proc_name: &str,
+    logical_cpus: usize,
+    mut on_parent_expose: impl FnMut(),
+) {
+    let ncpus = logical_cpus.max(1);
+    let cur = get_process_affinity(pid).unwrap_or_else(|| (0..ncpus).collect());
+    let mut checked = vec![false; ncpus];
+    for c in cur {
+        if c < ncpus {
+            checked[c] = true;
+        }
+    }
+    let (lw, lh) = affinity_dialog_logical_size(ncpus);
+    let w = ((lw as f32) * scale).round() as u32;
+    let h = ((lh as f32) * scale).round() as u32;
+    let Some(atoms) = DialogAtoms::intern(conn) else { return };
+    let Some((win, gc, depth)) = create_modal_window(conn, screen_num, parent, "Processor affinity", w, h, &atoms) else {
+        return;
+    };
+
+    let pal = TmPalette::for_mode(light);
+    let mut surf = ShmSurface::new(conn);
+    surf.ensure_size(conn, w, h);
+    let mut hover_xy = (-1, -1);
+    let mut scroll_row = 0usize;
+    let mut error_msg: Option<String> = None;
+    let mut hits = render_affinity_frame(&mut surf, text, proc_name, &checked, scroll_row, error_msg.as_deref(), hover_xy, scale, &pal);
+    let _ = surf.present(conn, win, gc, depth);
+    let _ = conn.flush();
+
+    let cols = 4usize.min(ncpus.max(1));
+    let total_rows = ncpus.div_ceil(cols);
+
+    loop {
+        let Ok(ev) = conn.wait_for_event() else { break };
+        let mut dirty = false;
+        match ev {
+            Event::Expose(e) => {
+                if e.window == parent {
+                    on_parent_expose();
+                } else if e.window == win {
+                    let _ = surf.present(conn, win, gc, depth);
+                    let _ = conn.flush();
+                }
+            }
+            Event::ClientMessage(e) => {
+                if e.window == win
+                    && e.type_ == atoms.wm_protocols
+                    && e.data.as_data32()[0] == atoms.wm_delete
+                {
+                    break;
+                }
+            }
+            Event::MotionNotify(e) if e.event == win => {
+                hover_xy = (e.event_x as i32, e.event_y as i32);
+                dirty = true;
+            }
+            Event::LeaveNotify(e) if e.event == win => {
+                hover_xy = (-1, -1);
+                dirty = true;
+            }
+            Event::KeyPress(e) if e.event == win => {
+                let shift = (u16::from(e.state) & 1) != 0;
+                let ks = pkeys.shifted_keysym(e.detail, shift);
+                if ks == XK_ESCAPE {
+                    break;
+                } else if ks == XK_RETURN {
+                    let chosen: Vec<usize> = checked
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &on)| on.then_some(i))
+                        .collect();
+                    match set_process_affinity(pid, &chosen) {
+                        Ok(()) => break,
+                        Err(msg) => {
+                            error_msg = Some(msg);
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            Event::ButtonPress(e) if e.event == win => {
+                if e.detail == 4 {
+                    scroll_row = scroll_row.saturating_sub(1);
+                    dirty = true;
+                } else if e.detail == 5 {
+                    let max_sc = total_rows.saturating_sub(8);
+                    scroll_row = (scroll_row + 1).min(max_sc);
+                    dirty = true;
+                } else if e.detail == 1 {
+                    let mx = e.event_x as i32;
+                    let my = e.event_y as i32;
+                    if let Some(tag) = RectHit::hit_at(&hits, mx, my) {
+                        match tag {
+                            AffHit::AllBox => {
+                                let all_on = checked.iter().all(|&b| b);
+                                for b in &mut checked {
+                                    *b = !all_on;
+                                }
+                                error_msg = None;
+                                dirty = true;
+                            }
+                            AffHit::CpuBox(idx) => {
+                                if let Some(b) = checked.get_mut(idx) {
+                                    *b = !*b;
+                                }
+                                error_msg = None;
+                                dirty = true;
+                            }
+                            AffHit::CancelBtn => break,
+                            AffHit::OkBtn => {
+                                let chosen: Vec<usize> = checked
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, &on)| on.then_some(i))
+                                    .collect();
+                                match set_process_affinity(pid, &chosen) {
+                                    Ok(()) => break,
+                                    Err(msg) => {
+                                        error_msg = Some(msg);
+                                        dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            hits = render_affinity_frame(
+                &mut surf,
+                text,
+                proc_name,
+                &checked,
+                scroll_row,
+                error_msg.as_deref(),
+                hover_xy,
+                scale,
+                &pal,
+            );
+            let _ = surf.present(conn, win, gc, depth);
+            let _ = conn.flush();
+        }
+    }
+
+    surf.release(conn);
+    let _ = conn.unmap_window(win);
+    let _ = conn.free_gc(gc);
+    let _ = conn.destroy_window(win);
+    let _ = conn.flush();
+    on_parent_expose();
+    shm_surface::trim_heap();
+}
+
+/// Render `Processor affinity` dialog directly to PNG (for deterministic automated tests & proofs).
+#[allow(clippy::too_many_arguments)]
+pub fn save_affinity_dialog_png(
+    conn: &RustConnection,
+    text: &mut TextEngine,
+    scale: f32,
+    light: bool,
+    pid: u32,
+    proc_name: &str,
+    logical_cpus: usize,
+    out_path: &Path,
+) -> bool {
+    let ncpus = logical_cpus.max(1);
+    let cur = get_process_affinity(pid).unwrap_or_else(|| (0..ncpus).collect());
+    let mut checked = vec![false; ncpus];
+    for c in cur {
+        if c < ncpus {
+            checked[c] = true;
+        }
+    }
+    let (lw, lh) = affinity_dialog_logical_size(ncpus);
+    let w = ((lw as f32) * scale).round() as u32;
+    let h = ((lh as f32) * scale).round() as u32;
+    let pal = TmPalette::for_mode(light);
+    let mut surf = ShmSurface::new(conn);
+    surf.ensure_size(conn, w, h);
+    let _ = render_affinity_frame(&mut surf, text, proc_name, &checked, 0, None, (-1, -1), scale, &pal);
+    let ok = surf.save_png(out_path).is_ok();
+    surf.release(conn);
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// 2. Process Properties Dialog (General + Environment tabs)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PropHit {
+    TabGeneral,
+    TabEnv,
+    CopyBtn,
+    CloseBtn,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_properties_frame(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    info: &ProcessDetails,
+    active_tab: usize,
+    env_scroll: usize,
+    copied_notice: bool,
+    hover_xy: (i32, i32),
+    scale: f32,
+    pal: &TmPalette,
+) -> Vec<RectHit<PropHit>> {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let pw = surf.width() as i32;
+    let ph = surf.height() as i32;
+    let mut hits = Vec::with_capacity(8);
+    surf.fill_rect(0, 0, pw, ph, pal.bg);
+
+    let pad = s(14);
+    let tab_y = s(10);
+    let tab_h = s(28);
+    let b1 = (scale.round() as i32).max(1);
+    let (ta, _, tlh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
+
+    // Tab strip (`General` | `Environment`)
+    surf.fill_rect(pad, tab_y + tab_h - b1, pw - pad * 2, b1, pal.border);
+    let mut tx = pad;
+    for (idx, (lbl, tag)) in [("General", PropHit::TabGeneral), ("Environment", PropHit::TabEnv)]
+        .into_iter()
+        .enumerate()
+    {
+        let tw = text.measure_width(lbl, 9.0, scale * PT_TO_PX, FontRole::UiRegular) + s(24);
+        let act = active_tab == idx;
+        let hov = !act && pt_in(hover_xy.0, hover_xy.1, tx, tab_y, tw, tab_h);
+        if act {
+            surf.fill_rect(tx, tab_y, tw, tab_h, pal.tab_sel);
+            surf.fill_rect(tx, tab_y, tw, b1, pal.border);
+            surf.fill_rect(tx, tab_y, b1, tab_h, pal.border);
+            surf.fill_rect(tx + tw - b1, tab_y, b1, tab_h, pal.border);
+            surf.fill_rect(tx + b1, tab_y + tab_h - b1, (tw - 2 * b1).max(1), b1, pal.tab_sel);
+        } else if hov {
+            surf.fill_rect(tx, tab_y, tw, tab_h - b1, pal.hover_soft);
+        }
+        surf.draw_text(
+            text,
+            tx + s(12),
+            tab_y + (tab_h - tlh) / 2 + ta,
+            tx + tw - s(4),
+            lbl,
+            9.0,
+            scale * PT_TO_PX,
+            FontRole::UiRegular,
+            pal.text,
+        );
+        hits.push(RectHit { x: tx, y: tab_y, w: tw, h: tab_h, tag });
+        tx += tw + s(2);
+    }
+
+    let foot_h = s(46);
+    let body_y = tab_y + tab_h;
+    let body_h = (ph - body_y - foot_h - s(10)).max(s(80));
+    surf.fill_rect(pad, body_y, pw - pad * 2, body_h, pal.tab_sel);
+    surf.stroke_rect(pad, body_y, pw - pad * 2, body_h, 1, pal.border);
+
+    let inner_x = pad + s(14);
+    let inner_w = (pw - pad * 2 - s(28)).max(s(120));
+    let (ra, _, rlh) = text.line_metrics(8.9, scale * PT_TO_PX, FontRole::UiRegular);
+
+    if active_tab == 0 {
+        // General tab matching C++ `actions.cpp:388–412`
+        let key_w = s(104);
+        let val_x = inner_x + key_w + s(8);
+        let val_w = (inner_w - key_w - s(8)).max(s(100));
+        let mut rows: Vec<(&str, String)> = vec![
+            ("Name:", info.display_name.clone()),
+            ("Process name:", info.comm.clone()),
+            ("Type:", info.kind.clone()),
+            ("Location:", info.exe_path.clone()),
+        ];
+        if let Some(ref sz) = info.bin_size {
+            rows.push(("Size:", sz.clone()));
+        }
+        if let Some(ref mt) = info.bin_mtime {
+            rows.push(("Modified:", mt.clone()));
+        }
+        rows.extend([
+            ("PID:", info.pid.to_string()),
+            ("Parent:", info.parent_label.clone()),
+            ("User:", info.user.clone()),
+            ("State:", info.state.clone()),
+            ("Started:", info.started.clone()),
+            ("CPU time:", info.cpu_time.clone()),
+            ("Memory:", info.mem_summary.clone()),
+            ("Threads:", info.threads.to_string()),
+            ("Handles:", info.handles.clone()),
+            ("Priority:", info.priority.clone()),
+            ("Affinity:", info.affinity.clone()),
+            ("Folder:", info.cwd.clone()),
+            ("Service / unit:", info.unit.clone()),
+        ]);
+
+        let row_h = (rlh + s(4)).max(s(20));
+        let mut y = body_y + s(12);
+        let cmd_box_h = s(68);
+        let max_rows_y = body_y + body_h - cmd_box_h - s(16);
+        for (k, v) in rows {
+            if y + row_h > max_rows_y {
+                break;
+            }
+            surf.draw_text(text, inner_x, y + ra, val_x - s(4), k, 8.9, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+            let v_ell = ellipsize(text, &v, val_w, 8.9, scale * PT_TO_PX);
+            surf.draw_text(text, val_x, y + ra, val_x + val_w, &v_ell, 8.9, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+            y += row_h;
+        }
+
+        // Command line bordered read-only box
+        let cy = (y + s(4)).min(max_rows_y + s(4));
+        let ch = (body_y + body_h - cy - s(10)).max(s(42));
+        surf.draw_text(text, inner_x, cy + s(4) + ra, val_x - s(4), "Command line:", 8.9, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+        surf.fill_rect(val_x, cy, val_w, ch, pal.field_bg);
+        surf.stroke_rect(val_x, cy, val_w, ch, 1, pal.border);
+        let wrapped = wrap_lines(text, &info.cmdline, val_w - s(12), 8.6, scale * PT_TO_PX);
+        let (ca, _, clh) = text.line_metrics(8.6, scale * PT_TO_PX, FontRole::UiRegular);
+        let mut ly = cy + s(5);
+        for ln in wrapped {
+            if ly + clh > cy + ch - s(4) {
+                break;
+            }
+            surf.draw_text(text, val_x + s(6), ly + ca, val_x + val_w - s(4), &ln, 8.6, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+            ly += clh + s(2);
+        }
+    } else {
+        // Environment tab
+        let box_x = inner_x;
+        let box_y = body_y + s(12);
+        let box_w = inner_w;
+        let box_h = (body_h - s(24)).max(s(40));
+        surf.fill_rect(box_x, box_y, box_w, box_h, pal.field_bg);
+        surf.stroke_rect(box_x, box_y, box_w, box_h, 1, pal.border);
+        let (ea, _, elh) = text.line_metrics(8.6, scale * PT_TO_PX, FontRole::UiRegular);
+        let row_h = (elh + s(3)).max(s(18));
+        if info.environ.is_empty() {
+            surf.draw_text(
+                text,
+                box_x + s(10),
+                box_y + s(12) + ea,
+                box_x + box_w - s(8),
+                "The environment of this process is not available.",
+                8.8,
+                scale * PT_TO_PX,
+                FontRole::UiRegular,
+                pal.grey,
+            );
+        } else {
+            let vis = ((box_h - s(12)) / row_h).max(1) as usize;
+            let start = env_scroll.min(info.environ.len().saturating_sub(vis));
+            for (slot, line) in info.environ.iter().skip(start).take(vis).enumerate() {
+                let ly = box_y + s(6) + (slot as i32) * row_h;
+                let ell = ellipsize(text, line, box_w - s(16), 8.6, scale * PT_TO_PX);
+                surf.draw_text(
+                    text,
+                    box_x + s(8),
+                    ly + ea,
+                    box_x + box_w - s(8),
+                    &ell,
+                    8.6,
+                    scale * PT_TO_PX,
+                    FontRole::UiRegular,
+                    pal.text,
+                );
+            }
+        }
+    }
+
+    // Bottom button bar (`Copy` + `OK`)
+    let fy = ph - foot_h;
+    surf.fill_rect(0, fy, pw, foot_h, pal.panel);
+    surf.fill_rect(0, fy, pw, 1, pal.line);
+    let bw = s(86);
+    let bh = s(26);
+    let by = fy + (foot_h - bh) / 2;
+    let ok_x = pw - pad - bw;
+    let copy_w = s(96);
+    let copy_x = pad;
+    let copy_lbl = if copied_notice { "Copied" } else { "Copy" };
+    let copy_hov = pt_in(hover_xy.0, hover_xy.1, copy_x, by, copy_w, bh);
+    let ok_hov = pt_in(hover_xy.0, hover_xy.1, ok_x, by, bw, bh);
+    draw_button(surf, text, copy_x, by, copy_w, bh, copy_lbl, false, copy_hov, scale, pal);
+    draw_button(surf, text, ok_x, by, bw, bh, "OK", true, ok_hov, scale, pal);
+    hits.push(RectHit { x: copy_x, y: by, w: copy_w, h: bh, tag: PropHit::CopyBtn });
+    hits.push(RectHit { x: ok_x, y: by, w: bw, h: bh, tag: PropHit::CloseBtn });
+    hits
+}
+
+fn format_properties_clipboard(info: &ProcessDetails, active_tab: usize) -> String {
+    if active_tab == 1 {
+        return info.environ.join("\n");
+    }
+    let mut out = format!(
+        "Name: {}\nProcess name: {}\nType: {}\nLocation: {}\n",
+        info.display_name, info.comm, info.kind, info.exe_path
+    );
+    if let Some(ref sz) = info.bin_size {
+        out.push_str(&format!("Size: {sz}\n"));
+    }
+    if let Some(ref mt) = info.bin_mtime {
+        out.push_str(&format!("Modified: {mt}\n"));
+    }
+    out.push_str(&format!(
+        "PID: {}\nParent: {}\nUser: {}\nState: {}\nStarted: {}\nCPU time: {}\nMemory: {}\nThreads: {}\nHandles: {}\nPriority: {}\nAffinity: {}\nFolder: {}\nService / unit: {}\nCommand line: {}\n",
+        info.pid, info.parent_label, info.user, info.state, info.started, info.cpu_time,
+        info.mem_summary, info.threads, info.handles, info.priority, info.affinity,
+        info.cwd, info.unit, info.cmdline
+    ));
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_properties_dialog(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    pkeys: &PhysicalKeys,
+    text: &mut TextEngine,
+    scale: f32,
+    light: bool,
+    info: &ProcessDetails,
+    mut on_parent_expose: impl FnMut(),
+) {
+    let w = (540.0 * scale).round() as u32;
+    let h = (610.0 * scale).round() as u32;
+    let title = format!("{} Properties", info.display_name);
+    let Some(atoms) = DialogAtoms::intern(conn) else { return };
+    let Some((win, gc, depth)) = create_modal_window(conn, screen_num, parent, &title, w, h, &atoms) else {
+        return;
+    };
+
+    let pal = TmPalette::for_mode(light);
+    let mut surf = ShmSurface::new(conn);
+    surf.ensure_size(conn, w, h);
+    let mut active_tab = 0usize;
+    let mut env_scroll = 0usize;
+    let mut copied_notice = false;
+    let mut hover_xy = (-1, -1);
+    let mut hits = render_properties_frame(&mut surf, text, info, active_tab, env_scroll, copied_notice, hover_xy, scale, &pal);
+    let _ = surf.present(conn, win, gc, depth);
+    let _ = conn.flush();
+
+    loop {
+        let Ok(ev) = conn.wait_for_event() else { break };
+        let mut dirty = false;
+        match ev {
+            Event::Expose(e) => {
+                if e.window == parent {
+                    on_parent_expose();
+                } else if e.window == win {
+                    let _ = surf.present(conn, win, gc, depth);
+                    let _ = conn.flush();
+                }
+            }
+            Event::ClientMessage(e) => {
+                if e.window == win
+                    && e.type_ == atoms.wm_protocols
+                    && e.data.as_data32()[0] == atoms.wm_delete
+                {
+                    break;
+                }
+            }
+            Event::MotionNotify(e) if e.event == win => {
+                hover_xy = (e.event_x as i32, e.event_y as i32);
+                dirty = true;
+            }
+            Event::LeaveNotify(e) if e.event == win => {
+                hover_xy = (-1, -1);
+                dirty = true;
+            }
+            Event::KeyPress(e) if e.event == win => {
+                let shift = (u16::from(e.state) & 1) != 0;
+                let ks = pkeys.shifted_keysym(e.detail, shift);
+                if ks == XK_ESCAPE || ks == XK_RETURN {
+                    break;
+                }
+            }
+            Event::ButtonPress(e) if e.event == win => {
+                if e.detail == 4 && active_tab == 1 {
+                    env_scroll = env_scroll.saturating_sub(3);
+                    dirty = true;
+                } else if e.detail == 5 && active_tab == 1 {
+                    env_scroll = env_scroll.saturating_add(3).min(info.environ.len().saturating_sub(1));
+                    dirty = true;
+                } else if e.detail == 1 {
+                    let mx = e.event_x as i32;
+                    let my = e.event_y as i32;
+                    if let Some(tag) = RectHit::hit_at(&hits, mx, my) {
+                        match tag {
+                            PropHit::TabGeneral => {
+                                active_tab = 0;
+                                copied_notice = false;
+                                dirty = true;
+                            }
+                            PropHit::TabEnv => {
+                                active_tab = 1;
+                                copied_notice = false;
+                                dirty = true;
+                            }
+                            PropHit::CopyBtn => {
+                                copy_clipboard(&format_properties_clipboard(info, active_tab));
+                                copied_notice = true;
+                                dirty = true;
+                            }
+                            PropHit::CloseBtn => break,
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            hits = render_properties_frame(
+                &mut surf,
+                text,
+                info,
+                active_tab,
+                env_scroll,
+                copied_notice,
+                hover_xy,
+                scale,
+                &pal,
+            );
+            let _ = surf.present(conn, win, gc, depth);
+            let _ = conn.flush();
+        }
+    }
+
+    surf.release(conn);
+    let _ = conn.unmap_window(win);
+    let _ = conn.free_gc(gc);
+    let _ = conn.destroy_window(win);
+    let _ = conn.flush();
+    on_parent_expose();
+    shm_surface::trim_heap();
+}
+
+/// Render `<name> Properties` dialog directly to PNG (for deterministic automated tests & proofs).
+pub fn save_properties_dialog_png(
+    conn: &RustConnection,
+    text: &mut TextEngine,
+    scale: f32,
+    light: bool,
+    info: &ProcessDetails,
+    out_path: &Path,
+) -> bool {
+    let w = (540.0 * scale).round() as u32;
+    let h = (610.0 * scale).round() as u32;
+    let pal = TmPalette::for_mode(light);
+    let mut surf = ShmSurface::new(conn);
+    surf.ensure_size(conn, w, h);
+    let _ = render_properties_frame(&mut surf, text, info, 0, 0, false, (-1, -1), scale, &pal);
+    let ok = surf.save_png(out_path).is_ok();
+    surf.release(conn);
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// 3. Confirmation & Notice Modals (`confirm_end_task`, `Sign out`, errors)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_confirm_dialog(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    pkeys: &PhysicalKeys,
+    scale: f32,
+    light: bool,
+    title: &str,
+    heading: &str,
+    body: &str,
+    confirm_label: &str,
+    danger: bool,
+    mut on_parent_expose: impl FnMut(),
+) -> bool {
+    let Some(atoms) = DialogAtoms::intern(conn) else {
+        return false;
+    };
+    let pal = TmPalette::for_mode(light);
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let w = s(440) as u32;
+    let pad = s(16);
+    let body_lines = wrap_lines(text, body, w as i32 - pad * 2, 9.0, scale);
+    let (_, _, lh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
+    let h = (pad * 2 + s(32) + body_lines.len() as i32 * (lh + s(3)) + s(50))
+        .clamp(s(165), s(360)) as u32;
+
+    let Some((win, gc, depth)) = create_modal_window(conn, screen_num, parent, title, w, h, &atoms) else {
+        return false;
+    };
+    let mut surf = ShmSurface::new(conn);
+    surf.ensure_size(conn, w, h);
+
+    let btn_w = s(106);
+    let btn_h = s(28);
+    let btn_y = h as i32 - pad - btn_h;
+    let cancel_x = w as i32 - pad - btn_w;
+    let ok_x = cancel_x - s(8) - btn_w;
+    let mut hover_xy = (-1i32, -1i32);
+
+    let paint = |surf: &mut ShmSurface, text: &mut TextEngine, hxy: (i32, i32)| {
+        surf.clear(pal.bg);
+        if danger {
+            surf.fill_rect(0, 0, w as i32, s(4), (0xd8, 0x3b, 0x3b));
+        }
+        let (ha, _, _) = text.line_metrics(10.5, scale * PT_TO_PX, FontRole::UiBold);
+        let h_col = if danger { (0xe6, 0x4b, 0x4b) } else { pal.text };
+        surf.draw_text(
+            text,
+            pad,
+            pad + s(4) + ha,
+            w as i32 - pad,
+            heading,
+            10.5,
+            scale * PT_TO_PX,
+            FontRole::UiBold,
+            h_col,
+        );
+        let (la, _, llh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
+        let mut cy = pad + s(34);
+        for ln in &body_lines {
+            surf.draw_text(
+                text,
+                pad,
+                cy + la,
+                w as i32 - pad,
+                ln,
+                9.0,
+                scale * PT_TO_PX,
+                FontRole::UiRegular,
+                pal.dim,
+            );
+            cy += llh + s(3);
+        }
+        surf.fill_rect(0, btn_y - s(10), w as i32, 1, pal.line);
+        let ok_hov = pt_in(hxy.0, hxy.1, ok_x, btn_y, btn_w, btn_h);
+        let ca_hov = pt_in(hxy.0, hxy.1, cancel_x, btn_y, btn_w, btn_h);
+        draw_button(surf, text, ok_x, btn_y, btn_w, btn_h, confirm_label, !danger, ok_hov, scale, &pal);
+        draw_button(surf, text, cancel_x, btn_y, btn_w, btn_h, "Cancel", danger, ca_hov, scale, &pal);
+        let _ = surf.present(conn, win, gc, depth);
+        let _ = conn.flush();
+    };
+
+    paint(&mut surf, text, hover_xy);
+    let _ = conn.map_window(win);
+    let _ = conn.flush();
+
+    let mut accepted = false;
+    while let Ok(ev) = conn.wait_for_event() {
+        match ev {
+            Event::Expose(e) if e.window == win => paint(&mut surf, text, hover_xy),
+            Event::Expose(e) if e.window == parent => on_parent_expose(),
+            Event::ClientMessage(e) if e.window == win => {
+                if e.type_ == atoms.wm_protocols && e.data.as_data32()[0] == atoms.wm_delete {
+                    break;
+                }
+            }
+            Event::MotionNotify(e) if e.event == win => {
+                hover_xy = (e.event_x as i32, e.event_y as i32);
+                paint(&mut surf, text, hover_xy);
+            }
+            Event::ButtonRelease(e) if e.event == win && e.detail == 1 => {
+                let (mx, my) = (e.event_x as i32, e.event_y as i32);
+                if pt_in(mx, my, ok_x, btn_y, btn_w, btn_h) {
+                    accepted = true;
+                    break;
+                }
+                if pt_in(mx, my, cancel_x, btn_y, btn_w, btn_h) {
+                    break;
+                }
+            }
+            Event::KeyPress(e) if e.event == win => {
+                let ks = pkeys.shifted_keysym(e.detail, false);
+                if ks == XK_ESCAPE {
+                    break;
+                }
+                if ks == XK_RETURN || ks == 0xff8d {
+                    if !danger {
+                        accepted = true;
+                    }
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    surf.release(conn);
+    let _ = conn.unmap_window(win);
+    let _ = conn.free_gc(gc);
+    let _ = conn.destroy_window(win);
+    let _ = conn.flush();
+    on_parent_expose();
+    shm_surface::trim_heap();
+    accepted
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_notice_dialog(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    pkeys: &PhysicalKeys,
+    scale: f32,
+    light: bool,
+    title: &str,
+    heading: &str,
+    body: &str,
+    mut on_parent_expose: impl FnMut(),
+) {
+    let Some(atoms) = DialogAtoms::intern(conn) else {
+        return;
+    };
+    let pal = TmPalette::for_mode(light);
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let w = s(440) as u32;
+    let pad = s(16);
+    let body_lines = wrap_lines(text, body, w as i32 - pad * 2, 9.0, scale);
+    let (_, _, lh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
+    let h = (pad * 2 + s(32) + body_lines.len() as i32 * (lh + s(3)) + s(50))
+        .clamp(s(160), s(360)) as u32;
+    let Some((win, gc, depth)) = create_modal_window(conn, screen_num, parent, title, w, h, &atoms) else {
+        return;
+    };
+    let mut surf = ShmSurface::new(conn);
+    surf.ensure_size(conn, w, h);
+
+    let btn_w = s(90);
+    let btn_h = s(28);
+    let btn_y = h as i32 - pad - btn_h;
+    let ok_x = w as i32 - pad - btn_w;
+    let mut hover_xy = (-1i32, -1i32);
+
+    let paint = |surf: &mut ShmSurface, text: &mut TextEngine, hxy: (i32, i32)| {
+        surf.clear(pal.bg);
+        let (ha, _, _) = text.line_metrics(10.5, scale * PT_TO_PX, FontRole::UiBold);
+        surf.draw_text(text, pad, pad + ha, w as i32 - pad, heading, 10.5, scale * PT_TO_PX, FontRole::UiBold, pal.text);
+        let (la, _, llh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
+        let mut cy = pad + s(30);
+        for ln in &body_lines {
+            surf.draw_text(text, pad, cy + la, w as i32 - pad, ln, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.dim);
+            cy += llh + s(3);
+        }
+        surf.fill_rect(0, btn_y - s(10), w as i32, 1, pal.line);
+        let hov = pt_in(hxy.0, hxy.1, ok_x, btn_y, btn_w, btn_h);
+        draw_button(surf, text, ok_x, btn_y, btn_w, btn_h, "OK", true, hov, scale, &pal);
+        let _ = surf.present(conn, win, gc, depth);
+        let _ = conn.flush();
+    };
+
+    paint(&mut surf, text, hover_xy);
+    let _ = conn.map_window(win);
+    let _ = conn.flush();
+
+    while let Ok(ev) = conn.wait_for_event() {
+        match ev {
+            Event::Expose(e) if e.window == win => paint(&mut surf, text, hover_xy),
+            Event::Expose(e) if e.window == parent => on_parent_expose(),
+            Event::ClientMessage(e) if e.window == win => {
+                if e.type_ == atoms.wm_protocols && e.data.as_data32()[0] == atoms.wm_delete {
+                    break;
+                }
+            }
+            Event::MotionNotify(e) if e.event == win => {
+                hover_xy = (e.event_x as i32, e.event_y as i32);
+                paint(&mut surf, text, hover_xy);
+            }
+            Event::ButtonRelease(e) if e.event == win && e.detail == 1 => {
+                if pt_in(e.event_x as i32, e.event_y as i32, ok_x, btn_y, btn_w, btn_h) {
+                    break;
+                }
+            }
+            Event::KeyPress(e) if e.event == win => {
+                let ks = pkeys.shifted_keysym(e.detail, false);
+                if ks == XK_ESCAPE || ks == XK_RETURN || ks == 0xff8d {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    surf.release(conn);
+    let _ = conn.unmap_window(win);
+    let _ = conn.free_gc(gc);
+    let _ = conn.destroy_window(win);
+    let _ = conn.flush();
+    on_parent_expose();
+    shm_surface::trim_heap();
+}
+
+// ---------------------------------------------------------------------------
+// 4. `Analyze wait chain` Modal (matching C++ `actions.cpp:1059-1165`)
+// ---------------------------------------------------------------------------
+
+struct FlatWaitRow {
+    depth: usize,
+    pid: u32,
+    label: String,
+    waiting_for: String,
+    blocked: bool,
+}
+
+fn flatten_wait_tree(node: &WaitChainNode, depth: usize, out: &mut Vec<FlatWaitRow>) {
+    out.push(FlatWaitRow {
+        depth,
+        pid: node.pid,
+        label: node.label.clone(),
+        waiting_for: node.waiting_for.clone(),
+        blocked: node.blocked,
+    });
+    for ch in &node.children {
+        flatten_wait_tree(ch, depth + 1, out);
+    }
+}
+
+/// Show native `Analyze wait chain` modal. Returns `Some(pid)` if the user clicked `End process` on a row.
+#[allow(clippy::too_many_arguments)]
+pub fn show_wait_chain_dialog(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    pkeys: &PhysicalKeys,
+    scale: f32,
+    light: bool,
+    pid: u32,
+    procs: &[ProcEntry],
+    mut on_parent_expose: impl FnMut(),
+) -> Option<u32> {
+    let Some(atoms) = DialogAtoms::intern(conn) else {
+        return None;
+    };
+    let pal = TmPalette::for_mode(light);
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let w = s(760) as u32;
+    let h = s(430) as u32;
+    let Some((win, gc, depth)) =
+        create_modal_window(conn, screen_num, parent, "Analyze wait chain", w, h, &atoms)
+    else {
+        return None;
+    };
+    let mut surf = ShmSurface::new(conn);
+    surf.ensure_size(conn, w, h);
+
+    let mut res = analyze_wait_chain(pid, procs);
+    let mut flat = Vec::new();
+    flatten_wait_tree(&res.root, 0, &mut flat);
+    let mut selected_row: Option<usize> = Some(0);
+    let mut scroll: usize = 0;
+    let mut hover_xy = (-1i32, -1i32);
+
+    let pad = s(14);
+    let btn_h = s(28);
+    let btn_y = h as i32 - pad - btn_h;
+    let ref_r = (pad, btn_y, s(90), btn_h);
+    let close_r = (w as i32 - pad - s(90), btn_y, s(90), btn_h);
+    let end_r = (close_r.0 - s(8) - s(110), btn_y, s(110), btn_h);
+    let table_x = pad;
+    let table_y = pad + s(48);
+    let table_w = w as i32 - pad * 2;
+    let table_h = (btn_y - table_y - s(12)).max(s(120));
+    let hdr_h = s(24);
+    let row_h = s(22);
+    let vis_rows = ((table_h - hdr_h) / row_h).max(1) as usize;
+    let col0_w = (table_w * 42) / 100;
+
+    let paint = |surf: &mut ShmSurface,
+                 text: &mut TextEngine,
+                 summary: &str,
+                 flat: &[FlatWaitRow],
+                 sel: Option<usize>,
+                 scroll: usize,
+                 hxy: (i32, i32)| {
+        surf.clear(pal.bg);
+        let (la, _, llh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
+        let sum_lines = wrap_lines(text, summary, table_w, 9.0, scale);
+        let mut sy = pad;
+        for ln in sum_lines.iter().take(2) {
+            surf.draw_text(text, pad, sy + la, w as i32 - pad, ln, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+            sy += llh + s(2);
+        }
+
+        surf.fill_rect(table_x, table_y, table_w, table_h, pal.field_bg);
+        surf.stroke_rect(table_x, table_y, table_w, table_h, 1, pal.border);
+        surf.fill_rect(table_x + 1, table_y + 1, table_w - 2, hdr_h - 1, pal.panel);
+        surf.fill_rect(table_x + 1, table_y + hdr_h, table_w - 2, 1, pal.line);
+        surf.fill_rect(table_x + col0_w, table_y + 1, 1, table_h - 2, pal.line);
+        surf.draw_text(text, table_x + s(8), table_y + (hdr_h - llh) / 2 + la, table_x + col0_w - s(4), "Process / Thread", 9.0, scale * PT_TO_PX, FontRole::UiBold, pal.dim);
+        surf.draw_text(text, table_x + col0_w + s(8), table_y + (hdr_h - llh) / 2 + la, table_x + table_w - s(6), "Waiting for", 9.0, scale * PT_TO_PX, FontRole::UiBold, pal.dim);
+
+        for (slot, row) in flat.iter().skip(scroll).take(vis_rows).enumerate() {
+            let idx = scroll + slot;
+            let ry = table_y + hdr_h + 1 + (slot as i32) * row_h;
+            if sel == Some(idx) {
+                surf.fill_rect(table_x + 1, ry, table_w - 2, row_h, pal.sel_active);
+            } else if pt_in(hxy.0, hxy.1, table_x + 1, ry, table_w - 2, row_h) {
+                surf.fill_rect(table_x + 1, ry, table_w - 2, row_h, pal.hover);
+            }
+            let indent = s(8) + (row.depth as i32) * s(16);
+            let pref = if row.depth == 0 { "" } else { "└ " };
+            let lbl = ellipsize(text, &format!("{pref}{}", row.label), (col0_w - indent - s(6)).max(s(40)), 9.0, scale);
+            let wait = ellipsize(text, &row.waiting_for, (table_w - col0_w - s(14)).max(s(60)), 9.0, scale);
+            let by = ry + (row_h - llh) / 2 + la;
+            surf.draw_text(text, table_x + indent, by, table_x + col0_w - s(4), &lbl, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+            let wcol = if row.blocked { pal.blue } else { pal.dim };
+            surf.draw_text(text, table_x + col0_w + s(8), by, table_x + table_w - s(6), &wait, 9.0, scale * PT_TO_PX, FontRole::UiRegular, wcol);
+        }
+
+        draw_button(surf, text, ref_r.0, ref_r.1, ref_r.2, ref_r.3, "Refresh", false, pt_in(hxy.0, hxy.1, ref_r.0, ref_r.1, ref_r.2, ref_r.3), scale, &pal);
+        draw_button(surf, text, end_r.0, end_r.1, end_r.2, end_r.3, "End process", false, pt_in(hxy.0, hxy.1, end_r.0, end_r.1, end_r.2, end_r.3), scale, &pal);
+        draw_button(surf, text, close_r.0, close_r.1, close_r.2, close_r.3, "Close", true, pt_in(hxy.0, hxy.1, close_r.0, close_r.1, close_r.2, close_r.3), scale, &pal);
+        let _ = surf.present(conn, win, gc, depth);
+        let _ = conn.flush();
+    };
+
+    paint(&mut surf, text, &res.summary, &flat, selected_row, scroll, hover_xy);
+    let _ = conn.map_window(win);
+    let _ = conn.flush();
+
+    let mut end_pid: Option<u32> = None;
+    while let Ok(ev) = conn.wait_for_event() {
+        let mut dirty = false;
+        match ev {
+            Event::Expose(e) if e.window == win => dirty = true,
+            Event::Expose(e) if e.window == parent => on_parent_expose(),
+            Event::ClientMessage(e) if e.window == win => {
+                if e.type_ == atoms.wm_protocols && e.data.as_data32()[0] == atoms.wm_delete {
+                    break;
+                }
+            }
+            Event::MotionNotify(e) if e.event == win => {
+                hover_xy = (e.event_x as i32, e.event_y as i32);
+                dirty = true;
+            }
+            Event::ButtonPress(e) if e.event == win => {
+                if e.detail == 4 {
+                    scroll = scroll.saturating_sub(3);
+                    dirty = true;
+                } else if e.detail == 5 {
+                    let max_s = flat.len().saturating_sub(vis_rows);
+                    scroll = (scroll + 3).min(max_s);
+                    dirty = true;
+                } else if e.detail == 1 {
+                    let (mx, my) = (e.event_x as i32, e.event_y as i32);
+                    if pt_in(mx, my, table_x, table_y + hdr_h, table_w, table_h - hdr_h) {
+                        let rel = ((my - (table_y + hdr_h)) / row_h).max(0) as usize;
+                        let idx = scroll + rel;
+                        if idx < flat.len() {
+                            selected_row = Some(idx);
+                            dirty = true;
+                        }
+                    } else if pt_in(mx, my, ref_r.0, ref_r.1, ref_r.2, ref_r.3) {
+                        res = analyze_wait_chain(pid, procs);
+                        flat.clear();
+                        flatten_wait_tree(&res.root, 0, &mut flat);
+                        scroll = 0;
+                        selected_row = Some(0);
+                        dirty = true;
+                    } else if pt_in(mx, my, end_r.0, end_r.1, end_r.2, end_r.3) {
+                        if let Some(idx) = selected_row {
+                            if let Some(r) = flat.get(idx) {
+                                end_pid = Some(r.pid);
+                                break;
+                            }
+                        }
+                    } else if pt_in(mx, my, close_r.0, close_r.1, close_r.2, close_r.3) {
+                        break;
+                    }
+                }
+            }
+            Event::KeyPress(e) if e.event == win => {
+                let ks = pkeys.shifted_keysym(e.detail, false);
+                if ks == XK_ESCAPE || ks == XK_RETURN || ks == 0xff8d {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            paint(&mut surf, text, &res.summary, &flat, selected_row, scroll, hover_xy);
+        }
+    }
+
+    surf.release(conn);
+    let _ = conn.unmap_window(win);
+    let _ = conn.free_gc(gc);
+    let _ = conn.destroy_window(win);
+    let _ = conn.flush();
+    on_parent_expose();
+    shm_surface::trim_heap();
+    end_pid
+}
+
+// ---------------------------------------------------------------------------
+// 5. `Create new task` Modal (matching C++ `actions.cpp:693-755`)
+// ---------------------------------------------------------------------------
+
+/// Native `Create new task` modal with command input, `Browse...` (`nfua-filedialog --open`),
+/// and `"Create this task with administrative privileges."` (`pkexec`) checkbox.
+/// Returns `Some((command_text, run_as_admin))` on OK, or `None` on Cancel.
+#[allow(clippy::too_many_arguments)]
+pub fn show_run_task_dialog(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    pkeys: &PhysicalKeys,
+    scale: f32,
+    light: bool,
+    mut on_parent_expose: impl FnMut(),
+) -> Option<(String, bool)> {
+    let Some(atoms) = DialogAtoms::intern(conn) else {
+        return None;
+    };
+    let pal = TmPalette::for_mode(light);
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let w = s(460) as u32;
+    let h = s(205) as u32;
+    let Some((win, gc, depth)) =
+        create_modal_window(conn, screen_num, parent, "Create new task", w, h, &atoms)
+    else {
+        return None;
+    };
+    let mut surf = ShmSurface::new(conn);
+    surf.ensure_size(conn, w, h);
+
+    let pad = s(16);
+    let input_x = pad + s(48);
+    let input_y = pad + s(48);
+    let input_w = w as i32 - input_x - pad;
+    let input_h = s(26);
+    let chk_sz = s(15);
+    let chk_y = input_y + input_h + s(14);
+    let chk_row = (input_x, chk_y, input_w, s(22));
+    let btn_w = s(88);
+    let btn_h = s(28);
+    let btn_y = h as i32 - pad - btn_h;
+    let browse_r = (w as i32 - pad - btn_w, btn_y, btn_w, btn_h);
+    let cancel_r = (browse_r.0 - s(8) - btn_w, btn_y, btn_w, btn_h);
+    let ok_r = (cancel_r.0 - s(8) - btn_w, btn_y, btn_w, btn_h);
+
+    let mut cmd_text = String::new();
+    let mut admin = false;
+    let mut hover_xy = (-1i32, -1i32);
+
+    let paint = |surf: &mut ShmSurface, text: &mut TextEngine, cmd: &str, admin: bool, hxy: (i32, i32)| {
+        surf.clear(pal.bg);
+        let (la, _, llh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
+        let intro = wrap_lines(
+            text,
+            "Type the name of a program, folder, document, or Internet resource, and it will be opened for you.",
+            w as i32 - pad * 2,
+            9.0,
+            scale,
+        );
+        let mut iy = pad;
+        for ln in intro.iter().take(2) {
+            surf.draw_text(text, pad, iy + la, w as i32 - pad, ln, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+            iy += llh + s(2);
+        }
+
+        surf.draw_text(text, pad, input_y + (input_h - llh) / 2 + la, input_x - s(4), "Open:", 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+        surf.fill_rect(input_x, input_y, input_w, input_h, pal.field_bg);
+        surf.stroke_rect(input_x, input_y, input_w, input_h, 1, pal.link);
+        let disp = format!("{cmd}|");
+        surf.draw_text(text, input_x + s(6), input_y + (input_h - llh) / 2 + la, input_x + input_w - s(6), &disp, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+
+        let chk_hov = pt_in(hxy.0, hxy.1, chk_row.0, chk_row.1, chk_row.2, chk_row.3);
+        draw_checkbox(surf, input_x, chk_y + (chk_row.3 - chk_sz) / 2, chk_sz, admin, chk_hov, &pal);
+        surf.draw_text(
+            text,
+            input_x + chk_sz + s(8),
+            chk_y + (chk_row.3 - llh) / 2 + la,
+            w as i32 - pad,
+            "Create this task with administrative privileges.",
+            9.0,
+            scale * PT_TO_PX,
+            FontRole::UiRegular,
+            pal.text,
+        );
+
+        surf.fill_rect(0, btn_y - s(10), w as i32, 1, pal.line);
+        draw_button(surf, text, ok_r.0, ok_r.1, ok_r.2, ok_r.3, "OK", true, pt_in(hxy.0, hxy.1, ok_r.0, ok_r.1, ok_r.2, ok_r.3), scale, &pal);
+        draw_button(surf, text, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, "Cancel", false, pt_in(hxy.0, hxy.1, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3), scale, &pal);
+        draw_button(surf, text, browse_r.0, browse_r.1, browse_r.2, browse_r.3, "Browse...", false, pt_in(hxy.0, hxy.1, browse_r.0, browse_r.1, browse_r.2, browse_r.3), scale, &pal);
+
+        let _ = surf.present(conn, win, gc, depth);
+        let _ = conn.flush();
+    };
+
+    paint(&mut surf, text, &cmd_text, admin, hover_xy);
+    let _ = conn.map_window(win);
+    let _ = conn.flush();
+
+    let mut result = None;
+    while let Ok(ev) = conn.wait_for_event() {
+        let mut dirty = false;
+        match ev {
+            Event::Expose(e) if e.window == win => dirty = true,
+            Event::Expose(e) if e.window == parent => on_parent_expose(),
+            Event::ClientMessage(e) if e.window == win => {
+                if e.type_ == atoms.wm_protocols && e.data.as_data32()[0] == atoms.wm_delete {
+                    break;
+                }
+            }
+            Event::MotionNotify(e) if e.event == win => {
+                hover_xy = (e.event_x as i32, e.event_y as i32);
+                dirty = true;
+            }
+            Event::ButtonRelease(e) if e.event == win && e.detail == 1 => {
+                let (mx, my) = (e.event_x as i32, e.event_y as i32);
+                if pt_in(mx, my, chk_row.0, chk_row.1, chk_row.2, chk_row.3) {
+                    admin = !admin;
+                    dirty = true;
+                } else if pt_in(mx, my, ok_r.0, ok_r.1, ok_r.2, ok_r.3) {
+                    let t = cmd_text.trim().to_string();
+                    if !t.is_empty() {
+                        result = Some((t, admin));
+                        break;
+                    }
+                } else if pt_in(mx, my, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3) {
+                    break;
+                } else if pt_in(mx, my, browse_r.0, browse_r.1, browse_r.2, browse_r.3) {
+                    if let Ok(out) = Command::new("nfua-filedialog")
+                        .arg("--open")
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                    {
+                        if out.status.success() {
+                            let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            if !picked.is_empty() {
+                                cmd_text = if picked.contains(' ') {
+                                    format!("\"{picked}\"")
+                                } else {
+                                    picked
+                                };
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Event::KeyPress(e) if e.event == win => {
+                let shift = (u16::from(e.state) & 1) != 0;
+                let ks = pkeys.shifted_keysym(e.detail, shift);
+                if ks == XK_ESCAPE {
+                    break;
+                } else if ks == XK_RETURN || ks == 0xff8d {
+                    let t = cmd_text.trim().to_string();
+                    if !t.is_empty() {
+                        result = Some((t, admin));
+                        break;
+                    }
+                } else if ks == 0xff08 {
+                    cmd_text.pop();
+                    dirty = true;
+                } else if (0x20..=0x7e).contains(&ks) {
+                    if let Some(ch) = char::from_u32(ks) {
+                        cmd_text.push(ch);
+                        dirty = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            paint(&mut surf, text, &cmd_text, admin, hover_xy);
+        }
+    }
+
+    surf.release(conn);
+    let _ = conn.unmap_window(win);
+    let _ = conn.free_gc(gc);
+    let _ = conn.destroy_window(win);
+    let _ = conn.flush();
+    on_parent_expose();
+    shm_surface::trim_heap();
+    result
+}
+
+// ---------------------------------------------------------------------------
+// 6. Startup Item File/Unit Properties Modal
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_startup_properties_dialog(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    pkeys: &PhysicalKeys,
+    scale: f32,
+    light: bool,
+    item: &StartupItem,
+    mut on_parent_expose: impl FnMut(),
+) {
+    let Some(atoms) = DialogAtoms::intern(conn) else {
+        return;
+    };
+    let pal = TmPalette::for_mode(light);
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let w = s(520) as u32;
+    let h = s(440) as u32;
+    let title = format!("{} Properties", item.name);
+    let Some((win, gc, depth)) = create_modal_window(conn, screen_num, parent, &title, w, h, &atoms) else {
+        return;
+    };
+    let mut surf = ShmSurface::new(conn);
+    surf.ensure_size(conn, w, h);
+
+    let size_str = std::fs::metadata(&item.path)
+        .map(|m| format!("{} bytes", m.len()))
+        .unwrap_or_else(|_| "Unknown".into());
+    let raw_contents = std::fs::read_to_string(&item.path).unwrap_or_default();
+    let preview_lines: Vec<String> = raw_contents.lines().take(120).map(str::to_string).collect();
+    let rows = vec![
+        ("Name:", item.name.clone()),
+        ("Publisher:", if item.publisher.is_empty() { "Unknown".into() } else { item.publisher.clone() }),
+        ("Status:", if item.enabled { "Enabled".into() } else { "Disabled".into() }),
+        ("Startup impact:", item.impact.clone()),
+        ("Scope:", if item.is_user { "Current user (~/.config/autostart)".into() } else { "System-wide (/etc/xdg/autostart)".into() }),
+        ("Command:", item.exec_cmd.clone()),
+        ("File path:", item.path.to_string_lossy().into_owned()),
+        ("File size:", size_str),
+    ];
+
+    let pad = s(14);
+    let btn_h = s(28);
+    let btn_y = h as i32 - pad - btn_h;
+    let close_r = (w as i32 - pad - s(90), btn_y, s(90), btn_h);
+    let copy_r = (pad, btn_y, s(110), btn_h);
+    let mut scroll = 0usize;
+    let mut hover_xy = (-1i32, -1i32);
+
+    let paint = |surf: &mut ShmSurface, text: &mut TextEngine, scroll: usize, hxy: (i32, i32)| {
+        surf.clear(pal.bg);
+        let (la, _, llh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
+        let mut cy = pad;
+        let col2 = pad + s(112);
+        for (k, v) in &rows {
+            surf.draw_text(text, pad, cy + la, col2 - s(6), k, 9.0, scale * PT_TO_PX, FontRole::UiBold, pal.dim);
+            let vv = ellipsize(text, v, (w as i32 - col2 - pad).max(s(60)), 9.0, scale);
+            surf.draw_text(text, col2, cy + la, w as i32 - pad, &vv, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+            cy += llh + s(4);
+        }
+        cy += s(6);
+        surf.draw_text(text, pad, cy + la, w as i32 - pad, "Entry file contents:", 9.0, scale * PT_TO_PX, FontRole::UiBold, pal.dim);
+        cy += llh + s(4);
+        let box_h = (btn_y - cy - s(10)).max(s(60));
+        surf.fill_rect(pad, cy, w as i32 - pad * 2, box_h, pal.field_bg);
+        surf.stroke_rect(pad, cy, w as i32 - pad * 2, box_h, 1, pal.border);
+        let vis = ((box_h - s(8)) / (llh + s(2))).max(1) as usize;
+        let mut py = cy + s(4);
+        for ln in preview_lines.iter().skip(scroll).take(vis) {
+            let txt = ellipsize(text, ln, w as i32 - pad * 2 - s(12), 8.5, scale);
+            surf.draw_text(text, pad + s(6), py + la, w as i32 - pad - s(6), &txt, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.dim);
+            py += llh + s(2);
+        }
+        draw_button(surf, text, copy_r.0, copy_r.1, copy_r.2, copy_r.3, "Copy path", false, pt_in(hxy.0, hxy.1, copy_r.0, copy_r.1, copy_r.2, copy_r.3), scale, &pal);
+        draw_button(surf, text, close_r.0, close_r.1, close_r.2, close_r.3, "OK", true, pt_in(hxy.0, hxy.1, close_r.0, close_r.1, close_r.2, close_r.3), scale, &pal);
+        let _ = surf.present(conn, win, gc, depth);
+        let _ = conn.flush();
+    };
+
+    paint(&mut surf, text, scroll, hover_xy);
+    let _ = conn.map_window(win);
+    let _ = conn.flush();
+
+    while let Ok(ev) = conn.wait_for_event() {
+        let mut dirty = false;
+        match ev {
+            Event::Expose(e) if e.window == win => dirty = true,
+            Event::Expose(e) if e.window == parent => on_parent_expose(),
+            Event::ClientMessage(e) if e.window == win => {
+                if e.type_ == atoms.wm_protocols && e.data.as_data32()[0] == atoms.wm_delete {
+                    break;
+                }
+            }
+            Event::MotionNotify(e) if e.event == win => {
+                hover_xy = (e.event_x as i32, e.event_y as i32);
+                dirty = true;
+            }
+            Event::ButtonPress(e) if e.event == win => {
+                if e.detail == 4 {
+                    scroll = scroll.saturating_sub(3);
+                    dirty = true;
+                } else if e.detail == 5 {
+                    scroll = (scroll + 3).min(preview_lines.len().saturating_sub(1));
+                    dirty = true;
+                } else if e.detail == 1 {
+                    let (mx, my) = (e.event_x as i32, e.event_y as i32);
+                    if pt_in(mx, my, copy_r.0, copy_r.1, copy_r.2, copy_r.3) {
+                        copy_clipboard(&item.path.to_string_lossy());
+                    } else if pt_in(mx, my, close_r.0, close_r.1, close_r.2, close_r.3) {
+                        break;
+                    }
+                }
+            }
+            Event::KeyPress(e) if e.event == win => {
+                let ks = pkeys.shifted_keysym(e.detail, false);
+                if ks == XK_ESCAPE || ks == XK_RETURN || ks == 0xff8d {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            paint(&mut surf, text, scroll, hover_xy);
+        }
+    }
+
+    surf.release(conn);
+    let _ = conn.unmap_window(win);
+    let _ = conn.free_gc(gc);
+    let _ = conn.destroy_window(win);
+    let _ = conn.flush();
+    on_parent_expose();
+    shm_surface::trim_heap();
+}
