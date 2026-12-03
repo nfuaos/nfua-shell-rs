@@ -15,6 +15,7 @@
 
 mod grab;
 mod layout;
+mod rawkeys;
 mod render;
 mod windows;
 
@@ -25,6 +26,7 @@ use crate::layout::{
     TaskViewLayout, TilePalette, TvDragTarget, ALT_TAB_DARK, SNAP_AREAS, TASKVIEW_DARK,
     TASKVIEW_LIGHT,
 };
+use crate::rawkeys::RawKeys;
 use crate::render::{render_alttab_panel, render_taskview, TvDragVisual, TvFocus, TvHover};
 use crate::windows::{WinInfo, WindowTracker, ALL_DESKTOPS};
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
@@ -54,7 +56,7 @@ use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, EventMask, InputFocus,
-    KeyButMask, NotifyDetail, NotifyMode, StackMode, Window,
+    KeyButMask, Mapping, NotifyDetail, NotifyMode, StackMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -672,6 +674,9 @@ impl ActiveSession<'_> {
 
 #[derive(Default)]
 struct Metrics {
+    raw_input: bool,
+    /// Presses taken from raw events because another program holds the keyboard.
+    raw_presses: u64,
     opens: u64,
     quick_taps: u64,
     shown: u64,
@@ -1315,6 +1320,9 @@ fn run_daemon(mode: RunMode) -> i32 {
             }
         };
 
+    nfua_common_rs::x11::mark_shell_popup(&conn, popup_win);
+    let mut raw_keys = RawKeys::default();
+
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut wheel = WheelCoalescer::new();
     let mut surface = ShmSurface::new(&conn);
@@ -1347,7 +1355,7 @@ fn run_daemon(mode: RunMode) -> i32 {
         FileWatcher::new(&[cfg_path.clone(), fonts_file.clone(), theme_file.clone()]).ok();
 
     let mut session: Option<ActiveSession<'_>> = None;
-    let mut metrics = Metrics::default();
+    let mut metrics = Metrics { raw_input: !is_oneshot && RawKeys::watch(&conn, root), ..Metrics::default() };
     let mut snapshot_due: Option<Instant> = None;
     let mut last_snap_placed: Option<(Window, Instant)> = None;
 
@@ -1856,11 +1864,23 @@ fn run_daemon(mode: RunMode) -> i32 {
         // 5. Drain all X11 events (with MotionNotify coalescing for 160 Hz zero-flicker!)
         let mut latest_motion: Option<(i16, i16)> = None;
         let mut pointer_left = false;
+        let mut keymap_changed = false;
 
         loop {
-            match conn.poll_for_event() {
+            match raw_keys.next_event(&conn) {
                 Ok(Some(ev)) => match ev {
                     Event::KeyPress(kp) => {
+                        if raw_keys.from_raw() {
+                            // Only over a fullscreen window: a windowed program may have a reason to
+                            // hold the keyboard.
+                            if session.is_none()
+                                && (!tracker.active_is_fullscreen(&conn, popup_win)
+                                    || lockwatch::is_session_locked())
+                            {
+                                continue;
+                            }
+                            metrics.raw_presses += 1;
+                        }
                         let code = kp.detail;
                         let st: u16 = kp.state.into();
                         let shift = st & MOD_SHIFT != 0;
@@ -3069,14 +3089,19 @@ fn run_daemon(mode: RunMode) -> i32 {
                     Event::DamageNotify(dn) => {
                         tracker.on_damage(dn.drawable);
                     }
-                    Event::MappingNotify(_) => {
-                        pkeys = PhysicalKeys::from_connection(&conn);
-                        if is_oneshot {
-                            passive_grabs.refresh_keys_only(&conn, &pkeys);
-                        } else {
-                            passive_grabs.regrab(&conn, root, &pkeys, cfg.sticky);
+                    Event::XinputRawKeyPress(rk) => {
+                        match &session {
+                            // Nobody but us gets these, or they come as ordinary events.
+                            Some(s) if s.grab.is_held() => {}
+                            Some(_) => raw_keys.press(&conn, root, rk.detail, rk.time, |_| true),
+                            None if rk.detail == u32::from(passive_grabs.tab_keycode) => {
+                                let ours = |m| passive_grabs.claims(m);
+                                raw_keys.press(&conn, root, rk.detail, rk.time, ours);
+                            }
+                            None => {}
                         }
                     }
+                    Event::MappingNotify(m) => keymap_changed |= m.request != Mapping::POINTER,
                     Event::PropertyNotify(pn) => {
                         if pn.window == root {
                             if pn.atom == tracker.atoms.net_active_window {
@@ -3304,6 +3329,15 @@ fn run_daemon(mode: RunMode) -> i32 {
                     quit = true;
                     break;
                 }
+            }
+        }
+
+        if keymap_changed {
+            pkeys = PhysicalKeys::from_connection(&conn);
+            if is_oneshot {
+                passive_grabs.refresh_keys_only(&conn, &pkeys);
+            } else {
+                passive_grabs.keymap_changed(&conn, root, &pkeys, cfg.sticky);
             }
         }
 
@@ -4164,6 +4198,7 @@ fn build_status_json(
             "next_ms": pg.retry_next_ms,
         },
         "sticky_grab": pg.sticky_ok,
+        "raw_input": {"on": metrics.raw_input, "presses": metrics.raw_presses},
         "open": session.as_ref().is_some_and(|s| !s.is_taskview()),
         "shown": session.as_ref().is_some_and(|s| !s.is_taskview() && s.is_shown()),
         "keyboard_grabbed": session.as_ref().is_some_and(|s| s.grab.is_held()),

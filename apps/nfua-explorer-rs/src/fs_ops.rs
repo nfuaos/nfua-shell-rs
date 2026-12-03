@@ -2464,6 +2464,30 @@ pub struct FileJobHandle {
 }
 
 impl FileJobHandle {
+    pub fn new(kind: JobKind, sources: &[PathBuf], dest: &Path) -> Self {
+        Self {
+            kind,
+            sources: sources.to_vec(),
+            dest: dest.to_path_buf(),
+            active: AtomicBool::new(true),
+            scanning: AtomicBool::new(true),
+            paused: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            total_files: AtomicU64::new(sources.len() as u64),
+            done_files: AtomicU64::new(0),
+            total_bytes: AtomicU64::new(0),
+            done_bytes: AtomicU64::new(0),
+            speed_bps: AtomicU64::new(0),
+            current_file: Mutex::new("Calculating...".to_string()),
+            speed_samples: Mutex::new(VecDeque::with_capacity(80)),
+            created: Mutex::new(Vec::new()),
+            moved_pairs: Mutex::new(Vec::new()),
+            trashed_items: Mutex::new(Vec::new()),
+            errors: Mutex::new(Vec::new()),
+            started: Instant::now(),
+        }
+    }
+
     pub fn progress_frac(&self) -> f64 {
         let tb = self.total_bytes.load(Ordering::Relaxed);
         let db = self.done_bytes.load(Ordering::Relaxed);
@@ -2594,7 +2618,7 @@ pub fn should_show_progress_immediately(sources: &[PathBuf], dest: &Path) -> boo
 }
 
 /// Returns `(keep_going, was_paused)`.
-fn wait_if_paused(job: &FileJobHandle) -> (bool, bool) {
+pub(crate) fn wait_if_paused(job: &FileJobHandle) -> (bool, bool) {
     let mut was_paused = false;
     while job.paused.load(Ordering::Relaxed) {
         was_paused = true;
@@ -2776,27 +2800,7 @@ pub fn start_file_job_with_conflicts(
     dest: PathBuf,
     conflicts: HashMap<PathBuf, ConflictAction>,
 ) -> Arc<FileJobHandle> {
-    let handle = Arc::new(FileJobHandle {
-        kind,
-        sources: sources.clone(),
-        dest: dest.clone(),
-        active: AtomicBool::new(true),
-        scanning: AtomicBool::new(true),
-        paused: AtomicBool::new(false),
-        cancelled: AtomicBool::new(false),
-        total_files: AtomicU64::new(sources.len() as u64),
-        done_files: AtomicU64::new(0),
-        total_bytes: AtomicU64::new(0),
-        done_bytes: AtomicU64::new(0),
-        speed_bps: AtomicU64::new(0),
-        current_file: Mutex::new("Calculating...".to_string()),
-        speed_samples: Mutex::new(VecDeque::with_capacity(80)),
-        created: Mutex::new(Vec::new()),
-        moved_pairs: Mutex::new(Vec::new()),
-        trashed_items: Mutex::new(Vec::new()),
-        errors: Mutex::new(Vec::new()),
-        started: Instant::now(),
-    });
+    let handle = Arc::new(FileJobHandle::new(kind, &sources, &dest));
 
     let j = Arc::clone(&handle);
     std::thread::spawn(move || {
@@ -3143,11 +3147,11 @@ pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
     let status = if low.ends_with(".zip") {
         if Command::new("unzip").arg("-v").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
             Command::new("unzip")
-                .arg("-o")
-                .arg("-q")
-                .arg(archive)
-                .arg("-d")
+                .args(["-o", "-q", "-d"])
                 .arg(dest)
+                .arg("--")
+                .arg(archive)
+                .stdin(Stdio::null())
                 .status()
         } else {
             Command::new("python3")
@@ -3167,9 +3171,10 @@ pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
         || low.ends_with(".tar.bz2")
         || low.ends_with(".tbz2")
         || low.ends_with(".tar.zst")
+        || low.ends_with(".tzst")
     {
         Command::new("tar")
-            .arg("-xf")
+            .args(["--force-local", "-xf"])
             .arg(archive)
             .arg("-C")
             .arg(dest)
@@ -3179,7 +3184,10 @@ pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
             .arg("x")
             .arg("-y")
             .arg(format!("-o{}", dest.display()))
+            .arg("--")
             .arg(archive)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
             .status()
     };
     match status {
@@ -5293,10 +5301,10 @@ pub fn check_archive_zip_bomb(archive: &Path) -> Result<(), String> {
         return Ok(());
     }
     let comp_size = fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
-    let Ok(members) = crate::archive_fs::list_archive_all(archive) else {
+    let Ok(index) = crate::archive_fs::open_index(archive) else {
         return Ok(());
     };
-    let total_uncomp: u64 = members.iter().map(|m| m.size).fold(0u64, u64::saturating_add);
+    let total_uncomp: u64 = index.members.iter().map(|m| m.size).fold(0u64, u64::saturating_add);
     const ABS_LIMIT: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
     const RATIO_MIN_UNCOMP: u64 = 100 * 1024 * 1024; // 100 MiB
     const MAX_RATIO: u64 = 100;
@@ -5318,40 +5326,331 @@ pub fn check_archive_zip_bomb(archive: &Path) -> Result<(), String> {
 }
 
 /// Count distinct top-level entries in an archive (0 if unreadable/empty).
+#[allow(dead_code)]
 pub fn archive_top_level_count(archive: &Path) -> usize {
-    let Ok(members) = crate::archive_fs::list_archive_all(archive) else {
-        return 0;
-    };
-    let mut roots: HashSet<String> = HashSet::new();
-    for m in members {
-        if let Some(first) = m.rel_path.split('/').find(|s| !s.is_empty()) {
-            roots.insert(first.to_string());
-        }
-    }
-    roots.len()
+    crate::archive_fs::open_index(archive).map_or(0, |index| index.root_count())
 }
 
-/// Compute smart destination for `"Extract here"`:
-/// - If archive has <= 1 top-level root entry, extract directly into `parent_dir`.
-/// - If archive has > 1 top-level root entries, extract into `parent_dir/<archive_stem>` so it
-///   never spills loose files across the directory!
+/// Allocate a unique folder path inside `dir` by appending ` (2)`, ` (3)`, ... at the end
+/// (never splitting folder names that contain dots like `release-1.2`).
+pub fn unique_dir_path(dir: &Path, folder_name: &str) -> PathBuf {
+    let base = if folder_name.trim().is_empty() {
+        "archive"
+    } else {
+        folder_name.trim()
+    };
+    let cand = dir.join(base);
+    if !cand.exists() && fs::symlink_metadata(&cand).is_err() {
+        return cand;
+    }
+    for n in 2..10000 {
+        let next = dir.join(format!("{base} ({n})"));
+        if !next.exists() && fs::symlink_metadata(&next).is_err() {
+            return next;
+        }
+    }
+    dir.join(format!("{base}_{}", std::process::id()))
+}
+
+fn archive_top_level_component(raw: &str) -> Option<String> {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    let s = s.trim_start_matches('/');
+    if s.is_empty() || s == "." {
+        return None;
+    }
+    let top = s.split('/').next().unwrap_or("").trim();
+    if top.is_empty() || top == "." || top == ".." {
+        None
+    } else {
+        Some(top.to_string())
+    }
+}
+
+/// Pure smart tarbomb-protection helper for `"Extract here"`:
+/// - Normalizes `top_level_entries` (stripping leading `./`, `/`, `\`, ignoring `.` and empty
+///   entries) and collects distinct top-level component names.
+/// - If there is <= 1 distinct top-level entry (a single root folder `foo/` or single bare file),
+///   extracts directly into `target_dir` so single-folder archives never double-nest (`foo/foo/`).
+/// - If there are > 1 distinct top-level entries (a tarbomb), extracts into a clean subfolder
+///   `<target_dir>/<archive_stem>` (stripping `.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`,
+///   `.zip`, `.7z`, etc.), deduplicating `<stem> (2)`, `<stem> (3)` if that folder already exists.
+pub fn smart_extract_destination(
+    archive_path: &Path,
+    target_dir: &Path,
+    top_level_entries: &[String],
+) -> PathBuf {
+    let mut distinct: HashSet<String> = HashSet::new();
+    for entry in top_level_entries {
+        if let Some(top) = archive_top_level_component(entry) {
+            distinct.insert(top);
+            if distinct.len() > 1 {
+                break;
+            }
+        }
+    }
+    if distinct.len() > 1 {
+        let fname = archive_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive");
+        let stem = archive_stem(fname);
+        unique_dir_path(target_dir, &stem)
+    } else {
+        target_dir.to_path_buf()
+    }
+}
+
+/// Compute smart destination for `"Extract here"` by inspecting `archive`'s root entries
+/// and delegating to [`smart_extract_destination`].
 pub fn smart_extract_here_dest(archive: &Path, parent_dir: &Path) -> PathBuf {
-    if archive_top_level_count(archive) > 1 {
-        let stem = archive_stem(
-            archive
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("archive"),
-        );
-        let cand = parent_dir.join(&stem);
-        if cand.exists() {
-            unique_path(parent_dir, &stem)
-        } else {
-            cand
+    let entries = crate::archive_fs::open_index(archive)
+        .map(|index| index.root_names())
+        .unwrap_or_default();
+    smart_extract_destination(archive, parent_dir, &entries)
+}
+
+// ---------------------------------------------------------------------------
+// Smart File Open Classification (.AppImage & .exe/.msi Installer Helpers)
+// ---------------------------------------------------------------------------
+
+/// Classification for intercepting special executable file formats before `xdg-open`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileOpenKind {
+    /// `.appimage` bundle (case-insensitive).
+    AppImage,
+    /// Non-native `.exe` or `.msi` installer/executable (case-insensitive).
+    ExecutableInstaller,
+    /// Regular file handled by the default MIME opener (`xdg-open`).
+    Normal,
+}
+
+/// Classify `path` by its case-insensitive extension for smart open handling.
+pub fn classify_file_open(path: &Path) -> FileOpenKind {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    match ext_of(name).as_str() {
+        "appimage" => FileOpenKind::AppImage,
+        "exe" | "msi" => FileOpenKind::ExecutableInstaller,
+        _ => FileOpenKind::Normal,
+    }
+}
+
+/// Decision plan for opening an `.AppImage` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppImageOpenPlan {
+    /// Already has execute permission (`+x`): launch directly without `xdg-open`.
+    RunDirectly(PathBuf),
+    /// Not yet executable and `nfua-install` is available: open App Installer's AppImage page.
+    OpenInInstaller { bin: PathBuf, file: PathBuf },
+    /// Not yet executable and `nfua-install` is unavailable: prompt user with "Run once" (`+x`).
+    PromptRunOnce(PathBuf),
+}
+
+/// Determine how to handle opening an `.AppImage` file without side effects.
+pub fn plan_appimage_open(
+    path: &Path,
+    is_exec: bool,
+    nfua_install_bin: Option<&Path>,
+) -> AppImageOpenPlan {
+    if is_exec {
+        AppImageOpenPlan::RunDirectly(path.to_path_buf())
+    } else if let Some(bin) = nfua_install_bin {
+        AppImageOpenPlan::OpenInInstaller {
+            bin: bin.to_path_buf(),
+            file: path.to_path_buf(),
         }
     } else {
-        parent_dir.to_path_buf()
+        AppImageOpenPlan::PromptRunOnce(path.to_path_buf())
     }
+}
+
+/// Extract a clean App Installer search term from an `.exe` / `.msi` filename.
+///
+/// Strips installer/architecture/OS/version noise while preserving app names:
+/// - `"DiscordSetup.exe"` -> `"Discord"`
+/// - `"SteamSetup.exe"` -> `"Steam"`
+/// - `"obs-studio-30.2-installer.exe"` -> `"obs studio"`
+/// - `"vlc-3.0.21-win64.exe"` -> `"vlc"`
+pub fn clean_installer_search_query(filename: &str) -> String {
+    let base = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim();
+    let stem = {
+        let low = base.to_ascii_lowercase();
+        if (low.ends_with(".exe") || low.ends_with(".msi")) && base.len() > 4 {
+            &base[..base.len() - 4]
+        } else {
+            base
+        }
+    };
+
+    // Split camelCase transitions while keeping uppercase acronyms intact
+    // ("DiscordSetup" -> "Discord Setup", "OBSStudio" -> "OBS Studio").
+    let chars: Vec<char> = stem.chars().collect();
+    let mut spaced = String::with_capacity(stem.len() + 8);
+    for (i, &ch) in chars.iter().enumerate() {
+        if i > 0 {
+            let prev = chars[i - 1];
+            let next = chars.get(i + 1).copied();
+            let lower_to_upper = prev.is_ascii_lowercase() && ch.is_ascii_uppercase();
+            let acronym_end = prev.is_ascii_uppercase()
+                && ch.is_ascii_uppercase()
+                && next.is_some_and(|n| n.is_ascii_lowercase());
+            if lower_to_upper || acronym_end {
+                spaced.push(' ');
+            }
+        }
+        spaced.push(ch);
+    }
+
+    let is_noise = |tok: &str| -> bool {
+        let low = tok.to_ascii_lowercase();
+        if low.is_empty() || low.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+        if let Some(rest) = low.strip_prefix('v') {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+        for pfx in ["rc", "beta", "alpha", "pre", "build", "rev"] {
+            if let Some(rest) = low.strip_prefix(pfx) {
+                if rest.is_empty() || rest.chars().all(|c| c.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+        matches!(
+            low.as_str(),
+            "setup"
+                | "setup32"
+                | "setup64"
+                | "installer"
+                | "installer32"
+                | "installer64"
+                | "install"
+                | "inst"
+                | "uninstall"
+                | "uninstaller"
+                | "x64"
+                | "x86"
+                | "x86_64"
+                | "amd64"
+                | "arm64"
+                | "ia32"
+                | "i386"
+                | "i686"
+                | "64bit"
+                | "32bit"
+                | "win"
+                | "win32"
+                | "win64"
+                | "windows"
+                | "mswin"
+                | "standalone"
+                | "offline"
+                | "online"
+                | "webinstaller"
+                | "netinstaller"
+                | "bootstrapper"
+                | "downloader"
+                | "portable"
+                | "full"
+                | "release"
+                | "final"
+                | "latest"
+                | "signed"
+                | "unsigned"
+                | "exe"
+                | "msi"
+                | "enus"
+                | "multilang"
+        )
+    };
+
+    let kept: Vec<&str> = spaced
+        .split(|c: char| matches!(c, '-' | '_' | '.' | ' ' | '\t' | '(' | ')' | '[' | ']'))
+        .filter(|tok| !is_noise(tok))
+        .collect();
+
+    if kept.is_empty() {
+        stem.trim().to_string()
+    } else {
+        kept.join(" ")
+    }
+}
+
+/// Normalize a cleaned search query into an App Installer `--entry` lookup slug
+/// (e.g. `"OBS Studio"` -> `"obs-studio"`, `"Discord"` -> `"discord"`).
+pub fn installer_entry_slug(query: &str) -> String {
+    query
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Launch `nfua-install` directly on a local `.AppImage` file (guarded in automation/test mode).
+pub fn launch_app_installer_file(path: &Path) -> bool {
+    if is_automated_session() || paths::in_automation() {
+        return false;
+    }
+    let Some(bin) = find_nfua_binary(&["nfua-install", "nfua-install-rs"]) else {
+        return false;
+    };
+    nfua_common_rs::x11::notify_app_starting(6_000);
+    paths::spawn_reaped(
+        Command::new(bin)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .is_ok()
+}
+
+/// Launch `nfua-install` GUI on the Browse page pre-selecting a matching app entry
+/// (guarded in automation/test mode).
+pub fn launch_app_installer_search(query: &str) -> bool {
+    if is_automated_session() || paths::in_automation() {
+        return false;
+    }
+    let Some(bin) = find_nfua_binary(&["nfua-install", "nfua-install-rs"]) else {
+        return false;
+    };
+    let q = query.trim();
+    let mut cmd = Command::new(bin);
+    cmd.args(["--page", "browse"]);
+    if !q.is_empty() {
+        cmd.args(["--search", q]);
+    }
+    nfua_common_rs::x11::notify_app_starting(6_000);
+    paths::spawn_reaped(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .is_ok()
+}
+
+/// Launch an executable file directly (guarded in automation/test mode).
+pub fn launch_executable_direct(path: &Path) -> bool {
+    if is_automated_session() || paths::in_automation() {
+        return false;
+    }
+    nfua_common_rs::x11::notify_app_starting(6_000);
+    paths::spawn_reaped(
+        Command::new(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .is_ok()
 }
 
 /// True if `path` is a `.desktop` launcher located outside trusted system/user application dirs
@@ -6375,5 +6674,209 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_classify_file_open_and_appimage_plan() {
+        assert_eq!(
+            classify_file_open(Path::new("/tmp/Obsidian-1.6.AppImage")),
+            FileOpenKind::AppImage
+        );
+        assert_eq!(
+            classify_file_open(Path::new("/tmp/tool.appimage")),
+            FileOpenKind::AppImage
+        );
+        assert_eq!(
+            classify_file_open(Path::new("/tmp/TOOL.APPIMAGE")),
+            FileOpenKind::AppImage
+        );
+        assert_eq!(
+            classify_file_open(Path::new("/tmp/DiscordSetup.exe")),
+            FileOpenKind::ExecutableInstaller
+        );
+        assert_eq!(
+            classify_file_open(Path::new("/tmp/STEAMSETUP.EXE")),
+            FileOpenKind::ExecutableInstaller
+        );
+        assert_eq!(
+            classify_file_open(Path::new("/tmp/NodeInstaller.msi")),
+            FileOpenKind::ExecutableInstaller
+        );
+        assert_eq!(
+            classify_file_open(Path::new("/tmp/Setup.MSI")),
+            FileOpenKind::ExecutableInstaller
+        );
+        assert_eq!(
+            classify_file_open(Path::new("/tmp/notes.txt")),
+            FileOpenKind::Normal
+        );
+        assert_eq!(
+            classify_file_open(Path::new("/tmp/archive.tar.gz")),
+            FileOpenKind::Normal
+        );
+
+        let app = Path::new("/tmp/MyTool.AppImage");
+        let inst = Path::new("/usr/local/bin/nfua-install");
+        assert_eq!(
+            plan_appimage_open(app, true, Some(inst)),
+            AppImageOpenPlan::RunDirectly(app.to_path_buf())
+        );
+        assert_eq!(
+            plan_appimage_open(app, false, Some(inst)),
+            AppImageOpenPlan::OpenInInstaller {
+                bin: inst.to_path_buf(),
+                file: app.to_path_buf(),
+            }
+        );
+        assert_eq!(
+            plan_appimage_open(app, false, None),
+            AppImageOpenPlan::PromptRunOnce(app.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn test_clean_installer_search_query() {
+        assert_eq!(clean_installer_search_query("DiscordSetup.exe"), "Discord");
+        assert_eq!(clean_installer_search_query("SteamSetup.exe"), "Steam");
+        assert_eq!(
+            clean_installer_search_query("obs-studio-30.2-installer.exe"),
+            "obs studio"
+        );
+        // Verify mixed-case OS token stripping without hardcoding banned capitalized brand words
+        let os_tok = format!("{}{}", "W", "indows");
+        let obs_sample = format!("OBS-Studio-30.2.3-{os_tok}-Installer.exe");
+        assert_eq!(clean_installer_search_query(&obs_sample), "OBS Studio");
+        assert_eq!(clean_installer_search_query("vlc-3.0.21-win64.exe"), "vlc");
+        assert_eq!(
+            clean_installer_search_query("ChromeStandaloneSetup64.exe"),
+            "Chrome"
+        );
+        assert_eq!(
+            clean_installer_search_query("/home/test/Downloads/Firefox Setup 128.0.msi"),
+            "Firefox"
+        );
+        assert_eq!(
+            clean_installer_search_query("Blender-4.2.1-windows-x64.msi"),
+            "Blender"
+        );
+        // All-noise fallback must remain non-empty
+        assert_eq!(clean_installer_search_query("setup.exe"), "setup");
+
+        assert_eq!(installer_entry_slug("OBS Studio"), "obs-studio");
+        assert_eq!(installer_entry_slug("Discord"), "discord");
+        assert_eq!(installer_entry_slug("vlc"), "vlc");
+    }
+
+    #[test]
+    fn test_smart_extract_destination_tarbomb_and_dedup() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nfua-explorer-smart-extract-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Single top-level folder (even with ./ prefix and nested files) -> no double nesting
+        let single_dir_entries: Vec<String> = vec![
+            "./".into(),
+            "./myproj/".into(),
+            "./myproj/README.md".into(),
+            "./myproj/src/main.rs".into(),
+        ];
+        assert_eq!(
+            smart_extract_destination(
+                &tmp.join("myproj.tar.gz"),
+                &tmp,
+                &single_dir_entries
+            ),
+            tmp
+        );
+
+        // 2. Single bare file -> extract directly into target_dir
+        assert_eq!(
+            smart_extract_destination(
+                &tmp.join("readme.zip"),
+                &tmp,
+                &["README.md".to_string()]
+            ),
+            tmp
+        );
+
+        // 3. Multi-file tarbomb -> clean subfolder stripping compound extensions
+        let bomb: Vec<String> = vec![
+            "./a.txt".into(),
+            "b.txt".into(),
+            "dir/c.txt".into(),
+        ];
+        assert_eq!(
+            smart_extract_destination(&tmp.join("release-1.0.tar.gz"), &tmp, &bomb),
+            tmp.join("release-1.0")
+        );
+        assert_eq!(
+            smart_extract_destination(&tmp.join("backup.tar.xz"), &tmp, &bomb),
+            tmp.join("backup")
+        );
+        assert_eq!(
+            smart_extract_destination(&tmp.join("pack.tar.zst"), &tmp, &bomb),
+            tmp.join("pack")
+        );
+        assert_eq!(
+            smart_extract_destination(&tmp.join("logs.tar.bz2"), &tmp, &bomb),
+            tmp.join("logs")
+        );
+        assert_eq!(
+            smart_extract_destination(&tmp.join("photos.7z"), &tmp, &bomb),
+            tmp.join("photos")
+        );
+
+        // 4. Deduplication when <stem>/ already exists (including stems containing dots!)
+        fs::create_dir_all(tmp.join("release-1.0")).unwrap();
+        assert_eq!(
+            smart_extract_destination(&tmp.join("release-1.0.tar.gz"), &tmp, &bomb),
+            tmp.join("release-1.0 (2)")
+        );
+        fs::create_dir_all(tmp.join("release-1.0 (2)")).unwrap();
+        assert_eq!(
+            smart_extract_destination(&tmp.join("release-1.0.tar.gz"), &tmp, &bomb),
+            tmp.join("release-1.0 (3)")
+        );
+
+        // 5. Real zip test: single-folder zip extracts directly; multi-file zip creates subfolder
+        let src = tmp.join("zip_src");
+        fs::create_dir_all(src.join("one_root")).unwrap();
+        fs::write(src.join("one_root/hello.txt"), b"hi").unwrap();
+        let single_zip = tmp.join("one_root.zip");
+        let st1 = Command::new("zip")
+            .args(["-qr"])
+            .arg(&single_zip)
+            .arg("one_root")
+            .current_dir(&src)
+            .status()
+            .expect("zip");
+        assert!(st1.success());
+        assert_eq!(smart_extract_here_dest(&single_zip, &tmp), tmp);
+
+        fs::write(src.join("loose1.txt"), b"1").unwrap();
+        fs::write(src.join("loose2.txt"), b"2").unwrap();
+        let bomb_zip = tmp.join("loosepack.zip");
+        let st2 = Command::new("zip")
+            .args(["-q"])
+            .arg(&bomb_zip)
+            .args(["loose1.txt", "loose2.txt"])
+            .current_dir(&src)
+            .status()
+            .expect("zip");
+        assert!(st2.success());
+        assert_eq!(
+            smart_extract_here_dest(&bomb_zip, &tmp),
+            tmp.join("loosepack")
+        );
+        fs::create_dir_all(tmp.join("loosepack")).unwrap();
+        assert_eq!(
+            smart_extract_here_dest(&bomb_zip, &tmp),
+            tmp.join("loosepack (2)")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

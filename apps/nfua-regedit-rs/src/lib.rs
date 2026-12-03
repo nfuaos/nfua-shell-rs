@@ -408,6 +408,7 @@ impl App {
         let pal = Palette::from_theme(theme_cache.snapshot(), theme_override);
 
         let mut reg = Registry::new();
+        reg.xfconf.wait_for_user();
         let mut ui = UiState::new();
 
         // Load persisted state.json (splitter, columns, favorites, bars, last_key)
@@ -2342,6 +2343,7 @@ impl App {
             "about" => self.action_about(),
             "expand" => {
                 let p = self.ui.selected_path.clone();
+                self.reg.open_by_user(&p);
                 self.ui.expanded.insert(p);
                 self.ui.rebuild_tree(&mut self.reg);
                 self.repaint();
@@ -2483,6 +2485,7 @@ impl App {
                     if row.is_expanded {
                         self.ui.expanded.remove(&row.path);
                     } else {
+                        self.reg.open_by_user(&row.path);
                         self.ui.expanded.insert(row.path.clone());
                     }
                     self.ui.rebuild_tree(&mut self.reg);
@@ -2499,7 +2502,7 @@ impl App {
                 self.last_click_pos = (x, y);
                 self.last_click_pane = PaneFocus::Tree;
 
-                let changed_key = self.ui.selected_path != row.path;
+                let changed_key = self.reg.open_by_user(&row.path) || self.ui.selected_path != row.path;
                 if changed_key {
                     self.ui.selected_path = row.path.clone();
                     self.ui.fill_values(&mut self.reg, None);
@@ -2508,6 +2511,7 @@ impl App {
                     if row.is_expanded {
                         self.ui.expanded.remove(&row.path);
                     } else {
+                        self.reg.open_by_user(&row.path);
                         self.ui.expanded.insert(row.path.clone());
                     }
                     self.ui.rebuild_tree(&mut self.reg);
@@ -2891,6 +2895,7 @@ impl App {
                     XK_RIGHT => {
                         let row = self.ui.tree_rows[cur_idx].clone();
                         if row.has_children && !row.is_expanded {
+                            self.reg.open_by_user(&row.path);
                             self.ui.expanded.insert(row.path);
                             self.ui.rebuild_tree(&mut self.reg);
                             self.repaint();

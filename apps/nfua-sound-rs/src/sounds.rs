@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 
 use nfua_common_rs::config;
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::session;
 use serde_json::{Map, Value};
 
 use crate::pa;
@@ -587,9 +588,9 @@ pub fn play_event(name: &str, sink: Option<&str>, st: &SoundSettings, blocking: 
     }
 }
 
-/// Mirror event-sound preferences to Xfce xsettings only in a real user desktop session
-/// (never inside tests, sandboxes, or agent sessions).
-pub fn sync_xfconf(enabled: Option<bool>, theme_name: Option<&str>) {
+/// Tell other programs (XSETTINGS) about the event-sound preferences, only in a real user desktop
+/// session (never inside tests, sandboxes, or agent sessions).
+pub fn sync_session(enabled: Option<bool>, theme_name: Option<&str>) {
     if pa::sandbox_dir().is_some()
         || paths::in_test()
         || env::var_os("NFUA_SOUND_PACTL").is_some()
@@ -597,63 +598,97 @@ pub fn sync_xfconf(enabled: Option<bool>, theme_name: Option<&str>) {
     {
         return;
     }
-    if let Some(on) = enabled {
-        let val = if on { "true" } else { "false" };
-        let ok = Command::new("xfconf-query")
-            .args(["-c", "xsettings", "-p", "/Net/EnableEventSounds", "-s", val])
+    let conf = paths::xdg_base(XdgKind::Config).join(paths::ROOT).join("session").join("config.json");
+    sync_session_for(session::Facts::gather(), enabled, theme_name, &conf, |args| {
+        Command::new("xfconf-query")
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            let _ = Command::new("xfconf-query")
-                .args([
-                    "-c",
-                    "xsettings",
-                    "-p",
-                    "/Net/EnableEventSounds",
-                    "-n",
-                    "-t",
-                    "bool",
-                    "-s",
-                    val,
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+            .is_ok_and(|s| s.success())
+    });
+}
+
+/// The old desktop's store is only used while its session manager runs: any `xfconf-query` starts its
+/// daemon. Otherwise `nfua-sessiond` publishes the values; it watches `session_conf`.
+fn sync_session_for(
+    f: session::Facts,
+    enabled: Option<bool>,
+    theme_name: Option<&str>,
+    session_conf: &Path,
+    mut xfconf: impl FnMut(&[&str]) -> bool,
+) {
+    let mut changes = Vec::new();
+    if let Some(on) = enabled {
+        changes.push(("Net/EnableEventSounds", "bool", on.to_string(), Value::Bool(on)));
     }
-    if let Some(tn) = theme_name {
-        if !tn.is_empty() && tn != "none" && tn != "custom" {
-            let ok = Command::new("xfconf-query")
-                .args(["-c", "xsettings", "-p", "/Net/SoundThemeName", "-s", tn])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if !ok {
-                let _ = Command::new("xfconf-query")
-                    .args([
-                        "-c",
-                        "xsettings",
-                        "-p",
-                        "/Net/SoundThemeName",
-                        "-n",
-                        "-t",
-                        "string",
-                        "-s",
-                        tn,
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+    if let Some(tn) = theme_name.filter(|t| !matches!(*t, "" | "none" | "custom")) {
+        changes.push(("Net/SoundThemeName", "string", tn.to_string(), Value::from(tn)));
+    }
+    if changes.is_empty() {
+        return;
+    }
+    if f.old_session {
+        for (name, kind, text, _) in &changes {
+            let prop = format!("/{name}");
+            let set = ["-c", "xsettings", "-p", &prop, "-s", text];
+            if !xfconf(&set) {
+                xfconf(&["-c", "xsettings", "-p", &prop, "-n", "-t", kind, "-s", text]);
             }
         }
+    } else if f.sessiond || f.nfua_desktop {
+        let map: Map<String, Value> =
+            changes.into_iter().map(|(name, _, _, v)| (format!("xsettings_extra.{name}"), v)).collect();
+        if let Err(e) = config::merge_write(session_conf, &map, &[], false) {
+            eprintln!("nfua-sound: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn own_session_gets_the_values_without_xfconf_query() {
+        let dir = env::temp_dir().join(format!("nfua-sound-session-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let conf = dir.join("config.json");
+        let own = session::Facts { sessiond: true, nfua_desktop: true, ..Default::default() };
+        let never = |a: &[&str]| -> bool { panic!("xfconf-query {a:?}") };
+
+        sync_session_for(own, None, Some("custom"), &conf, never);
+        assert!(!conf.exists(), "nothing to tell");
+        sync_session_for(session::Facts::default(), Some(true), None, &conf, never);
+        assert!(!conf.exists(), "a foreign session is left alone");
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&conf, r#"{"cursor_size": 48, "xsettings_extra": {"Gtk/MenuImages": true}}"#).unwrap();
+        sync_session_for(own, Some(false), Some("freedesktop"), &conf, never);
+        let now = config::read(&conf);
+        assert_eq!(now["cursor_size"], 48);
+        let extra = &now["xsettings_extra"];
+        assert_eq!(extra["Gtk/MenuImages"], true);
+        assert_eq!(extra["Net/EnableEventSounds"], false);
+        assert_eq!(extra["Net/SoundThemeName"], "freedesktop");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn old_session_still_uses_its_store() {
+        let mut calls = Vec::new();
+        let old = session::Facts { old_session: true, ..Default::default() };
+        sync_session_for(old, Some(true), None, Path::new("/nonexistent/x"), |a| {
+            calls.push(a.join(" "));
+            false
+        });
+        assert_eq!(
+            calls,
+            [
+                "-c xsettings -p /Net/EnableEventSounds -s true",
+                "-c xsettings -p /Net/EnableEventSounds -n -t bool -s true",
+            ]
+        );
     }
 }

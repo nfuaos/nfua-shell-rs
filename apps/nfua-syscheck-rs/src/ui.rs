@@ -2,6 +2,7 @@
 //! for System Check (`nfua-syscheck`), built on `nfua_common_rs::modern_ui`.
 
 use crate::audio_net::{self, AudioNetScan};
+use crate::eac::{self, EacGate, EacScan};
 use crate::gpu_display::{self, GpuDisplayScan};
 use crate::hw_audit::{self, HwAuditScan};
 use crate::processes::{self, ActionResult, ProcFinding, ProcessScan};
@@ -71,6 +72,9 @@ const WATCHDOG_MODES: [(&str, &str); 2] = [
     ("notify", "Notify in Action Center (default, safest)"),
     ("autoclose", "Auto-close clearly stuck idle hidden GPU apps"),
 ];
+
+/// Index of the EAC readiness entry in `build_diagnostics`.
+const EAC_ITEM: usize = 11;
 
 const XK_F1: u32 = 0xffbe;
 const XK_F5: u32 = 0xffc2;
@@ -295,6 +299,8 @@ enum HitId {
     ToggleWatchdog,
     WatchdogCombo,
     WatchdogChoice(usize),
+    EacGate(usize),
+    CopyEacFix,
     CopyReport,
     SaveReport,
     PageScrollbar,
@@ -323,7 +329,7 @@ struct HitZone {
 }
 
 enum WorkerMsg {
-    Tab1(u64, ProcessScan, HwAuditScan),
+    Tab1(u64, ProcessScan, HwAuditScan, EacScan),
     Tab2(u64, GpuDisplayScan),
     Tab3(u64, AudioNetScan),
     Tab4(u64, StorageMemScan),
@@ -338,7 +344,7 @@ enum WorkerMsg {
 // ---------------------------------------------------------------------------
 
 fn build_diagnostics(data: &FullReportData) -> Vec<DiagnosticItem> {
-    let mut items = Vec::with_capacity(11);
+    let mut items = Vec::with_capacity(12);
 
     // 0: Processes & hidden GPU handles
     let (p_sev, p_det) = match &data.processes {
@@ -804,6 +810,36 @@ fn build_diagnostics(data: &FullReportData) -> Vec<DiagnosticItem> {
         severity: sh_sev,
         detail: sh_det,
         action: sh_act,
+    });
+
+    // 11: EAC v2 readiness. Never worse than Warn: the PC is healthy without these gates.
+    let (e_sev, e_det) = match &data.eac {
+        None => (
+            CheckSeverity::Info,
+            "Checking Secure Boot, TPM, kernel lockdown, IOMMU, kexec, and boot parameters…".to_string(),
+        ),
+        Some(e) if e.ready => (CheckSeverity::Pass, e.summary.clone()),
+        Some(e) => {
+            let names: Vec<&str> = e.gates.iter().filter(|g| !g.ok()).map(|g| g.title).collect();
+            (
+                CheckSeverity::Warn,
+                format!("{}: {}.", e.summary, names.join(", ")),
+            )
+        }
+    };
+    let e_act = match &data.eac {
+        Some(e) if e.fix_command().is_some() => {
+            (HitId::CopyEacFix, "Copy Fix Command", BtnKind::Secondary)
+        }
+        _ => (HitId::ScanProcs, "Re-check", BtnKind::Secondary),
+    };
+    items.push(DiagnosticItem {
+        tab_idx: 0,
+        category: "Anti-Cheat",
+        title: eac::TITLE,
+        severity: e_sev,
+        detail: e_det,
+        action: Some(e_act),
     });
 
     items
@@ -1403,6 +1439,7 @@ struct AppState {
     proc_items: Vec<ProcFinding>,
     proc_summary: String,
     hw_rows: Vec<[String; 4]>,
+    eac_open: [bool; eac::GATE_COUNT],
     gpu_info_text: String,
     vram_text: String,
     vram_test_text: String,
@@ -1452,6 +1489,7 @@ impl AppState {
                 "Click Scan Processes to inspect hidden GPU handles, Wine/Proton orphans, and wakeups."
                     .into(),
             hw_rows: Vec::new(),
+            eac_open: [true; eac::GATE_COUNT],
             gpu_info_text: String::new(),
             vram_text: String::new(),
             vram_test_text: "On-demand pattern check has not been run yet.".into(),
@@ -1558,7 +1596,7 @@ impl AppState {
         }
     }
 
-    fn apply_tab1(&mut self, gen: u64, proc: ProcessScan, hw_aud: HwAuditScan) {
+    fn apply_tab1(&mut self, gen: u64, proc: ProcessScan, hw_aud: HwAuditScan, eac: EacScan) {
         self.scans_inflight = self.scans_inflight.saturating_sub(1);
         if gen != self.tab_gen[0] {
             return;
@@ -1612,6 +1650,7 @@ impl AppState {
         self.hw_rows = rows;
         self.data.processes = Some(proc);
         self.data.hw_audit = Some(hw_aud);
+        self.data.eac = Some(eac);
         self.last_scan_time = Some(local_hms_now());
     }
 
@@ -1940,7 +1979,8 @@ fn launch_tab1(state: &mut AppState, tx: &mpsc::Sender<WorkerMsg>, wake_fd: libc
     std::thread::spawn(move || {
         let p = processes::scan();
         let h = hw_audit::scan();
-        let _ = tx.send(WorkerMsg::Tab1(gen, p, h));
+        let e = eac::scan();
+        let _ = tx.send(WorkerMsg::Tab1(gen, p, h, e));
         wake_pipe(wake_fd);
     });
 }
@@ -3317,6 +3357,216 @@ fn draw_filter_bar(
     (cy + chip_h) - y
 }
 
+/// Severity of one EAC gate as a status badge.
+fn eac_severity(gate: &EacGate) -> CheckSeverity {
+    match gate.severity {
+        "ok" => CheckSeverity::Pass,
+        "warn" => CheckSeverity::Warn,
+        _ => CheckSeverity::Fail,
+    }
+}
+
+/// Draw the EAC v2 readiness card: summary pill plus one expandable row per gate. Returns its height.
+#[allow(clippy::too_many_arguments)]
+fn draw_eac_card(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    pal: &Palette,
+    scale: f32,
+    hits: &mut Vec<HitZone>,
+    hover: Option<HitId>,
+    scan: Option<&EacScan>,
+    open: &[bool; eac::GATE_COUNT],
+    sev: CheckSeverity,
+    x: i32,
+    y: i32,
+    w: i32,
+    clip_y0: i32,
+    clip_y1: i32,
+) -> i32 {
+    let pad_x = px_i(18, scale);
+    let pad_y = px_i(14, scale);
+    let gap = px_i(9, scale);
+    let px1 = px_i(1, scale);
+    let inner_x = x + pad_x;
+    let inner_w = (w - pad_x * 2).max(120);
+    let btns = [
+        CardBtn {
+            id: HitId::CopyEacFix,
+            label: "Copy Fix Command",
+            kind: BtnKind::Primary,
+            enabled: scan.is_some_and(|s| s.fix_command().is_some()),
+        },
+        CardBtn {
+            id: HitId::ScanProcs,
+            label: "Re-check",
+            kind: BtnKind::Secondary,
+            enabled: true,
+        },
+    ];
+    let note = if scan.is_some_and(|s| !s.ready) {
+        "Read-only check of this PC's boot security. Click a row to show or hide its fix."
+    } else {
+        "Read-only check of this PC's boot security."
+    };
+
+    // Measure
+    let hdr_h = measure_card_header_h(text, eac::TITLE, sev, &btns, inner_w, scale);
+    let pill_h = px_i(26, scale);
+    let note_h = measure_wrapped_height(text, note, inner_w, 11.5, scale, FontRole::UiRegular);
+    let row_pad = px_i(6, scale);
+    let badge_h = px_i(22, scale);
+    let badge_col = [CheckSeverity::Pass, CheckSeverity::Warn, CheckSeverity::Fail]
+        .into_iter()
+        .map(|s| measure_status_badge_w(text, s, scale))
+        .max()
+        .unwrap_or(0)
+        + px_i(10, scale);
+    let chev_w = px_i(20, scale);
+    let body_w = (inner_w - row_pad - badge_col - chev_w).max(80);
+    let mut rows = Vec::new();
+    for (idx, g) in scan.iter().flat_map(|s| s.gates.iter()).enumerate() {
+        let title_h = measure_wrapped_height(text, g.title, body_w, 12.0, scale, FontRole::UiBold);
+        let mut body = g.detail.clone();
+        if open.get(idx) == Some(&true) && !g.fix.is_empty() {
+            body.push_str("\nFix: ");
+            body.push_str(g.fix);
+        }
+        let body_h = measure_wrapped_height(text, &body, body_w, 11.5, scale, FontRole::UiRegular);
+        rows.push((g, title_h, body, (title_h + body_h).max(badge_h) + row_pad * 2));
+    }
+    let rows_h: i32 = rows.iter().map(|r| r.3).sum();
+    let card_h = pad_y * 2 + hdr_h + gap + pill_h + gap + note_h + gap + rows_h;
+
+    // Draw
+    if y + card_h >= clip_y0 && y <= clip_y1 {
+        draw_card(surf, x, y, w, card_h, scale, &pal.tok);
+    }
+    let mut cy = y + pad_y;
+    cy += draw_card_header(
+        surf, text, pal, scale, hits, hover, inner_x, cy, inner_w, eac::TITLE, sev, &btns, clip_y0,
+        clip_y1,
+    ) + gap;
+
+    if cy + pill_h >= clip_y0 && cy <= clip_y1 {
+        let label = scan.map_or("Checking…", |s| s.summary.as_str());
+        let (_, bg, bdr, fg, dot) = pal.badge_colors(sev);
+        let pw = measure_hero_stat_pill_w(text, label, scale).min(inner_w);
+        let r = ModernTokens::radius_px(pal.tok.r_pill, pw, pill_h, scale);
+        fill_rounded_rect(surf, inner_x, cy, pw, pill_h, r, bg);
+        stroke_rounded_rect(surf, inner_x, cy, pw, pill_h, r, px1, bdr);
+        let d = px_i(7, scale);
+        let dx = inner_x + px_i(10, scale);
+        fill_rounded_rect(surf, dx, cy + (pill_h - d) / 2, d, d, d / 2, dot);
+        let met = text.layout_line(label, 11.5, scale, FontRole::UiBold);
+        surf.draw_text(
+            text,
+            dx + d + px_i(6, scale),
+            cy + (pill_h + met.ascent_phys - met.descent_phys) / 2,
+            inner_x + pw - px_i(6, scale),
+            label,
+            11.5,
+            scale,
+            FontRole::UiBold,
+            fg,
+        );
+    }
+    cy += pill_h + gap;
+    cy += draw_wrapped_block(
+        surf,
+        text,
+        note,
+        inner_x,
+        cy,
+        inner_w,
+        11.5,
+        scale,
+        FontRole::UiRegular,
+        pal.tok.muted,
+        clip_y0,
+        clip_y1,
+    ) + gap;
+
+    for (idx, (g, title_h, body, row_h)) in rows.iter().enumerate() {
+        let id = HitId::EacGate(idx);
+        let expandable = !g.fix.is_empty();
+        if cy + row_h >= clip_y0 && cy <= clip_y1 {
+            if expandable && hover == Some(id) {
+                surf.fill_rect(inner_x, cy, inner_w, *row_h, pal.tok.hover);
+            }
+            surf.fill_rect(inner_x, cy, inner_w, px1, pal.tok.border);
+            draw_status_badge(
+                surf,
+                text,
+                pal,
+                scale,
+                inner_x + row_pad,
+                cy + row_pad,
+                eac_severity(g),
+            );
+            if expandable {
+                let (u, v) = (px_i(4, scale) as f32, px_i(4, scale) as f32);
+                let ax = (inner_x + inner_w - px_i(14, scale)) as f32;
+                let ay = (cy + row_pad + badge_h / 2) as f32;
+                let dir = if open[idx] { -0.5 } else { 0.5 };
+                let st = (scale * 1.2).max(1.0);
+                for side in [-1.0f32, 1.0] {
+                    draw_line_aa(
+                        surf,
+                        ax + side * u,
+                        ay - v * dir,
+                        ax,
+                        ay + v * dir,
+                        st,
+                        pal.tok.muted,
+                    );
+                }
+            }
+        }
+        let tx = inner_x + row_pad + badge_col;
+        draw_wrapped_block(
+            surf,
+            text,
+            g.title,
+            tx,
+            cy + row_pad,
+            body_w,
+            12.0,
+            scale,
+            FontRole::UiBold,
+            pal.tok.text,
+            clip_y0,
+            clip_y1,
+        );
+        draw_wrapped_block(
+            surf,
+            text,
+            body,
+            tx,
+            cy + row_pad + title_h,
+            body_w,
+            11.5,
+            scale,
+            FontRole::UiRegular,
+            pal.tok.muted,
+            clip_y0,
+            clip_y1,
+        );
+        if expandable {
+            push_clipped_hit(
+                hits,
+                id,
+                Rect::new(inner_x, cy, inner_w, *row_h),
+                true,
+                clip_y0,
+                clip_y1,
+            );
+        }
+        cy += row_h;
+    }
+    card_h
+}
+
 // ---------------------------------------------------------------------------
 // Main C6 Titanium Neon Frame Renderer
 // ---------------------------------------------------------------------------
@@ -3607,6 +3857,24 @@ fn render_frame(
 
         match state.active_tab {
             0 => {
+                // Card 0: Anti-Cheat & Fortnite Linux Beta (EAC v2) readiness
+                y += draw_eac_card(
+                    surf,
+                    text,
+                    &pal,
+                    scale,
+                    &mut state.hits,
+                    state.hover_hit,
+                    state.data.eac.as_ref(),
+                    &state.eac_open,
+                    diag_items[EAC_ITEM].severity,
+                    content_x,
+                    y,
+                    content_w,
+                    vp_y0,
+                    vp_y1,
+                ) + gap;
+
                 // Card 1: Invisible GPU Processes & Game Leftovers
                 let sev0 = diag_items[0].severity;
                 let hdr_btns = [CardBtn {
@@ -5222,7 +5490,7 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
         // 1. Drain worker messages
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                WorkerMsg::Tab1(gen, p, h) => state.apply_tab1(gen, p, h),
+                WorkerMsg::Tab1(gen, p, h, e) => state.apply_tab1(gen, p, h, e),
                 WorkerMsg::Tab2(gen, gd) => state.apply_tab2(gen, gd),
                 WorkerMsg::Tab3(gen, an) => state.apply_tab3(gen, an),
                 WorkerMsg::Tab4(gen, sm) => state.apply_tab4(gen, sm),
@@ -6136,6 +6404,33 @@ fn handle_click(
                 }
             }
         }
+        HitId::EacGate(idx) => {
+            if let Some(open) = state.eac_open.get_mut(idx) {
+                *open = !*open;
+            }
+        }
+        HitId::CopyEacFix => {
+            let Some(cmd) = state.data.eac.as_ref().and_then(EacScan::fix_command) else {
+                return;
+            };
+            let msg = if let Some(clip) = clipboard {
+                clip.set_text(conn, win_id, cmd.to_string());
+                format!("Copied to clipboard. Close this message, paste the command into a terminal, then restart the PC:\n\n{cmd}")
+            } else {
+                format!("The clipboard is not available. Run this in a terminal, then restart the PC:\n\n{cmd}")
+            };
+            show_info_modal(
+                conn,
+                screen_num,
+                win_id,
+                text,
+                scale,
+                light,
+                DISPLAY_NAME,
+                &msg,
+                &mut repaint,
+            );
+        }
         HitId::CopyReport => {
             if !state.data.has_any() {
                 if state.scans_inflight == 0 {
@@ -6252,15 +6547,36 @@ mod tests {
     #[test]
     fn test_diagnostic_summary_and_filters() {
         let items = build_diagnostics(&FullReportData::default());
-        assert_eq!(items.len(), 11);
+        assert_eq!(items.len(), 12);
+        assert_eq!(items[EAC_ITEM].title, eac::TITLE);
         let sum = summarize_health(&items, 5, false);
         assert!(sum.scanning);
-        assert_eq!(sum.total, 11);
+        assert_eq!(sum.total, 12);
         assert_eq!(sum.errors, 0);
         assert_eq!(sum.warnings, 0);
         assert!(filter_matches(CheckSeverity::Fail, FilterMode::Issues));
         assert!(!filter_matches(CheckSeverity::Pass, FilterMode::Issues));
         assert!(filter_matches(CheckSeverity::Warn, FilterMode::Warnings));
         assert!(filter_matches(CheckSeverity::Pass, FilterMode::Passed));
+    }
+
+    #[test]
+    fn test_eac_diagnostic_severity_and_action() {
+        let fake = eac::tests::FakeRoot::green();
+        let mut data = FullReportData {
+            eac: Some(eac::scan_root(&fake.0, false)),
+            ..Default::default()
+        };
+        let item = &build_diagnostics(&data)[EAC_ITEM];
+        assert_eq!(item.severity, CheckSeverity::Pass);
+        assert_eq!(item.detail, "8/8 Ready");
+        assert!(matches!(item.action, Some((HitId::ScanProcs, ..))));
+
+        fake.cmdline("quiet");
+        data.eac = Some(eac::scan_root(&fake.0, false));
+        let item = &build_diagnostics(&data)[EAC_ITEM];
+        assert_eq!(item.severity, CheckSeverity::Warn);
+        assert!(item.detail.contains("Kernel Boot Parameters"));
+        assert!(matches!(item.action, Some((HitId::CopyEacFix, ..))));
     }
 }

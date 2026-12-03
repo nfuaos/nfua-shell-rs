@@ -3683,7 +3683,8 @@ fn build_quick_look_body(path: &std::path::Path, icons: &mut ExplorerIcons, max_
     }
 
     if archive_fs::is_browsable_archive(path) {
-        if let Ok(members) = archive_fs::list_archive_all(path) {
+        if let Ok(index) = archive_fs::open_index(path) {
+            let members = &index.members;
             let files_n = members.iter().filter(|m| !m.is_dir).count();
             let dirs_n = members.iter().filter(|m| m.is_dir).count();
             let total: u64 = members.iter().map(|m| m.size).sum();
@@ -6681,6 +6682,267 @@ pub fn show_error_dialog(
                         drop(dlg);
                         repaint_parent();
                         return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if need_parent {
+            repaint_parent();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Choice returned by [`show_exe_installer_dialog`] for `.exe` / `.msi` files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExeInstallerChoice {
+    SearchAppInstaller,
+    OpenWith,
+    Cancel,
+}
+
+fn wrap_dialog_lines(
+    text: &mut TextEngine,
+    s: &str,
+    max_w: i32,
+    logical_px: f32,
+    scale: f32,
+    role: FontRole,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in s.split('\n') {
+        if out.len() >= max_lines {
+            break;
+        }
+        if para.trim().is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in para.split_whitespace() {
+            let cand = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{cur} {word}")
+            };
+            if !cur.is_empty() && text.measure_width(&cand, logical_px, scale, role) > max_w {
+                out.push(cur);
+                if out.len() >= max_lines {
+                    cur = String::new();
+                    break;
+                }
+                cur = word.to_string();
+            } else {
+                cur = cand;
+            }
+        }
+        if !cur.is_empty() && out.len() < max_lines {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+/// Native helper dialog shown when the user opens a `.exe` or `.msi` installer file.
+#[allow(clippy::too_many_arguments)]
+pub fn show_exe_installer_dialog(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    pal: &ExplorerPalette,
+    scale: f32,
+    filename: &str,
+    ext: &str,
+    search_query: &str,
+    repaint_parent: &mut dyn FnMut(),
+) -> ExeInstallerChoice {
+    if fs_ops::is_automated_session() || nfua_common_rs::paths::in_automation() {
+        return ExeInstallerChoice::Cancel;
+    }
+    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, "Executable file", 520, 236, scale)
+    else {
+        return ExeInstallerChoice::Cancel;
+    };
+    let pkeys = PhysicalKeys::from_connection(conn);
+    let mut hover_idx: Option<usize> = None;
+    let mut focus_idx: usize = 0; // 0 = Search in App Installer, 1 = Open with..., 2 = Cancel
+    let mut need_draw = true;
+    let mut mapped = false;
+
+    let ext_dot = if ext.is_empty() {
+        ".exe".to_string()
+    } else {
+        format!(".{}", ext.to_ascii_lowercase())
+    };
+    let heading = format!("{filename} is a PC installer ({ext_dot})");
+    let body = format!(
+        "{filename} is a PC executable ({ext_dot}) rather than a native Linux app.\n\n\
+         Check App Installer for a native Linux version first, or run it via Steam Proton or WinBoat."
+    );
+    let hint = if search_query.trim().is_empty() {
+        None
+    } else {
+        Some(format!("App Installer search: {}", search_query.trim()))
+    };
+
+    let lbl_search = "Search in App Installer";
+    let lbl_open_with = "Open with...";
+    let lbl_cancel = "Cancel";
+
+    loop {
+        let (w, h) = (dlg.w, dlg.h);
+        let pad = sp(18, scale);
+        let gap = sp(8, scale);
+        let btn_h = sp(28, scale);
+        let btn_y = h - pad - btn_h;
+        let btn_pad_x = sp(22, scale);
+
+        let w_cancel = (text.measure_width(lbl_cancel, 12.0, scale, FontRole::UiRegular) + btn_pad_x)
+            .max(sp(82, scale));
+        let w_open = (text.measure_width(lbl_open_with, 12.0, scale, FontRole::UiRegular) + btn_pad_x)
+            .max(sp(102, scale));
+        let w_search = (text.measure_width(lbl_search, 12.0, scale, FontRole::UiRegular) + btn_pad_x)
+            .max(sp(168, scale));
+
+        let r_cancel = (w - pad - w_cancel, btn_y, w_cancel, btn_h);
+        let r_open = (r_cancel.0 - gap - w_open, btn_y, w_open, btn_h);
+        let r_search = (r_open.0 - gap - w_search, btn_y, w_search, btn_h);
+        let btns = [r_search, r_open, r_cancel];
+
+        if need_draw {
+            need_draw = false;
+            dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
+            let mut y = pad;
+            let he = text.elide_right(&heading, w - pad * 2, 13.0, scale, FontRole::UiBold);
+            draw_text_top(&mut dlg.surf, text, &he, pad, y, w - pad, 13.0, scale, FontRole::UiBold, pal.text);
+            y += sp(28, scale);
+
+            let lines = wrap_dialog_lines(text, &body, w - pad * 2, 11.5, scale, FontRole::UiRegular, 6);
+            for line in lines {
+                if line.is_empty() {
+                    y += sp(8, scale);
+                } else {
+                    draw_text_top(&mut dlg.surf, text, &line, pad, y, w - pad, 11.5, scale, FontRole::UiRegular, pal.dim);
+                    y += sp(19, scale);
+                }
+            }
+
+            if let Some(ref hs) = hint {
+                y += sp(4, scale);
+                let he2 = text.elide_right(hs, w - pad * 2, 11.0, scale, FontRole::UiRegular);
+                draw_text_top(&mut dlg.surf, text, &he2, pad, y, w - pad, 11.0, scale, FontRole::UiRegular, pal.note);
+            }
+
+            let rule_h = sp(1, scale).max(1);
+            dlg.surf.fill_rect(pad, btn_y - sp(12, scale), w - pad * 2, rule_h, pal.border);
+
+            draw_button(
+                &mut dlg.surf,
+                text,
+                pal,
+                r_search.0,
+                r_search.1,
+                r_search.2,
+                r_search.3,
+                lbl_search,
+                hover_idx == Some(0),
+                focus_idx == 0,
+                true,
+                scale,
+            );
+            draw_button(
+                &mut dlg.surf,
+                text,
+                pal,
+                r_open.0,
+                r_open.1,
+                r_open.2,
+                r_open.3,
+                lbl_open_with,
+                hover_idx == Some(1),
+                focus_idx == 1,
+                true,
+                scale,
+            );
+            draw_button(
+                &mut dlg.surf,
+                text,
+                pal,
+                r_cancel.0,
+                r_cancel.1,
+                r_cancel.2,
+                r_cancel.3,
+                lbl_cancel,
+                hover_idx == Some(2),
+                focus_idx == 2,
+                true,
+                scale,
+            );
+
+            if !mapped {
+                dlg.show();
+                mapped = true;
+            } else {
+                dlg.present();
+            }
+        }
+
+        let choice_for = |idx: usize| match idx {
+            0 => ExeInstallerChoice::SearchAppInstaller,
+            1 => ExeInstallerChoice::OpenWith,
+            _ => ExeInstallerChoice::Cancel,
+        };
+
+        let mut need_parent = false;
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            match ev {
+                Event::Expose(e) => {
+                    if e.window == dlg.win {
+                        dlg.present();
+                    } else {
+                        need_parent = true;
+                    }
+                }
+                Event::ClientMessage(cm) if cm.window == dlg.win && cm.data.as_data32()[0] == dlg.wm_delete => {
+                    drop(dlg);
+                    repaint_parent();
+                    return ExeInstallerChoice::Cancel;
+                }
+                Event::MotionNotify(m) if m.event == dlg.win => {
+                    let (mx, my) = (m.event_x as i32, m.event_y as i32);
+                    let nh = btns.iter().position(|&r| hit_rect(mx, my, r));
+                    if nh != hover_idx {
+                        hover_idx = nh;
+                        need_draw = true;
+                    }
+                }
+                Event::ButtonPress(bp) if bp.event == dlg.win && bp.detail == 1 => {
+                    let (mx, my) = (bp.event_x as i32, bp.event_y as i32);
+                    if let Some(idx) = btns.iter().position(|&r| hit_rect(mx, my, r)) {
+                        drop(dlg);
+                        repaint_parent();
+                        return choice_for(idx);
+                    }
+                }
+                Event::KeyPress(kp) if kp.event == dlg.win => {
+                    let ks = pkeys.group0_keysym(kp.detail);
+                    if ks == XK_ESCAPE {
+                        drop(dlg);
+                        repaint_parent();
+                        return ExeInstallerChoice::Cancel;
+                    } else if ks == XK_RETURN {
+                        drop(dlg);
+                        repaint_parent();
+                        return choice_for(focus_idx);
+                    } else if ks == XK_TAB || ks == XK_RIGHT {
+                        focus_idx = (focus_idx + 1) % 3;
+                        need_draw = true;
+                    } else if ks == XK_LEFT {
+                        focus_idx = (focus_idx + 2) % 3;
+                        need_draw = true;
                     }
                 }
                 _ => {}

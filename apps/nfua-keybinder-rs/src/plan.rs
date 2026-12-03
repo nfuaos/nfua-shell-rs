@@ -6,6 +6,8 @@ use crate::combo::{self, Mods};
 use crate::model::{is_shown, Binding};
 use crate::readers::{physical_name, CollectResult};
 use crate::{apply, catalog, gate, store};
+use nfua_common_rs::session;
+use nfua_session_rs::hotkeys::Accel;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
@@ -39,12 +41,28 @@ pub fn remap_targets() -> Vec<String> {
 fn critical_combo_reason(mods: &Mods, keysym: &str) -> Option<&'static str> {
     let mv = mods.to_vec();
     match (mv.as_slice(), keysym) {
-        (["ctrl", "alt"], "Delete") => Some("the Ctrl+Alt+Del screen"),
+        (["ctrl", "alt"], "Delete" | "KP_Delete") => Some("the Ctrl+Alt+Del screen"),
         (["alt"], "Tab") | (["shift", "alt"], "Tab") => Some("switching windows"),
         ([], "XF86PowerOff") => Some("the power button"),
         (["super"], "l") => Some("locking the screen"),
         _ => None,
     }
+}
+
+/// Why Ctrl+Alt+Del cannot be changed.
+pub fn cad_notice() -> String {
+    format!(
+        "Ctrl+Alt+Delete is reserved by the system for the security screen and cannot be rebound \
+         (root override: {})",
+        session::ALLOW_REBIND_CAD
+    )
+}
+
+/// Ctrl+Alt+Del may only get the security screen or its default back.
+fn takes_security_keys(accel: &str, action: &Value) -> bool {
+    Accel::parse(accel).is_ok_and(|a| a.is_security_chord())
+        && action["type"] != "default"
+        && action["id"] != "security-screen"
 }
 
 fn is_f_key(s: &str) -> bool {
@@ -165,6 +183,9 @@ pub fn make(spec: &str, result: &CollectResult) -> Result<Value, String> {
     let (mods, keysym) = parse_combo(left)?;
     let action = parse_action(right)?;
     let accel = combo::to_accel(&mods, Some(&keysym));
+    if takes_security_keys(&accel, &action) && !session::cad_rebind_allowed() {
+        return Err(cad_notice());
+    }
     let keys: Vec<String> = result
         .keymap
         .as_ref()
@@ -204,7 +225,7 @@ pub fn make(spec: &str, result: &CollectResult) -> Result<Value, String> {
         }
         "wm" => {
             writes.push(json!({
-                "where": format!("xfce4-keyboard-shortcuts /xfwm4/custom/{accel}"),
+                "where": format!("{} /xfwm4/custom/{accel}", store::origin()),
                 "value": action.get("action"),
             }));
         }
@@ -240,7 +261,7 @@ pub fn make(spec: &str, result: &CollectResult) -> Result<Value, String> {
                 String::new()
             };
             writes.push(json!({
-                "where": format!("xfce4-keyboard-shortcuts /commands/custom/{accel}"),
+                "where": format!("{} /commands/custom/{accel}", store::origin()),
                 "value": value,
             }));
         }
@@ -257,7 +278,7 @@ pub fn make(spec: &str, result: &CollectResult) -> Result<Value, String> {
                 }));
             } else {
                 writes.push(json!({
-                    "where": format!("xfce4-keyboard-shortcuts: the own entry for {accel} goes, the default comes back"),
+                    "where": format!("{}: the own entry for {accel} goes, the default comes back", store::origin()),
                 }));
             }
         }

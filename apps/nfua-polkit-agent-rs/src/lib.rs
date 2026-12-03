@@ -495,7 +495,7 @@ impl ActiveDialog {
         surface.ensure_size(&conn, cw, ch);
 
         let eff_mode = mode_pin.unwrap_or(snap.apps_mode);
-        let pal = Palette::resolve(eff_mode, &snap.accent);
+        let pal = Palette::resolve(eff_mode, &snap.accent).match_frame(eff_mode);
         render_dialog(&mut surface, &mut text, &state, &pal, scale);
 
         // Zero-flicker presentation: paint backbuffer BEFORE map_window, then map + present + raise!
@@ -549,7 +549,7 @@ impl ActiveDialog {
     fn palette(&self) -> Palette {
         let snap = self.theme_cache.snapshot();
         let mode = self.mode_pin.unwrap_or(snap.apps_mode);
-        Palette::resolve(mode, &snap.accent)
+        Palette::resolve(mode, &snap.accent).match_frame(mode)
     }
 
     fn relayout_and_paint(&mut self) {

@@ -657,6 +657,119 @@ fn test_alttab_quick_tap_and_hold_alt_release() {
     let _ = daemon.0.wait();
 }
 
+/// A fullscreen program holds the whole keyboard: Alt+Tab opens anyway, steps, commits, and stays on
+/// top. A windowed one keeps its keys, and ordinary presses are never counted twice.
+#[test]
+fn test_alttab_opens_over_a_fullscreen_window_that_grabs_the_keyboard() {
+    let sb = XvfbSandbox::new("rawtab");
+    let at_dir = sb.cfg.join("nfua/alttab");
+    fs::create_dir_all(&at_dir).unwrap();
+    fs::write(at_dir.join("config.json"), r#"{"show_delay_ms": 0, "live": false}"#).unwrap();
+
+    let (conn, scr_num) = RustConnection::connect(Some(&sb.disp_str)).expect("x11 connect");
+    let root = conn.setup().roots[scr_num].root;
+    let a = create_test_window(&conn, scr_num, "Window A", 100, 100, 900, 600, 0x224466);
+    let b = create_test_window(&conn, scr_num, "Window B", 300, 200, 900, 600, 0x446622);
+    let game = create_test_window(&conn, scr_num, "Game", 0, 0, 3840, 2160, 0x664422);
+    set_ewmh_clients(&conn, root, &[a, b, game], game, 1);
+
+    let mut daemon = ChildGuard(
+        sb.cmd(&["--daemon"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn daemon"),
+    );
+    sb.wait_ready();
+    assert_eq!(sb.ask_json("status")["raw_input"]["on"], true);
+
+    let keys = PhysicalKeys::from_connection(&conn);
+    let alt = keys.code_for_keysym(XK_ALT_L).unwrap();
+    let tab = keys.code_for_keysym(XK_TAB).unwrap();
+    let key = |down: bool, kc: u8| {
+        xtest::fake_input(&conn, if down { 2 } else { 3 }, kc, CURRENT_TIME, root, 0, 0, 0).unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
+    };
+    let wait = |what: &str, ok: &dyn Fn(&Value) -> bool| {
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            let st = sb.ask_json("status");
+            if ok(&st) {
+                return st;
+            }
+            assert!(Instant::now() < end, "{what}: {st}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let grab = |win: Window| {
+        let g = conn.grab_keyboard(false, win, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC);
+        assert_eq!(g.unwrap().reply().unwrap().status, GrabStatus::SUCCESS);
+    };
+
+    // Ordinary Alt+Tab: one press, one open, nothing taken from the raw events.
+    key(true, alt);
+    fake_tap(&conn, root, tab);
+    let st = wait("ordinary open", &|s| s["shown"] == true);
+    assert_eq!((&st["stats"]["opens"], &st["raw_input"]["presses"]), (&1.into(), &0.into()));
+    key(false, alt);
+    wait("ordinary close", &|s| s["open"] == false);
+
+    grab(game);
+    key(true, alt);
+    fake_tap(&conn, root, tab);
+    let st = wait("open over the grab", &|s| s["shown"] == true);
+    assert_eq!((&st["stats"]["opens"], &st["raw_input"]["presses"]), (&2.into(), &1.into()));
+    assert_eq!(st["keyboard_grabbed"], false, "the game still has the keyboard");
+    let top = *conn.query_tree(root).unwrap().reply().unwrap().children.last().unwrap();
+    let attrs = conn.get_window_attributes(top).unwrap().reply().unwrap();
+    assert!(attrs.override_redirect && attrs.map_state == MapState::VIEWABLE, "the panel is on top");
+    let mark = conn.intern_atom(false, b"_NFUA_SHELL_POPUP").unwrap().reply().unwrap().atom;
+    let p = conn.get_property(false, top, mark, AtomEnum::CARDINAL, 0, 1).unwrap().reply().unwrap();
+    assert_eq!(p.value_len, 1, "the window manager can tell it is a shell window");
+    fake_tap(&conn, root, tab);
+    wait("a step over the grab", &|s| s["raw_input"]["presses"] == 2);
+    key(false, alt);
+    wait("close by letting Alt go", &|s| s["open"] == false);
+
+    // A windowed program that holds the keyboard keeps Alt+Tab.
+    conn.ungrab_keyboard(CURRENT_TIME).unwrap();
+    set_ewmh_clients(&conn, root, &[a, b, game], a, 1);
+    conn.get_input_focus().unwrap().reply().unwrap();
+    thread::sleep(Duration::from_millis(60));
+    grab(a);
+    key(true, alt);
+    fake_tap(&conn, root, tab);
+    key(false, alt);
+    thread::sleep(Duration::from_millis(150));
+    let st = sb.ask_json("status");
+    assert_eq!((&st["stats"]["opens"], &st["open"]), (&2.into(), &false.into()));
+    conn.ungrab_keyboard(CURRENT_TIME).unwrap();
+    conn.get_input_focus().unwrap().reply().unwrap();
+
+    // The keyboard setup moves Tab to another key: the grabs follow.
+    let per = {
+        let m = conn.get_keyboard_mapping(tab, 1).unwrap().reply().unwrap();
+        usize::from(m.keysyms_per_keycode)
+    };
+    let spare = keys.code_for_keysym(XK_END).unwrap();
+    let mut row = vec![0u32; per];
+    row[0] = XK_END;
+    conn.change_keyboard_mapping(1, tab, per as u8, &row).unwrap().check().unwrap();
+    row[0] = XK_TAB;
+    conn.change_keyboard_mapping(1, spare, per as u8, &row).unwrap().check().unwrap();
+    thread::sleep(Duration::from_millis(150));
+    key(true, alt);
+    fake_tap(&conn, root, spare);
+    let st = wait("open with the moved key", &|s| s["shown"] == true);
+    assert_eq!(st["raw_input"]["presses"], 2, "through the new grab, not the fallback");
+    key(false, alt);
+    wait("close", &|s| s["open"] == false);
+
+    assert_eq!(sb.ask_json("quit")["ok"], true);
+    let _ = daemon.0.wait();
+}
+
 #[test]
 fn test_cli_contract_taskview_dark_light_and_lockwatch() {
     let sb = XvfbSandbox::new("cli_tv");

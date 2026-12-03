@@ -624,7 +624,16 @@ impl Registry {
         names
     }
 
+    /// The user opens this key: stores that wait for that may start their service now. `true` when the
+    /// key has to be read again.
+    pub fn open_by_user(&mut self, path: &[String]) -> bool {
+        matches!(self.resolve(path), Some((StoreId::Xfconf, _))) && self.xfconf.allow_start()
+    }
+
     pub fn has_children(&mut self, path: &[String]) -> bool {
+        if matches!(self.resolve(path), Some((StoreId::Xfconf, ref sub)) if sub.is_empty()) {
+            return self.xfconf.may_have_keys();
+        }
         !self.keys(path).is_empty()
     }
 
@@ -821,6 +830,7 @@ impl Registry {
         force_warn: bool,
         force_red: bool,
     ) -> Result<JournalEntry, RegError> {
+        self.xfconf.allow_start();
         let warns = self.check(ops)?;
         if let Some(&red) = warns.iter().find(|r| r.is_red()) {
             if !force_red {
@@ -1231,6 +1241,7 @@ impl Registry {
         let Some(e) = entry.or_else(journal_last_undoable) else {
             return Ok((None, Vec::new(), Vec::new()));
         };
+        self.xfconf.allow_start();
         let rows: Vec<JournalRow> = match &e.applied {
             Some(indices) => indices
                 .iter()
@@ -1290,6 +1301,8 @@ impl Registry {
     // ------------------------------------------------------------ Export / Import
 
     pub fn export_text(&mut self, path: &[String]) -> String {
+        // An export without the keys of a sleeping store would look complete.
+        self.xfconf.allow_start();
         let mut lines = vec![
             HEADER.to_string(),
             format!(
@@ -1338,6 +1351,7 @@ impl Registry {
                 "This is not a Registry Editor export (the first line must be \"{HEADER}\")."
             )));
         }
+        self.xfconf.allow_start();
         let mut ops = Vec::new();
         let mut problems = Vec::new();
         let mut cur: Option<KeyPath> = None;
@@ -1692,5 +1706,29 @@ mod tests {
         );
         let (_ops, probs) = reg.import_plan(&bad).unwrap();
         assert_eq!(probs.len(), 2);
+    }
+
+    #[test]
+    fn settings_daemon_sleeps_until_the_user_opens_its_key() {
+        let key = |p: &str| parse_path(p);
+        let xfce = key("HKCU\\Software\\Xfce");
+        let mut reg = Registry::new();
+        reg.xfconf.set_running(|| false);
+        reg.xfconf.wait_for_user();
+        // What the window does on its own: draw the tree, restore the last key, answer --status, search.
+        assert!(reg.has_children(&xfce), "expander without asking");
+        assert!(reg.xfconf.error.is_none(), "not even tried");
+        let (found, _) = reg.find_path(&key("HKCU\\Software\\Xfce\\xsettings\\Net"));
+        assert_eq!(found, xfce);
+        assert!(reg.keys(&xfce).is_empty() && reg.values(&xfce).is_empty());
+        assert!(reg.store_error(&xfce).unwrap().contains("not running"));
+        assert!(reg.has_children(&xfce));
+        // Other keys do not wake it, its own does, once.
+        assert!(!reg.open_by_user(&key("HKCU\\Software")));
+        assert!(!reg.open_by_user(&key("HKCU\\Software\\dconf")));
+        assert!(reg.keys(&xfce).is_empty());
+        assert!(reg.open_by_user(&xfce));
+        assert!(reg.xfconf.error.is_none(), "read again on the next access");
+        assert!(!reg.open_by_user(&xfce));
     }
 }

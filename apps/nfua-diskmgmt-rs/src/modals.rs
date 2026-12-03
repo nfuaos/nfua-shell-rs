@@ -40,6 +40,7 @@ use crate::model::{
     smart_detail_rows, tier_line_for_disk, tier_line_for_volume, Disk, Gap, ItemRef, Layout,
     Volume, GIB, MIB,
 };
+use crate::ntfs_fstab;
 use crate::palette::{Palette, Rgb};
 use crate::ui::{
     blend_rgb, compute_segment_widths, draw_hatch, elide_dots, fill_rounded_rect,
@@ -1551,11 +1552,15 @@ pub fn show_volume_properties(
     on_host_expose: &mut dyn FnMut(),
 ) -> Option<String> {
     let title = format!("{} Properties", v.name());
-    let w = px(430, scale) as u32;
-    let h = px(530, scale) as u32;
+    let w = px(440, scale) as u32;
+    let h = px(600, scale) as u32;
     let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, &title, w, h) else {
         return None;
     };
+    let fstab_entries = ntfs_fstab::read_fstab_mounts();
+    let automount_line = ntfs_fstab::automount_status_line(v, &fstab_entries);
+    let automount_enabled = ntfs_fstab::find_volume_fstab_entry(v, &fstab_entries).is_some();
+    let root_owned_tip = ntfs_fstab::root_owned_warning_for_volume(v);
     let depth = conn.setup().roots[screen_num].root_depth;
     let pkeys = PhysicalKeys::from_connection(conn);
     let pad = px(10, scale);
@@ -1729,7 +1734,36 @@ pub fn show_volume_properties(
                 let tl = tier_line_for_volume(v);
                 for ln in wrap_lines(text, &tl, iw, 11.0, scale, FontRole::UiRegular) {
                     surf.draw_text(text, ix, y + lm.ascent_phys, ix + iw, &ln, 11.0, scale, FontRole::UiRegular, pal.text_dim);
-                    y += px(16, scale);
+                    y += px(15, scale);
+                }
+
+                // Auto-mount at boot status
+                y += px(4, scale);
+                let auto_text = format!("Auto-mount at boot: {automount_line}");
+                let auto_col = if automount_enabled { pal.good } else { pal.text_dim };
+                for ln in wrap_lines(text, &auto_text, iw, 11.0, scale, FontRole::UiRegular) {
+                    if y + px(15, scale) > pane_r.bottom() - px(4, scale) {
+                        break;
+                    }
+                    surf.draw_text(text, ix, y + lm.ascent_phys, ix + iw, &ln, 11.0, scale, FontRole::UiRegular, auto_col);
+                    y += px(15, scale);
+                }
+
+                // Root-owned mount warning tip for game libraries
+                if let Some(tip) = root_owned_tip {
+                    y += px(4, scale);
+                    let tip_lines = wrap_lines(text, tip, iw - px(14, scale), 10.5, scale, FontRole::UiRegular);
+                    let box_h = (tip_lines.len() as i32) * px(14, scale) + px(10, scale);
+                    if y + box_h <= pane_r.bottom() - px(4, scale) {
+                        let br = Rect::new(ix, y, iw, box_h);
+                        fill_rounded_rect(surf, br, px(5, scale), pal.warn_bg);
+                        surf.stroke_rect(br.x, br.y, br.w, br.h, one, pal.warn_border);
+                        let mut ty = br.y + px(5, scale);
+                        for ln in &tip_lines {
+                            surf.draw_text(text, br.x + px(7, scale), ty + lm.ascent_phys, br.right() - px(7, scale), ln, 10.5, scale, FontRole::UiRegular, pal.warn);
+                            ty += px(14, scale);
+                        }
+                    }
                 }
             }
             1 => {
@@ -1808,7 +1842,7 @@ pub fn show_volume_properties(
             }
             _ => {
                 // Details tab
-                let rows = vec![
+                let mut rows = vec![
                     ("Device", v.path.clone()),
                     ("Disk", format!("Disk {} ({})", v.disk_number, v.disk_model)),
                     ("Partition", if v.number > 0 { v.number.to_string() } else { "whole disk".into() }),
@@ -1820,12 +1854,16 @@ pub fn show_volume_properties(
                     ("Start sector", v.start.map(format_commas).unwrap_or_default()),
                     ("Size", format_byte_count(v.size)),
                     ("Mount points", if v.mounts.is_empty() { "(not mounted)".into() } else { v.mounts.join(", ") }),
+                    ("Auto-mount at boot", automount_line.clone()),
                     ("Status", v.status()),
                     ("Tier", tier_line_for_volume(v)),
                     ("Mount", if v.mount_why.is_empty() { "Allowed".into() } else { v.mount_why.clone() }),
                     ("Unmount", if v.unmount_why.is_empty() { "Allowed".into() } else { v.unmount_why.clone() }),
                 ];
-                draw_kv_table(surf, text, Rect::new(ix, y, iw, pane_r.bottom() - y - ip), &rows, px(115, scale), scale, pal);
+                if let Some(tip) = root_owned_tip {
+                    rows.push(("Mount root tip", tip.to_string()));
+                }
+                draw_kv_table(surf, text, Rect::new(ix, y, iw, pane_r.bottom() - y - ip), &rows, px(124, scale), scale, pal);
             }
         }
 

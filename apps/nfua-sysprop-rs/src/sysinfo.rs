@@ -7,6 +7,7 @@ use crate::rules;
 use crate::sysbus::{self, HelperClient, HostnamedClient, SystemdClient, TimedatedClient};
 use nfua_common_rs::config;
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::session;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -658,18 +659,45 @@ pub fn desktop_config_path() -> PathBuf {
         .join("config.json")
 }
 
+const NO_XFCONF: &str = "The window manager always shows window contents.";
+
+/// `xfconf-query ARGS`. Any call starts the old desktop's settings daemon, so it is only made while that
+/// desktop's session manager runs.
+fn xfconf(args: &[&str]) -> Result<String, String> {
+    xfconf_for(session::Facts::gather(), args, |args| {
+        let q = tool("xfconf-query").ok_or("xfconf-query is not installed")?;
+        match run_cmd(&q, args) {
+            (0, out, _) => Ok(out.trim().to_string()),
+            (_, _, err) => Err(err.trim().to_string()),
+        }
+    })
+}
+
+fn xfconf_for(
+    f: session::Facts,
+    args: &[&str],
+    run: impl FnOnce(&[&str]) -> Result<String, String>,
+) -> Result<String, String> {
+    if f.old_session { run(args) } else { Err(NO_XFCONF.into()) }
+}
+
+/// Windows keep their contents while dragged; `None` when that is no setting here.
+fn drag_contents(query: impl Fn(&[&str]) -> Result<String, String>) -> Option<bool> {
+    let moving = query(&["-c", "xfwm4", "-p", "/general/box_move"]).ok()?;
+    let sizing = query(&["-c", "xfwm4", "-p", "/general/box_resize"]).unwrap_or_default();
+    Some(moving == "false" && sizing != "true")
+}
+
+fn set_drag_contents(on: bool, query: impl Fn(&[&str]) -> Result<String, String>) -> Result<(), String> {
+    let outline = if on { "false" } else { "true" };
+    query(&["-c", "xfwm4", "-p", "/general/box_move", "-s", outline])?;
+    query(&["-c", "xfwm4", "-p", "/general/box_resize", "-s", outline])?;
+    Ok(())
+}
+
 pub fn effects() -> HashMap<String, Option<bool>> {
     let mut out = HashMap::new();
-    let xf = tool("xfconf-query");
-    let drag = xf.as_ref().and_then(|q| {
-        let (rc1, bm, _) = run_cmd(q, &["-c", "xfwm4", "-p", "/general/box_move"]);
-        if rc1 != 0 {
-            return None;
-        }
-        let (_, br, _) = run_cmd(q, &["-c", "xfwm4", "-p", "/general/box_resize"]);
-        Some(bm.trim() == "false" && br.trim() != "true")
-    });
-    out.insert("drag_contents".into(), drag);
+    out.insert("drag_contents".into(), drag_contents(xfconf));
 
     let smooth = tool("nfua-fonts").and_then(|f| {
         let (rc, o, _) = run_cmd(&f, &["--status"]);
@@ -707,22 +735,7 @@ pub fn set_effects(changes: &BTreeMap<String, bool>) -> Vec<(String, Option<Stri
     let mut results = Vec::new();
     for (k, &v) in changes {
         let res: Result<(), String> = match k.as_str() {
-            "drag_contents" => {
-                if let Some(q) = tool("xfconf-query") {
-                    let s = if v { "false" } else { "true" };
-                    let (rc1, _, err1) = run_cmd(&q, &["-c", "xfwm4", "-p", "/general/box_move", "-s", s]);
-                    let (rc2, _, err2) = run_cmd(&q, &["-c", "xfwm4", "-p", "/general/box_resize", "-s", s]);
-                    if rc1 != 0 {
-                        Err(err1.trim().to_string())
-                    } else if rc2 != 0 {
-                        Err(err2.trim().to_string())
-                    } else {
-                        Ok(())
-                    }
-                } else {
-                    Err("xfconf-query is not installed".into())
-                }
-            }
+            "drag_contents" => set_drag_contents(v, xfconf),
             "font_smoothing" => {
                 if let Some(f) = tool("nfua-fonts") {
                     let (rc, _, err) = run_cmd(&f, &["--smoothing", if v { "on" } else { "off" }]);
@@ -1395,4 +1408,35 @@ pub fn print_listing(d: &Value) {
         rem["xrdp"]["state"].as_str().unwrap_or("not_installed")
     );
     println!("Helper: {}", d["helper"]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn xfconf_query_only_while_its_session_runs() {
+        let spawned = RefCell::new(Vec::new());
+        let with = |f: session::Facts| {
+            let spawned = &spawned;
+            move |args: &[&str]| {
+                xfconf_for(f, args, |a| {
+                    spawned.borrow_mut().push(a.join(" "));
+                    Ok("false".into())
+                })
+            }
+        };
+        let own = session::Facts { sessiond: true, nfua_desktop: true, ..Default::default() };
+        for f in [own, session::Facts::default()] {
+            assert_eq!(drag_contents(with(f)), None);
+            assert_eq!(set_drag_contents(true, with(f)), Err(NO_XFCONF.into()));
+            assert!(spawned.borrow().is_empty(), "{f:?}: {spawned:?}");
+        }
+        let old = session::Facts { old_session: true, ..Default::default() };
+        assert_eq!(drag_contents(with(old)), Some(true));
+        assert_eq!(set_drag_contents(false, with(old)), Ok(()));
+        assert_eq!(spawned.borrow().len(), 4);
+        assert!(spawned.borrow()[3].ends_with("/general/box_resize -s true"));
+    }
 }

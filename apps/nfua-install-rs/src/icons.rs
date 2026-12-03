@@ -980,3 +980,56 @@ pub fn draw_sidebar_icon(
 
     blit_premul_pixmap(surf, x, y, &pm);
 }
+
+/// Crisp anti-aliased circling progress spinner (subtle full ring track + bright 250° arc
+/// rotated by `angle_deg` clockwise).
+pub fn draw_spinner_icon(
+    surf: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    size: i32,
+    fg: (u8, u8, u8),
+    angle_deg: f32,
+) {
+    let sz = size.max(10) as u32;
+    let Some(mut pm) = Pixmap::new(sz, sz) else {
+        return;
+    };
+    let s = sz as f32;
+    let cx = s * 0.5;
+    let cy = s * 0.5;
+    let stroke_w = (s * 0.16).clamp(1.6, 3.6);
+    let rad = (s * 0.5 - stroke_w * 0.65 - 0.5).max(2.0);
+
+    let stroke = Stroke {
+        width: stroke_w,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+
+    // Subtle full ring track so the spinner reads as a crisp circle at a glance.
+    let mut track_paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    track_paint.set_color_rgba8(fg.0, fg.1, fg.2, 64);
+    if let Some(track) = PathBuilder::from_circle(cx, cy, rad) {
+        pm.stroke_path(&track, &track_paint, &stroke, Transform::identity(), None);
+    }
+
+    // Bright rotating 250° arc.
+    let mut arc_paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    arc_paint.set_color_rgba8(fg.0, fg.1, fg.2, 255);
+    let start_deg = angle_deg % 360.0;
+    let mut pb = PathBuilder::new();
+    append_arc(&mut pb, cx, cy, rad, start_deg, start_deg + 245.0);
+    if let Some(arc) = pb.finish() {
+        pm.stroke_path(&arc, &arc_paint, &stroke, Transform::identity(), None);
+    }
+
+    blit_premul_pixmap(surf, x, y, &pm);
+}

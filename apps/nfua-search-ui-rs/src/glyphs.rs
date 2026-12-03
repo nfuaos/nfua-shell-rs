@@ -300,6 +300,43 @@ pub fn draw_glyph(
             pb2.line_to(17.2 * s, 15.8 * s);
             stroke_path(&mut pm, pb2, &stroke);
         }
+        GlyphKind::Shortcut => {
+            // Curved arrow inside a crisp desktop box
+            let mut pb = PathBuilder::new();
+            pb.move_to(4.0 * s, 5.5 * s);
+            pb.line_to(12.0 * s, 5.5 * s);
+            pb.move_to(4.0 * s, 5.5 * s);
+            pb.line_to(4.0 * s, 18.5 * s);
+            pb.line_to(19.5 * s, 18.5 * s);
+            pb.line_to(19.5 * s, 12.5 * s);
+            stroke_path(&mut pm, pb, &stroke);
+            let mut pb2 = PathBuilder::new();
+            pb2.move_to(9.5 * s, 14.5 * s);
+            pb2.line_to(19.0 * s, 5.0 * s);
+            pb2.move_to(14.0 * s, 5.0 * s);
+            pb2.line_to(19.0 * s, 5.0 * s);
+            pb2.line_to(19.0 * s, 10.0 * s);
+            stroke_path(&mut pm, pb2, &stroke);
+        }
+        GlyphKind::Uninstall => {
+            // Crisp trash can outline
+            let mut pb = PathBuilder::new();
+            pb.move_to(4.5 * s, 6.5 * s);
+            pb.line_to(19.5 * s, 6.5 * s);
+            pb.move_to(9.0 * s, 6.5 * s);
+            pb.line_to(9.0 * s, 4.2 * s);
+            pb.line_to(15.0 * s, 4.2 * s);
+            pb.line_to(15.0 * s, 6.5 * s);
+            pb.move_to(6.5 * s, 6.5 * s);
+            pb.line_to(7.5 * s, 19.5 * s);
+            pb.line_to(16.5 * s, 19.5 * s);
+            pb.line_to(17.5 * s, 6.5 * s);
+            pb.move_to(10.2 * s, 10.0 * s);
+            pb.line_to(10.5 * s, 16.5 * s);
+            pb.move_to(13.8 * s, 10.0 * s);
+            pb.line_to(13.5 * s, 16.5 * s);
+            stroke_path(&mut pm, pb, &stroke);
+        }
     }
 
     let x = (cx - sz as f32 / 2.0).round() as i32;

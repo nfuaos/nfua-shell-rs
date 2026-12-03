@@ -9,6 +9,7 @@
 
 use std::fs;
 use std::io::BufWriter;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -541,6 +542,15 @@ pub enum MenuOutcome {
     Closed,
 }
 
+/// Host callback event delivered while a modal popup menu is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupHostEvent {
+    /// Host window received Expose, a child submenu closed, or the popup closed; re-present surface.
+    Expose,
+    /// Periodic timer tick (~100 ms) while the popup is open so live host UI (e.g. graphs) keeps updating.
+    Tick,
+}
+
 /// Modal X11 override-redirect context menu with explicit Light/Dark override AND an optional
 /// `on_host_expose` callback so uncomposited X11 host windows immediately re-present their
 /// backing surface whenever a submenu is closed/switched (zero ghost/stacked submenus!).
@@ -578,6 +588,43 @@ pub fn show_context_menu_with_expose<'a>(
     }
 }
 
+/// Modal X11 override-redirect context menu that periodically invokes `on_host_event` with
+/// `PopupHostEvent::Tick` (~100 ms via `poll(2)`) so live host UI (e.g. Task Manager graphs)
+/// keeps updating smoothly while the menu stays open, plus `PopupHostEvent::Expose` on expose/close.
+#[allow(clippy::too_many_arguments)]
+pub fn show_popup_with_tick<'a>(
+    conn: &'a RustConnection,
+    screen_num: usize,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    items: &[MenuItem],
+    root_x: i32,
+    root_y: i32,
+    scale: f32,
+    max_wait: Option<Duration>,
+    light_override: Option<bool>,
+    on_host_event: Option<&mut dyn FnMut(PopupHostEvent, &mut TextEngine, &mut IconLoader)>,
+) -> Option<String> {
+    match show_menubar_menu_with_tick(
+        conn,
+        screen_num,
+        text,
+        icons,
+        items,
+        root_x,
+        root_y,
+        scale,
+        max_wait,
+        light_override,
+        on_host_event,
+        &[],
+        usize::MAX,
+    ) {
+        MenuOutcome::Picked(id) => Some(id),
+        _ => None,
+    }
+}
+
 /// Modal menubar dropdown that also returns `MenuOutcome::SwitchMenu(idx)` immediately when
 /// the mouse flies over another top-level menubar rect in `menubar_rects` (`(root_x, root_y, w, h)`).
 #[allow(clippy::too_many_arguments)]
@@ -593,6 +640,49 @@ pub fn show_menubar_menu_with_expose<'a>(
     max_wait: Option<Duration>,
     light_override: Option<bool>,
     mut on_host_expose: Option<&mut dyn FnMut()>,
+    menubar_rects: &[(i32, i32, i32, i32)],
+    current_menu_idx: usize,
+) -> MenuOutcome {
+    let mut adapter = |ev: PopupHostEvent, _t: &mut TextEngine, _i: &mut IconLoader| {
+        if ev == PopupHostEvent::Expose {
+            if let Some(cb) = on_host_expose.as_deref_mut() {
+                cb();
+            }
+        }
+    };
+    show_menubar_menu_with_tick(
+        conn,
+        screen_num,
+        text,
+        icons,
+        items,
+        root_x,
+        root_y,
+        scale,
+        max_wait,
+        light_override,
+        Some(&mut adapter),
+        menubar_rects,
+        current_menu_idx,
+    )
+}
+
+/// Modal menubar dropdown with `poll(2)`-driven periodic `PopupHostEvent::Tick` callbacks (~100 ms)
+/// so live host UI keeps updating while menus or submenus are open, while keeping mouse/keyboard
+/// interaction responsive at full refresh rate.
+#[allow(clippy::too_many_arguments)]
+pub fn show_menubar_menu_with_tick<'a>(
+    conn: &'a RustConnection,
+    screen_num: usize,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    items: &[MenuItem],
+    root_x: i32,
+    root_y: i32,
+    scale: f32,
+    max_wait: Option<Duration>,
+    light_override: Option<bool>,
+    mut on_host_event: Option<&mut dyn FnMut(PopupHostEvent, &mut TextEngine, &mut IconLoader)>,
     menubar_rects: &[(i32, i32, i32, i32)],
     current_menu_idx: usize,
 ) -> MenuOutcome {
@@ -697,12 +787,14 @@ pub fn show_menubar_menu_with_expose<'a>(
     };
 
     let close_sub = |sub: &mut Option<(PopupMenuGuard<'a>, usize, Vec<MenuItem>, MenuGeometry, i32, i32, Option<usize>)>,
-                     host_cb: &mut Option<&mut dyn FnMut()>| {
+                     text: &mut TextEngine,
+                     icons: &mut IconLoader,
+                     host_cb: &mut Option<&mut dyn FnMut(PopupHostEvent, &mut TextEngine, &mut IconLoader)>| {
         if sub.take().is_some() {
             // PopupMenuGuard::drop already unmapped, destroyed, and conn.sync()'d the old submenu!
             // Immediately repaint the uncomposited host window so zero ghost submenu pixels remain!
             if let Some(cb) = host_cb.as_deref_mut() {
-                cb();
+                cb(PopupHostEvent::Expose, text, icons);
             }
         }
     };
@@ -713,14 +805,14 @@ pub fn show_menubar_menu_with_expose<'a>(
                     sub: &mut Option<(PopupMenuGuard<'a>, usize, Vec<MenuItem>, MenuGeometry, i32, i32, Option<usize>)>,
                     text: &mut TextEngine,
                     icons: &mut IconLoader,
-                    host_cb: &mut Option<&mut dyn FnMut()>| {
+                    host_cb: &mut Option<&mut dyn FnMut(PopupHostEvent, &mut TextEngine, &mut IconLoader)>| {
         if let Some((_, pidx, _, _, _, _, _)) = sub.as_ref() {
             if *pidx == parent_idx {
                 return;
             }
         }
         // Unconditionally destroy any previous submenu and restore host pixels FIRST!
-        close_sub(sub, host_cb);
+        close_sub(sub, text, icons, host_cb);
         if sub_items.is_empty() {
             return;
         }
@@ -773,6 +865,10 @@ pub fn show_menubar_menu_with_expose<'a>(
         }
     };
 
+    let tick_interval = Duration::from_millis(100);
+    let mut last_tick = Instant::now();
+    let x11_fd = conn.stream().as_raw_fd();
+
     'modal: loop {
         if let Some(limit) = max_wait {
             if started.elapsed() >= limit {
@@ -782,7 +878,13 @@ pub fn show_menubar_menu_with_expose<'a>(
         let mut need_repaint = false;
         let mut need_sub_repaint = false;
         let mut need_host_expose = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                // The display is gone: end without a choice instead of spinning.
+                Err(_) => break 'modal,
+            };
             match ev {
                 Event::Expose(e) => {
                     if e.window == popup.win {
@@ -832,10 +934,10 @@ pub fn show_menubar_menu_with_expose<'a>(
                                 _ => None,
                             }) {
                                 Some((i, sub_items)) => {
-                                    open_sub(i, sub_items, None, &mut sub_popup, text, icons, &mut on_host_expose);
+                                    open_sub(i, sub_items, None, &mut sub_popup, text, icons, &mut on_host_event);
                                 }
                                 None => {
-                                    close_sub(&mut sub_popup, &mut on_host_expose);
+                                    close_sub(&mut sub_popup, text, icons, &mut on_host_event);
                                 }
                             }
                         } else if let Some((ref mut sp, _, ref sitems, ref sgeom, _, _, ref mut shov)) = sub_popup {
@@ -871,7 +973,7 @@ pub fn show_menubar_menu_with_expose<'a>(
                                 MenuItem::Submenu { items: sub_items, .. } => {
                                     hovered = Some(i);
                                     need_repaint = true;
-                                    open_sub(i, sub_items, None, &mut sub_popup, text, icons, &mut on_host_expose);
+                                    open_sub(i, sub_items, None, &mut sub_popup, text, icons, &mut on_host_event);
                                 }
                                 _ => {}
                             }
@@ -886,14 +988,14 @@ pub fn show_menubar_menu_with_expose<'a>(
                     let ks = pkeys.group0_keysym(e.detail);
                     if ks == XK_ESCAPE {
                         if sub_popup.is_some() {
-                            close_sub(&mut sub_popup, &mut on_host_expose);
+                            close_sub(&mut sub_popup, text, icons, &mut on_host_event);
                             need_repaint = true;
                         } else {
                             result = None;
                             break 'modal;
                         }
                     } else if ks == XK_LEFT {
-                        close_sub(&mut sub_popup, &mut on_host_expose);
+                        close_sub(&mut sub_popup, text, icons, &mut on_host_event);
                         need_repaint = true;
                     } else if ks == XK_DOWN {
                         if let Some((ref mut sp, _, ref sitems, ref sgeom, _, _, ref mut shov)) = sub_popup {
@@ -947,7 +1049,7 @@ pub fn show_menubar_menu_with_expose<'a>(
                         if let Some(i) = hovered {
                             if let MenuItem::Submenu { items: sub_items, .. } = &items[i] {
                                 let sh0 = sub_items.iter().position(|it| it.is_selectable());
-                                open_sub(i, sub_items, sh0, &mut sub_popup, text, icons, &mut on_host_expose);
+                                open_sub(i, sub_items, sh0, &mut sub_popup, text, icons, &mut on_host_event);
                             }
                         }
                     } else if ks == XK_RETURN {
@@ -962,7 +1064,7 @@ pub fn show_menubar_menu_with_expose<'a>(
                                 break 'modal;
                             } else if let MenuItem::Submenu { items: sub_items, .. } = &items[i] {
                                 let sh0 = sub_items.iter().position(|it| it.is_selectable());
-                                open_sub(i, sub_items, sh0, &mut sub_popup, text, icons, &mut on_host_expose);
+                                open_sub(i, sub_items, sh0, &mut sub_popup, text, icons, &mut on_host_event);
                             }
                         }
                     }
@@ -971,8 +1073,8 @@ pub fn show_menubar_menu_with_expose<'a>(
             }
         }
         if need_host_expose {
-            if let Some(cb) = on_host_expose.as_deref_mut() {
-                cb();
+            if let Some(cb) = on_host_event.as_deref_mut() {
+                cb(PopupHostEvent::Expose, text, icons);
             }
             need_repaint = true;
             if sub_popup.is_some() {
@@ -991,14 +1093,34 @@ pub fn show_menubar_menu_with_expose<'a>(
                 let _ = conn.flush();
             }
         }
-        std::thread::sleep(Duration::from_millis(8));
+        if last_tick.elapsed() >= tick_interval {
+            last_tick = Instant::now();
+            if let Some(cb) = on_host_event.as_deref_mut() {
+                cb(PopupHostEvent::Tick, text, icons);
+            }
+        }
+        let mut wait_dur = tick_interval.saturating_sub(last_tick.elapsed());
+        if let Some(limit) = max_wait {
+            wait_dur = wait_dur.min(limit.saturating_sub(started.elapsed()));
+        }
+        if !wait_dur.is_zero() {
+            let wait_ms = (wait_dur.as_millis() as i32).clamp(1, 100);
+            let mut pfd = libc::pollfd {
+                fd: x11_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe {
+                libc::poll(&mut pfd, 1, wait_ms);
+            }
+        }
     }
 
     // Explicitly tear down submenu + main popup BEFORE returning and immediately restore host window!
     drop(sub_popup);
     drop(popup);
-    if let Some(cb) = on_host_expose.as_deref_mut() {
-        cb();
+    if let Some(cb) = on_host_event.as_deref_mut() {
+        cb(PopupHostEvent::Expose, text, icons);
     }
     shm_surface::trim_heap();
     if let Some(idx) = switch_to {

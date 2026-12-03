@@ -11,12 +11,15 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use nfua_common_rs::config;
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::session;
 use serde_json::{json, Map, Value};
 
-use crate::backends;
+use crate::{accessx, backends, default_lock};
 
 // ---------------------------------------------------------------------------
 // Helpers: root prefix (for NFUA_SETTINGS_ROOT tests) & command runners
@@ -95,8 +98,76 @@ fn last_line(err: &str, out: &str, code: i32) -> String {
 // Live xfconf-query helper (used by visual-effects, a11y-keyboard, mouse, touchpad)
 // ---------------------------------------------------------------------------
 
+/// What the running window manager says about itself.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WmInfo {
+    pub name: String,
+    pub composited: bool,
+}
+
+impl WmInfo {
+    /// The shell's own window manager: it has no xfconf channel.
+    pub fn is_own(&self) -> bool {
+        self.name == "nfua-wm"
+    }
+}
+
+/// Read the window manager's name and whether a compositing manager runs, straight from X.
+pub fn wm_info() -> WmInfo {
+    wm_info_on(None).unwrap_or_default()
+}
+
+fn wm_info_on(display: Option<&str>) -> Option<WmInfo> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+    let (conn, screen) = x11rb::rust_connection::RustConnection::connect(display).ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    let atom = |name: &str| Some(conn.intern_atom(false, name.as_bytes()).ok()?.reply().ok()?.atom);
+    let cm = atom(&format!("_NET_WM_CM_S{screen}"))?;
+    let composited = conn.get_selection_owner(cm).ok()?.reply().ok()?.owner != 0;
+    let name = || {
+        let prop = atom("_NET_SUPPORTING_WM_CHECK")?;
+        let check = conn.get_property(false, root, prop, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?;
+        let win = check.value32()?.next()?;
+        let name = conn.get_property(false, win, atom("_NET_WM_NAME")?, AtomEnum::ANY, 0, 64).ok()?.reply().ok()?;
+        Some(String::from_utf8_lossy(&name.value).into_owned())
+    };
+    Some(WmInfo { name: name().unwrap_or_default(), composited })
+}
+
+/// Every `xfconf-query` goes through here. It starts the old desktop's settings daemon, which nothing in
+/// an NFUA session needs, so it only runs while that desktop's session manager does. `None` otherwise.
+fn xfconf_query(args: &[&str]) -> Option<(i32, String, String)> {
+    #[cfg(test)]
+    if let Some(answer) = tests::fake_xfconf(args) {
+        return answer;
+    }
+    xfconf_in_use().then(|| run_capture("xfconf-query", args)).flatten()
+}
+
+/// Whether the settings of the old desktop are the ones in use.
+pub fn xfconf_in_use() -> bool {
+    #[cfg(test)]
+    if let Some(f) = tests::fake_facts() {
+        return f.old_session;
+    }
+    // Pages ask several times in a row, and each look walks the process list.
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match *last {
+        Some((at, known)) if at.elapsed() < Duration::from_secs(2) => known,
+        _ => {
+            let now = session::Facts::gather().old_session;
+            *last = Some((Instant::now(), now));
+            now
+        }
+    }
+}
+
+const NO_XFCONF: &str = "xfconf-query is not available in this session";
+
 pub fn xfconf_get(channel: &str, prop: &str) -> Option<String> {
-    let (rc, out, _) = run_capture("xfconf-query", &["-c", channel, "-p", prop])?;
+    let (rc, out, _) = xfconf_query(&["-c", channel, "-p", prop])?;
     if rc != 0 {
         return None;
     }
@@ -112,7 +183,7 @@ pub fn xfconf_get_bool(channel: &str, prop: &str, default: bool) -> bool {
 }
 
 pub fn xfconf_list(channel: &str) -> Vec<String> {
-    let Some((rc, out, _)) = run_capture("xfconf-query", &["-c", channel, "-l"]) else {
+    let Some((rc, out, _)) = xfconf_query(&["-c", channel, "-l"]) else {
         return Vec::new();
     };
     if rc != 0 {
@@ -129,9 +200,9 @@ pub fn xfconf_set_bool(channel: &str, prop: &str, val: bool) -> Result<String, S
         ));
     }
     let Some((rc, out, err)) =
-        run_capture("xfconf-query", &["-c", channel, "-p", prop, "-n", "-t", "bool", "-s", v])
+        xfconf_query(&["-c", channel, "-p", prop, "-n", "-t", "bool", "-s", v])
     else {
-        return Err("xfconf-query is not installed".into());
+        return Err(NO_XFCONF.into());
     };
     if rc != 0 {
         return Err(format!("xfconf-query failed: {}", last_line(&err, &out, rc)));
@@ -147,9 +218,9 @@ pub fn xfconf_set_int(channel: &str, prop: &str, val: i64) -> Result<String, Str
         ));
     }
     let Some((rc, out, err)) =
-        run_capture("xfconf-query", &["-c", channel, "-p", prop, "-n", "-t", "int", "-s", &v])
+        xfconf_query(&["-c", channel, "-p", prop, "-n", "-t", "int", "-s", &v])
     else {
-        return Err("xfconf-query is not installed".into());
+        return Err(NO_XFCONF.into());
     };
     if rc != 0 {
         return Err(format!("xfconf-query failed: {}", last_line(&err, &out, rc)));
@@ -164,11 +235,8 @@ pub fn xfconf_set_double(channel: &str, prop: &str, val: f64) -> Result<String, 
             "Dry-run: would run xfconf-query -c {channel} -p {prop} -n -t double -s {v}"
         ));
     }
-    let Some((rc, out, err)) = run_capture(
-        "xfconf-query",
-        &["-c", channel, "-p", prop, "-n", "-t", "double", "-s", &v],
-    ) else {
-        return Err("xfconf-query is not installed".into());
+    let Some((rc, out, err)) = xfconf_query(&["-c", channel, "-p", prop, "-n", "-t", "double", "-s", &v]) else {
+        return Err(NO_XFCONF.into());
     };
     if rc != 0 {
         return Err(format!("xfconf-query failed: {}", last_line(&err, &out, rc)));
@@ -195,8 +263,9 @@ pub fn xfconf_set_ints(channel: &str, prop: &str, vals: &[i64]) -> Result<String
         args.push("-s".into());
         args.push(v.to_string());
     }
-    let Some((rc, out, err)) = run_capture_owned("xfconf-query", &args) else {
-        return Err("xfconf-query is not installed".into());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let Some((rc, out, err)) = xfconf_query(&args) else {
+        return Err(NO_XFCONF.into());
     };
     if rc != 0 {
         return Err(format!("xfconf-query failed: {}", last_line(&err, &out, rc)));
@@ -210,6 +279,8 @@ pub struct VisualEffectsState {
     pub show_drag: bool,
     pub show_resize: bool,
     pub compositor_on: bool,
+    /// The shell's own window manager runs: the two switches do not exist there.
+    pub own_wm: bool,
 }
 
 impl Default for VisualEffectsState {
@@ -218,42 +289,120 @@ impl Default for VisualEffectsState {
             show_drag: true,
             show_resize: true,
             compositor_on: false,
+            own_wm: false,
         }
     }
 }
 
 pub fn load_visual_effects() -> VisualEffectsState {
+    load_visual_effects_for(&wm_info())
+}
+
+fn load_visual_effects_for(wm: &WmInfo) -> VisualEffectsState {
+    if wm.is_own() {
+        return VisualEffectsState { compositor_on: wm.composited, own_wm: true, ..Default::default() };
+    }
     VisualEffectsState {
         show_drag: !xfconf_get_bool("xfwm4", "/general/box_move", false),
         show_resize: !xfconf_get_bool("xfwm4", "/general/box_resize", false),
-        compositor_on: xfconf_get_bool("xfwm4", "/general/use_compositing", false),
+        compositor_on: if xfconf_in_use() {
+            xfconf_get_bool("xfwm4", "/general/use_compositing", false)
+        } else {
+            wm.composited
+        },
+        own_wm: false,
     }
 }
 
 pub fn set_visual_effect_box(prop: &str, show_contents: bool) -> Result<String, String> {
+    if !backends::is_sandboxed() && wm_info().is_own() {
+        return Err("The NFUA window manager always shows window contents.".into());
+    }
     xfconf_set_bool("xfwm4", prop, !show_contents)
 }
 
-/// Accessibility Keyboard live xfconf state (`accessibility` channel).
+/// Whether `nfua-sessiond` looks after this session and sets the input settings at sign-in.
+fn nfua_session() -> bool {
+    if xfconf_in_use() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(f) = tests::fake_facts() {
+        return f.sessiond || f.nfua_desktop;
+    }
+    let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    session::sessiond_running() || desktop.split(':').any(|d| d.eq_ignore_ascii_case("nfua"))
+}
+
+/// Keep an input setting for the next sign-in. Nothing to do outside an NFUA session.
+fn keep_in_session(key: &str, value: Value) -> Result<(), String> {
+    if nfua_session() { keep_in(&session_conf_path(), key, value) } else { Ok(()) }
+}
+
+fn keep_in(session_conf: &Path, key: &str, value: Value) -> Result<(), String> {
+    // A dragged slider asks for the same value many times.
+    if config::read(session_conf).get(key) == Some(&value) {
+        return Ok(());
+    }
+    config::merge_write(session_conf, &Map::from_iter([(key.to_string(), value)]), &[], false)
+        .map(|_| ())
+        .map_err(|e| format!("Not saved for the next sign-in: {e}"))
+}
+
+fn on_off(on: bool) -> Value {
+    json!(if on { "on" } else { "off" })
+}
+
+/// The key of `nfua-sessiond` for an accessibility switch.
+fn a11y_session_key(prop: &str) -> Option<&'static str> {
+    Some(match prop {
+        "/StickyKeys" => "a11y_sticky_keys",
+        "/SlowKeys" => "a11y_slow_keys",
+        "/BounceKeys" => "a11y_bounce_keys",
+        "/MouseKeys" => "a11y_mouse_keys",
+        _ => return None,
+    })
+}
+
+/// Accessibility Keyboard live state (`accessibility` channel, or the X server's own controls).
 #[derive(Debug, Clone, Default)]
 pub struct A11yKeyboardState {
     pub sticky_keys: bool,
     pub slow_keys: bool,
     pub bounce_keys: bool,
     pub mouse_keys: bool,
+    /// Set in the X server only, nothing brings it back after the next sign-in.
+    pub until_sign_out: bool,
 }
 
 pub fn load_a11y_keyboard() -> A11yKeyboardState {
+    if !xfconf_in_use() {
+        let live = accessx::read().unwrap_or_default();
+        return A11yKeyboardState { until_sign_out: !nfua_session(), ..live };
+    }
     A11yKeyboardState {
         sticky_keys: xfconf_get_bool("accessibility", "/StickyKeys", false),
         slow_keys: xfconf_get_bool("accessibility", "/SlowKeys", false),
         bounce_keys: xfconf_get_bool("accessibility", "/BounceKeys", false),
         mouse_keys: xfconf_get_bool("accessibility", "/MouseKeys", false),
+        until_sign_out: false,
     }
 }
 
 pub fn set_a11y_key(prop: &str, on: bool) -> Result<String, String> {
-    xfconf_set_bool("accessibility", prop, on)
+    if backends::is_sandboxed() || xfconf_in_use() {
+        return xfconf_set_bool("accessibility", prop, on);
+    }
+    accessx::set(prop, on)?;
+    if let Some(key) = a11y_session_key(prop) {
+        keep_in_session(key, on_off(on))?;
+    }
+    Ok(format!(
+        "{} {}{}.",
+        prop.trim_start_matches('/').replace("Keys", " Keys"),
+        if on { "on" } else { "off" },
+        if nfua_session() { "" } else { " until you sign out" }
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -465,7 +614,11 @@ pub fn load_mouse_state() -> MouseState {
         st.speed = spd.clamp(-1.0, 1.0);
     }
     st.notch = speed_to_notch(st.speed);
-    st.middle_paste = xfconf_get_bool("xsettings", "/Gtk/EnablePrimaryPaste", false);
+    st.middle_paste = if xfconf_in_use() {
+        xfconf_get_bool("xsettings", "/Gtk/EnablePrimaryPaste", false)
+    } else {
+        session_middle_paste(&session_conf_path(), &gtk3_ini_path())
+    };
 
     // nfua-scroll live status
     if let Some((rc, out, err)) = run_capture("nfua-scroll", &["--status"]) {
@@ -533,6 +686,7 @@ pub fn set_mouse_left_handed(left_handed: bool) -> Result<String, String> {
     for m in &mice {
         let _ = run_capture("xinput", &["set-prop", &m.id, LEFT_PROP, &val_i.to_string()]);
     }
+    keep_in_session("mouse_left_handed", on_off(left_handed))?;
     Ok(format!(
         "Primary button set to {}.",
         if left_handed { "Right" } else { "Left" }
@@ -570,6 +724,7 @@ pub fn set_mouse_speed_notch(notch: i64, adaptive: bool) -> Result<String, Strin
     for m in &mice {
         let _ = run_capture("xinput", &["set-prop", &m.id, SPEED_PROP, &spd_s]);
     }
+    keep_in_session("pointer_speed", json!(clamped))?;
     // Keep mouse-flat-guard.conf synchronized if guard exists or config exists
     let guard_bin = paths::home_dir().join(".local/bin/mouse-flat-guard");
     let guard_cfg = mouse_flat_guard_conf_path();
@@ -621,15 +776,50 @@ fn wake_mouse_flat_guard(guard_bin: &Path) {
     }
 }
 
+/// Settings of `nfua-sessiond`. It watches the file and publishes `xsettings_extra` at once.
+fn session_conf_path() -> PathBuf {
+    backends::app_cfg_path("session", "config.json")
+}
+
+fn gtk3_ini_path() -> PathBuf {
+    paths::xdg_base(XdgKind::Config).join("gtk-3.0/settings.ini")
+}
+
+/// What programs go by: XSETTINGS, then their own file, then the toolkit's default.
+fn session_middle_paste(session_conf: &Path, gtk3_ini: &Path) -> bool {
+    let published = config::read(session_conf)
+        .get("xsettings_extra")
+        .and_then(|x| x.get("Gtk/EnablePrimaryPaste"))
+        .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)));
+    let own_file = || {
+        let text = fs::read_to_string(gtk3_ini).ok()?;
+        let value = text.lines().find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            (k.trim() == "gtk-enable-primary-paste").then(|| v.trim().to_ascii_lowercase())
+        })?;
+        Some(value == "1" || value == "true")
+    };
+    published.or_else(own_file).unwrap_or(true)
+}
+
+fn set_session_middle_paste(session_conf: &Path, on: bool) -> Result<(), String> {
+    let mut changes = Map::new();
+    changes.insert("xsettings_extra.Gtk/EnablePrimaryPaste".into(), json!(on));
+    config::merge_write(session_conf, &changes, &[], false).map(|_| ())
+}
+
 pub fn set_mouse_middle_paste(on: bool) -> Result<String, String> {
     if backends::is_sandboxed() {
         return Ok(format!(
             "Dry-run: would set /Gtk/EnablePrimaryPaste={on} and gtk-3.0/settings.ini"
         ));
     }
-    xfconf_set_bool("xsettings", "/Gtk/EnablePrimaryPaste", on)?;
-    let gtk3 = paths::xdg_base(XdgKind::Config).join("gtk-3.0/settings.ini");
-    update_ini_key(&gtk3, "Settings", "gtk-enable-primary-paste", if on { "1" } else { "0" })?;
+    if xfconf_in_use() {
+        xfconf_set_bool("xsettings", "/Gtk/EnablePrimaryPaste", on)?;
+    } else {
+        set_session_middle_paste(&session_conf_path(), on)?;
+    }
+    update_ini_key(&gtk3_ini_path(), "Settings", "gtk-enable-primary-paste", if on { "1" } else { "0" })?;
     Ok(format!(
         "Middle-click paste {}.",
         if on { "enabled" } else { "disabled" }
@@ -2260,8 +2450,7 @@ pub fn set_xkb_layouts(layouts: &str) -> Result<String, String> {
     if rc != 0 {
         return Err(format!("setxkbmap failed: {}", last_line(&err, &out, rc)));
     }
-    let _ = run_capture(
-        "xfconf-query",
+    let _ = xfconf_query(
         &["-c", "keyboard-layout", "-p", "/Default/XkbLayout", "-n", "-t", "string", "-s", layouts],
     );
     Ok(format!("Keyboard layouts set to {layouts}."))
@@ -2492,12 +2681,15 @@ pub fn set_default_app(desktop_id: &str, mimes: &[&str]) -> Result<String, Strin
     }
     let mut args = vec!["default".to_string(), desktop_id.to_string()];
     args.extend(mimes.iter().map(|m| (*m).to_string()));
-    let Some((rc, out, err)) = run_capture_owned("xdg-mime", &args) else {
-        return Err("xdg-mime is not installed".into());
-    };
-    if rc != 0 {
-        return Err(format!("xdg-mime default: {}", last_line(&err, &out, rc)));
-    }
+    default_lock::with_choice(desktop_id, mimes, || {
+        let Some((rc, out, err)) = run_capture_owned("xdg-mime", &args) else {
+            return Err("xdg-mime is not installed".to_string());
+        };
+        if rc != 0 {
+            return Err(format!("xdg-mime default: {}", last_line(&err, &out, rc)));
+        }
+        Ok(())
+    })?;
     Ok(format!("Default app set to {}.", resolve_desktop_display_name(desktop_id)))
 }
 
@@ -2946,6 +3138,9 @@ pub fn set_touchpad_prop(prop: &str, on: bool) -> Result<String, String> {
             let _ = xfconf_set_int("pointers", &format!("/{xn}/Properties/{prop_xf}"), v);
         }
     }
+    if prop == TP_ENABLED {
+        keep_in_session("touchpad_enabled", on_off(on))?;
+    }
     Ok(format!("Touchpad updated ({prop})."))
 }
 
@@ -3196,6 +3391,113 @@ pub fn apply_notif_sender_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_window_manager_reports_visual_effects_without_xfconf() {
+        let wm = WmInfo { name: "nfua-wm".into(), composited: true };
+        let v = load_visual_effects_for(&wm);
+        assert!(v.own_wm && v.compositor_on && v.show_drag && v.show_resize);
+        assert!(!WmInfo::default().is_own());
+        assert!(wm_info_on(Some(":59000")).is_none(), "no X server is no error");
+    }
+
+    thread_local! {
+        /// Pretended session and the `xfconf-query` calls made in it; nothing is started.
+        static XFCONF: std::cell::RefCell<Option<(session::Facts, Vec<String>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn fake_facts() -> Option<session::Facts> {
+        XFCONF.with_borrow(|x| x.as_ref().map(|x| x.0))
+    }
+
+    /// `Some(answer)` inside [`in_session`].
+    pub(super) fn fake_xfconf(args: &[&str]) -> Option<Option<(i32, String, String)>> {
+        let in_use = fake_facts()?.old_session;
+        XFCONF.with_borrow_mut(|x| {
+            if in_use {
+                x.as_mut()?.1.push(args.join(" "));
+            }
+            Some(in_use.then(|| (0, "true".into(), String::new())))
+        })
+    }
+
+    fn in_session(f: session::Facts, run: impl FnOnce()) -> Vec<String> {
+        XFCONF.set(Some((f, Vec::new())));
+        run();
+        XFCONF.take().unwrap().1
+    }
+
+    #[test]
+    fn no_xfconf_query_in_an_nfua_session() {
+        let pages = || {
+            let foreign_wm = WmInfo { name: "Other".into(), composited: true };
+            assert!(load_visual_effects_for(&foreign_wm).compositor_on);
+            load_mouse_state();
+            load_touchpad_state();
+            load_a11y_keyboard();
+            known_xfconf_pointer_names();
+            // The calls behind the mouse, touchpad and keyboard switches.
+            let _ = xfconf_query(&["-c", "pointers", "-p", "/Mouse/Properties/x", "-n", "-t", "int", "-s", "1"]);
+        };
+        let own = session::Facts { sessiond: true, nfua_desktop: true, ..Default::default() };
+        for f in [own, session::Facts { nfua_desktop: true, ..Default::default() }, session::Facts::default()] {
+            assert_eq!(in_session(f, pages), Vec::<String>::new(), "{f:?}");
+        }
+        // While the old session manager runs its store is the right place.
+        let calls = in_session(session::Facts { old_session: true, ..Default::default() }, pages);
+        for channel in ["xfwm4", "xsettings", "accessibility", "pointers"] {
+            assert!(calls.iter().any(|c| c.starts_with(&format!("-c {channel} "))), "{channel}: {calls:?}");
+        }
+    }
+
+    #[test]
+    fn input_settings_are_kept_for_the_next_sign_in_under_nfua() {
+        let dir = env::temp_dir().join(format!("nfua-settings-input-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("config.json");
+        fs::write(&conf, r#"{"animations": false, "mouse_left_handed": "off"}"#).unwrap();
+        keep_in(&conf, "mouse_left_handed", on_off(true)).unwrap();
+        keep_in(&conf, "pointer_speed", json!(8)).unwrap();
+        keep_in(&conf, a11y_session_key("/StickyKeys").unwrap(), on_off(false)).unwrap();
+        let now = config::read(&conf);
+        assert_eq!(Value::Object(now), json!({"animations": false, "mouse_left_handed": "on", "pointer_speed": 8, "a11y_sticky_keys": "off"}));
+        let written = config::signature(&conf);
+        keep_in(&conf, "pointer_speed", json!(8)).unwrap();
+        assert_eq!(config::signature(&conf), written, "the same value is not written again");
+        fs::write(&conf, "{").unwrap();
+        assert!(keep_in(&conf, "pointer_speed", json!(9)).is_err(), "a broken file is not replaced");
+        for prop in ["/StickyKeys", "/SlowKeys", "/BounceKeys", "/MouseKeys"] {
+            assert!(a11y_session_key(prop).is_some());
+        }
+        assert!(a11y_session_key("/Nope").is_none());
+        fs::remove_dir_all(&dir).unwrap();
+
+        let own = session::Facts { sessiond: true, ..Default::default() };
+        in_session(own, || assert!(nfua_session() && !load_a11y_keyboard().until_sign_out));
+        in_session(session::Facts { old_session: true, ..own }, || assert!(!nfua_session()));
+        in_session(session::Facts::default(), || assert!(!nfua_session() && load_a11y_keyboard().until_sign_out));
+    }
+
+    #[test]
+    fn middle_paste_lives_in_the_session_daemons_settings() {
+        let dir = env::temp_dir().join(format!("nfua-settings-paste-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (conf, ini) = (dir.join("config.json"), dir.join("settings.ini"));
+        assert!(session_middle_paste(&conf, &ini), "the toolkit's default");
+        fs::write(&ini, "[Settings]\ngtk-enable-primary-paste = 0\n").unwrap();
+        assert!(!session_middle_paste(&conf, &ini));
+        fs::write(&conf, r#"{"animations": false, "xsettings_extra": {"Gtk/MenuImages": 1}}"#).unwrap();
+        set_session_middle_paste(&conf, true).unwrap();
+        assert!(session_middle_paste(&conf, &ini), "XSETTINGS win over the file");
+        let now = config::read(&conf);
+        assert_eq!((&now["animations"], &now["xsettings_extra"]["Gtk/MenuImages"]), (&json!(false), &json!(1)));
+        set_session_middle_paste(&conf, false).unwrap();
+        assert!(!session_middle_paste(&conf, &ini));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn test_mouse_speed_notch_roundtrip_and_xf_name() {

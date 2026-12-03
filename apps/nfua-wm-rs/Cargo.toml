@@ -1,0 +1,23 @@
+[package]
+name = "nfua-wm-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Uncomposited reparenting X11 window manager for NFUA OS"
+
+[lib]
+name = "nfua_wm_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nfua-wm"
+path = "src/main.rs"
+
+[dependencies]
+nfua-common-rs = { path = "../../crates/nfua-common-rs" }
+libc.workspace = true
+serde_json.workspace = true
+# Only needed here (frame counters, vblank-synced copies), so added on top of the shared feature list.
+# `dri3` only because x11rb's `present` module does not compile without it.
+x11rb = { workspace = true, features = ["dri3", "present", "sync"] }

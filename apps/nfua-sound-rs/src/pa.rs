@@ -21,6 +21,8 @@ use nfua_common_rs::config;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 
+use crate::routing::{self, Routes};
+
 pub const TAG: &str = "nfua-sound.listen";
 pub const RATE: u32 = 8000;
 
@@ -271,6 +273,8 @@ pub struct SinkInput {
     pub app_name: String,
     pub media_name: String,
     pub binary: String,
+    /// Key of the app in the remembered output routes (`routing::stream_key`).
+    pub route_key: String,
     pub mute: bool,
     pub corked: bool,
     pub channels: Vec<(String, i32)>,
@@ -306,6 +310,7 @@ pub struct Snapshot {
     pub playback: Vec<Device>,
     pub recording: Vec<Device>,
     pub sink_inputs: Vec<SinkInput>,
+    pub routes: Routes,
 }
 
 impl Snapshot {
@@ -332,6 +337,22 @@ impl Snapshot {
 
     pub fn sink_by_index(&self, idx: i64) -> Option<&Device> {
         self.playback.iter().find(|d| d.index == Some(idx))
+    }
+
+    /// Remembered output routes of apps that play nothing right now.
+    pub fn idle_routes(&self) -> Vec<(&String, &String)> {
+        self.routes
+            .iter()
+            .filter(|(key, _)| !self.sink_inputs.iter().any(|si| si.route_key == **key))
+            .collect()
+    }
+
+    /// Title of the output called `name`, or `None` while it is disconnected or disabled.
+    pub fn sink_title(&self, name: &str) -> Option<String> {
+        self.playback
+            .iter()
+            .find(|d| !d.disabled && d.name == name)
+            .map(|d| d.title(&self.cards))
     }
 
     pub fn sink_input_by_index(&self, idx: i64) -> Option<&SinkInput> {
@@ -919,6 +940,7 @@ fn parse_sink_input(v: &Value) -> Option<SinkInput> {
         app_name,
         media_name,
         binary,
+        route_key: routing::stream_key(v),
         mute: obj.get("mute").and_then(Value::as_bool).unwrap_or(false),
         corked: obj.get("corked").and_then(Value::as_bool).unwrap_or(false),
         channels: channel_volumes(obj.get("volume")),
@@ -1065,6 +1087,7 @@ pub fn read() -> Result<Snapshot, String> {
         playback,
         recording,
         sink_inputs,
+        routes: routing::load(&routing::routes_path()),
     })
 }
 
@@ -1448,30 +1471,36 @@ pub fn set_sink_input_mute(si: &SinkInput, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn move_sink_input(si: &SinkInput, sink_name: &str) -> Result<(), String> {
-    if sink_name.is_empty() {
-        return Err("output device name is empty".to_string());
+/// Remember `sink` as the output of app `key` (`None` = forget, back to the default output) and
+/// move whatever the app plays right now.
+pub fn route_app(key: &str, sink: Option<&str>) -> Result<(), String> {
+    let path = routing::routes_path();
+    let old = routing::load(&path).remove(key);
+    routing::remember(&path, key, sink).map_err(|e| format!("the choice was not saved ({e})"))?;
+    let exe = tool("pactl").ok_or_else(|| "pactl is not installed".to_string())?;
+    let target = sink.unwrap_or(routing::DEFAULT_SINK);
+    let describe = |s: Option<&str>| match s {
+        Some(s) => format!("remember {} for {}", sh_quote(s), sh_quote(key)),
+        None => format!("forget the output of {}", sh_quote(key)),
+    };
+    log_change(
+        &format!("output of app {key}: {target}"),
+        &describe(sink),
+        &describe(old.as_deref()),
+    );
+    routing::move_app(&exe, key, target).map(|_| ())
+}
+
+/// Put running streams on their remembered outputs (`only` = one new stream). An automated session
+/// changes nothing on the real sound server.
+pub fn reapply_routes(routes: &Routes, only: Option<i64>) {
+    let stand_in = env::var_os("NFUA_SOUND_PACTL").is_some_and(|v| !v.is_empty());
+    if paths::in_automation() && !stand_in {
+        return;
     }
-    let idx = si.index.to_string();
-    let args = vec![
-        "move-sink-input".to_string(),
-        idx.clone(),
-        sink_name.to_string(),
-    ];
-    let undo = si.sink_index.map(|old_idx| {
-        vec![
-            "move-sink-input".to_string(),
-            idx,
-            old_idx.to_string(),
-        ]
-    });
-    run_change(
-        &args,
-        &format!("route stream #{} to {}", si.index, sink_name),
-        undo.as_deref(),
-        true,
-    )?;
-    Ok(())
+    if let Some(exe) = tool("pactl") {
+        routing::reapply(&exe, routes, only);
+    }
 }
 
 // ---------------------------------------------------------------------------

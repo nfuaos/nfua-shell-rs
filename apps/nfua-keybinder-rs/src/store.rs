@@ -1,9 +1,9 @@
-//! Storage & xfconf I/O: native `zbus` client to `org.xfce.Xfconf` with `xfconf-query` fallback,
+//! Storage: the hotkey list of the own session ([`session_keys`]) or xfconf I/O: native `zbus` client to `org.xfce.Xfconf` with `xfconf-query` fallback,
 //! `~/.config/nfua/keybinder/` files (`remaps.json`, `xkb/symbols/nfua-keybinder`, `backups/`),
 //! and per-user autostart entry. 1:1 port of `nfua_keybinder/store.py`.
 
 use crate::model::APP;
-use crate::names;
+use crate::{names, session_keys};
 use nfua_common_rs::paths;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -181,7 +181,15 @@ fn xq(args: &[&str]) -> Result<std::process::Output, String> {
         .map_err(|e| format!("xfconf-query failed: {e}"))
 }
 
+/// Where shortcut changes go, for the user to read.
+pub fn origin() -> String {
+    if session_keys::active() { session_keys::origin() } else { CHANNEL.to_string() }
+}
+
 pub fn xf_get(path: &str) -> Option<String> {
+    if session_keys::active() {
+        return session_keys::get(path);
+    }
     if let Some(res) = zbus_xf_get(path) {
         return res;
     }
@@ -194,6 +202,9 @@ pub fn xf_get(path: &str) -> Option<String> {
 }
 
 pub fn xf_set(path: &str, value: &str, typ: Option<&str>) -> Result<(), String> {
+    if session_keys::active() {
+        return session_keys::set(path, Some(value));
+    }
     let t = typ.unwrap_or_else(|| prop_type(path));
     if let Some(res) = zbus_xf_set(path, value, t) {
         return res;
@@ -209,6 +220,9 @@ pub fn xf_set(path: &str, value: &str, typ: Option<&str>) -> Result<(), String> 
 }
 
 pub fn xf_remove(path: &str) -> Result<(), String> {
+    if session_keys::active() {
+        return session_keys::set(path, None);
+    }
     if let Some(res) = zbus_xf_remove(path) {
         return res;
     }
@@ -223,6 +237,9 @@ pub fn xf_remove(path: &str) -> Result<(), String> {
 }
 
 pub fn xf_all() -> Result<BTreeMap<String, String>, String> {
+    if session_keys::active() {
+        return session_keys::all();
+    }
     crate::readers::query_channel(CHANNEL)
         .ok_or_else(|| "the shortcut settings (xfconf) do not answer".to_string())
 }

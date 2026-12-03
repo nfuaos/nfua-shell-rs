@@ -13,14 +13,16 @@
 //! - `WHEEL_BURST_MS = 45 ms` 1x wheel burst coalescing, HiDPI themed Xcursors, exact window
 //!   geometry save/restore (`windows.json`, zero drift, zero flash), and `F1` Help/About modal.
 
+pub mod bt_stereo;
 mod icons;
 mod pa;
+mod routing;
 mod sounds;
 mod theme;
 mod ui;
 mod x11_util;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -708,6 +710,8 @@ struct AppRuntime {
     pal: Palette,
     scheme_model: SchemeModel,
     snap: Option<Snapshot>,
+    /// Streams whose remembered output was already applied.
+    routed_streams: HashSet<i64>,
     reads: usize,
     reading: bool,
     want_read: bool,
@@ -888,7 +892,7 @@ impl AppRuntime {
                 self.settings.enable_event_sounds = b;
                 patch.insert("enable_event_sounds".to_string(), json!(b));
                 sounds::save_setting_patch(&patch);
-                sounds::sync_xfconf(Some(b), None);
+                sounds::sync_session(Some(b), None);
                 self.scheme_model = sounds::read_scheme(&self.settings);
                 self.main_dirty = true;
             }
@@ -904,7 +908,7 @@ impl AppRuntime {
                 self.settings.sound_scheme = parsed.clone();
                 patch.insert("sound_scheme".to_string(), json!(parsed));
                 sounds::save_setting_patch(&patch);
-                sounds::sync_xfconf(None, Some(&self.settings.sound_scheme));
+                sounds::sync_session(None, Some(&self.settings.sound_scheme));
                 self.scheme_model = sounds::read_scheme(&self.settings);
                 self.main_dirty = true;
             }
@@ -1317,6 +1321,68 @@ impl AppRuntime {
             props_key: None,
             what: "toggle app mute".to_string(),
             res: pa::set_sink_input_mute(&si, next),
+        });
+    }
+
+    /// Apply remembered outputs to streams seen for the first time (all of them at the start).
+    fn route_new_streams(&mut self, sn: &Snapshot) {
+        let live: HashSet<i64> = sn.sink_inputs.iter().map(|si| si.index).collect();
+        for si in &sn.sink_inputs {
+            let Some(sink) = sn.routes.get(&si.route_key) else {
+                continue;
+            };
+            let there = si.sink_index.and_then(|i| sn.sink_by_index(i)).is_some_and(|d| d.name == *sink);
+            if self.routed_streams.contains(&si.index) || there || sn.sink_title(sink).is_none() {
+                continue;
+            }
+            let (routes, index) = (sn.routes.clone(), si.index);
+            self.worker.add(None, move || {
+                pa::reapply_routes(&routes, Some(index));
+                BgEvent::SubscribeEvent
+            });
+        }
+        self.routed_streams = live;
+    }
+
+    /// Output menu of an app: the default output (forgets the route), then every usable device.
+    fn pick_app_output(&mut self, key: String, anchor: HitRect, current: Option<String>) {
+        let Some(sn) = self.snap.as_ref() else {
+            return;
+        };
+        let remembered = sn.routes.get(&key);
+        let mark = |on: bool| if on { MenuMark::Check } else { MenuMark::None };
+        let mut items = vec![
+            MenuItem::action(routing::DEFAULT_SINK, "Default output (do not remember)")
+                .with_mark(mark(remembered.is_none())),
+            MenuItem::Separator,
+        ];
+        for d in sn.playback.iter().filter(|d| !d.disabled) {
+            let lbl = format!("{} ({})", d.title(&sn.cards), d.controller(&sn.cards));
+            let on = remembered.is_some() && current.as_deref() == Some(d.name.as_str());
+            items.push(MenuItem::action(d.name.clone(), lbl).with_mark(mark(on)));
+        }
+        if let Some(gone) = remembered.filter(|r| sn.sink_title(r).is_none()) {
+            items.push(
+                MenuItem::action(gone.clone(), format!("{gone} (not connected)"))
+                    .with_mark(MenuMark::Check)
+                    .with_enabled(false),
+            );
+        }
+        if let Some(picked) = self.show_dropdown_at(self.main_win, anchor, items) {
+            self.route_app(key, (picked != routing::DEFAULT_SINK).then_some(picked));
+        }
+    }
+
+    fn idle_route(&self, i: usize) -> Option<(String, String)> {
+        let sn = self.snap.as_ref()?;
+        sn.idle_routes().get(i).map(|(k, s)| ((*k).clone(), (*s).clone()))
+    }
+
+    fn route_app(&mut self, key: String, sink: Option<String>) {
+        self.worker.add(None, move || BgEvent::ActionDone {
+            props_key: None,
+            what: "change the output of the app".to_string(),
+            res: pa::route_app(&key, sink.as_deref()),
         });
     }
 
@@ -1858,6 +1924,7 @@ impl AppRuntime {
                     match res {
                         Ok(sn) => {
                             self.main_state.error = None;
+                            self.route_new_streams(&sn);
                             self.snap = Some(sn);
                             if self.sub.is_none() && self.running {
                                 self.sub = spawn_subscribe(self.bg_tx.clone(), self.waker);
@@ -2187,6 +2254,33 @@ impl AppRuntime {
                         let next = !self.settings.show_disconnected;
                         let _ = self.apply_setting("show_disconnected", json!(next));
                     }
+                    Some(MainHit::ToggleBtStereoLock) => {
+                        let next = !self.main_state.bt_stereo_lock;
+                        let cfg_dir = bt_stereo::default_config_dir();
+                        if nfua_common_rs::paths::in_automation()
+                            && pa::sandbox_dir().is_none()
+                        {
+                            self.main_state.message =
+                                "Read-only in automation session: WirePlumber config not modified."
+                                    .to_string();
+                        } else {
+                            match bt_stereo::set_bt_stereo_lock_and_reload(&cfg_dir, next) {
+                                Ok(()) => {
+                                    self.main_state.bt_stereo_lock = next;
+                                    self.main_state.message = if next {
+                                        "Bluetooth High-Quality Stereo (A2DP) lock enabled."
+                                            .to_string()
+                                    } else {
+                                        "Bluetooth High-Quality Stereo (A2DP) lock disabled."
+                                            .to_string()
+                                    };
+                                }
+                                Err(e) => {
+                                    self.main_state.message = format!("Bluetooth stereo lock: {e}");
+                                }
+                            }
+                        }
+                    }
                     Some(MainHit::DeviceCard(dir, idx)) => {
                         let key = self.snap.as_ref().and_then(|sn| {
                             shown_devices(sn, dir, &self.settings)
@@ -2345,33 +2439,27 @@ impl AppRuntime {
                             .as_ref()
                             .and_then(|sn| sn.sink_input_by_index(si_idx))
                             .cloned();
-                        let items: Vec<MenuItem> = if let (Some(ref si_ref), Some(sn)) = (&si, self.snap.as_ref()) {
-                            sn.playback
-                                .iter()
-                                .filter(|d| !d.disabled)
-                                .map(|d| {
-                                    let lbl = format!("{} ({})", d.title(&sn.cards), d.controller(&sn.cards));
-                                    let mark = if si_ref.sink_index.is_some() && d.index == si_ref.sink_index {
-                                        MenuMark::Check
-                                    } else {
-                                        MenuMark::None
-                                    };
-                                    MenuItem::action(d.name.clone(), lbl).with_mark(mark)
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
                         if let (Some(anchor), Some(si)) = (anchor, si) {
-                            if !items.is_empty() {
-                                if let Some(picked) = self.show_dropdown_at(self.main_win, anchor, items) {
-                                    self.worker.add(None, move || BgEvent::ActionDone {
-                                        props_key: None,
-                                        what: "route audio stream".to_string(),
-                                        res: pa::move_sink_input(&si, &picked),
-                                    });
-                                }
+                            let current = self
+                                .snap
+                                .as_ref()
+                                .and_then(|sn| sn.sink_by_index(si.sink_index?))
+                                .map(|d| d.name.clone());
+                            self.pick_app_output(si.route_key, anchor, current);
+                        }
+                    }
+                    Some(MainHit::IdleRouteCombo(i)) => {
+                        if let Some((key, sink)) = self.idle_route(i) {
+                            if let Some(&(_, anchor)) =
+                                self.main_layout.idle_combo_rects.iter().find(|(id, _)| *id == i)
+                            {
+                                self.pick_app_output(key, anchor, Some(sink));
                             }
+                        }
+                    }
+                    Some(MainHit::IdleRouteForget(i)) => {
+                        if let Some((key, _)) = self.idle_route(i) {
+                            self.route_app(key, None);
                         }
                     }
                     Some(MainHit::ProfilesScroll) => {
@@ -3224,6 +3312,7 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
     let main_cursors = ThemedCursors::load(&conn, screen_num, scale);
 
     let mut main_state = MainViewState::default();
+    main_state.bt_stereo_lock = bt_stereo::bt_stereo_lock_enabled(&bt_stereo::default_config_dir());
     if let Some(t) = opts.tab {
         main_state.tab = t;
     }
@@ -3287,6 +3376,7 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
         bg_tx,
         waker,
         sub: None,
+        routed_streams: HashSet::new(),
         meters: HashMap::new(),
         players: Vec::new(),
         debounce_at: None,
@@ -3610,7 +3700,7 @@ fn __nfua_orig_main() {
             "--status" | "--get" | "--set" | "--keys"
         )
     }) {
-        // Custom --set validation for sound_scheme & xfconf sync
+        // Custom --set validation for sound_scheme & session sync
         if args[0] == "--set" {
             let mut pairs = Vec::new();
             for item in &args[1..] {
@@ -3652,7 +3742,7 @@ fn __nfua_orig_main() {
                         sounds::save_setting_patch(&patch);
                     }
                     if sync_en.is_some() || sync_th.is_some() {
-                        sounds::sync_xfconf(sync_en, sync_th.as_deref());
+                        sounds::sync_session(sync_en, sync_th.as_deref());
                     }
                 }
                 std::process::exit(code);
@@ -3781,6 +3871,7 @@ mod tests {
             app_name: "Media Player".to_string(),
             media_name: "Track 1".to_string(),
             binary: "player".to_string(),
+            route_key: "player".to_string(),
             mute: false,
             corked: false,
             channels: vec![("front-left".to_string(), 75), ("front-right".to_string(), 80)],

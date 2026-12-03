@@ -89,6 +89,24 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     pb.finish()
 }
 
+/// Average `n`×`n` blocks: smoother curves and diagonals than one anti-aliased pass.
+fn downsample(big: &Pixmap, n: u32) -> Option<Pixmap> {
+    let (w, h) = (big.width() / n, big.height() / n);
+    let mut out = Pixmap::new(w, h)?;
+    let (src, row) = (big.data(), big.width() as usize * 4);
+    for (i, px) in out.data_mut().chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i % w as usize * n as usize, i / w as usize * n as usize);
+        for (c, v) in px.iter_mut().enumerate() {
+            let sum: u32 = (0..n as usize)
+                .flat_map(|dy| (0..n as usize).map(move |dx| (y + dy) * row + (x + dx) * 4 + c))
+                .map(|o| u32::from(src[o]))
+                .sum();
+            *v = ((sum + n * n / 2) / (n * n)) as u8;
+        }
+    }
+    Some(out)
+}
+
 /// Draw a filled and optionally bordered rounded rectangle onto `surf`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_rounded_rect(
@@ -165,146 +183,76 @@ fn shield_path(cx: f32, top: f32, w: f32, h: f32) -> Option<Path> {
     pb.finish()
 }
 
-/// 1:1 port of `ShieldBannerIcon` from `nfua_polkit_agent/ui/shield.py`.
+/// Two-tone shield of the header: `fill` with a lighter left half and a white keyhole, or the
+/// cream warning shield with an exclamation mark.
 pub fn draw_shield_banner_icon(
     surf: &mut ShmSurface,
     x: i32,
     y: i32,
     size_px: i32,
     destructive: bool,
+    fill: (u8, u8, u8),
 ) {
-    let sz = size_px.max(4) as u32;
+    const N: u32 = 4;
+    let sz = size_px.max(4) as u32 * N;
     let Some(mut pm) = Pixmap::new(sz, sz) else {
         return;
     };
     let s = sz as f32;
     let cx = s * 0.5;
-    let sw = s * 0.76;
-    let sh = s * 0.86;
-    let top = (s - sh) * 0.5;
-
-    let Some(outer) = shield_path(cx, top, sw, sh) else {
-        return;
+    let (w, h) = (s * 0.80, s * 0.94);
+    let top = (s - h) * 0.5;
+    let mix = |c: (u8, u8, u8), to: u8, t: f32| {
+        let m = |v: u8| (f32::from(v) + (f32::from(to) - f32::from(v)) * t).round() as u8;
+        (m(c.0), m(c.1), m(c.2))
+    };
+    let (rim, left, right, ink) = if destructive {
+        ((0xff, 0xff, 0xff), (0xfe, 0xf3, 0xc7), (0xfd, 0xe6, 0x8a), (0x78, 0x35, 0x0f))
+    } else {
+        ((0xff, 0xff, 0xff), mix(fill, 255, 0.14), mix(fill, 0, 0.14), (0xff, 0xff, 0xff))
+    };
+    let mut paint = Paint { anti_alias: true, ..Default::default() };
+    let mut fill_with = |pm: &mut Pixmap, path: Option<Path>, c: (u8, u8, u8)| {
+        if let Some(p) = path {
+            paint.set_color_rgba8(c.0, c.1, c.2, 255);
+            pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+        }
     };
 
+    // Rim, then both halves inside it: even width all around, no stroke joins.
+    let t = s * 0.055;
+    fill_with(&mut pm, shield_path(cx, top, w, h), rim);
+    let (iw, itop, ih) = (w - t * 2.0, top + t * 1.08, h - t * 2.25);
+    fill_with(&mut pm, shield_path(cx, itop, iw, ih), right);
+    let half = iw * 0.5;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx, itop);
+    pb.line_to(cx, itop + ih);
+    pb.cubic_to(cx - half * 0.48, itop + ih * 0.92, cx - half, itop + ih * 0.75, cx - half, itop + ih * 0.48);
+    pb.line_to(cx - half, itop + ih * 0.16);
+    pb.close();
+    fill_with(&mut pm, pb.finish(), left);
+
     if destructive {
-        // Warm cream fill `#fef3c7` + white stroke
-        let mut fp = Paint::default();
-        fp.set_color_rgba8(0xfe, 0xf3, 0xc7, 255);
-        fp.anti_alias = true;
-        pm.fill_path(&outer, &fp, FillRule::Winding, Transform::identity(), None);
-
-        let mut sp = Paint::default();
-        sp.set_color_rgba8(255, 255, 255, 255);
-        sp.anti_alias = true;
-        let st = Stroke {
-            width: (s * 0.05).max(1.5),
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        };
-        pm.stroke_path(&outer, &sp, &st, Transform::identity(), None);
-
-        // Right amber bevel facet `#fde68a`
-        let mut pb = PathBuilder::new();
-        pb.move_to(cx, top + sh * 0.08);
-        pb.line_to(cx + sw * 0.41, top + sh * 0.21);
-        pb.line_to(cx + sw * 0.41, top + sh * 0.48);
-        pb.cubic_to(
-            cx + sw * 0.41,
-            top + sh * 0.71,
-            cx + sw * 0.18,
-            top + sh * 0.86,
-            cx,
-            top + sh * 0.92,
-        );
-        pb.close();
-        if let Some(facet) = pb.finish() {
-            let mut p = Paint::default();
-            p.set_color_rgba8(0xfd, 0xe6, 0x8a, 255);
-            p.anti_alias = true;
-            pm.fill_path(&facet, &p, FillRule::Winding, Transform::identity(), None);
-        }
-
-        // Exclamation mark `#78350f`
-        let mut ink = Paint::default();
-        ink.set_color_rgba8(0x78, 0x35, 0x0f, 255);
-        ink.anti_alias = true;
-        let mut lp = PathBuilder::new();
-        lp.move_to(cx, top + sh * 0.30);
-        lp.line_to(cx, top + sh * 0.56);
-        if let Some(line) = lp.finish() {
-            let lst = Stroke {
-                width: (s * 0.09).max(2.0),
-                line_cap: LineCap::Round,
-                ..Default::default()
-            };
-            pm.stroke_path(&line, &ink, &lst, Transform::identity(), None);
-        }
-        let r_dot = (s * 0.055).max(1.4);
-        if let Some(dot) = PathBuilder::from_circle(cx, top + sh * 0.70, r_dot) {
-            pm.fill_path(&dot, &ink, FillRule::Winding, Transform::identity(), None);
-        }
+        let bar = s * 0.10;
+        fill_with(&mut pm, rounded_rect_path(cx - bar * 0.5, top + h * 0.25, bar, h * 0.33, bar * 0.5), ink);
+        fill_with(&mut pm, PathBuilder::from_circle(cx, top + h * 0.70, s * 0.06), ink);
     } else {
-        // Translucent white fill `(255,255,255,42)` + crisp `#ffffff` stroke
-        let mut fp = Paint::default();
-        fp.set_color_rgba8(255, 255, 255, 42);
-        fp.anti_alias = true;
-        pm.fill_path(&outer, &fp, FillRule::Winding, Transform::identity(), None);
-
-        let mut sp = Paint::default();
-        sp.set_color_rgba8(255, 255, 255, 255);
-        sp.anti_alias = true;
-        let st = Stroke {
-            width: (s * 0.055).max(1.6),
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        };
-        pm.stroke_path(&outer, &sp, &st, Transform::identity(), None);
-
-        // Right-side lighter bevel facet `(255,255,255,58)`
-        let mut pb = PathBuilder::new();
-        pb.move_to(cx, top + sh * 0.07);
-        pb.line_to(cx + sw * 0.42, top + sh * 0.20);
-        pb.line_to(cx + sw * 0.42, top + sh * 0.48);
-        pb.cubic_to(
-            cx + sw * 0.42,
-            top + sh * 0.72,
-            cx + sw * 0.18,
-            top + sh * 0.87,
-            cx,
-            top + sh * 0.93,
-        );
-        pb.close();
-        if let Some(facet) = pb.finish() {
-            let mut p = Paint::default();
-            p.set_color_rgba8(255, 255, 255, 58);
-            p.anti_alias = true;
-            pm.fill_path(&facet, &p, FillRule::Winding, Transform::identity(), None);
-        }
-
-        // Keyhole emblem `#ffffff`
-        let mut wp = Paint::default();
-        wp.set_color_rgba8(255, 255, 255, 255);
-        wp.anti_alias = true;
-        let kr = s * 0.095;
-        let ky = top + sh * 0.40;
-        if let Some(head) = PathBuilder::from_circle(cx, ky, kr) {
-            pm.fill_path(&head, &wp, FillRule::Winding, Transform::identity(), None);
-        }
+        let kr = s * 0.105;
+        let ky = top + h * 0.39;
+        fill_with(&mut pm, PathBuilder::from_circle(cx, ky, kr), ink);
         let mut sb = PathBuilder::new();
-        sb.move_to(cx - kr * 0.55, ky + kr * 0.4);
-        sb.line_to(cx + kr * 0.55, ky + kr * 0.4);
-        sb.line_to(cx + kr * 0.78, ky + sh * 0.27);
-        sb.line_to(cx - kr * 0.78, ky + sh * 0.27);
+        sb.move_to(cx - kr * 0.5, ky);
+        sb.line_to(cx + kr * 0.5, ky);
+        sb.line_to(cx + kr * 0.82, ky + h * 0.27);
+        sb.line_to(cx - kr * 0.82, ky + h * 0.27);
         sb.close();
-        if let Some(stem) = sb.finish() {
-            pm.fill_path(&stem, &wp, FillRule::Winding, Transform::identity(), None);
-        }
+        fill_with(&mut pm, sb.finish(), ink);
     }
 
-    blit_pixmap(surf, &pm, x, y);
+    if let Some(small) = downsample(&pm, N) {
+        blit_pixmap(surf, &small, x, y);
+    }
 }
 
 /// 1:1 port of `UserAvatarWidget` from `nfua_polkit_agent/ui/shield.py`.
@@ -472,7 +420,8 @@ pub fn draw_password_dots(
         return;
     }
     let avail_w = (max_x - x) as u32;
-    let band_h = ((dot_radius * 2.0).ceil() as u32 + 4).max(8);
+    // Even, so the middle of the band lies exactly on `cy`.
+    let band_h = (dot_radius.ceil() as u32 + 2) * 2;
     let Some(mut pm) = Pixmap::new(avail_w, band_h) else {
         return;
     };

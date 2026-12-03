@@ -22,6 +22,7 @@ mod options_ui;
 mod panels_ui;
 mod region;
 mod render;
+mod status_info;
 mod theme_pal;
 
 use std::collections::{HashMap, HashSet};
@@ -35,6 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use archive_fs::{ArchiveJob, ArchiveTask};
 use dialogs_ui::PropertiesTarget;
 use dir_watch::DirWatcher;
 use drag_ghost::{FileDragGhost, PendingFileDrag};
@@ -1166,6 +1168,8 @@ fn parse_target_with_drives(
     };
     if abs.is_dir() && !want_select {
         (Location::Dir(abs), None)
+    } else if let Some(found) = (!want_select).then(|| archive_target(&abs)).flatten() {
+        found
     } else if abs.exists() {
         let par = abs.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"));
         (Location::Dir(par), Some(abs))
@@ -1177,6 +1181,22 @@ fn parse_target_with_drives(
     } else {
         (Location::ThisPc, None)
     }
+}
+
+/// `/home/x/bundle.zip/docs` opens the folder inside the archive; a file in there gets selected.
+fn archive_target(abs: &Path) -> Option<(Location, Option<PathBuf>)> {
+    let (archive_path, inner_dir) = archive_fs::resolve_address(abs)?;
+    let is_file = match archive_fs::open_index_for_window(&archive_path) {
+        Some(Ok(index)) => index.find(&inner_dir).is_some_and(|m| !m.is_dir),
+        _ => false,
+    };
+    let (inner_dir, select) = if is_file {
+        let entry = archive_path.join(&inner_dir);
+        (archive_fs::split_member(&inner_dir).0.to_string(), Some(entry))
+    } else {
+        (inner_dir, None)
+    };
+    Some((Location::Archive { archive_path, inner_dir }, select))
 }
 
 fn mounted_drive_roots(local_drives: &[DriveInfo], net_drives: &[DriveInfo]) -> Vec<PathBuf> {
@@ -1208,7 +1228,11 @@ fn tab_session_spec(loc: &Location) -> Option<String> {
         Location::Network => Some("network:".into()),
         Location::Trash => Some("trash:".into()),
         Location::Dir(p) => Some(p.display().to_string()),
-        Location::Archive { archive_path, .. } => Some(archive_path.display().to_string()),
+        // A temporary copy of an archive inside another one is gone next time.
+        Location::Archive { archive_path, .. } if archive_fs::nested_origin(archive_path).is_some() => {
+            tab_session_spec(&render::archive_parent(archive_path))
+        }
+        Location::Archive { .. } => Some(loc.address_text()),
         Location::Search { scope, .. } => scope
             .as_ref()
             .map(|p| p.display().to_string())
@@ -1328,11 +1352,25 @@ fn apply_tab_search(
                 tab.scroll = 0;
             }
         }
+        Location::Archive { .. } => search_archive(tab, deep, cfg),
         _ => {
             tab.apply_filter();
             tab.scroll = 0;
         }
     }
+}
+
+/// Filter the open archive folder while typing; Enter looks through everything below it.
+fn search_archive(tab: &mut ExplorerTab, deep: bool, cfg: &ExplorerConfig) {
+    tab.deep_search_active |= deep;
+    if tab.deep_search_active {
+        tab.selected.clear();
+        tab.anchor = None;
+        tab.reload(cfg.show_hidden, cfg.folders_first);
+    } else {
+        tab.apply_filter();
+    }
+    tab.scroll = 0;
 }
 
 /// Non-blocking async search dispatcher: updates `tab.loc = Location::Search { .. }` immediately
@@ -1429,6 +1467,9 @@ fn dispatch_tab_search_async(
             fs_ops::sort_entries(&mut results, sort, sort_desc, folders_first);
             let _ = tx.send((gen_id, tab_idx, next_loc, results));
         });
+    } else if matches!(tab.loc, Location::Archive { .. }) {
+        *search_loading = false;
+        search_archive(tab, deep, cfg);
     } else {
         *search_loading = false;
         tab.apply_filter();
@@ -1752,6 +1793,7 @@ fn open_terminal_in(dir: &Path) {
 }
 
 fn open_file_default(path: &Path) {
+    nfua_common_rs::x11::notify_app_starting(6_000);
     let _ = paths::spawn_reaped(
         Command::new("xdg-open")
             .arg(path)
@@ -1759,6 +1801,174 @@ fn open_file_default(path: &Path) {
             .stdout(Stdio::null())
             .stderr(Stdio::null()),
     );
+}
+
+/// Smart file opener for Explorer:
+/// - Intercepts `.AppImage` (even without `+x`) BEFORE `xdg-open`: runs directly if already `+x`,
+///   otherwise hands off to `nfua-install <path>` (or falls back to a native "Run once" prompt
+///   setting `mode | 0o111` if `nfua-install` is unavailable).
+/// - Intercepts `.exe` / `.msi` BEFORE `xdg-open`: shows the native executable helper dialog
+///   offering "Search in App Installer", "Open with...", or "Cancel".
+/// - Preserves untrusted `.desktop` launcher confirmation and standard `xdg-open` for other files.
+/// - Guards `.AppImage` / `.exe` / `.msi` spawns & dialogs in automation/test sessions.
+#[allow(clippy::too_many_arguments)]
+fn open_explorer_file(
+    path: &Path,
+    conn: &RustConnection,
+    screen_num: usize,
+    win: Window,
+    text: &mut TextEngine,
+    icons: &mut ExplorerIcons,
+    pal: &ExplorerPalette,
+    scale: f32,
+    status_notice: &mut Option<(String, Instant)>,
+    repaint_host: &mut dyn FnMut(),
+) {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    match fs_ops::classify_file_open(path) {
+        fs_ops::FileOpenKind::AppImage => {
+            if fs_ops::is_automated_session() || paths::in_automation() {
+                return;
+            }
+            let install_bin = fs_ops::find_nfua_binary(&["nfua-install", "nfua-install-rs"]);
+            match fs_ops::plan_appimage_open(
+                path,
+                fs_ops::is_executable(path),
+                install_bin.as_deref(),
+            ) {
+                fs_ops::AppImageOpenPlan::RunDirectly(p) => {
+                    fs_ops::record_recent_file(&p);
+                    if !fs_ops::launch_executable_direct(&p) {
+                        *status_notice = Some((format!("Could not launch {name}"), Instant::now()));
+                    }
+                }
+                fs_ops::AppImageOpenPlan::OpenInInstaller { file, .. } => {
+                    fs_ops::record_recent_file(&file);
+                    if !fs_ops::launch_app_installer_file(&file) {
+                        *status_notice = Some((format!("Could not open {name} in App Installer"), Instant::now()));
+                    }
+                }
+                fs_ops::AppImageOpenPlan::PromptRunOnce(p) => {
+                    let ok = dialogs::show_confirm_dialog(
+                        conn,
+                        screen_num,
+                        win,
+                        text,
+                        scale,
+                        pal.light,
+                        &ConfirmOpts {
+                            title: "Run AppImage",
+                            heading: &format!("Run {name}?"),
+                            body: "This AppImage is not marked executable yet. Only run AppImages from sources you trust.",
+                            confirm_label: "Run once",
+                            cancel_label: "Cancel",
+                            danger: false,
+                        },
+                        repaint_host,
+                    );
+                    if ok && fs_ops::allow_appimage(&p).is_ok() {
+                        fs_ops::record_recent_file(&p);
+                        let _ = fs_ops::launch_executable_direct(&p);
+                    }
+                }
+            }
+        }
+        fs_ops::FileOpenKind::ExecutableInstaller => {
+            if fs_ops::is_automated_session() || paths::in_automation() {
+                return;
+            }
+            let ext = fs_ops::ext_of(&name);
+            let query = fs_ops::clean_installer_search_query(&name);
+            match dialogs_ui::show_exe_installer_dialog(
+                conn,
+                screen_num,
+                win,
+                text,
+                pal,
+                scale,
+                &name,
+                &ext,
+                &query,
+                repaint_host,
+            ) {
+                dialogs_ui::ExeInstallerChoice::SearchAppInstaller => {
+                    if !fs_ops::launch_app_installer_search(&query) {
+                        *status_notice = Some(("App Installer (nfua-install) not found".into(), Instant::now()));
+                    }
+                }
+                dialogs_ui::ExeInstallerChoice::OpenWith => {
+                    if let Some(chosen) = openwith::show_choose_app_dialog(
+                        conn,
+                        screen_num,
+                        win,
+                        text,
+                        icons,
+                        pal,
+                        scale,
+                        path,
+                        openwith::ChooseAppMode::Open,
+                        repaint_host,
+                    ) {
+                        let res = if let Some(ref custom) = chosen.custom_cmd {
+                            if fs_ops::launch_command_with_path(custom, path) {
+                                Ok(())
+                            } else {
+                                Err(format!("Could not start {custom}"))
+                            }
+                        } else {
+                            openwith::launch_desktop_app(&chosen.app, std::slice::from_ref(&path.to_path_buf()))
+                        };
+                        match res {
+                            Ok(()) => {
+                                fs_ops::record_recent_file(path);
+                                if chosen.set_as_default {
+                                    *status_notice = Some((
+                                        format!("Opened with {} (set as default)", chosen.app.name),
+                                        Instant::now(),
+                                    ));
+                                }
+                            }
+                            Err(e) => *status_notice = Some((e, Instant::now())),
+                        }
+                    }
+                }
+                dialogs_ui::ExeInstallerChoice::Cancel => {}
+            }
+        }
+        fs_ops::FileOpenKind::Normal => {
+            if fs_ops::is_untrusted_desktop_file(path) {
+                let ok = dialogs::show_confirm_dialog(
+                    conn,
+                    screen_num,
+                    win,
+                    text,
+                    scale,
+                    pal.light,
+                    &ConfirmOpts {
+                        title: "Untrusted Application Launcher",
+                        heading: &format!("Launch '{name}'?"),
+                        body: "This .desktop launcher is outside trusted application folders or not marked executable. Only run launchers from sources you trust.",
+                        confirm_label: "Launch Anyway",
+                        cancel_label: "Cancel",
+                        danger: true,
+                    },
+                    repaint_host,
+                );
+                if ok {
+                    let _ = fs_ops::allow_appimage(path);
+                    fs_ops::record_recent_file(path);
+                    open_file_default(path);
+                }
+            } else {
+                fs_ops::record_recent_file(path);
+                open_file_default(path);
+            }
+        }
+    }
 }
 
 fn save_surface_png(surf: &ShmSurface, path: &Path) -> Result<(), String> {
@@ -1867,11 +2077,11 @@ pub fn resolve_up_for_location(
         Location::Archive { archive_path, inner_dir } => {
             let norm = archive_fs::normalize_inner_dir(inner_dir);
             if norm.is_empty() {
-                let parent = archive_path
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from("/"));
-                (Some(Location::Dir(parent)), Some(archive_path.clone()))
+                let entry = match archive_fs::nested_origin(archive_path) {
+                    Some((outer, member)) => outer.join(member),
+                    None => archive_path.clone(),
+                };
+                (Some(render::archive_parent(archive_path)), Some(entry))
             } else {
                 let parent_inner = match norm.rsplit_once('/') {
                     Some((lhs, _)) => lhs.to_string(),
@@ -1892,6 +2102,81 @@ pub fn resolve_up_for_location(
         ),
         _ => (Some(Location::ThisPc), None),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Inside an archive
+// ---------------------------------------------------------------------------
+
+const ARCHIVE_READ_ONLY: &str = "Archives are read-only here: extract the items first";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveAction {
+    /// Works in an archive as it does in a folder.
+    AsIs,
+    Instead(&'static str),
+    /// Would change the archive, or needs a real file.
+    ReadOnly,
+}
+
+fn archive_action(id: &str) -> ArchiveAction {
+    match id {
+        "copy" => ArchiveAction::Instead("arc_copy"),
+        "copy_to_choose" => ArchiveAction::Instead("arc_extract_sel"),
+        "extract_all" | "extract_here" | "extract_folder" => ArchiveAction::Instead("arc_extract_all"),
+        "dual_copy" => ArchiveAction::Instead("arc_dual_copy"),
+        "cut" | "trash" | "perm_delete" | "rename" | "paste" | "paste_into" | "paste_shortcut" | "new_folder"
+        | "new_text" | "duplicate" | "dual_move" | "move_to_choose" | "zip_sel" | "targz_sel" | "7z_sel"
+        | "create_shortcut" | "shortcut_desktop" | "create_link_in" | "resolve_convert" | "convert_image"
+        | "set_wallpaper" | "edit_file" | "open_with_choose" | "open_terminal_sel" | "run_in_terminal"
+        | "make_executable" | "allow_run" | "pin_current" | "pin_selected" | "share_folder" | "checksums"
+        | "send_to_start" | "send_to_phone" | "play_media_playlist" | "iso_mount" | "iso_write_usb"
+        | "quick_look" => ArchiveAction::ReadOnly,
+        _ => ArchiveAction::AsIs,
+    }
+}
+
+/// Programs are not started from a preview copy; the user extracts them knowingly.
+fn archive_open_refusal(name: &str) -> Option<String> {
+    matches!(fs_ops::ext_of(name).as_str(), "desktop" | "appimage")
+        .then(|| format!("Extract '{name}' first to run it"))
+}
+
+/// Members behind the selected rows.
+fn selected_members(tab: &ExplorerTab) -> Vec<String> {
+    tab.selected_entries().into_iter().filter_map(|e| e.archive_member.clone()).collect()
+}
+
+fn archive_job_note(done: &archive_fs::Extracted, what: &str) -> String {
+    let items = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    let mut note = format!("{what} ({})", items(done.files, "file"));
+    if done.skipped > 0 {
+        note.push_str(&format!(", {} left out", items(done.skipped, "symbolic link")));
+    }
+    note
+}
+
+/// Start a job; the progress window appears only when it takes a while.
+#[allow(clippy::too_many_arguments)]
+fn run_archive_job(
+    task: ArchiveTask,
+    archive: PathBuf,
+    members: Vec<String>,
+    conn: &RustConnection,
+    screen_num: usize,
+    win: Window,
+    text: &mut TextEngine,
+    pal: &ExplorerPalette,
+    scale: f32,
+    active_jobs: &mut Vec<Arc<FileJobHandle>>,
+    repaint_host: &mut dyn FnMut(),
+) -> ArchiveJob {
+    let job = ArchiveJob::start(task, archive, members);
+    if !job.wait_briefly(Duration::from_millis(120)) {
+        dialogs_ui::show_copy_progress_dialog(conn, screen_num, win, text, pal, scale, &job.handle, repaint_host);
+    }
+    active_jobs.push(job.handle.clone());
+    job
 }
 
 // ---------------------------------------------------------------------------
@@ -1922,6 +2207,7 @@ fn build_menubar_items_ext(
 ) -> Vec<MenuItem> {
     let in_dir = tab.loc.as_dir().is_some();
     let in_real_items = in_dir || matches!(tab.loc, Location::Search { .. } | Location::Recent);
+    let in_archive = tab.loc.as_archive().is_some();
     let sel = tab.selected_entries();
     let has_sel = !sel.is_empty();
     let has_archive = sel.iter().any(|e| e.is_archive);
@@ -1988,11 +2274,11 @@ fn build_menubar_items_ext(
                 MenuItem::Separator,
                 MenuItem::action("trash", "Delete")
                     .with_shortcut("Del")
-                    .with_enabled(has_sel),
+                    .with_enabled(has_sel && !in_archive),
                 MenuItem::action("perm_delete", "Permanently delete")
                     .with_shortcut("Shift+Del")
                     .with_danger()
-                    .with_enabled(has_sel),
+                    .with_enabled(has_sel && !in_archive),
                 MenuItem::action("toggle_confirm_trash", "Show recycle confirmation")
                     .with_mark(if cfg.confirm_trash { MenuMark::Check } else { MenuMark::None }),
                 MenuItem::action("rename", if sel.len() > 1 { "Batch rename..." } else { "Rename" })
@@ -2157,7 +2443,7 @@ fn build_file_context_menu_raw(
             return (
                 None,
                 vec![
-                    MenuItem::action("arc_extract_all", "Extract All..."),
+                    MenuItem::action("arc_extract_all", "Extract all here..."),
                     MenuItem::Separator,
                     MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
                 ],
@@ -2168,7 +2454,7 @@ fn build_file_context_menu_raw(
             items.push(MenuItem::action("open", "Open").with_shortcut("Enter"));
         }
         items.push(MenuItem::action("arc_extract_sel", "Extract selected..."));
-        items.push(MenuItem::action("arc_extract_all", "Extract All..."));
+        items.push(MenuItem::action("arc_extract_all", "Extract all here..."));
         items.push(MenuItem::Separator);
         items.push(MenuItem::action("arc_copy", "Copy").with_shortcut("Ctrl+C").with_icon("edit-copy"));
         items.push(MenuItem::Separator);
@@ -3280,6 +3566,7 @@ fn __nfua_orig_main() {
     let mut undo_stack = UndoStack::default();
     let mut active_jobs: Vec<Arc<FileJobHandle>> = Vec::new();
     let mut pending_extract_open: Vec<(Arc<FileJobHandle>, PathBuf)> = Vec::new();
+    let mut archive_jobs: Vec<ArchiveJob> = Vec::new();
     let mut status_notice: Option<(String, Instant)> = None;
     let xkb_text = XkbTextDecoder::from_connection(&conn);
 
@@ -3405,6 +3692,89 @@ fn __nfua_orig_main() {
                 need_redraw = true;
             }
         }
+
+        // Archives that were still being read when they were opened
+        for t in tabs.iter_mut().chain(secondary_tab.as_mut()) {
+            need_redraw |= t.poll_archive(cfg.show_hidden, cfg.folders_first);
+        }
+
+        // Finished extractions from inside archives
+        let mut still_running = Vec::new();
+        for job in archive_jobs.drain(..) {
+            let Some(result) = job.take_result() else {
+                still_running.push(job);
+                continue;
+            };
+            need_redraw = true;
+            let note = match result {
+                None => Some("Cancelled".to_string()),
+                Some(Err(e)) => Some(e),
+                Some(Ok(done)) => match &job.task {
+                    ArchiveTask::ExtractTo(dest) => {
+                        undo_stack.push(UndoAction::Copy { created: done.top.clone() });
+                        Some(archive_job_note(&done, &format!("Extracted to {}", dest.display())))
+                    }
+                    ArchiveTask::Copy => {
+                        if active_jobs.is_empty() {
+                            clip_files.first().into_iter().for_each(|old| archive_fs::discard_clipboard_stage(old));
+                        }
+                        clipboard.set_file_uris(&conn, win, fs_ops::paths_to_uri_list(&done.top), false);
+                        let note = archive_job_note(&done, &format!("Copied {} item(s)", done.top.len()));
+                        clip_files = done.top;
+                        clip_is_cut = false;
+                        cut_paths.clear();
+                        Some(note)
+                    }
+                    ArchiveTask::Open => {
+                        let (file, member) = (&done.top[0], &job.members[0]);
+                        if !archive_fs::is_browsable_archive(file) {
+                            let mut repaint_arc = || {
+                                let _ = surf.present(&conn, win, gc, depth);
+                                let _ = conn.flush();
+                            };
+                            open_explorer_file(
+                                file,
+                                &conn,
+                                screen_num,
+                                win,
+                                &mut text,
+                                &mut icons,
+                                &pal,
+                                scale,
+                                &mut status_notice,
+                                &mut repaint_arc,
+                            );
+                        } else if let Some(t) = tabs
+                            .get_mut(active_tab)
+                            .into_iter()
+                            .chain(secondary_tab.as_mut())
+                            .find(|t| t.loc.as_archive().is_some_and(|(a, _)| *a == job.archive))
+                        {
+                            // An archive inside the archive: go on browsing
+                            archive_fs::register_nested(file, &job.archive, member);
+                            t.navigate_with_mapped(
+                                Location::Archive { archive_path: file.clone(), inner_dir: String::new() },
+                                cfg.show_hidden,
+                                cfg.default_view,
+                                cfg.folders_first,
+                                true,
+                                &cfg.mapped,
+                            );
+                            window_geom::set_window_title(
+                                &conn,
+                                win,
+                                &tabs[active_tab].loc.title_with_drives(&local_drives, &net_drives),
+                            );
+                        }
+                        None
+                    }
+                },
+            };
+            if let Some(note) = note {
+                status_notice = Some((note, Instant::now()));
+            }
+        }
+        archive_jobs = still_running;
 
         // Expire transient type-ahead prefix badge
         if let Some(ts) = type_ahead_ts {
@@ -3720,6 +4090,7 @@ fn __nfua_orig_main() {
                         "pid": std::process::id(),
                         "visible": visible,
                         "path": cur_path,
+                        "address": t.loc.address_text(),
                         "location": t.loc.kind_str(),
                         "view": t.view.as_str(),
                         "tabs": tabs.len(),
@@ -4618,7 +4989,7 @@ fn __nfua_orig_main() {
                                             if let Some(e) = tabs[active_tab].entries.get(idx) {
                                                 if e.is_dir {
                                                     let nt = ExplorerTab::new(
-                                                        Location::Dir(e.path.clone()),
+                                                        tabs[active_tab].loc.folder_of_entry(e),
                                                         cfg.show_hidden,
                                                         cfg.default_view,
                                                         SortBy::Name,
@@ -4703,12 +5074,7 @@ fn __nfua_orig_main() {
                                         pending_actions.push("refresh".into());
                                     } else if h.id == "addr:edit" {
                                         addr_editing = true;
-                                        let cur_s = tabs[active_tab]
-                                            .loc
-                                            .as_dir()
-                                            .map(|p| p.display().to_string())
-                                            .unwrap_or_else(|| tabs[active_tab].loc.title());
-                                        addr_edit = LineEditState::from_selected(cur_s);
+                                        addr_edit = LineEditState::from_selected(tabs[active_tab].loc.address_text());
                                         need_redraw = true;
                                     } else if h.id == "addr:drop" {
                                         let mut items: Vec<MenuItem> = Vec::new();
@@ -4767,6 +5133,16 @@ fn __nfua_orig_main() {
                                                     for e in ents.into_iter().filter(|e| e.is_dir).take(30) {
                                                         sub_items.push(MenuItem::action(
                                                             format!("goto_dir:{}", e.path.display()),
+                                                            e.name,
+                                                        ));
+                                                    }
+                                                } else if let Location::Archive { archive_path, inner_dir } = cloc {
+                                                    let ents = archive_fs::list_for_window(archive_path, inner_dir, None, SortBy::Name, false, true);
+                                                    let ents = ents.and_then(Result::ok).unwrap_or_default();
+                                                    for e in ents.into_iter().filter(|e| e.is_dir).take(30) {
+                                                        let member = e.archive_member.unwrap_or_default();
+                                                        sub_items.push(MenuItem::action(
+                                                            format!("goto_arc:{}\0{member}", archive_path.display()),
                                                             e.name,
                                                         ));
                                                     }
@@ -5857,12 +6233,7 @@ fn __nfua_orig_main() {
                                 }
                             } else if (ctrl && ks == b'l' as u32) || (alt && ks == b'd' as u32) {
                                 addr_editing = true;
-                                let cur_s = tabs[active_tab]
-                                    .loc
-                                    .as_dir()
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_else(|| tabs[active_tab].loc.title());
-                                addr_edit = LineEditState::from_selected(cur_s);
+                                addr_edit = LineEditState::from_selected(tabs[active_tab].loc.address_text());
                                 need_redraw = true;
                             } else if ctrl && ks == b'i' as u32 {
                                 tabs[active_tab].quick_filter_open = !tabs[active_tab].quick_filter_open;
@@ -5992,7 +6363,7 @@ fn __nfua_orig_main() {
                                     // Expandable folders in Details view: Right expands folder / enters children,
                                     // Left collapses expanded folder / jumps to parent folder.
                                     if tab.view == ViewMode::Details
-                                        && tab.loc.as_dir().is_some()
+                                        && tab.loc.has_tree()
                                         && !shift
                                         && (ks == XK_RIGHT || ks == XK_LEFT)
                                     {
@@ -6393,6 +6764,26 @@ fn __nfua_orig_main() {
                     let _ = surf.present(&conn, win, gc, depth);
                     let _ = conn.flush();
                 };
+                // The archive view this action is about, if it is about one
+                let pane2 = secondary_tab.as_ref().filter(|_| dual_pane && active_pane == 1);
+                let on_pane2 = matches!(act.as_str(), "open" | "trash" | "dual_copy" | "dual_move");
+                let arc_tab = pane2
+                    .filter(|t| t.loc.as_archive().is_some())
+                    .or_else(|| (pane2.is_none() || !on_pane2).then(|| &tabs[active_tab]))
+                    .filter(|t| t.loc.as_archive().is_some());
+                let act = match arc_tab.map_or(ArchiveAction::AsIs, |_| archive_action(&act)) {
+                    ArchiveAction::AsIs => act,
+                    ArchiveAction::Instead(other) => other.to_string(),
+                    ArchiveAction::ReadOnly => {
+                        status_notice = Some((ARCHIVE_READ_ONLY.into(), Instant::now()));
+                        need_redraw = true;
+                        continue;
+                    }
+                };
+                // (archive, selected members) for the `arc_*` actions
+                let arc_sel: Option<(PathBuf, Vec<String>)> = arc_tab
+                    .filter(|_| act.starts_with("arc_"))
+                    .and_then(|t| Some((t.loc.as_archive()?.0.clone(), selected_members(t))));
                 match act.as_str() {
                     "about" => {
                         dialogs_ui::show_about(&conn, screen_num, win, &mut text, scale, pal.light, &mut repaint_host);
@@ -6427,6 +6818,9 @@ fn __nfua_orig_main() {
                                 &mut search_loading,
                             );
                         } else {
+                            if let Some((archive, _)) = tabs[active_tab].loc.as_archive() {
+                                archive_fs::forget_index(archive);
+                            }
                             tabs[active_tab].reload_with_mapped(cfg.show_hidden, cfg.folders_first, &cfg.mapped);
                         }
                         need_redraw = true;
@@ -6479,11 +6873,12 @@ fn __nfua_orig_main() {
                         }
                     }
                     "new_window" => {
-                        let tgt = tabs[active_tab]
-                            .loc
-                            .as_dir()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "My PC".into());
+                        let loc = &tabs[active_tab].loc;
+                        let tgt = if loc.as_dir().is_some() || loc.as_archive().is_some() {
+                            tab_session_spec(loc).unwrap_or_default()
+                        } else {
+                            "My PC".into()
+                        };
                         spawn_new_window(&tgt);
                     }
                     "new_tab" => {
@@ -6652,7 +7047,28 @@ fn __nfua_orig_main() {
                             if let Some(ref mut tab2) = secondary_tab {
                                 let sel2: Vec<_> = tab2.selected_entries().into_iter().cloned().collect();
                                 for first in sel2 {
-                                    if first.is_dir {
+                                    let in_archive = tab2.loc.as_archive().map(|(a, _)| a.clone());
+                                    let enter = if first.is_dir {
+                                        Some(tab2.loc.folder_of_entry(&first)).filter(|l| l.as_archive().is_some())
+                                    } else {
+                                        (in_archive.is_none() && archive_fs::is_browsable_archive(&first.path)).then(|| {
+                                            Location::Archive { archive_path: first.path.clone(), inner_dir: String::new() }
+                                        })
+                                    };
+                                    if let Some(next) = enter {
+                                        tab2.navigate_with_mapped(next, cfg.show_hidden, cfg.default_view, cfg.folders_first, true, &cfg.mapped);
+                                        break;
+                                    } else if let Some(archive) = in_archive {
+                                        if let Some(why) = archive_open_refusal(&first.name) {
+                                            status_notice = Some((why, Instant::now()));
+                                            continue;
+                                        }
+                                        let members = first.archive_member.clone().into_iter().collect();
+                                        archive_jobs.push(run_archive_job(
+                                            ArchiveTask::Open, archive, members, &conn, screen_num, win, &mut text, &pal, scale,
+                                            &mut active_jobs, &mut repaint_host,
+                                        ));
+                                    } else if first.is_dir {
                                         if cfg.open_new_window {
                                             spawn_new_window(&first.path.display().to_string());
                                         } else {
@@ -6667,8 +7083,18 @@ fn __nfua_orig_main() {
                                         }
                                         break;
                                     } else {
-                                        fs_ops::record_recent_file(&first.path);
-                                        open_file_default(&first.path);
+                                        open_explorer_file(
+                                            &first.path,
+                                            &conn,
+                                            screen_num,
+                                            win,
+                                            &mut text,
+                                            &mut icons,
+                                            &pal,
+                                            scale,
+                                            &mut status_notice,
+                                            &mut repaint_host,
+                                        );
                                     }
                                 }
                                 need_redraw = true;
@@ -6724,13 +7150,15 @@ fn __nfua_orig_main() {
                                     need_redraw = true;
                                     break;
                                 } else {
-                                    match archive_fs::extract_member_for_preview(&arc_path, &member) {
-                                        Ok(extracted) => open_file_default(&extracted),
-                                        Err(e) => {
-                                            status_notice = Some((format!("Extract failed: {e}"), Instant::now()));
-                                            need_redraw = true;
-                                        }
+                                    need_redraw = true;
+                                    if let Some(why) = archive_open_refusal(&first.name) {
+                                        status_notice = Some((why, Instant::now()));
+                                        continue;
                                     }
+                                    archive_jobs.push(run_archive_job(
+                                        ArchiveTask::Open, arc_path, vec![member], &conn, screen_num, win, &mut text, &pal, scale,
+                                        &mut active_jobs, &mut repaint_host,
+                                    ));
                                 }
                             } else if tabs[active_tab].loc == Location::Network
                                 && (first.path.to_string_lossy().starts_with("smb://")
@@ -6785,88 +7213,43 @@ fn __nfua_orig_main() {
                                 window_geom::set_window_title(&conn, win, &tabs[active_tab].loc.title_with_drives(&local_drives, &net_drives));
                                 need_redraw = true;
                                 break;
-                            } else if first.is_appimage {
-                                if !fs_ops::is_executable(&first.path) {
-                                    let ok = dialogs::show_confirm_dialog(
-                                        &conn,
-                                        screen_num,
-                                        win,
-                                        &mut text,
-                                        scale,
-                                        pal.light,
-                                        &ConfirmOpts {
-                                            title: "Allow & Run AppImage",
-                                            heading: &format!("Run {}?", first.name),
-                                            body: "This AppImage is not marked executable yet. Only run AppImages from sources you trust.",
-                                            confirm_label: "Allow & Run",
-                                            cancel_label: "Cancel",
-                                            danger: false,
-                                        },
-                                        &mut repaint_host,
-                                    );
-                                    if ok && fs_ops::allow_appimage(&first.path).is_ok() {
-                                        let _ = Command::new(&first.path)
-                                            .stdin(Stdio::null())
-                                            .stdout(Stdio::null())
-                                            .stderr(Stdio::null())
-                                            .spawn();
-                                    }
-                                } else {
-                                    let _ = Command::new(&first.path)
-                                        .stdin(Stdio::null())
-                                        .stdout(Stdio::null())
-                                        .stderr(Stdio::null())
-                                        .spawn();
-                                }
-                                need_redraw = true;
-                            } else if fs_ops::is_untrusted_desktop_file(&first.path) {
-                                let ok = dialogs::show_confirm_dialog(
+                            } else {
+                                open_explorer_file(
+                                    &first.path,
                                     &conn,
                                     screen_num,
                                     win,
                                     &mut text,
+                                    &mut icons,
+                                    &pal,
                                     scale,
-                                    pal.light,
-                                    &ConfirmOpts {
-                                        title: "Untrusted Application Launcher",
-                                        heading: &format!("Launch '{}'?", first.name),
-                                        body: "This .desktop launcher is outside trusted application folders or not marked executable. Only run launchers from sources you trust.",
-                                        confirm_label: "Launch Anyway",
-                                        cancel_label: "Cancel",
-                                        danger: true,
-                                    },
+                                    &mut status_notice,
                                     &mut repaint_host,
                                 );
-                                if ok {
-                                    let _ = fs_ops::allow_appimage(&first.path);
-                                    fs_ops::record_recent_file(&first.path);
-                                    open_file_default(&first.path);
-                                }
                                 need_redraw = true;
-                            } else {
-                                fs_ops::record_recent_file(&first.path);
-                                open_file_default(&first.path);
                             }
                         }
                     }
                     "allow_run" => {
                         if let Some(first) = tabs[active_tab].selected_entries().first().cloned().cloned() {
                             if fs_ops::allow_appimage(&first.path).is_ok() {
-                                status_notice = Some((format!("Allowed {}", first.name), Instant::now()));
+                                let _ = fs_ops::launch_executable_direct(&first.path);
+                                status_notice = Some((format!("Allowed & ran {}", first.name), Instant::now()));
                                 need_redraw = true;
                             }
                         }
                     }
                     "open_new_tab" => {
-                        let dirs: Vec<PathBuf> = tabs[active_tab]
+                        let cur = &tabs[active_tab];
+                        let dirs: Vec<Location> = cur
                             .selected_entries()
                             .into_iter()
                             .filter(|e| e.is_dir)
-                            .map(|e| e.path.clone())
+                            .map(|e| cur.loc.folder_of_entry(e))
                             .collect();
                         for d in dirs {
                             tabs.push(ExplorerTab::new(
-                                Location::Dir(d),
+                                d,
                                 cfg.show_hidden,
                                 cfg.default_view,
                                 SortBy::Name,
@@ -8174,8 +8557,18 @@ fn __nfua_orig_main() {
                                             &cfg.mapped,
                                         );
                                     } else {
-                                        fs_ops::record_recent_file(&open_p);
-                                        open_file_default(&open_p);
+                                        open_explorer_file(
+                                            &open_p,
+                                            &conn,
+                                            screen_num,
+                                            win,
+                                            &mut text,
+                                            &mut icons,
+                                            &pal,
+                                            scale,
+                                            &mut status_notice,
+                                            &mut repaint_host,
+                                        );
                                     }
                                 }
                                 need_redraw = true;
@@ -8550,57 +8943,9 @@ fn __nfua_orig_main() {
                         }
                     }
                     "arc_extract_sel" => {
-                        if let Some((arc_p, inner)) = tabs[active_tab].loc.as_archive() {
-                            let arc_path = arc_p.clone();
-                            let inner_s = inner.to_string();
-                            let members: Vec<String> = tabs[active_tab]
-                                .selected_entries()
-                                .into_iter()
-                                .map(|e| e.archive_member.clone().unwrap_or_else(|| e.name.clone()))
-                                .collect();
-                            let def_dest = arc_path
-                                .parent()
-                                .unwrap_or(Path::new("/"))
-                                .display()
-                                .to_string();
-                            if !members.is_empty() {
-                                if let Some(dest_s) = dialogs_ui::show_path_prompt_dialog(
-                                    &conn,
-                                    screen_num,
-                                    win,
-                                    &mut text,
-                                    &pal,
-                                    scale,
-                                    "Extract selected...",
-                                    "Extract selected archive items to folder:",
-                                    &def_dest,
-                                    "Extract",
-                                    &mut repaint_host,
-                                ) {
-                                    let dest = PathBuf::from(dest_s);
-                                    if !fs_ops::fenced_out(&dest) {
-                                        match archive_fs::extract_archive_members_safe(&arc_path, &members, &inner_s, &dest) {
-                                            Ok(out) => status_notice = Some((format!("Extracted {} file(s)", out.len()), Instant::now())),
-                                            Err(e) => status_notice = Some((format!("Extract failed: {e}"), Instant::now())),
-                                        }
-                                    }
-                                }
-                                need_redraw = true;
-                            }
-                        }
-                    }
-                    "arc_extract_all" => {
-                        if let Some((arc_p, _)) = tabs[active_tab].loc.as_archive() {
-                            let arc_path = arc_p.clone();
-                            let stem = fs_ops::archive_stem(
-                                arc_path.file_name().and_then(|s| s.to_str()).unwrap_or("archive"),
-                            );
-                            let def_dest = arc_path
-                                .parent()
-                                .unwrap_or(Path::new("/"))
-                                .join(stem)
-                                .display()
-                                .to_string();
+                        if let Some((archive, members)) = arc_sel.filter(|(_, m)| !m.is_empty()) {
+                            let outer = archive_fs::outermost(&archive);
+                            let def_dest = outer.parent().unwrap_or(Path::new("/")).display().to_string();
                             if let Some(dest_s) = dialogs_ui::show_path_prompt_dialog(
                                 &conn,
                                 screen_num,
@@ -8608,52 +8953,78 @@ fn __nfua_orig_main() {
                                 &mut text,
                                 &pal,
                                 scale,
-                                "Extract All...",
-                                "Files will be extracted to this folder:",
+                                "Extract selected...",
+                                "Extract selected archive items to folder:",
                                 &def_dest,
                                 "Extract",
                                 &mut repaint_host,
                             ) {
                                 let dest = PathBuf::from(dest_s);
-                                if !fs_ops::fenced_out(&dest) {
-                                    let j = fs_ops::start_file_job(JobKind::Extract, vec![arc_path], dest);
-                                    std::thread::sleep(Duration::from_millis(120));
-                                    if j.active.load(Ordering::SeqCst) {
-                                        dialogs_ui::show_copy_progress_dialog(&conn, screen_num, win, &mut text, &pal, scale, &j, &mut repaint_host);
-                                    }
-                                    active_jobs.push(j);
+                                if !dest.is_absolute() {
+                                    status_notice = Some(("Type the full path of the folder".into(), Instant::now()));
+                                } else if !fs_ops::fenced_out(&dest) {
+                                    archive_jobs.push(run_archive_job(
+                                        ArchiveTask::ExtractTo(dest), archive, members, &conn, screen_num, win, &mut text, &pal,
+                                        scale, &mut active_jobs, &mut repaint_host,
+                                    ));
                                 }
                             }
                             need_redraw = true;
                         }
                     }
+                    "arc_dual_copy" => {
+                        if let Some((archive, members)) = arc_sel.filter(|(_, m)| !m.is_empty()) {
+                            match dual_pane_transfer_target(active_pane, &tabs[active_tab], secondary_tab.as_ref()) {
+                                Some(dest) if !fs_ops::fenced_out(&dest) => archive_jobs.push(run_archive_job(
+                                    ArchiveTask::ExtractTo(dest), archive, members, &conn, screen_num, win, &mut text, &pal, scale,
+                                    &mut active_jobs, &mut repaint_host,
+                                )),
+                                _ => status_notice = Some(("Opposite pane must show a folder".into(), Instant::now())),
+                            }
+                            need_redraw = true;
+                        }
+                    }
                     "arc_copy" => {
-                        if let Some((arc_p, inner)) = tabs[active_tab].loc.as_archive() {
-                            let arc_path = arc_p.clone();
-                            let inner_s = inner.to_string();
-                            let members: Vec<String> = tabs[active_tab]
-                                .selected_entries()
-                                .into_iter()
-                                .map(|e| e.archive_member.clone().unwrap_or_else(|| e.name.clone()))
-                                .collect();
-                            if !members.is_empty() {
-                                let stage = std::env::temp_dir().join(format!(
-                                    "nfua-explorer-arc-clip-{}",
-                                    std::process::id()
-                                ));
-                                let _ = fs::remove_dir_all(&stage);
-                                match archive_fs::extract_archive_members_safe(&arc_path, &members, &inner_s, &stage) {
-                                    Ok(extracted) if !extracted.is_empty() => {
-                                        clip_files = extracted.clone();
-                                        clip_is_cut = false;
-                                        cut_paths.clear();
-                                        clipboard.set_file_uris(&conn, win, fs_ops::paths_to_uri_list(&extracted), false);
-                                        status_notice = Some((format!("Copied {} item(s) from archive", extracted.len()), Instant::now()));
+                        if let Some((archive, members)) = arc_sel.filter(|(_, m)| !m.is_empty()) {
+                            archive_jobs.push(run_archive_job(
+                                ArchiveTask::Copy, archive, members, &conn, screen_num, win, &mut text, &pal, scale,
+                                &mut active_jobs, &mut repaint_host,
+                            ));
+                            need_redraw = true;
+                        }
+                    }
+                    "arc_extract_all" => {
+                        if let Some((archive, _)) = arc_sel {
+                            need_redraw = true;
+                            if let Err(bomb_err) = fs_ops::check_archive_zip_bomb(&archive) {
+                                status_notice = Some((bomb_err, Instant::now()));
+                                continue;
+                            }
+                            let outer = archive_fs::outermost(&archive);
+                            let here = outer.parent().unwrap_or(Path::new("/"));
+                            let arc_name = archive.file_name().and_then(|s| s.to_str()).unwrap_or("archive").to_string();
+                            if let Some((dest, open_when_done)) = dialogs_ui::show_extract_all_dialog(
+                                &conn,
+                                screen_num,
+                                win,
+                                &mut text,
+                                &pal,
+                                scale,
+                                &arc_name,
+                                &fs_ops::smart_extract_here_dest(&archive, here),
+                                &mut repaint_host,
+                            ) {
+                                if !fs_ops::fenced_out(&dest) {
+                                    let j = fs_ops::start_file_job(JobKind::Extract, vec![archive], dest.clone());
+                                    std::thread::sleep(Duration::from_millis(120));
+                                    if j.active.load(Ordering::SeqCst) {
+                                        dialogs_ui::show_copy_progress_dialog(&conn, screen_num, win, &mut text, &pal, scale, &j, &mut repaint_host);
                                     }
-                                    Ok(_) => status_notice = Some(("No files extracted".into(), Instant::now())),
-                                    Err(e) => status_notice = Some((format!("Archive copy failed: {e}"), Instant::now())),
+                                    if open_when_done {
+                                        pending_extract_open.push((Arc::clone(&j), dest));
+                                    }
+                                    active_jobs.push(j);
                                 }
-                                need_redraw = true;
                             }
                         }
                     }
@@ -9158,6 +9529,12 @@ fn __nfua_orig_main() {
                             apply_saved_folder_pref(&mut tabs[active_tab], cfg.folders_first);
                             window_geom::set_window_title(&conn, win, &tabs[active_tab].loc.title_with_drives(&local_drives, &net_drives));
                             need_redraw = true;
+                        } else if let Some((arc, inner)) = other.strip_prefix("goto_arc:").and_then(|r| r.split_once('\0')) {
+                            icons.cancel_pending_folder_thumbs();
+                            let loc = Location::Archive { archive_path: PathBuf::from(arc), inner_dir: inner.to_string() };
+                            tabs[active_tab].navigate_with_mapped(loc, cfg.show_hidden, cfg.default_view, cfg.folders_first, true, &cfg.mapped);
+                            window_geom::set_window_title(&conn, win, &tabs[active_tab].loc.title_with_drives(&local_drives, &net_drives));
+                            need_redraw = true;
                         } else if let Some(hi_s) = other.strip_prefix("hist:") {
                             if let Ok(hi) = hi_s.parse::<usize>() {
                                 let len = tabs[active_tab].back.len();
@@ -9289,7 +9666,8 @@ fn __nfua_orig_main() {
         let dir_debounce_pending = dir_watcher
             .as_ref()
             .is_some_and(DirWatcher::has_pending_debounce);
-        let timeout_ms = if icons.has_pending_folder_thumbs() || search_loading {
+        let archive_loading = tabs.iter().chain(secondary_tab.as_ref()).any(|t| t.archive_loading);
+        let timeout_ms = if icons.has_pending_folder_thumbs() || search_loading || archive_loading {
             25
         } else if dir_debounce_pending || !active_jobs.is_empty() || status_notice.is_some() || type_ahead_ts.is_some() {
             50
@@ -10141,7 +10519,7 @@ mod tests {
         let in_arc_m = build_file_context_menu(&arc_tab, &cfg, false, &undo);
         let mut in_arc_labels = Vec::new();
         collect_labels(&in_arc_m, &mut in_arc_labels);
-        for req in ["Open", "Extract selected...", "Extract All...", "Copy", "Properties"] {
+        for req in ["Open", "Extract selected...", "Extract all here...", "Copy", "Properties"] {
             assert!(
                 in_arc_labels.iter().any(|l| l == req),
                 "inside-archive menu missing '{req}': {in_arc_labels:?}"
@@ -10251,8 +10629,10 @@ mod tests {
 
             // Safe extraction of nested member works
             let ext_dest = root.join(format!("ext_{arc_fname}"));
-            let extracted = archive_fs::extract_archive_member_safe(arc, "docs/nested/deep.txt", &ext_dest).unwrap();
-            assert_eq!(fs::read_to_string(&extracted).unwrap(), "deep secret");
+            let job = FileJobHandle::new(JobKind::Extract, &[], &ext_dest);
+            let extract = |m: &str| archive_fs::extract_members(arc, &[m.to_string()], &ext_dest, false, &job);
+            let extracted = extract("docs/nested/deep.txt").unwrap().top;
+            assert_eq!(fs::read_to_string(&extracted[0]).unwrap(), "deep secret");
 
             // Zip-slip / path traversal attempts MUST be blocked!
             for bad in [
@@ -10263,12 +10643,135 @@ mod tests {
                 "bad\0name.txt",
             ] {
                 assert!(
-                    archive_fs::extract_archive_member_safe(arc, bad, &ext_dest).is_err(),
+                    extract(bad).is_err(),
                     "zip-slip guard failed to block '{bad}'"
                 );
             }
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_archive_history_search_sort_status_and_read_only_guard() {
+        let root = PathBuf::from(format!("/tmp/nfua-explorer-test-arcui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/docs/nested")).unwrap();
+        fs::write(root.join("src/small.txt"), b"12345").unwrap();
+        fs::write(root.join("src/large.txt"), vec![b'x'; 5000]).unwrap();
+        fs::write(root.join("src/docs/nested/small deep.txt"), b"1").unwrap();
+        let zip = |cwd: &str, out: &str, what: &[&str]| {
+            let st = Command::new("zip").args(["-q", "-r", out]).args(what).current_dir(root.join(cwd)).status();
+            assert!(st.unwrap().success());
+        };
+        zip("src", "../inner.zip", &["docs"]);
+        fs::rename(root.join("inner.zip"), root.join("src/inner.zip")).unwrap();
+        zip("src", "../bundle.zip", &["."]);
+        let arc = root.join("bundle.zip");
+        let cfg = ExplorerConfig::load();
+        let at = |inner: &str| Location::Archive { archive_path: arc.clone(), inner_dir: inner.into() };
+        let names = |t: &ExplorerTab| -> Vec<String> { t.filtered.iter().map(|&i| t.entries[i].name.clone()).collect() };
+        let row = |t: &ExplorerTab, n: &str| t.entries.iter().position(|e| e.name == n).unwrap();
+
+        // A typed address leads into the archive, and to a file in it
+        let typed = format!("{}/docs", arc.display());
+        assert_eq!(parse_target_with_drives(&typed, false, &[], &[]), (at("docs"), None));
+        assert_eq!(at("docs").address_text(), typed);
+        assert_eq!(tab_session_spec(&at("docs")), Some(typed));
+        let file = arc.join("docs/nested/small deep.txt");
+        assert_eq!(
+            parse_target_with_drives(&file.display().to_string(), false, &[], &[]),
+            (at("docs/nested"), Some(file))
+        );
+        // "Show in folder" still selects the archive itself
+        let spec = arc.display().to_string();
+        assert_eq!(parse_target_with_drives(&spec, true, &[], &[]), (Location::Dir(root.clone()), Some(arc.clone())));
+
+        // Back and forward through folders inside and outside
+        let mut tab = ExplorerTab::new(Location::Dir(root.clone()), false, ViewMode::Details, SortBy::Name, false, true);
+        tab.navigate(at(""), false, ViewMode::Details, true, true);
+        assert_eq!(names(&tab), ["docs", "inner.zip", "large.txt", "small.txt"]);
+        let docs = tab.loc.folder_of_entry(&tab.entries[0]);
+        assert_eq!(docs, at("docs"));
+        tab.navigate(docs, false, ViewMode::Details, true, true);
+        assert_eq!(tab.back, [Location::Dir(root.clone()), at("")]);
+        let prev = tab.back.pop().unwrap();
+        tab.navigate(prev, false, ViewMode::Details, true, false);
+
+        // Sorting keeps the selection; the status bar shows the size and the time
+        let small = row(&tab, "small.txt");
+        tab.selected.insert(small);
+        tab.sort = SortBy::Size;
+        tab.sort_desc = true;
+        tab.sort_preserving_selection(true);
+        assert_eq!(names(&tab)[0], "docs");
+        assert!(row(&tab, "large.txt") < row(&tab, "small.txt"));
+        assert_eq!(selected_members(&tab), ["small.txt"]);
+        let segs = status_info::segments(tab.filtered.len(), &tab.selected_entries(), None, Some(None));
+        assert_eq!(segs[..2], ["4 items", "1 item selected  5 bytes"].map(String::from));
+        assert_eq!(segs.last().unwrap(), &fs_ops::fmt_mtime(tab.selected_entries()[0].mtime));
+        tab.sort = SortBy::Name;
+        tab.sort_desc = false;
+
+        // Folders open in place
+        let d = row(&tab, "docs");
+        assert!(tab.expand_dir(d, false, true));
+        assert_eq!((tab.entries[d + 1].name.as_str(), tab.entry_depth(d + 1)), ("nested", 1));
+        tab.reload(false, true);
+        assert_eq!(names(&tab).len(), 5, "still open after a reload");
+        assert!(tab.collapse_dir(row(&tab, "docs")));
+        assert_eq!(names(&tab).len(), 4);
+
+        // Typing filters this folder, Enter looks through all of them, clearing returns
+        tab.filter = "small".into();
+        apply_tab_search(&mut tab, false, &cfg, &[], &[]);
+        assert_eq!(names(&tab), ["small.txt"]);
+        apply_tab_search(&mut tab, true, &cfg, &[], &[]);
+        assert_eq!(names(&tab), ["small deep.txt", "small.txt"]);
+        tab.reload(false, true);
+        assert_eq!(names(&tab).len(), 2, "a reload keeps the results");
+        tab.filter = "nothing like this".into();
+        apply_tab_search(&mut tab, false, &cfg, &[], &[]);
+        assert_eq!(tab.empty_message(false), "No items match your search.");
+        tab.filter.clear();
+        apply_tab_search(&mut tab, false, &cfg, &[], &[]);
+        assert_eq!(names(&tab).len(), 4);
+        assert_eq!(tab.loc, at(""));
+
+        // An archive inside the archive: Up and the breadcrumbs lead back out
+        let job = FileJobHandle::new(JobKind::Extract, &[], &root);
+        let inner = archive_fs::extract_for_preview(&arc, "inner.zip", &job).unwrap();
+        archive_fs::register_nested(&inner, &arc, "inner.zip");
+        let in_inner = Location::Archive { archive_path: inner.clone(), inner_dir: "docs".into() };
+        let crumbs: Vec<String> = render::build_breadcrumbs(&in_inner, &[], &[]).into_iter().map(|c| c.0).collect();
+        assert_eq!(crumbs[crumbs.len() - 3..], ["bundle.zip", "inner.zip", "docs"].map(String::from));
+        let top = Location::Archive { archive_path: inner, inner_dir: String::new() };
+        assert_eq!(resolve_up_for_location(&top, &[], &[]), (Some(at("")), Some(arc.join("inner.zip"))));
+        assert_eq!(tab_session_spec(&in_inner), Some(arc.display().to_string()));
+
+        // Nothing that writes reaches an archive, and Ctrl+C never offers paths that do not exist
+        for id in ["cut", "trash", "perm_delete", "rename", "paste", "new_folder", "duplicate", "dual_move", "zip_sel"] {
+            assert_eq!(archive_action(id), ArchiveAction::ReadOnly, "{id}");
+        }
+        assert_eq!(archive_action("copy"), ArchiveAction::Instead("arc_copy"));
+        for id in ["open", "nav_up", "props", "select_all", "sort:size", "refresh", "arc_extract_sel"] {
+            assert_eq!(archive_action(id), ArchiveAction::AsIs, "{id}");
+        }
+        for m in build_menubar_items("Home", &tab, &cfg, true, &UndoStack::default(), 1) {
+            if let MenuItem::Action { id, enabled, .. } = &m {
+                if ["trash", "perm_delete", "cut", "rename", "paste", "new_folder"].contains(&id.as_str()) {
+                    assert!(!enabled, "{id} is offered in an archive");
+                }
+            }
+        }
+        assert!(archive_open_refusal("Tool.AppImage").is_some() && archive_open_refusal("evil.desktop").is_some());
+        assert_eq!(archive_open_refusal("photo.png"), None);
+
+        // Errors are shown instead of an empty folder
+        fs::write(root.join("broken.zip"), b"not a zip").unwrap();
+        let bad = Location::Archive { archive_path: root.join("broken.zip"), inner_dir: String::new() };
+        tab.navigate(bad, false, ViewMode::Details, true, true);
+        assert!(tab.empty_message(false).contains("damaged"), "{}", tab.empty_message(false));
         let _ = fs::remove_dir_all(&root);
     }
 

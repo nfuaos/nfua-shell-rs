@@ -129,6 +129,57 @@ fn extract_wmclass_from_desktop_text(text: &str) -> Option<String> {
     None
 }
 
+/// `Icon=` of the desktop entry that belongs to one of `names` (binary, app name; best first).
+/// Per name: file name or `StartupWMClass`, then the program of `Exec=`, then `Name=`.
+pub fn desktop_icon_in(names: &[String], dirs: &[PathBuf]) -> Option<String> {
+    let mut entries: Vec<([String; 4], String)> = Vec::new();
+    for dir in dirs {
+        for ent in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = ent.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let field = |key: &str| {
+                text.lines()
+                    .map(str::trim)
+                    .skip_while(|l| *l != "[Desktop Entry]")
+                    .skip(1)
+                    .take_while(|l| !l.starts_with('['))
+                    .find_map(|l| l.strip_prefix(key)?.trim_start().strip_prefix('='))
+                    .map(|v| v.trim().to_string())
+                    .unwrap_or_default()
+            };
+            let icon = field("Icon");
+            if icon.is_empty() {
+                continue;
+            }
+            let prog = parse_desktop_exec(&field("Exec")).map(|(p, _)| p).unwrap_or_default();
+            let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase());
+            entries.push((
+                [
+                    stem.unwrap_or_default(),
+                    field("StartupWMClass").to_lowercase(),
+                    prog.rsplit('/').next().unwrap_or("").to_lowercase(),
+                    field("Name").to_lowercase(),
+                ],
+                icon,
+            ));
+        }
+    }
+    let names = names.iter().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty());
+    for name in names {
+        for col in 0..4 {
+            if let Some((_, icon)) = entries.iter().find(|(f, _)| f[col] == name) {
+                return Some(icon.clone());
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn desktop_search_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![paths::xdg_base(XdgKind::Data).join("applications")];
     if let Ok(xdg) = env::var("XDG_DATA_DIRS") {
@@ -335,4 +386,59 @@ pub fn apply_tray_move(
         }
         vis.retain(|x| x != id);
     }
+}
+
+/// Insertion gap (`0..=rects.len()`) under a bar-local pointer position while a tray icon is
+/// dragged over the visible icons. Works for one row, one column and a multi-column grid.
+pub fn tray_drop_gap(rects: &[[i32; 4]], lx: i32, ly: i32, vertical: bool) -> usize {
+    let single_column = vertical && tray_is_single_column(rects);
+    rects
+        .iter()
+        .filter(|[x, y, w, h]| {
+            if !vertical {
+                lx > x + w / 2
+            } else if single_column {
+                ly > y + h / 2
+            } else {
+                ly >= y + h || (ly >= *y && lx > x + w / 2)
+            }
+        })
+        .count()
+}
+
+/// Convert a visual gap into an index among the *other* icons (what `apply_tray_move` expects):
+/// the dragged icon leaves its own slot, so gaps to its right shift by one.
+pub fn tray_landing_index(gap: usize, dragged_bar_idx: Option<usize>) -> usize {
+    match dragged_bar_idx {
+        Some(own) if own < gap => gap - 1,
+        _ => gap,
+    }
+}
+
+/// Bar-local `[x, y, w, h]` of the accent drop bar, centred on the boundary at `gap`. `before` is
+/// the part just ahead of the first icon (the overflow chevron), used when no icon is visible.
+pub fn tray_drop_indicator_rect(
+    rects: &[[i32; 4]],
+    gap: usize,
+    before: [i32; 4],
+    vertical: bool,
+    thickness: i32,
+) -> [i32; 4] {
+    let t = thickness.max(1);
+    let horizontal_line = vertical && tray_is_single_column(rects);
+    // Cell next to the boundary, and whether the boundary is its far edge.
+    let ([x, y, w, h], far) = match (rects.get(gap), rects.last()) {
+        (Some(r), _) => (*r, false),
+        (None, Some(last)) => (*last, true),
+        (None, None) => (before, true),
+    };
+    if horizontal_line {
+        [x, y + if far { h } else { 0 } - t / 2, w, t]
+    } else {
+        [x + if far { w } else { 0 } - t / 2, y, t, h]
+    }
+}
+
+fn tray_is_single_column(rects: &[[i32; 4]]) -> bool {
+    rects.windows(2).all(|p| p[0][1] != p[1][1])
 }

@@ -78,6 +78,9 @@ members = [
     "apps/nfua-tray-rs",
     "apps/nfua-recorder-rs",
     "apps/nfua-pdf-rs",
+    "apps/nfua-wm-rs",
+    "apps/nfua-session-rs",
+    "apps/nfua-helperd-rs",
 ]
 
 [workspace.package]

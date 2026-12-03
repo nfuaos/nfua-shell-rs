@@ -3,6 +3,7 @@
 //! 1:1 contract parity with `nfua-lockscreen/lockscreen/main.py`
 //! and `nfua-lockscreend-rs`.
 
+use crate::idle_inhibit::IdleInhibitor;
 use crate::locker;
 use crate::settings::{self, APP, VERSION};
 use crate::x11_util::{self, SignalPipe, XGrabProbe, XssIdleProbe};
@@ -151,6 +152,7 @@ struct LockCoordinator {
     probe: Mutex<ProbeSlot>,
     sleeping: AtomicBool,
     sleep_missed: AtomicBool,
+    idle_inhibited: AtomicBool,
     lock_triggers: AtomicU64,
     unlock_triggers: AtomicU64,
     last_reason: Mutex<String>,
@@ -167,6 +169,7 @@ impl LockCoordinator {
             probe: Mutex::new(ProbeSlot::Uninit),
             sleeping: AtomicBool::new(false),
             sleep_missed: AtomicBool::new(false),
+            idle_inhibited: AtomicBool::new(false),
             lock_triggers: AtomicU64::new(0),
             unlock_triggers: AtomicU64::new(0),
             last_reason: Mutex::new(String::new()),
@@ -426,6 +429,10 @@ impl LockCoordinator {
             json!(self.sleep_missed.load(Ordering::SeqCst)),
         );
         m.insert(
+            "idle_inhibited".into(),
+            json!(self.idle_inhibited.load(Ordering::Relaxed)),
+        );
+        m.insert(
             "session_path".into(),
             json!(self
                 .session_path
@@ -666,6 +673,7 @@ pub fn run_daemon() -> i32 {
     let power_cfg_path = settings::power_config_path();
     let mut cfg_watcher = FileWatcher::new(&[cfg_path.clone(), power_cfg_path.clone()]).ok();
     let xss = XssIdleProbe::open();
+    let mut idle_inhibitor = IdleInhibitor::new();
     let test_idle_secs = settings::lock_env_var("TEST_LOCK").as_deref() == Some("1")
         && settings::lock_env_var("IDLE_SECONDS").is_some();
     let idle_unit_ms: u64 = if test_idle_secs { 1_000 } else { 60_000 };
@@ -791,15 +799,18 @@ pub fn run_daemon() -> i32 {
             let fresh_pinned = settings::idle_minutes_is_explicit(&cfg_path);
             let fresh_idle_mins =
                 settings::effective_idle_minutes_on_bus(&cfg_path, logind_bus.as_ref());
-            if fresh_idle_mins > 0
-                && !coord.lock_verified()
-                && probe.idle_ms() >= (fresh_idle_mins as u64) * idle_unit_ms
-            {
-                let xset_suppressed =
-                    !fresh_pinned && settings::xset_suppresses_idle_lock(&power_cfg_path);
-                if !xset_suppressed {
-                    coord.trigger_lock(&format!("idle {fresh_idle_mins} min"), true);
+            if fresh_idle_mins > 0 && !coord.lock_verified() {
+                let inhibit = idle_inhibitor.check(Instant::now());
+                coord.idle_inhibited.store(inhibit.any(), Ordering::Relaxed);
+                if !inhibit.any() && probe.idle_ms() >= (fresh_idle_mins as u64) * idle_unit_ms {
+                    let xset_suppressed =
+                        !fresh_pinned && settings::xset_suppresses_idle_lock(&power_cfg_path);
+                    if !xset_suppressed {
+                        coord.trigger_lock(&format!("idle {fresh_idle_mins} min"), true);
+                    }
                 }
+            } else {
+                coord.idle_inhibited.store(false, Ordering::Relaxed);
             }
         }
     }

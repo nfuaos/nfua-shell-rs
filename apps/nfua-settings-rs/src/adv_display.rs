@@ -22,6 +22,8 @@ use nfua_common_rs::config;
 use nfua_common_rs::paths::{self, XdgKind};
 
 use crate::backends;
+use crate::display_layout::Monitor;
+use crate::sys_backends;
 use crate::sysdata;
 
 pub const NO_LAG_TEXT: &str =
@@ -44,7 +46,7 @@ pub const ROW_SPECS: [(&str, &str); 18] = [
     ("scale", "Scale"),
     ("gsync", "Variable refresh (driver)"),
     ("vrr", "Variable refresh (monitor)"),
-    ("compositor", "Compositor (xfwm4)"),
+    ("compositor", "Compositor"),
     ("vsync", "Sync to VBlank (driver)"),
     ("flipping", "Allow Flipping (driver)"),
     ("gpu", "Graphics card"),
@@ -53,11 +55,12 @@ pub const ROW_SPECS: [(&str, &str); 18] = [
     ("cap", "Frame cap for games (Proton)"),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Ok,
     Warn,
     Err,
+    #[default]
     Dim,
 }
 
@@ -79,6 +82,9 @@ pub struct DisplayOutput {
     pub rotation: String,
     pub x: i32,
     pub y: i32,
+    /// Part of the framebuffer it shows: the mode size, rotated and scaled. 0 while it is off.
+    pub fb_w: u32,
+    pub fb_h: u32,
     pub width_mm: u32,
     pub height_mm: u32,
     pub name: String,
@@ -201,7 +207,7 @@ impl Default for LinkHealth {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AdvDisplayRow {
     pub key: &'static str,
     pub label: &'static str,
@@ -210,7 +216,7 @@ pub struct AdvDisplayRow {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AdvancedDisplayInfo {
     pub outputs: Vec<DisplayOutput>,
     pub backend: String,
@@ -331,7 +337,7 @@ pub fn has_nvidia_driver_and_settings() -> bool {
     nvidia_driver_present() && find_tool("nvidia-settings").is_some()
 }
 
-fn run_cmd_c(prog: &str, args: &[&str]) -> Option<(i32, String, String)> {
+pub(crate) fn run_cmd_c(prog: &str, args: &[&str]) -> Option<(i32, String, String)> {
     let exe = find_tool(prog)?;
     let out = Command::new(exe)
         .args(args)
@@ -608,8 +614,10 @@ pub fn parse_xrandr(text: &str) -> Vec<DisplayOutput> {
                     };
                     let mut x = 0;
                     let mut y = 0;
+                    let (mut fb_w, mut fb_h) = (0, 0);
                     if let Some(first_tok) = after_pri.split_whitespace().next() {
-                        if let Some((_w, _h, gx, gy)) = parse_geom_token(first_tok) {
+                        if let Some((gw, gh, gx, gy)) = parse_geom_token(first_tok) {
+                            (fb_w, fb_h) = (gw, gh);
                             x = gx;
                             y = gy;
                         }
@@ -623,6 +631,8 @@ pub fn parse_xrandr(text: &str) -> Vec<DisplayOutput> {
                         rotation,
                         x,
                         y,
+                        fb_w,
+                        fb_h,
                         width_mm,
                         height_mm,
                         name: String::new(),
@@ -825,6 +835,8 @@ fn query_nv_settings_batch(primary_output: Option<&str>) -> HashMap<String, Stri
     if let Some(out) = primary_output {
         for attr in [
             "CurrentColorSpace",
+            "CurrentColorRange",
+            "CurrentBitDepth", // newer drivers only; the others skip it
             "ColorRange",
             "Dithering",
             "CurrentDitheringDepth",
@@ -1006,15 +1018,36 @@ fn resolve_vrr_reading(
 }
 
 fn query_xfconf(channel: &str, prop: &str) -> Option<String> {
-    let (0, stdout, _) = run_cmd_c("xfconf-query", &["-c", channel, "-p", prop])? else {
+    sys_backends::xfconf_get(channel, prop).filter(|v| !v.is_empty())
+}
+
+/// `(compositor on, GTK scale)`. Both come from the old desktop's store only while that is in use;
+/// otherwise the first comes from X and nothing is asked.
+fn query_desktop_settings(
+    wm: &sys_backends::WmInfo,
+    xfconf_in_use: bool,
+    query: impl Fn(&str, &str) -> Option<String>,
+) -> (Option<bool>, Option<String>) {
+    let composited = if wm.is_own() || !xfconf_in_use {
+        Some(wm.composited)
+    } else {
+        query("xfwm4", "/general/use_compositing").map(|v| v == "true")
+    };
+    let gdk_scale = if xfconf_in_use { query("xsettings", "/Gdk/WindowScalingFactor") } else { None };
+    (composited, gdk_scale)
+}
+
+/// Rounded refresh rate of the primary monitor (the first active one without a primary).
+pub fn primary_refresh_hz() -> Option<i64> {
+    let (0, out, _) = run_cmd_c("xrandr", &["--verbose", "--current"])? else {
         return None;
     };
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    refresh_hz_of(&parse_xrandr(&out))
+}
+
+fn refresh_hz_of(outputs: &[DisplayOutput]) -> Option<i64> {
+    let rate = outputs.iter().find_map(|o| o.current.as_ref())?.rate;
+    (rate >= 1.0).then(|| rate.round() as i64)
 }
 
 fn read_scale_summary(gdk_scaling: Option<&str>) -> String {
@@ -1139,10 +1172,29 @@ fn scan_drm_connectors() -> Vec<DrmConnector> {
 // Strictly read-only HDMI SCDC (I2C_RDWR 0x0707) & DisplayPort DPCD probes
 // ---------------------------------------------------------------------------
 
+const I2C_SLAVE: libc::c_ulong = 0x0703;
 const I2C_RDWR: libc::c_ulong = 0x0707;
+const I2C_SMBUS: libc::c_ulong = 0x0720;
+const I2C_SMBUS_READ: u8 = 1;
+const I2C_SMBUS_BYTE_DATA: u32 = 2;
 const I2C_M_RD: u16 = 0x0001;
 const EDID_I2C_ADDR: u16 = 0x50;
 const SCDC_I2C_ADDR: u16 = 0x54;
+
+#[repr(C)]
+union I2cSmbusData {
+    byte: u8,
+    word: u16,
+    block: [u8; 34],
+}
+
+#[repr(C)]
+struct I2cSmbusIoctlData {
+    read_write: u8,
+    command: u8,
+    size: u32,
+    data: *mut I2cSmbusData,
+}
 
 #[repr(C)]
 struct I2cMsg {
@@ -1291,17 +1343,56 @@ fn i2c_rdwr_read(fd: libc::c_int, addr: u16, reg: u8, nbytes: usize) -> Result<V
     Ok(rbuf)
 }
 
+fn i2c_smbus_read_byte(fd: libc::c_int, addr: u16, reg: u8) -> Result<u8, i32> {
+    let rc_slave = unsafe { libc::ioctl(fd, I2C_SLAVE as _, addr as libc::c_ulong) };
+    if rc_slave < 0 {
+        return Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO));
+    }
+    let mut smbus_val = I2cSmbusData { byte: 0 };
+    let mut args = I2cSmbusIoctlData {
+        read_write: I2C_SMBUS_READ,
+        command: reg,
+        size: I2C_SMBUS_BYTE_DATA,
+        data: &mut smbus_val as *mut I2cSmbusData,
+    };
+    let rc = unsafe { libc::ioctl(fd, I2C_SMBUS as _, &mut args as *mut I2cSmbusIoctlData) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO));
+    }
+    Ok(unsafe { smbus_val.byte })
+}
+
 fn read_scdc_fd(fd: libc::c_int) -> Result<Option<ScdcReading>, i32> {
-    let ver = i2c_rdwr_read(fd, SCDC_I2C_ADDR, 0x01, 1)?;
-    if ver.first().copied() != Some(0x01) {
+    // Try combined I2C_RDWR first; on NVIDIA GPU I2C bridges SCDC (0x54) often rejects
+    // combined I2C_RDWR transactions while single-byte SMBus reads (I2C_SMBUS_BYTE_DATA) succeed.
+    let (ver_byte, use_smbus) = match i2c_rdwr_read(fd, SCDC_I2C_ADDR, 0x01, 1) {
+        Ok(v) => (v.first().copied(), false),
+        Err(rdwr_err) => match i2c_smbus_read_byte(fd, SCDC_I2C_ADDR, 0x01) {
+            Ok(b) => (Some(b), true),
+            Err(_) => return Err(rdwr_err),
+        },
+    };
+    if ver_byte != Some(0x01) {
         return Ok(None);
     }
     let mut regs = HashMap::new();
     regs.insert(0x01u8, 0x01u8);
-    for (start, len) in [(0x31u8, 1usize), (0x40, 1), (0x50, 8), (0x58, 3)] {
-        if let Ok(block) = i2c_rdwr_read(fd, SCDC_I2C_ADDR, start, len) {
-            for (off, b) in block.into_iter().enumerate() {
-                regs.insert(start.wrapping_add(off as u8), b);
+    if use_smbus {
+        for reg in [0x31u8, 0x40, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x57, 0x58, 0x59, 0x5a] {
+            if let Ok(b) = i2c_smbus_read_byte(fd, SCDC_I2C_ADDR, reg) {
+                regs.insert(reg, b);
+            }
+        }
+    } else {
+        for (start, len) in [(0x31u8, 1usize), (0x40, 1), (0x50, 8), (0x58, 3)] {
+            if let Ok(block) = i2c_rdwr_read(fd, SCDC_I2C_ADDR, start, len) {
+                for (off, b) in block.into_iter().enumerate() {
+                    regs.insert(start.wrapping_add(off as u8), b);
+                }
             }
         }
     }
@@ -1328,12 +1419,27 @@ fn open_dev_node(path: &Path, rdwr: bool) -> Result<libc::c_int, i32> {
     Ok(fd)
 }
 
+#[derive(Debug, Clone, Default)]
+struct ScdcProbe {
+    reading: Option<ScdcReading>,
+    permission_denied: bool,
+    detail: String,
+    /// The I2C bus that answered with this monitor's EDID although its SCDC registers did not.
+    edid_bus: Option<String>,
+}
+
+impl ScdcProbe {
+    fn read(reading: ScdcReading, detail: String) -> Self {
+        Self { reading: Some(reading), detail, ..Default::default() }
+    }
+}
+
 /// Strictly connector-bound HDMI SCDC probe:
 /// 1. `<conn>/scdc` sysfs fixture (if present)
 /// 2. `<conn>/ddc/i2c-dev/i2c-*`
 /// 3. GPU-PCI `<conn>/device/device/i2c-*` matched by EDID 0x50 bytes (NVIDIA DRM)
 /// Never globs arbitrary `/dev/i2c-*` buses!
-fn probe_connector_scdc(dc: &DrmConnector) -> (Option<ScdcReading>, bool, String) {
+fn probe_connector_scdc(dc: &DrmConnector) -> ScdcProbe {
     if let Ok(raw) = fs::read(dc.path.join("scdc")) {
         if !raw.is_empty() {
             let mut regs = HashMap::new();
@@ -1343,7 +1449,7 @@ fn probe_connector_scdc(dc: &DrmConnector) -> (Option<ScdcReading>, bool, String
                 }
             }
             if let Some(scdc) = parse_scdc_bytes(&regs) {
-                return (Some(scdc), false, "sysfs scdc".into());
+                return ScdcProbe::read(scdc, "sysfs scdc".into());
             }
         }
     }
@@ -1368,7 +1474,7 @@ fn probe_connector_scdc(dc: &DrmConnector) -> (Option<ScdcReading>, bool, String
                     let res = read_scdc_fd(fd);
                     unsafe { libc::close(fd); }
                     if let Ok(Some(scdc)) = res {
-                        return (Some(scdc), false, format!("/dev/{bus}"));
+                        return ScdcProbe::read(scdc, format!("/dev/{bus}"));
                     }
                 }
                 Err(e) if e == libc::EACCES || e == libc::EPERM => perm_denied = true,
@@ -1419,15 +1525,15 @@ fn probe_connector_scdc(dc: &DrmConnector) -> (Option<ScdcReading>, bool, String
                         unsafe { libc::close(fd); }
                         if matched {
                             if let Ok(Some(scdc)) = scdc_res {
-                                return (Some(scdc), false, format!("/dev/{bus} (EDID matched)"));
+                                return ScdcProbe::read(scdc, format!("/dev/{bus} (EDID matched)"));
                             }
-                            return (
-                                None,
-                                false,
-                                format!(
+                            return ScdcProbe {
+                                detail: format!(
                                     "EDID verified on /dev/{bus}; live HDMI SCDC register probe unavailable on this GPU I2C bridge (using EDID capability + pixel clock)"
                                 ),
-                            );
+                                edid_bus: Some(format!("/dev/{bus}")),
+                                ..Default::default()
+                            };
                         }
                     }
                     Err(e) if e == libc::EACCES || e == libc::EPERM => perm_denied = true,
@@ -1438,13 +1544,16 @@ fn probe_connector_scdc(dc: &DrmConnector) -> (Option<ScdcReading>, bool, String
     }
 
     if perm_denied {
-        return (
-            None,
-            true,
-            "Permission denied on connector DDC /dev/i2c-* (add user to the 'i2c' group and re-login to verify HDMI SCDC)".into(),
-        );
+        return ScdcProbe {
+            permission_denied: true,
+            detail: "Permission denied on connector DDC /dev/i2c-* (add user to the 'i2c' group and re-login to verify HDMI SCDC)".into(),
+            ..Default::default()
+        };
     }
-    (None, false, "SCDC register 0x54 unavailable on this connector".into())
+    ScdcProbe {
+        detail: "SCDC register 0x54 unavailable on this connector".into(),
+        ..Default::default()
+    }
 }
 
 /// Strictly connector-bound DisplayPort DPCD probe via `<conn>/drm_dp_aux*` (`O_RDONLY | O_NONBLOCK`).
@@ -1525,10 +1634,72 @@ fn frl_rate_info(code: u8) -> (&'static str, f64) {
     }
 }
 
+/// What the graphics driver and X report about the running signal.
+struct DriverLink<'a> {
+    mode: &'a DisplayModeEntry,
+    /// Largest data rate the signal can have in its possible bit depths.
+    stream_gbps: f64,
+    format: String,
+}
+
+/// Verify an HDMI link without its SCDC registers: the monitor answered on `bus`, the NVIDIA driver
+/// reports the same running mode as X, and the uncompressed signal fits what the EDID allows.
+/// `None` when any of this is missing or the signal only fits with compression.
+fn verify_by_driver(
+    bus: &str,
+    nv: &HashMap<String, String>,
+    caps: &EdidFacts,
+    link: &DriverLink<'_>,
+) -> Option<String> {
+    let m = link.mode;
+    let metamode = nv.get("CurrentMetaMode")?;
+    let size = format!("{}x{}", m.w, m.h);
+    let same_mode = metamode
+        .split([' ', ',', '{', '}', '='])
+        .any(|t| t == size || t.strip_prefix(&size).is_some_and(|rest| rest.starts_with(['_', '+'])));
+    let known = |key: &str| nv.get(key).is_some_and(|v| !v.is_empty());
+    if !same_mode || !known("CurrentColorSpace") || !(known("CurrentColorRange") || known("ColorRange")) {
+        return None;
+    }
+    // The bandwidth is only as sure as the pixel clock X reports.
+    if m.pixel_clock_mhz <= 0.0 {
+        return None;
+    }
+    let tmds = caps.max_tmds_mhz.map_or(0.0, |mhz| f64::from(mhz) * 0.024);
+    let frl = caps.max_frl_code.map_or(0.0, |c| frl_rate_info(c).1 * FRL_PAYLOAD_FACTOR);
+    let signal = if link.stream_gbps <= tmds {
+        "TMDS/uncompressed"
+    } else if link.stream_gbps <= frl {
+        "FRL/uncompressed"
+    } else {
+        return None;
+    };
+    let res = match (m.w, m.h) {
+        (7680, 4320) => "8K".to_string(),
+        (3840, 2160) => "4K".to_string(),
+        (2560, 1440) => "1440p".to_string(),
+        (1920, 1080) => "1080p".to_string(),
+        _ => size,
+    };
+    Some(format!(
+        "Verified via EDID ({bus}) + NVIDIA active link ({res} {}, {}, {signal})",
+        format_rate(m.rate),
+        link.format
+    ))
+}
+
+/// The driver was told at boot to send 8-bit colour over HDMI.
+fn hdmi_deep_color_off() -> bool {
+    fs::read_to_string(sys_root("/proc/cmdline"))
+        .is_ok_and(|c| c.split_whitespace().any(|t| t.replace('-', "_") == "nvidia_modeset.hdmi_deepcolor=0"))
+}
+
 fn inspect_link(
     outputs: &[DisplayOutput],
     nv: &HashMap<String, String>,
     drm_conns: &[DrmConnector],
+    deep_color_off: bool,
+    probe_scdc: impl Fn(&DrmConnector) -> ScdcProbe,
 ) -> LinkHealth {
     let primary_out = outputs
         .iter()
@@ -1623,6 +1794,10 @@ fn inspect_link(
 
     let (bpc, bpc_auto, dither_depth) = if let Some(b) = max_bpc_prop {
         (b, false, format!("{b} bpc (max)"))
+    } else if let Some(b) = nv.get("CurrentBitDepth").and_then(|v| v.parse::<u32>().ok()).filter(|b| (6..=16).contains(b)) {
+        (b, false, format!("{b} bpc"))
+    } else if deep_color_off && drm_connector_kind(out_name) == "hdmi" {
+        (8, false, "8 bpc (HDMI deep colour off)".to_string())
     } else if matches!(nv_dd, "1" | "2" | "3") {
         let (b, label) = match nv_dd {
             "1" => (6, "6 bpc"),
@@ -1683,10 +1858,23 @@ fn inspect_link(
     // Strictly connector-bound hardware link verification (HDMI SCDC or DisplayPort DPCD)
     if let Some(dc) = matched_drm {
         if dc.kind == "hdmi" {
-            let (scdc_opt, perm, detail) = probe_connector_scdc(dc);
-            permission_denied = perm;
-            verify_detail = detail;
-            if let Some(scdc) = scdc_opt {
+            let probe = probe_scdc(dc);
+            permission_denied = probe.permission_denied;
+            verify_detail = probe.detail;
+            if let (Some(bus), Some(c), Some(g)) = (&probe.edid_bus, cur, raw_gbps) {
+                let bits = if bpc_auto && bpc < 10 { format!("{bpc}–10") } else { bpc.to_string() };
+                let facts = DriverLink {
+                    mode: c,
+                    stream_gbps: g.max(raw_gbps_10.unwrap_or(g)),
+                    format: format!("{bits}-bit {color_space}"),
+                };
+                if let Some(desc) = verify_by_driver(bus, nv, &caps, &facts) {
+                    verified = true;
+                    verify_detail = format!("{desc}. The GPU's I2C bridge does not pass HDMI SCDC reads on.");
+                    hw_link_desc = desc;
+                }
+            }
+            if let Some(scdc) = probe.reading {
                 verified = true;
                 let lock_str = match scdc.lane_locks {
                     Some(true) => "all lanes locked",
@@ -2003,7 +2191,7 @@ pub fn analyze_input_lag(
 ) -> (Vec<String>, Tone, String) {
     let mut warnings = Vec::new();
     if compositor_on == Some(true) {
-        warnings.push("Compositor (xfwm4) is on: every frame waits for compositing (extra input lag).".into());
+        warnings.push("The window compositor is on: every frame waits for compositing (extra input lag).".into());
     }
     if vrr_supported && vrr_on {
         warnings.push("Variable refresh rate is on: can add latency or flicker on some panels.".into());
@@ -2079,7 +2267,7 @@ fn build_info(
     };
 
     let vrr = resolve_vrr_reading(gsync_tool, &nv, &outputs, &backend);
-    let link = inspect_link(&outputs, &nv, &drm_conns);
+    let link = inspect_link(&outputs, &nv, &drm_conns, hdmi_deep_color_off(), probe_connector_scdc);
 
     let sync_to_vblank = nv.get("SyncToVBlank").map(|v| v == "1");
     let allow_flipping = nv.get("AllowFlipping").map(|v| v == "1");
@@ -2422,10 +2610,7 @@ impl AdvancedDisplayInfo {
             let h_smi = s.spawn(query_nvidia_smi);
             let h_gsync = s.spawn(query_gsync_tool);
             let h_xfconf = s.spawn(|| {
-                let comp = query_xfconf("xfwm4", "/general/use_compositing")
-                    .map(|v| v == "true");
-                let gdk = query_xfconf("xsettings", "/Gdk/WindowScalingFactor");
-                (comp, gdk)
+                query_desktop_settings(&sys_backends::wm_info(), sys_backends::xfconf_in_use(), query_xfconf)
             });
 
             let outs = h_xrandr.join().unwrap_or_default();
@@ -2671,8 +2856,44 @@ pub fn build_nvidia_metamode(
     rebuilt.join(", ")
 }
 
+/// The metamode (as the driver reports it) in the form that can be assigned again.
+pub fn metamode_again(live_meta: &str, keep_vrr_off: bool) -> String {
+    let body = live_meta.split_once("::").map_or(live_meta, |(_, rhs)| rhs).trim();
+    if !keep_vrr_off {
+        return body.to_string();
+    }
+    let entries = split_meta_entries(body);
+    entries.iter().map(|e| ensure_entry_vrr_token(e, VRR_OFF_TOKEN)).collect::<Vec<_>>().join(", ")
+}
+
+/// Metamode for several monitors. `ViewPortIn` larger than the mode is what `xrandr --scale` does.
+/// Extra options of the live entries are kept; the driver calls them `DPY-n`, so they are found by the
+/// place of their monitor.
+pub fn build_nvidia_layout(live_meta: &str, want: &[Monitor], now: &[Monitor], keep_vrr_off: bool) -> String {
+    let body = live_meta.split_once("::").map_or(live_meta, |(_, rhs)| rhs).trim();
+    let entries = split_meta_entries(body);
+    let one = |m: &Monitor| {
+        let at = now.iter().find(|n| n.output == m.output).map(|n| (n.rect.x, n.rect.y));
+        let live = entries
+            .iter()
+            .find(|e| entry_dpy_name(e).is_some_and(|n| n.eq_ignore_ascii_case(&m.output)))
+            .or_else(|| entries.iter().find(|e| at == Some(parse_entry_pos(e))));
+        let (_, vrr, extras) = live.map(|e| parse_entry_opts(e)).unwrap_or_default();
+        let (w, h, r) = (m.w, m.h, m.rect);
+        let hz = clean_rate(m.rate).unwrap_or(m.rate.round().max(1.0) as u32);
+        let mut opts = vec![format!("ViewPortIn={}x{}", r.w, r.h), format!("ViewPortOut={w}x{h}+0+0")];
+        if m.rotation != "normal" {
+            opts.push(format!("Rotation={}", m.rotation));
+        }
+        opts.extend(if keep_vrr_off { Some(VRR_OFF_TOKEN.to_string()) } else { vrr });
+        opts.extend(extras);
+        format!("{}: {w}x{h}_{hz} @{}x{} +{}+{} {{{}}}", m.output, r.w, r.h, r.x, r.y, opts.join(", "))
+    };
+    want.iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
 fn automation_gate_error(action: &str) -> Option<String> {
-    if backends::is_sandboxed() {
+    if cfg!(test) || backends::is_sandboxed() || paths::in_test() || paths::in_automation() {
         Some(format!(
             "Dry-run: blocked {action} in automation/sandbox session."
         ))
@@ -2739,91 +2960,6 @@ pub fn apply_display_mode(
         "Applied {w} × {h} at {} on {output}.",
         format_rate(rate)
     ))
-}
-
-/// Restore the saved kept display mode (`~/.config/nfua/settings/display-mode.json`) at sign-in.
-/// Never mutates displays when `plan_only == true` or inside an automation/test session.
-pub fn apply_saved_display_mode(plan_only: bool) -> String {
-    if !plan_only {
-        if let Some(msg) = automation_gate_error("display mode restore") {
-            return format!("Refused: {msg}");
-        }
-    }
-    let path = std::env::var_os("NFUA_SETTINGS_DISPLAY_MODE")
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            nfua_common_rs::paths::config_dir("settings")
-                .unwrap_or_else(|_| nfua_common_rs::paths::home_dir().join(".config/nfua/settings"))
-                .join("display-mode.json")
-        });
-    if !path.is_file() {
-        return "No saved display mode.".into();
-    }
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(_) => return "Saved display mode could not be read; nothing changed.".into(),
-    };
-    let val: serde_json::Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(_) => return "Saved display mode is invalid JSON; nothing changed.".into(),
-    };
-    let output = match val.get("output").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-        Some(o) => o,
-        None => return "Saved display mode is incomplete; nothing changed.".into(),
-    };
-    let w = match val.get("w").and_then(|v| v.as_u64()).filter(|&n| n > 0 && n <= 16384) {
-        Some(n) => n as u32,
-        None => return "Saved display mode width is invalid; nothing changed.".into(),
-    };
-    let h = match val.get("h").and_then(|v| v.as_u64()).filter(|&n| n > 0 && n <= 16384) {
-        Some(n) => n as u32,
-        None => return "Saved display mode height is invalid; nothing changed.".into(),
-    };
-    let rate = match val.get("rate").and_then(|v| v.as_f64()).filter(|r| r.is_finite() && *r > 0.0) {
-        Some(r) => r,
-        None => return "Saved display mode refresh rate is invalid; nothing changed.".into(),
-    };
-
-    let info = AdvancedDisplayInfo::collect();
-    let Some(target) = info.outputs.iter().find(|o| o.output == output) else {
-        return format!("Saved output {output} is disconnected; nothing changed.");
-    };
-    let Some(matched) = target
-        .modes
-        .iter()
-        .filter(|m| m.w == w && m.h == h && (m.rate - rate).abs() <= 0.5)
-        .min_by(|a, b| {
-            (a.rate - rate)
-                .abs()
-                .partial_cmp(&(b.rate - rate).abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-    else {
-        return format!(
-            "Saved mode {w}x{h} at {} is not offered by {output}; nothing changed.",
-            format_rate(rate)
-        );
-    };
-    if let Some(ref cur) = target.current {
-        if cur.w == w && cur.h == h && (cur.rate - matched.rate).abs() <= 0.5 {
-            return format!(
-                "Display {output} is already at {w}x{h} at {}; nothing changed.",
-                format_rate(matched.rate)
-            );
-        }
-    }
-    if plan_only {
-        return format!(
-            "Dry run: would apply {w}x{h} at {} on {output} ({}).",
-            format_rate(matched.rate),
-            info.backend
-        );
-    }
-    match apply_display_mode(&info, output, w, h, matched.rate) {
-        Ok(msg) => msg,
-        Err(e) => format!("Display mode not applied: {e}"),
-    }
 }
 
 /// Toggle Variable Refresh Rate (`gsync` / `nvidia-settings` / `xrandr`), strictly automation-gated.
@@ -3283,6 +3419,111 @@ HDMI-0 connected primary 3840x2160+0+0 (0x1bf) normal (normal left inverted righ
             Some(v) => env::set_var("NFUA_SETTINGS_DRY_RUN", v),
             None => env::remove_var("NFUA_SETTINGS_DRY_RUN"),
         }
+    }
+
+    fn blocked_bridge_link(nv: &[(&str, &str)], edid_bus: Option<&str>, deep_color_off: bool) -> LinkHealth {
+        let outs = parse_xrandr(SAMPLE_XRANDR);
+        let nv = nv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let edid_bytes = decode_hex(SAMPLE_EDID_HEX);
+        let dc = DrmConnector {
+            connector: "HDMI-A-1".into(),
+            kind: "hdmi".into(),
+            path: PathBuf::from("/nonexistent"),
+            caps: parse_edid(&edid_bytes),
+            edid_bytes,
+        };
+        inspect_link(&outs, &nv, &[dc], deep_color_off, |_| ScdcProbe {
+            detail: "SCDC blocked".into(),
+            edid_bus: edid_bus.map(str::to_string),
+            ..Default::default()
+        })
+    }
+
+    const NV_LINK: [(&str, &str); 4] = [
+        ("CurrentMetaMode", "id=50 :: DPY-0: 3840x2160_144 @3840x2160 +0+0 {ViewPortIn=3840x2160}"),
+        ("CurrentColorSpace", "0"),
+        ("CurrentColorRange", "0"),
+        ("CurrentDitheringDepth", "0"),
+    ];
+
+    #[test]
+    fn test_blocked_i2c_bridge_is_verified_through_the_driver() {
+        let l = blocked_bridge_link(&NV_LINK, Some("/dev/i2c-5"), true);
+        assert!(l.verified);
+        assert_eq!((l.badge.as_str(), l.tone), ("Verified", Tone::Ok));
+        assert!(
+            l.summary.contains(
+                "Verified via EDID (/dev/i2c-5) + NVIDIA active link (4K 144 Hz, 8-bit RGB, FRL/uncompressed)"
+            ),
+            "{}",
+            l.summary
+        );
+        // A driver that reports the depth itself is believed.
+        let mut nv = NV_LINK.to_vec();
+        nv.push(("CurrentBitDepth", "10"));
+        assert!(blocked_bridge_link(&nv, Some("/dev/i2c-5"), false).summary.contains("10-bit RGB"));
+    }
+
+    #[test]
+    fn test_driver_verification_needs_every_source() {
+        assert!(!blocked_bridge_link(&NV_LINK, None, true).verified, "no EDID answer");
+        for skip in ["CurrentMetaMode", "CurrentColorSpace", "CurrentColorRange"] {
+            let nv: Vec<_> = NV_LINK.into_iter().filter(|(k, _)| *k != skip).collect();
+            assert!(!blocked_bridge_link(&nv, Some("/dev/i2c-5"), true).verified, "{skip}");
+        }
+        let mut nv = NV_LINK;
+        nv[0].1 = "id=51 :: DPY-0: 1920x1080_60 @1920x1080 +0+0 {}";
+        assert!(!blocked_bridge_link(&nv, Some("/dev/i2c-5"), true).verified, "driver shows another mode");
+        // 16-bit colour does not fit uncompressed: never called verified.
+        let mut nv = NV_LINK.to_vec();
+        nv.push(("CurrentBitDepth", "16"));
+        let l = blocked_bridge_link(&nv, Some("/dev/i2c-5"), false);
+        assert!(!l.verified && l.dsc_active);
+    }
+
+    #[test]
+    fn test_small_signal_is_tmds() {
+        let mode = DisplayModeEntry {
+            w: 2560, h: 1440, rate: 59.95, pixel_clock_mhz: 241.5, current: true, preferred: false,
+        };
+        let nv: HashMap<String, String> = [
+            ("CurrentMetaMode", "DPY-1: 2560x1440 @2560x1440 +0+0 {}"),
+            ("CurrentColorSpace", "0"),
+            ("ColorRange", "1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let caps = EdidFacts { max_tmds_mhz: Some(600), ..Default::default() };
+        let link = DriverLink { mode: &mode, stream_gbps: 5.8, format: "8-bit RGB".into() };
+        let text = verify_by_driver("/dev/i2c-2", &nv, &caps, &link).unwrap();
+        assert!(text.ends_with("(1440p 59.95 Hz, 8-bit RGB, TMDS/uncompressed)"), "{text}");
+    }
+
+    #[test]
+    fn test_own_window_manager_never_queries_its_channel() {
+        use std::cell::RefCell;
+        let asked = RefCell::new(Vec::new());
+        let query = |c: &str, _: &str| {
+            asked.borrow_mut().push(c.to_string());
+            Some("true".to_string())
+        };
+        let own = sys_backends::WmInfo { name: "nfua-wm".into(), composited: false };
+        assert_eq!(query_desktop_settings(&own, false, query), (Some(false), None));
+        assert!(asked.borrow().is_empty(), "nothing may start the settings daemon");
+        assert_eq!(query_desktop_settings(&own, true, query).1.as_deref(), Some("true"));
+        assert_eq!(asked.take(), ["xsettings"]);
+        let other = sys_backends::WmInfo { name: "Xfwm4".into(), composited: false };
+        assert_eq!(query_desktop_settings(&other, false, query), (Some(false), None));
+        assert!(asked.borrow().is_empty(), "nor under another window manager");
+        assert_eq!(query_desktop_settings(&other, true, query).0, Some(true));
+        assert_eq!(asked.take(), ["xfwm4", "xsettings"]);
+    }
+
+    #[test]
+    fn test_primary_refresh_rate() {
+        assert_eq!(refresh_hz_of(&parse_xrandr(SAMPLE_XRANDR)), Some(144));
+        assert_eq!(refresh_hz_of(&[]), None);
     }
 
     #[test]

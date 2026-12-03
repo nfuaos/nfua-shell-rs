@@ -631,5 +631,79 @@ fn test_actioncenter_panel_xtest_widgets_and_cli_contract() {
     xtest_click(&xconn, xroot, 200, 200);
     assert_eq!(get_stats()["visible"], Value::Bool(false), "Click outside panel must close panel");
 
+    let status = || -> Value {
+        let AskResult::Reply(s) = ipc::ask(&env.sock(), "STATUS", Duration::from_secs(1)) else {
+            panic!("STATUS failed");
+        };
+        serde_json::from_str(&s).unwrap()
+    };
+    let show = || {
+        assert_eq!(ipc::ask(&env.sock(), "SHOW", Duration::from_secs(2)), AskResult::Reply("OK".into()));
+        std::thread::sleep(Duration::from_millis(80));
+    };
+    let foreign_grab = || {
+        let g = xconn
+            .grab_pointer(
+                false,
+                xroot,
+                x11rb::protocol::xproto::EventMask::BUTTON_PRESS,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(g.status, GrabStatus::SUCCESS, "no pointer grab may be left behind");
+    };
+
+    // 6. Opened while another client still holds the pointer: the grab is taken once it is free.
+    foreign_grab();
+    show();
+    assert_eq!(status()["grab_pointer"], Value::Bool(false));
+    xconn.ungrab_pointer(x11rb::CURRENT_TIME).unwrap();
+    xconn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(status()["grab_pointer"], Value::Bool(true), "pointer grab must be retried");
+    xtest_click(&xconn, xroot, 200, 200);
+    assert_eq!(get_stats()["visible"], Value::Bool(false), "outside click after a retried grab");
+
+    // 7. Another client keeps the pointer: an outside click still closes the panel.
+    foreign_grab();
+    show();
+    xtest_click(&xconn, xroot, 200, 200);
+    assert_eq!(get_stats()["visible"], Value::Bool(false), "outside click without the grab");
+    xconn.ungrab_pointer(x11rb::CURRENT_TIME).unwrap();
+
+    // 8. The server silently drops the grab when the window is unmapped and mapped again.
+    show();
+    let geo = status()["geometry"].as_array().cloned();
+    let geo = geo.unwrap_or_else(|| get_stats()["geometry"].as_array().unwrap().clone());
+    let want: Vec<i64> = geo.iter().map(|v| v.as_i64().unwrap()).collect();
+    let panel = xconn
+        .query_tree(xroot)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .children
+        .into_iter()
+        .find(|&w| {
+            let g = xconn.get_geometry(w).unwrap().reply().unwrap();
+            let got = [g.x as i64, g.y as i64, g.width as i64, g.height as i64];
+            got[..] == want[..]
+        })
+        .expect("panel window");
+    xconn.unmap_window(panel).unwrap();
+    xconn.map_window(panel).unwrap();
+    xconn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    xtest_click(&xconn, xroot, 200, 200);
+    assert_eq!(get_stats()["visible"], Value::Bool(false), "outside click after a lost grab");
+    foreign_grab();
+    xconn.ungrab_pointer(x11rb::CURRENT_TIME).unwrap();
+    xconn.sync().unwrap();
+
     assert_eq!(ipc::ask(&env.sock(), "QUIT", Duration::from_secs(2)), AskResult::Reply("OK".into()));
 }

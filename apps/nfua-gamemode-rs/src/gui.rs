@@ -189,6 +189,9 @@ pub fn read_cpu_governor() -> String {
 }
 
 pub fn read_compositor_state() -> String {
+    if nfua_common_rs::session::nfua_wm_active() {
+        return "Disabled (low latency)".into();
+    }
     if let Ok(out) = Command::new("xfconf-query")
         .args(["-c", "xfwm4", "-p", "/general/use_compositing"])
         .output()

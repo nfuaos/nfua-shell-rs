@@ -2364,7 +2364,9 @@ pub fn launch_result(res: &ResolveResult, force_dry_run: bool) -> Result<(), Str
     }
 
     nfua_common_rs::paths::spawn_reaped(&mut cmd)
-        .map(|_| ())
+        .map(|_| {
+            nfua_common_rs::x11::notify_app_starting(nfua_common_rs::x11::app_starting_timeout_ms(&res.argv[0]));
+        })
         .map_err(|e| format!("{}: {e}", res.argv[0]))
 }
 

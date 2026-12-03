@@ -9,19 +9,20 @@
 use std::collections::VecDeque;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nfua_common_rs::paths;
 use serde_json::{json, Value};
 
 use crate::panel::CaptureState;
+use crate::replay::{self, RecorderProcess, ReplayConfig};
 use crate::settings::{self, BenchSettings, OverlaySettings};
 
 pub const MIC_NODE: &str = "nfua-overlay-mic";
@@ -172,34 +173,6 @@ pub fn snip_binary() -> Option<PathBuf> {
                 None
             }
         })
-}
-
-fn sigrtmin_n(offset: libc::c_int) -> libc::c_int {
-    libc::SIGRTMIN() + offset
-}
-
-/// Exact `gsr.py::save_signal()` mapping: seconds -> `SIGUSR1` or `SIGRTMIN + 1..6`.
-pub fn gsr_save_signal(seconds: Option<i64>, whole: i64) -> libc::c_int {
-    let Some(s) = seconds else {
-        return libc::SIGUSR1;
-    };
-    if s >= whole {
-        return libc::SIGUSR1;
-    }
-    const SAVE_SIGNALS: &[(i64, libc::c_int)] = &[
-        (10, 1),
-        (30, 2),
-        (60, 3),
-        (300, 4),
-        (600, 5),
-        (1800, 6),
-    ];
-    for &(limit, n) in SAVE_SIGNALS {
-        if s <= limit && limit < whole {
-            return sigrtmin_n(n);
-        }
-    }
-    libc::SIGUSR1
 }
 
 /// Build the exact `gpu-screen-recorder` argv matching `nfua_overlay/gsr.py::argv()`.
@@ -500,20 +473,16 @@ impl Drop for MicLoopback {
     }
 }
 
-struct GsrShared {
-    recording: bool,
-    last_err: String,
-    saved_files: VecDeque<(String, String)>,
-}
-
 struct GsrBackend {
-    child: Child,
+    proc: RecorderProcess,
     mic: Option<MicLoopback>,
     mic_open: bool,
-    replay_seconds: i64,
-    shared: Arc<(Mutex<GsrShared>, Condvar)>,
-    out_thread: Option<JoinHandle<()>>,
-    err_thread: Option<JoinHandle<()>>,
+    buffer_seconds: i64,
+    size: (u32, u32),
+    /// Where the recorder drops replays before they are moved to their final name.
+    replay_incoming: PathBuf,
+    /// Settings the buffer was started with; `None` when it was started for a recording only.
+    replay: Option<ReplayConfig>,
 }
 
 impl GsrBackend {
@@ -523,17 +492,24 @@ impl GsrBackend {
         display: &str,
         size: (u32, u32),
         mic_muted: bool,
+        replay_target: Option<&str>,
     ) -> Result<Self, String> {
-        let incoming = settings::clips_root(cfg).join(".nfua-overlay-incoming");
-        let outdir = incoming.join("replay");
-        let recdir = incoming.join("recording");
-        fs::create_dir_all(&outdir).map_err(|e| format!("create replay dir: {e}"))?;
+        // Inside the final folders, so that moving a finished clip is a rename.
+        let replay_incoming = cfg.replay.dir_path().join(".nfua-overlay-incoming");
+        let recdir = settings::clips_root(cfg)
+            .join(".nfua-overlay-incoming")
+            .join("recording");
+        fs::create_dir_all(&replay_incoming).map_err(|e| format!("create replay dir: {e}"))?;
         fs::create_dir_all(&recdir).map_err(|e| format!("create rec dir: {e}"))?;
 
         let mut tracks: Vec<String> = Vec::new();
         let mut mic_loop: Option<MicLoopback> = None;
         let mut mic_open = false;
-        if cfg.desktop_audio {
+        if replay_target.is_some() {
+            if !cfg.replay.audio.is_empty() {
+                tracks.push(cfg.replay.audio.clone());
+            }
+        } else if cfg.desktop_audio {
             tracks.push(if cfg.desktop_source.is_empty() {
                 "default_output".to_string()
             } else {
@@ -562,91 +538,13 @@ impl GsrBackend {
             }
         }
 
-        let replay_seconds = cfg.replay_seconds.max(2);
-        let argv = build_gsr_argv(cfg, size, &outdir, &recdir, &tracks, replay_seconds);
-
-        let log_dir = settings::state_dir();
-        let _ = fs::create_dir_all(&log_dir);
-        let log_path = log_dir.join("capture.log");
-        if let Ok(mut f) = File::create(&log_path) {
-            let _ = writeln!(f, "{} {}", exe.display(), argv.join(" "));
-        }
-
-        let mut cmd = Command::new(exe);
-        cmd.args(&argv)
-            .env("DISPLAY", display)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        set_pdeathsig_cmd(&mut cmd);
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn {}: {e}", exe.display()))?;
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let shared = Arc::new((
-            Mutex::new(GsrShared {
-                recording: false,
-                last_err: String::new(),
-                saved_files: VecDeque::new(),
-            }),
-            Condvar::new(),
-        ));
-
-        let recdir_str = recdir.to_string_lossy().into_owned();
-        let sh_out = Arc::clone(&shared);
-        let out_thread = stdout.map(|s| {
-            thread::spawn(move || {
-                let reader = BufReader::new(s);
-                for line in reader.lines().map_while(Result::ok) {
-                    let p = line.trim();
-                    if !p.is_empty() && p.starts_with('/') {
-                        let parent = Path::new(p)
-                            .parent()
-                            .map(|d| d.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let kind = if parent == recdir_str {
-                            "recording".to_string()
-                        } else {
-                            "replay".to_string()
-                        };
-                        if let Ok(mut g) = sh_out.0.lock() {
-                            g.saved_files.push_back((p.to_string(), kind));
-                        }
-                    }
-                }
-            })
-        });
-
-        let sh_err = Arc::clone(&shared);
-        let log_clone = log_path.clone();
-        let err_thread = stderr.map(|s| {
-            thread::spawn(move || {
-                let mut logf = OpenOptions::new().create(true).append(true).open(&log_clone).ok();
-                let reader = BufReader::new(s);
-                for line in reader.lines().map_while(Result::ok) {
-                    if let Some(ref mut f) = logf {
-                        let _ = writeln!(f, "{line}");
-                        let _ = f.flush();
-                    }
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        if let Ok(mut g) = sh_err.0.lock() {
-                            g.last_err = trimmed.to_string();
-                            if trimmed.contains("Started recording") {
-                                g.recording = true;
-                                sh_err.1.notify_all();
-                            } else if trimmed.contains("Stopped recording") {
-                                g.recording = false;
-                                sh_err.1.notify_all();
-                            }
-                        }
-                    }
-                }
-            })
-        });
+        let buffer_seconds = cfg.replay_seconds.max(2);
+        let argv = match replay_target {
+            Some(target) => {
+                replay::build_argv(cfg, target, size, &replay_incoming, &recdir, &tracks)
+            }
+            None => build_gsr_argv(cfg, size, &replay_incoming, &recdir, &tracks, buffer_seconds),
+        };
 
         let default_settle = if settings::has_recorder_override() {
             0.15f64
@@ -658,54 +556,35 @@ impl GsrBackend {
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(default_settle)
             .clamp(0.05, 5.0);
-        let deadline = Instant::now() + Duration::from_secs_f64(settle_secs);
-        while Instant::now() < deadline {
-            if let Ok(Some(st)) = child.try_wait() {
-                let err_msg = shared
-                    .0
-                    .lock()
-                    .ok()
-                    .map(|g| g.last_err.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("exit {st}"));
-                if let Some(mut m) = mic_loop {
-                    m.stop();
-                }
-                return Err(format!("gpu-screen-recorder exited: {err_msg}"));
-            }
-            thread::sleep(Duration::from_millis(30));
-        }
+        let proc = RecorderProcess::spawn(
+            exe,
+            &argv,
+            display,
+            &recdir,
+            &settings::state_dir().join("capture.log"),
+            Duration::from_secs_f64(settle_secs),
+        )?;
 
         Ok(Self {
-            child,
+            proc,
             mic: mic_loop,
             mic_open,
-            replay_seconds,
-            shared,
-            out_thread,
-            err_thread,
+            buffer_seconds,
+            size,
+            replay_incoming,
+            replay: replay_target.map(|_| cfg.replay.clone()),
         })
     }
 
     fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-    }
-
-    fn send_signal(&mut self, sig: libc::c_int) -> bool {
-        if !self.alive() {
-            return false;
-        }
-        let pid = self.child.id() as libc::pid_t;
-        unsafe { libc::kill(pid, sig) == 0 }
+        self.proc.alive()
     }
 
     fn toggle_record(&mut self, want: bool) -> bool {
-        if let Ok(g) = self.shared.0.lock() {
-            if g.recording == want {
-                return true;
-            }
+        if self.proc.is_recording() == want {
+            return true;
         }
-        if !self.send_signal(sigrtmin_n(0)) {
+        if !self.proc.signal(libc::SIGRTMIN()) {
             return false;
         }
         let confirm_secs = env::var("NFUA_OVERLAY_GSR_CONFIRM")
@@ -713,31 +592,14 @@ impl GsrBackend {
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(3.0)
             .clamp(0.3, 15.0);
-        let deadline = Instant::now() + Duration::from_secs_f64(confirm_secs);
-        let (lock, cvar) = &*self.shared;
-        let Ok(mut g) = lock.lock() else {
-            return false;
-        };
-        while g.recording != want {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            if rem.is_zero() {
-                break;
-            }
-            let (ng, _) = cvar
-                .wait_timeout(g, rem.min(Duration::from_millis(100)))
-                .unwrap_or_else(|e| e.into_inner());
-            g = ng;
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                break;
-            }
-        }
-        g.recording == want
+        self.proc
+            .wait_recording(want, Duration::from_secs_f64(confirm_secs))
     }
 
-    fn save_replay(&mut self, seconds: Option<i64>) -> bool {
-        self.send_signal(gsr_save_signal(seconds, self.replay_seconds))
+    /// Returns the length the recorder saves, or `None` when it is not running.
+    fn save_replay(&mut self, seconds: Option<i64>) -> Option<i64> {
+        let (sig, secs) = replay::save_plan(seconds, self.buffer_seconds);
+        self.proc.signal(sig).then_some(secs)
     }
 
     fn set_mic_muted(&self, muted: bool) {
@@ -752,57 +614,8 @@ impl GsrBackend {
         }
     }
 
-    fn drain_saved(&self) -> Vec<(String, String)> {
-        let Ok(mut g) = self.shared.0.lock() else {
-            return Vec::new();
-        };
-        g.saved_files.drain(..).collect()
-    }
-
     fn last_error(&self) -> String {
-        self.shared
-            .0
-            .lock()
-            .ok()
-            .map(|g| g.last_err.clone())
-            .unwrap_or_default()
-    }
-
-    fn stop(&mut self) {
-        if self.alive() {
-            let pid = self.child.id() as libc::pid_t;
-            unsafe {
-                libc::kill(pid, libc::SIGINT);
-            }
-            let deadline = Instant::now() + Duration::from_secs(4);
-            let mut exited = false;
-            while Instant::now() < deadline {
-                if matches!(self.child.try_wait(), Ok(Some(_))) {
-                    exited = true;
-                    break;
-                }
-                thread::sleep(Duration::from_millis(40));
-            }
-            if !exited {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-            }
-        }
-        if let Some(mut m) = self.mic.take() {
-            m.stop();
-        }
-        if let Some(t) = self.out_thread.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.err_thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-impl Drop for GsrBackend {
-    fn drop(&mut self) {
-        self.stop();
+        self.proc.last_error()
     }
 }
 
@@ -912,6 +725,7 @@ struct PendingClip {
     game: String,
     seconds: Option<i64>,
     started: Instant,
+    started_wall: SystemTime,
 }
 
 /// Native capture engine owned by `nfua-overlay-rs` (handles real recording, instant replay,
@@ -960,10 +774,13 @@ impl CaptureController {
     }
 
     fn clip_path(cfg: &OverlaySettings, game: &str, kind: &str) -> PathBuf {
-        let dir = settings::clips_root(cfg).join(game);
-        let suffix = if kind == "replay" { " replay" } else { "" };
-        let name = format!("{game} {}{suffix}.{}", local_stamp(), cfg.container);
-        unique_path(&dir.join(name))
+        let stamp = local_stamp();
+        if kind == "replay" {
+            let name = format!("{game} {stamp} replay.{}", cfg.replay.container);
+            return unique_path(&cfg.replay.dir_path().join(name));
+        }
+        let name = format!("{game} {stamp}.{}", cfg.container);
+        unique_path(&settings::clips_root(cfg).join(game).join(name))
     }
 
     fn ensure_gsr_or_ffmpeg(
@@ -971,7 +788,7 @@ impl CaptureController {
         cfg: &OverlaySettings,
         display: &str,
         scr: (i32, i32, u32, u32),
-        for_record_out: Option<PathBuf>,
+        out_path: PathBuf,
     ) -> Result<(), String> {
         if let Some(ref mut b) = self.backend {
             let alive = match b {
@@ -990,7 +807,7 @@ impl CaptureController {
 
         if want_gsr {
             if let Some(exe) = gsr_binary() {
-                match GsrBackend::start(&exe, cfg, display, (scr.2, scr.3), self.mic_muted) {
+                match GsrBackend::start(&exe, cfg, display, (scr.2, scr.3), self.mic_muted, None) {
                     Ok(g) => {
                         self.backend = Some(ActiveBackend::Gsr(g));
                         self.capture_start_mono = Some(Instant::now());
@@ -1009,19 +826,91 @@ impl CaptureController {
             }
         }
 
-        // Automatic ffmpeg x11grab fallback for desktop / non-GSR capture
-        if let Some(out_path) = for_record_out {
-            let ff = ffmpeg_binary().ok_or_else(|| {
-                gsr_err.unwrap_or_else(|| "neither gpu-screen-recorder nor ffmpeg is installed".into())
-            })?;
-            let fb = FfmpegBackend::start(&ff, cfg, display, scr, out_path)?;
-            self.backend = Some(ActiveBackend::Ffmpeg(fb));
-            self.capture_start_mono = Some(Instant::now());
+        // Automatic ffmpeg x11grab fallback for desktop / non-GSR recordings
+        let ff = ffmpeg_binary().ok_or_else(|| {
+            gsr_err.unwrap_or_else(|| "neither gpu-screen-recorder nor ffmpeg is installed".into())
+        })?;
+        let fb = FfmpegBackend::start(&ff, cfg, display, scr, out_path)?;
+        self.backend = Some(ActiveBackend::Ffmpeg(fb));
+        self.capture_start_mono = Some(Instant::now());
+        self.stop_when_idle = false;
+        Ok(())
+    }
+
+    /// Make sure a replay buffer runs. Never uses ffmpeg: its screen grab reads every frame back
+    /// to main memory.
+    fn ensure_replay_buffer(
+        &mut self,
+        cfg: &OverlaySettings,
+        display: &str,
+        size: (u32, u32),
+    ) -> Result<(), String> {
+        let alive = match self.backend {
+            Some(ActiveBackend::Gsr(ref mut g)) => g.alive(),
+            Some(ActiveBackend::Ffmpeg(ref mut f)) => f.alive(),
+            None => false,
+        };
+        if alive {
+            if matches!(self.backend, Some(ActiveBackend::Ffmpeg(_))) {
+                return Err("Stop the running recording first".to_string());
+            }
             self.stop_when_idle = false;
             return Ok(());
         }
+        self.backend = None;
+        let avail = replay::availability();
+        let replay::Availability::Ready(exe) = avail else {
+            return Err(avail.hint().to_string());
+        };
+        let mut why = String::new();
+        for target in cfg.replay.targets(replay::detect_encoder()) {
+            match GsrBackend::start(&exe, cfg, display, size, self.mic_muted, Some(target)) {
+                Ok(g) => {
+                    self.backend = Some(ActiveBackend::Gsr(g));
+                    self.capture_start_mono = Some(Instant::now());
+                    self.stop_when_idle = false;
+                    return Ok(());
+                }
+                Err(e) => why = e,
+            }
+        }
+        Err(why)
+    }
 
-        Err(gsr_err.unwrap_or_else(|| "gpu-screen-recorder is not installed".to_string()))
+    /// The running buffer was started with other settings and can be replaced right now.
+    pub fn replay_outdated(&self, cfg: &OverlaySettings) -> bool {
+        if !self.replay_on || self.recording || !self.pending.is_empty() {
+            return false;
+        }
+        match self.backend {
+            Some(ActiveBackend::Gsr(ref g)) => g
+                .replay
+                .as_ref()
+                .is_none_or(|r| r.differs_for_capture(&cfg.replay)),
+            _ => false,
+        }
+    }
+
+    pub fn restart_replay(
+        &mut self,
+        cfg: &OverlaySettings,
+        display: &str,
+        size: (u32, u32),
+    ) -> Result<(), String> {
+        self.backend = None;
+        self.capture_start_mono = None;
+        let res = self.ensure_replay_buffer(cfg, display, size);
+        if let Err(ref e) = res {
+            self.replay_on = false;
+            self.last_error = Some(e.clone());
+        }
+        self.seq += 1;
+        self.write_state(cfg);
+        res
+    }
+
+    pub fn saving(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     pub fn toggle_record(
@@ -1061,7 +950,7 @@ impl CaptureController {
             fs::create_dir_all(parent).map_err(|e| format!("cannot create clips folder: {e}"))?;
         }
 
-        self.ensure_gsr_or_ffmpeg(cfg, display, scr, Some(out_path.clone()))?;
+        self.ensure_gsr_or_ffmpeg(cfg, display, scr, out_path.clone())?;
 
         match self.backend {
             Some(ActiveBackend::Gsr(ref mut g)) => {
@@ -1136,6 +1025,7 @@ impl CaptureController {
                     game: game.clone(),
                     seconds: Some(took),
                     started: Instant::now(),
+                    started_wall: SystemTime::now(),
                 });
                 let _ = g.toggle_record(false);
                 if !self.replay_on {
@@ -1202,7 +1092,7 @@ impl CaptureController {
             self.write_state(cfg);
             Ok((false, json!({"replay": false})))
         } else {
-            self.ensure_gsr_or_ffmpeg(cfg, display, scr, None)?;
+            self.ensure_replay_buffer(cfg, display, (scr.2, scr.3))?;
             self.replay_on = true;
             self.last_error = None;
             self.seq += 1;
@@ -1228,38 +1118,39 @@ impl CaptureController {
         if !self.replay_on {
             return Err("Instant Replay is off".to_string());
         }
+        if self.pending.iter().any(|p| p.kind == "replay") {
+            return Err("The last replay is still being saved".to_string());
+        }
+        let buffered = self
+            .capture_start_mono
+            .map(|t| (t.elapsed().as_secs() as i64).max(1))
+            .unwrap_or(1);
         let game_name = if game.is_empty() { "Desktop" } else { game };
         let out_path = Self::clip_path(cfg, game_name, "replay");
-        match self.backend {
-            Some(ActiveBackend::Gsr(ref mut g)) => {
-                if !g.save_replay(secs) {
-                    return Err("gpu-screen-recorder is not running".to_string());
-                }
-                self.pending.push(PendingClip {
-                    kind: "replay".to_string(),
-                    out_path: out_path.clone(),
-                    game: game_name.to_string(),
-                    seconds: secs.or(Some(cfg.replay_seconds)),
-                    started: Instant::now(),
-                });
-                let wait_until = Instant::now() + Duration::from_millis(1200);
-                while Instant::now() < wait_until && !self.pending.is_empty() {
-                    self.drain_backend_files(cfg);
-                    if self.pending.is_empty() {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(40));
-                }
-                self.write_state(cfg);
-                Ok(json!({
-                    "saving": out_path.to_string_lossy(),
-                    "path": out_path.to_string_lossy(),
-                    "seconds": secs.unwrap_or(cfg.replay_seconds),
-                    "game": game_name,
-                }))
-            }
-            _ => Err("Instant Replay capture backend is not running".to_string()),
-        }
+        let Some(ActiveBackend::Gsr(ref mut g)) = self.backend else {
+            return Err("Instant Replay capture backend is not running".to_string());
+        };
+        let started_wall = SystemTime::now();
+        let Some(saved) = g.save_replay(secs) else {
+            return Err("gpu-screen-recorder is not running".to_string());
+        };
+        // Never claim more than the buffer held at this moment.
+        let seconds = saved.min(buffered);
+        self.pending.push(PendingClip {
+            kind: "replay".to_string(),
+            out_path: out_path.clone(),
+            game: game_name.to_string(),
+            seconds: Some(seconds),
+            started: Instant::now(),
+            started_wall,
+        });
+        self.write_state(cfg);
+        Ok(json!({
+            "saving": out_path.to_string_lossy(),
+            "path": out_path.to_string_lossy(),
+            "seconds": seconds,
+            "game": game_name,
+        }))
     }
 
     pub fn toggle_mic(&mut self, cfg: &OverlaySettings) -> bool {
@@ -1370,7 +1261,11 @@ impl CaptureController {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let final_dst = unique_path(dst);
+        // Replay and recording share one recorder, so the real file type is the source's.
+        let final_dst = unique_path(&match src.extension() {
+            Some(ext) => dst.with_extension(ext),
+            None => dst.to_path_buf(),
+        });
         if fs::rename(src, &final_dst).is_ok() {
             return Ok(final_dst);
         }
@@ -1380,18 +1275,34 @@ impl CaptureController {
     }
 
     fn drain_backend_files(&mut self, cfg: &OverlaySettings) {
-        let files = match self.backend {
-            Some(ActiveBackend::Gsr(ref g)) => g.drain_saved(),
-            _ => Vec::new(),
+        let Some(ActiveBackend::Gsr(ref g)) = self.backend else {
+            return;
         };
-        for (src_str, kind) in files {
-            let src = PathBuf::from(&src_str);
+        let mut files = g.proc.drain_saved();
+        if files.is_empty() {
+            // The recorder names each clip it saved; look in its folder when it stays silent.
+            let late = self
+                .pending
+                .iter()
+                .find(|p| p.kind == "replay" && p.started.elapsed() > Duration::from_secs(3));
+            files.extend(
+                late.and_then(|p| {
+                    replay::newest_clip(&g.replay_incoming, p.started_wall, Duration::from_secs(2))
+                })
+                .map(|p| (p, false)),
+            );
+        }
+        for (src, is_recording) in files {
+            if !src.is_file() {
+                continue; // already taken by the folder lookup
+            }
+            let kind = if is_recording { "recording" } else { "replay" };
             let idx = self.pending.iter().position(|p| p.kind == kind);
             let (dst, game, secs) = if let Some(i) = idx {
                 let item = self.pending.remove(i);
                 (item.out_path, item.game, item.seconds)
             } else {
-                let dst = Self::clip_path(cfg, &self.rec_game, &kind);
+                let dst = Self::clip_path(cfg, &self.rec_game, kind);
                 (dst, self.rec_game.clone(), None)
             };
             match Self::move_clip(&src, &dst) {
@@ -1433,9 +1344,18 @@ impl CaptureController {
     pub fn tick(&mut self, cfg: &OverlaySettings) -> Vec<CaptureEvent> {
         self.drain_backend_files(cfg);
 
-        // Expire stale pending saves (> 30s)
+        // A save that never arrived is an error, not a silent no-op
+        let before = self.pending.len();
         self.pending
             .retain(|p| p.started.elapsed() < Duration::from_secs(30));
+        if self.pending.len() < before {
+            if let Ok(mut q) = self.events.lock() {
+                q.push_back(CaptureEvent::Error {
+                    title: "Clip not saved".into(),
+                    message: "gpu-screen-recorder did not write the file".into(),
+                });
+            }
+        }
 
         // Stop GSR if no longer needed and all pending saves landed
         if self.stop_when_idle && !self.recording && !self.replay_on && self.pending.is_empty() {
@@ -1458,6 +1378,7 @@ impl CaptureController {
             };
             self.backend = None;
             self.capture_start_mono = None;
+            self.pending.clear();
             if self.recording || self.replay_on {
                 self.recording = false;
                 self.replay_on = false;
@@ -1497,19 +1418,26 @@ impl CaptureController {
             Some(ActiveBackend::Gsr(ref g)) => g.mic_open,
             _ => false,
         };
+        let gsr = match self.backend {
+            Some(ActiveBackend::Gsr(ref g)) => Some(g),
+            _ => None,
+        };
+        let buffer_seconds = gsr.map_or(cfg.replay_seconds, |g| g.buffer_seconds);
         let rec_secs = self
             .rec_start_mono
             .map(|t| t.elapsed().as_secs() as i64)
             .unwrap_or(0);
         let ring_secs = if self.replay_on && capturing {
             self.capture_start_mono
-                .map(|t| (t.elapsed().as_secs() as i64).min(cfg.replay_seconds))
+                .map(|t| (t.elapsed().as_secs() as i64).min(buffer_seconds))
                 .unwrap_or(0)
         } else {
             0
         };
-        let bytes_per_s = (cfg.bitrate_now() as u64) * 1_000_000 / 8;
-        let ring_bytes = (ring_secs.max(0) as u64) * bytes_per_s;
+        let ring_bytes = match gsr {
+            Some(g) if g.replay.is_some() => replay::buffered_bytes(cfg, g.size, ring_secs),
+            _ => (ring_secs.max(0) as u64) * (cfg.bitrate_now() as u64) * 1_000_000 / 8,
+        };
 
         CaptureState {
             replay: self.replay_on,
@@ -1525,6 +1453,8 @@ impl CaptureController {
             busy: !self.pending.is_empty(),
             last_saved: self.last_saved.clone(),
             last_error: self.last_error.clone(),
+            buffer_seconds,
+            recorder_pid: gsr.map(|g| g.proc.pid()),
         }
     }
 
@@ -1560,6 +1490,12 @@ impl CaptureController {
     pub fn shutdown(&mut self, cfg: &OverlaySettings) {
         if self.recording {
             let _ = self.stop_record(cfg);
+        }
+        // A replay saved just before quitting still gets its name
+        let until = Instant::now() + Duration::from_millis(1500);
+        while !self.pending.is_empty() && self.backend.is_some() && Instant::now() < until {
+            self.drain_backend_files(cfg);
+            thread::sleep(Duration::from_millis(20));
         }
         self.replay_on = false;
         self.backend = None;

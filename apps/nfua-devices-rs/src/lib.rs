@@ -12,10 +12,14 @@ mod actions;
 mod cups;
 mod dbus_ops;
 mod dialogs_ui;
+mod eject;
 mod gate;
+pub mod hotplug;
 mod hw;
+mod hwwatch;
 mod icons;
 mod phones;
+mod removable;
 mod troubleshoot;
 mod ui;
 
@@ -50,6 +54,11 @@ device, Set as default printer, Properties and Troubleshoot.
     nfua-devices --watch             stay running: \"Printer ready: NAME\" the first time a printer
                                      is announced on the network or by ipp-usb (autostarted)
     nfua-devices --watch --once      look once, notify new printers, exit
+    nfua-devices --removable [--json]     removable USB drives that can be ejected (read-only)
+    nfua-devices --eject DEV [--dry-run]  flush, unmount and power off a removable USB drive
+    nfua-devices --watch-hardware    stay running: restore the saved display mode and the default
+                                     sound output after a monitor was switched off and on
+    nfua-devices --hw-status         JSON: saved and live display mode, what would be done (read-only)
     nfua-devices --status            JSON: running, pid, visible, counts, theme
     nfua-devices --do refresh        read everything again in the open window
     nfua-devices --quit              close the open window";
@@ -155,6 +164,9 @@ fn run_watch(args: &[String]) -> i32 {
         return 0;
     }
 
+    hwwatch::spawn();
+    hotplug::spawn();
+
     // Continuous polling / Avahi watch loop
     loop {
         let st = dbus_ops::avahi_state(Duration::from_secs(3));
@@ -165,7 +177,44 @@ fn run_watch(args: &[String]) -> i32 {
     }
 }
 
-pub fn __nfua_applet_main() -> std::process::ExitCode {
+/// Hardware commands shared by `nfua-devices` and `nfua-devicesd`; `None` = not one of them.
+fn run_hardware_command(args: &[String]) -> Option<i32> {
+    match args.first()?.as_str() {
+        "--eject" => Some(eject::run_cli(&args[1..])),
+        "--removable" => {
+            let drives = removable::scan();
+            if args.iter().any(|a| a == "--json") {
+                let rows: Vec<Value> = drives.iter().map(|d| d.to_json()).collect();
+                println!("{}", Value::Array(rows));
+            } else {
+                for d in &drives {
+                    println!("{}\t{}\t{}", d.dev_path, d.title(), d.places());
+                }
+            }
+            Some(0)
+        }
+        "--watch-hardware" => Some(hwwatch::run()),
+        "--hw-status" => Some(hwwatch::print_status()),
+        _ => None,
+    }
+}
+
+/// Entry point for the resident `nfua-devicesd`: answers the hardware commands, starts the
+/// display / sound recovery thread for a resident start, then runs `printer_watcher`.
+pub fn devicesd_main(printer_watcher: fn() -> process::ExitCode) -> process::ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(code) = run_hardware_command(&args) {
+        process::exit(code);
+    }
+    let resident = args.first().is_none_or(|a| a == "--watch") && !args.iter().any(|a| a == "--once");
+    if resident {
+        hwwatch::spawn();
+        hotplug::spawn();
+    }
+    printer_watcher()
+}
+
+pub fn __nfua_applet_main() -> process::ExitCode {
     std::process::Termination::report(__nfua_orig_main())
 }
 
@@ -174,6 +223,10 @@ fn __nfua_orig_main() {
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!("{HELP}");
         return;
+    }
+
+    if let Some(code) = run_hardware_command(&args) {
+        process::exit(code);
     }
 
     let sock = ipc::socket_path(APP, false);

@@ -272,6 +272,29 @@ pub fn blit_icon_centered_alpha(
 }
 
 /// Alpha-blended crisp border stroke (`thickness` pixels) matching Qt `drawRect` with alpha `QPen`.
+/// [`ShmSurface::blend_rect`] with the same result, written so the compiler can vectorize it: selection
+/// frames and the rubber band cover many pixels per frame.
+pub fn blend_fill(surface: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, rgb: (u8, u8, u8), alpha: u8) {
+    let (sw, sh) = (surface.width() as i32, surface.height() as i32);
+    let (x0, y0, x1, y1) = (x.clamp(0, sw), y.clamp(0, sh), (x + w).clamp(0, sw), (y + h).clamp(0, sh));
+    if alpha == 0 || x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    // `255 * 255 + 127` still fits.
+    let (a, inv) = (u16::from(alpha), u16::from(255 - alpha));
+    let src = [u16::from(rgb.2) * a + 127, u16::from(rgb.1) * a + 127, u16::from(rgb.0) * a + 127, 255 * a + 127];
+    let stride = sw as usize * 4;
+    let rows = surface.pixels_mut().chunks_exact_mut(stride);
+    for row in rows.skip(y0 as usize).take((y1 - y0) as usize) {
+        for px in row[x0 as usize * 4..x1 as usize * 4].chunks_exact_mut(4) {
+            // The fourth byte stays 255: every surface here is opaque.
+            for (d, s) in px.iter_mut().zip(src) {
+                *d = ((s + u16::from(*d) * inv) / 255) as u8;
+            }
+        }
+    }
+}
+
 pub fn blend_stroke_rect(
     surface: &mut ShmSurface,
     x: i32,
@@ -440,11 +463,13 @@ pub fn draw_shortcut_arrow(
 /// Reusable scratch mask buffer for alpha-blended 3-pass soft drop shadows + ghost text!
 pub struct LabelRasterScratch {
     buf: Vec<u8>,
+    /// `(x, y, coverage)` of the inked pixels of the current line.
+    ink: Vec<(i32, i32, u8)>,
 }
 
 impl LabelRasterScratch {
     pub fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self { buf: Vec::new(), ink: Vec::new() }
     }
 
     /// Draw a centered label line with exact Python `view.py` 3-pass `rgba(0,0,0,150)` drop shadow
@@ -503,44 +528,42 @@ impl LabelRasterScratch {
         let base_dx = origin_x - pad;
         let base_dy = baseline_y - (pad + asc);
 
+        // Most of the box is empty: find the ink once, then paint only that in every pass.
+        self.ink.clear();
+        for (sy, row) in scratch.chunks_exact(sw as usize * 4).enumerate() {
+            for (sx, px) in row.chunks_exact(4).enumerate() {
+                if px[0] != 0 {
+                    self.ink.push((sx as i32, sy as i32, px[0]));
+                }
+            }
+        }
+        let ink = &self.ink;
         let blit_pass = |dst: &mut [u8], ox: i32, oy: i32, col: (u8, u8, u8), alpha_mul: u32| {
             let dx0 = base_dx + ox;
             let dy0 = base_dy + oy;
-            for sy in 0..sh as i32 {
-                let py = dy0 + sy;
-                if py < 0 || py >= bh {
+            for &(sx, sy, mask) in ink {
+                let (px, py) = (dx0 + sx, dy0 + sy);
+                if px < 0 || px >= clip_x || py < 0 || py >= bh {
                     continue;
                 }
-                let srow = (sy as usize) * (sw as usize);
-                let drow = (py as usize) * dstride;
-                for sx in 0..sw as i32 {
-                    let px = dx0 + sx;
-                    if px < 0 || px >= clip_x {
-                        continue;
-                    }
-                    let mask = scratch[(srow + sx as usize) * 4] as u32;
-                    if mask == 0 {
-                        continue;
-                    }
-                    let a = (mask * alpha_mul + 127) / 255;
-                    if a == 0 {
-                        continue;
-                    }
-                    let doff = (drow + px as usize) * 4;
-                    if a >= 255 {
-                        dst[doff] = col.2;
-                        dst[doff + 1] = col.1;
-                        dst[doff + 2] = col.0;
-                        dst[doff + 3] = 255;
-                    } else {
-                        let inv = 255 - a;
-                        dst[doff] = ((col.2 as u32 * a + dst[doff] as u32 * inv + 127) / 255) as u8;
-                        dst[doff + 1] =
-                            ((col.1 as u32 * a + dst[doff + 1] as u32 * inv + 127) / 255) as u8;
-                        dst[doff + 2] =
-                            ((col.0 as u32 * a + dst[doff + 2] as u32 * inv + 127) / 255) as u8;
-                        dst[doff + 3] = 255;
-                    }
+                let a = (u32::from(mask) * alpha_mul + 127) / 255;
+                if a == 0 {
+                    continue;
+                }
+                let doff = (py as usize * dstride + px as usize) * 4;
+                if a >= 255 {
+                    dst[doff] = col.2;
+                    dst[doff + 1] = col.1;
+                    dst[doff + 2] = col.0;
+                    dst[doff + 3] = 255;
+                } else {
+                    let inv = 255 - a;
+                    dst[doff] = ((col.2 as u32 * a + dst[doff] as u32 * inv + 127) / 255) as u8;
+                    dst[doff + 1] =
+                        ((col.1 as u32 * a + dst[doff + 1] as u32 * inv + 127) / 255) as u8;
+                    dst[doff + 2] =
+                        ((col.0 as u32 * a + dst[doff + 2] as u32 * inv + 127) / 255) as u8;
+                    dst[doff + 3] = 255;
                 }
             }
         };

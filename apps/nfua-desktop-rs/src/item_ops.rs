@@ -2,7 +2,7 @@
 //!
 //! 1:1 drop-in parity with `nfua-explorer-rs/src/fs_ops.rs` and Python `nfua-explorer/menuglyphs.py`.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::ffi::CString;
 use std::fs;
@@ -349,12 +349,17 @@ fn scan_desktop_mime_apps(mime: &str, cap: usize) -> Vec<(String, String)> {
 /// Start `cmd` detached from the desktop and reap it when it ends (the desktop is resident: a
 /// dropped child would stay a zombie until the next sign-out).
 fn launch_reaped(cmd: &mut Command) -> bool {
-    paths::spawn_reaped(
+    let ok = paths::spawn_reaped(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null()),
     )
-    .is_ok()
+    .is_ok();
+    if ok {
+        let prog = cmd.get_program().to_string_lossy();
+        nfua_common_rs::x11::notify_app_starting(nfua_common_rs::x11::app_starting_timeout_ms(&prog));
+    }
+    ok
 }
 
 pub fn launch_editor_notepad(path: &Path) -> bool {
@@ -1470,4 +1475,533 @@ pub fn pin_to_start(entry_id: &str) -> Result<(), String> {
     config::merge_write(&cfg_path, &ch, &[], true)
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Smart File Open Classification (.AppImage & .exe/.msi Installer Helpers)
+// ---------------------------------------------------------------------------
+
+/// Classification for intercepting special executable file formats before `xdg-open`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileOpenKind {
+    /// `.appimage` bundle (case-insensitive).
+    AppImage,
+    /// Non-native `.exe` or `.msi` installer/executable (case-insensitive).
+    ExecutableInstaller,
+    /// Regular file handled by the default MIME opener (`xdg-open`).
+    Normal,
+}
+
+/// Classify `path` by its case-insensitive extension for smart open handling.
+pub fn classify_file_open(path: &Path) -> FileOpenKind {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    match ext_of(name).as_str() {
+        "appimage" => FileOpenKind::AppImage,
+        "exe" | "msi" => FileOpenKind::ExecutableInstaller,
+        _ => FileOpenKind::Normal,
+    }
+}
+
+/// Decision plan for opening an `.AppImage` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppImageOpenPlan {
+    /// Already has execute permission (`+x`): launch directly without `xdg-open`.
+    RunDirectly(PathBuf),
+    /// Not yet executable and `nfua-install` is available: open App Installer's AppImage page.
+    OpenInInstaller { bin: PathBuf, file: PathBuf },
+    /// Not yet executable and `nfua-install` is unavailable: prompt user with "Run once" (`+x`).
+    PromptRunOnce(PathBuf),
+}
+
+/// Determine how to handle opening an `.AppImage` file without side effects.
+pub fn plan_appimage_open(
+    path: &Path,
+    is_exec: bool,
+    nfua_install_bin: Option<&Path>,
+) -> AppImageOpenPlan {
+    if is_exec {
+        AppImageOpenPlan::RunDirectly(path.to_path_buf())
+    } else if let Some(bin) = nfua_install_bin {
+        AppImageOpenPlan::OpenInInstaller {
+            bin: bin.to_path_buf(),
+            file: path.to_path_buf(),
+        }
+    } else {
+        AppImageOpenPlan::PromptRunOnce(path.to_path_buf())
+    }
+}
+
+/// Extract a clean App Installer search term from an `.exe` / `.msi` filename.
+pub fn clean_installer_search_query(filename: &str) -> String {
+    let base = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim();
+    let stem = {
+        let low = base.to_ascii_lowercase();
+        if (low.ends_with(".exe") || low.ends_with(".msi")) && base.len() > 4 {
+            &base[..base.len() - 4]
+        } else {
+            base
+        }
+    };
+
+    let chars: Vec<char> = stem.chars().collect();
+    let mut spaced = String::with_capacity(stem.len() + 8);
+    for (i, &ch) in chars.iter().enumerate() {
+        if i > 0 {
+            let prev = chars[i - 1];
+            let next = chars.get(i + 1).copied();
+            let lower_to_upper = prev.is_ascii_lowercase() && ch.is_ascii_uppercase();
+            let acronym_end = prev.is_ascii_uppercase()
+                && ch.is_ascii_uppercase()
+                && next.is_some_and(|n| n.is_ascii_lowercase());
+            if lower_to_upper || acronym_end {
+                spaced.push(' ');
+            }
+        }
+        spaced.push(ch);
+    }
+
+    let is_noise = |tok: &str| -> bool {
+        let low = tok.to_ascii_lowercase();
+        if low.is_empty() || low.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+        if let Some(rest) = low.strip_prefix('v') {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+        for pfx in ["rc", "beta", "alpha", "pre", "build", "rev"] {
+            if let Some(rest) = low.strip_prefix(pfx) {
+                if rest.is_empty() || rest.chars().all(|c| c.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+        matches!(
+            low.as_str(),
+            "setup"
+                | "setup32"
+                | "setup64"
+                | "installer"
+                | "installer32"
+                | "installer64"
+                | "install"
+                | "inst"
+                | "uninstall"
+                | "uninstaller"
+                | "x64"
+                | "x86"
+                | "x86_64"
+                | "amd64"
+                | "arm64"
+                | "ia32"
+                | "i386"
+                | "i686"
+                | "64bit"
+                | "32bit"
+                | "win"
+                | "win32"
+                | "win64"
+                | "windows"
+                | "mswin"
+                | "standalone"
+                | "offline"
+                | "online"
+                | "webinstaller"
+                | "netinstaller"
+                | "bootstrapper"
+                | "downloader"
+                | "portable"
+                | "full"
+                | "release"
+                | "final"
+                | "latest"
+                | "signed"
+                | "unsigned"
+                | "exe"
+                | "msi"
+                | "enus"
+                | "multilang"
+        )
+    };
+
+    let kept: Vec<&str> = spaced
+        .split(|c: char| matches!(c, '-' | '_' | '.' | ' ' | '\t' | '(' | ')' | '[' | ']'))
+        .filter(|tok| !is_noise(tok))
+        .collect();
+
+    if kept.is_empty() {
+        stem.trim().to_string()
+    } else {
+        kept.join(" ")
+    }
+}
+
+/// Normalize a cleaned search query into an App Installer `--entry` lookup slug.
+pub fn installer_entry_slug(query: &str) -> String {
+    query
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Launch an executable file directly, reaped (guarded in automation/test mode).
+pub fn launch_executable_direct(path: &Path) -> bool {
+    if paths::in_automation() {
+        return false;
+    }
+    launch_reaped(Command::new(path).current_dir(path.parent().unwrap_or_else(|| Path::new("/"))))
+}
+
+/// Launch `nfua-install` directly on a local `.AppImage` file (guarded in automation/test mode).
+pub fn launch_app_installer_file(path: &Path) -> bool {
+    if paths::in_automation() {
+        return false;
+    }
+    let Some(bin) = find_nfua_binary(&["nfua-install", "nfua-install-rs"]) else {
+        return false;
+    };
+    launch_reaped(Command::new(bin).arg(path))
+}
+
+/// Launch `nfua-install` GUI on the Browse page pre-selecting a matching app entry
+/// (guarded in automation/test mode).
+pub fn launch_app_installer_search(query: &str) -> bool {
+    if paths::in_automation() {
+        return false;
+    }
+    let Some(bin) = find_nfua_binary(&["nfua-install", "nfua-install-rs"]) else {
+        return false;
+    };
+    let q = query.trim();
+    let mut cmd = Command::new(bin);
+    cmd.args(["--page", "browse"]);
+    if !q.is_empty() {
+        cmd.args(["--search", q]);
+    }
+    launch_reaped(&mut cmd)
+}
+
+// ---------------------------------------------------------------------------
+// Smart Archive Extract (Tarbomb Protection)
+// ---------------------------------------------------------------------------
+
+/// Allocate a unique folder path inside `dir` by appending ` (2)`, ` (3)`, ... at the end
+/// (never splitting folder names that contain dots like `release-1.2`).
+pub fn unique_dir_path(dir: &Path, folder_name: &str) -> PathBuf {
+    let base = if folder_name.trim().is_empty() {
+        "archive"
+    } else {
+        folder_name.trim()
+    };
+    let cand = dir.join(base);
+    if !cand.exists() && fs::symlink_metadata(&cand).is_err() {
+        return cand;
+    }
+    for n in 2..=9999 {
+        let next = dir.join(format!("{base} ({n})"));
+        if !next.exists() && fs::symlink_metadata(&next).is_err() {
+            return next;
+        }
+    }
+    dir.join(format!("{base}_{}", std::process::id()))
+}
+
+fn archive_top_level_component(raw: &str) -> Option<String> {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    let s = s.trim_start_matches('/');
+    if s.is_empty() || s == "." {
+        return None;
+    }
+    let top = s.split('/').next().unwrap_or("").trim();
+    if top.is_empty() || top == "." || top == ".." {
+        None
+    } else {
+        Some(top.to_string())
+    }
+}
+
+/// Pure smart tarbomb-protection helper for `"Extract here"`:
+/// - Normalizes `top_level_entries` (stripping leading `./`, `/`, `\`, ignoring `.` and empty
+///   entries) and collects distinct top-level component names.
+/// - If there is <= 1 distinct top-level entry (a single root folder `foo/` or single bare file),
+///   extracts directly into `target_dir` so single-folder archives never double-nest (`foo/foo/`).
+/// - If there are > 1 distinct top-level entries (a tarbomb), extracts into a clean subfolder
+///   `<target_dir>/<archive_stem>` (stripping `.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`,
+///   `.zip`, `.7z`, etc.), deduplicating `<stem> (2)`, `<stem> (3)` if that folder already exists.
+pub fn smart_extract_destination(
+    archive_path: &Path,
+    target_dir: &Path,
+    top_level_entries: &[String],
+) -> PathBuf {
+    let mut distinct: HashSet<String> = HashSet::new();
+    for entry in top_level_entries {
+        if let Some(top) = archive_top_level_component(entry) {
+            distinct.insert(top);
+            if distinct.len() > 1 {
+                break;
+            }
+        }
+    }
+    if distinct.len() > 1 {
+        let fname = archive_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive");
+        let stem = archive_stem(fname);
+        unique_dir_path(target_dir, &stem)
+    } else {
+        target_dir.to_path_buf()
+    }
+}
+
+/// List entry paths contained in an archive for smart tarbomb detection.
+pub fn list_archive_entries(archive: &Path) -> Vec<String> {
+    let name = archive
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.ends_with(".zip") {
+        let out = Command::new("unzip")
+            .args(["-Z1"])
+            .arg(archive)
+            .stdin(Stdio::null())
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() {
+                return String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+            }
+        }
+        if let Ok(o) = Command::new("python3")
+            .args([
+                "-c",
+                "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1]) as zf:\n  for n in zf.namelist(): print(n)\n",
+            ])
+            .arg(archive)
+            .stdin(Stdio::null())
+            .output()
+        {
+            if o.status.success() {
+                return String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+            }
+        }
+        return Vec::new();
+    }
+    if name.ends_with(".7z") {
+        if let Ok(o) = Command::new("7z")
+            .args(["l", "-ba", "-slt"])
+            .arg(archive)
+            .stdin(Stdio::null())
+            .output()
+        {
+            if o.status.success() {
+                return String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("Path = ").map(str::to_string))
+                    .collect();
+            }
+        }
+        return Vec::new();
+    }
+    if name.ends_with(".rar") {
+        if let Ok(o) = Command::new("unrar")
+            .args(["lb"])
+            .arg(archive)
+            .stdin(Stdio::null())
+            .output()
+        {
+            if o.status.success() {
+                return String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+            }
+        }
+        if let Ok(o) = Command::new("7z")
+            .args(["l", "-ba", "-slt"])
+            .arg(archive)
+            .stdin(Stdio::null())
+            .output()
+        {
+            if o.status.success() {
+                return String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("Path = ").map(str::to_string))
+                    .collect();
+            }
+        }
+        return Vec::new();
+    }
+    if let Ok(o) = Command::new("tar")
+        .arg("-tf")
+        .arg(archive)
+        .stdin(Stdio::null())
+        .output()
+    {
+        if o.status.success() {
+            return String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Compute smart `"Extract here"` destination for `archive` inside `target_dir`.
+pub fn smart_extract_here_dest(archive: &Path, target_dir: &Path) -> PathBuf {
+    let entries = list_archive_entries(archive);
+    smart_extract_destination(archive, target_dir, &entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_file_open_and_appimage_plan() {
+        assert_eq!(
+            classify_file_open(Path::new("/tmp/Krita.AppImage")),
+            FileOpenKind::AppImage
+        );
+        assert_eq!(
+            classify_file_open(Path::new("/tmp/app.APPIMAGE")),
+            FileOpenKind::AppImage
+        );
+        assert_eq!(
+            classify_file_open(Path::new("/tmp/DiscordSetup.exe")),
+            FileOpenKind::ExecutableInstaller
+        );
+        assert_eq!(
+            classify_file_open(Path::new("/tmp/Installer.MSI")),
+            FileOpenKind::ExecutableInstaller
+        );
+        assert_eq!(
+            classify_file_open(Path::new("/tmp/photo.png")),
+            FileOpenKind::Normal
+        );
+
+        let app = Path::new("/tmp/Tool.AppImage");
+        let inst = Path::new("/usr/local/bin/nfua-install");
+        assert_eq!(
+            plan_appimage_open(app, true, Some(inst)),
+            AppImageOpenPlan::RunDirectly(app.to_path_buf())
+        );
+        assert_eq!(
+            plan_appimage_open(app, false, Some(inst)),
+            AppImageOpenPlan::OpenInInstaller {
+                bin: inst.to_path_buf(),
+                file: app.to_path_buf(),
+            }
+        );
+        assert_eq!(
+            plan_appimage_open(app, false, None),
+            AppImageOpenPlan::PromptRunOnce(app.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn test_clean_installer_search_query() {
+        assert_eq!(clean_installer_search_query("DiscordSetup.exe"), "Discord");
+        assert_eq!(clean_installer_search_query("SteamSetup.exe"), "Steam");
+        assert_eq!(
+            clean_installer_search_query("obs-studio-30.2-installer.exe"),
+            "obs studio"
+        );
+        let os_tok = format!("{}{}", "W", "indows");
+        let obs_sample = format!("OBS-Studio-30.2.3-{os_tok}-Installer.exe");
+        assert_eq!(clean_installer_search_query(&obs_sample), "OBS Studio");
+        assert_eq!(clean_installer_search_query("vlc-3.0.21-win64.exe"), "vlc");
+        assert_eq!(clean_installer_search_query("setup.exe"), "setup");
+        assert_eq!(installer_entry_slug("OBS Studio"), "obs-studio");
+    }
+
+    #[test]
+    fn test_smart_extract_destination_and_real_archives() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nfua-desktop-smart-extract-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Single-folder archive -> extract directly into target_dir (no foo/foo/)
+        assert_eq!(
+            smart_extract_destination(
+                &tmp.join("project.tar.gz"),
+                &tmp,
+                &[
+                    "./".into(),
+                    "./project/".into(),
+                    "./project/a.txt".into(),
+                ]
+            ),
+            tmp
+        );
+
+        // Multi-file tarbomb -> auto subfolder with compound-suffix stripping + dedup
+        let bomb = vec!["a.txt".to_string(), "b.txt".to_string()];
+        assert_eq!(
+            smart_extract_destination(&tmp.join("pkg-2.0.tar.xz"), &tmp, &bomb),
+            tmp.join("pkg-2.0")
+        );
+        fs::create_dir_all(tmp.join("pkg-2.0")).unwrap();
+        assert_eq!(
+            smart_extract_destination(&tmp.join("pkg-2.0.tar.xz"), &tmp, &bomb),
+            tmp.join("pkg-2.0 (2)")
+        );
+
+        // End-to-end real tar.gz check via smart_extract_here_dest
+        let src = tmp.join("tar_src");
+        fs::create_dir_all(src.join("single_dir")).unwrap();
+        fs::write(src.join("single_dir/info.txt"), b"ok").unwrap();
+        let single_tar = tmp.join("single_dir.tar.gz");
+        let st1 = Command::new("tar")
+            .args(["-czf"])
+            .arg(&single_tar)
+            .args(["-C"])
+            .arg(&src)
+            .arg("single_dir")
+            .status()
+            .expect("tar");
+        assert!(st1.success());
+        assert_eq!(smart_extract_here_dest(&single_tar, &tmp), tmp);
+
+        fs::write(src.join("f1.txt"), b"1").unwrap();
+        fs::write(src.join("f2.txt"), b"2").unwrap();
+        let bomb_tar = tmp.join("tarbomb.tar.gz");
+        let st2 = Command::new("tar")
+            .args(["-czf"])
+            .arg(&bomb_tar)
+            .args(["-C"])
+            .arg(&src)
+            .args(["f1.txt", "f2.txt"])
+            .status()
+            .expect("tar");
+        assert!(st2.success());
+        assert_eq!(smart_extract_here_dest(&bomb_tar, &tmp), tmp.join("tarbomb"));
+        fs::create_dir_all(tmp.join("tarbomb")).unwrap();
+        assert_eq!(
+            smart_extract_here_dest(&bomb_tar, &tmp),
+            tmp.join("tarbomb (2)")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

@@ -261,16 +261,37 @@ fn rss_kb() -> u64 {
 
 struct PanelGrab<'a> {
     conn: &'a RustConnection,
+    win: Window,
     kbd: bool,
     ptr: bool,
 }
 
+/// Re-check interval while both grabs are held: the server drops a grab without any event when the
+/// panel window is briefly unmapped, e.g. when the window manager switches compositing.
+const GRAB_VERIFY: Duration = Duration::from_millis(250);
+/// Retry interval while another client still holds the pointer (the click that opened the panel).
+const GRAB_RETRY: Duration = Duration::from_millis(15);
+const GRAB_RETRY_KBD: Duration = Duration::from_millis(100);
+
 impl<'a> PanelGrab<'a> {
     fn acquire(conn: &'a RustConnection, win: Window) -> Self {
-        let kbd = conn
+        let mut g = Self {
+            conn,
+            win,
+            kbd: false,
+            ptr: false,
+        };
+        g.refresh();
+        g
+    }
+
+    /// (Re-)take both grabs. Grabbing again while already holding them is a harmless no-op.
+    fn refresh(&mut self) {
+        self.kbd = self
+            .conn
             .grab_keyboard(
                 true,
-                win,
+                self.win,
                 x11rb::CURRENT_TIME,
                 GrabMode::ASYNC,
                 GrabMode::ASYNC,
@@ -278,10 +299,11 @@ impl<'a> PanelGrab<'a> {
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some_and(|r| r.status == GrabStatus::SUCCESS);
-        let ptr = conn
+        self.ptr = self
+            .conn
             .grab_pointer(
                 true,
-                win,
+                self.win,
                 EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
                 GrabMode::ASYNC,
                 GrabMode::ASYNC,
@@ -292,24 +314,40 @@ impl<'a> PanelGrab<'a> {
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some_and(|r| r.status == GrabStatus::SUCCESS);
-        let _ = conn.flush();
-        Self { conn, kbd, ptr }
+        let _ = self.conn.flush();
+    }
+
+    fn next_check(&self) -> Duration {
+        match (self.ptr, self.kbd) {
+            (false, _) => GRAB_RETRY,
+            (true, false) => GRAB_RETRY_KBD,
+            (true, true) => GRAB_VERIFY,
+        }
     }
 }
 
 impl Drop for PanelGrab<'_> {
     fn drop(&mut self) {
-        if self.ptr {
-            let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
-        }
-        if self.kbd {
-            let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
-        }
+        // Unconditional: releasing a grab this client does not hold has no effect.
+        let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+        let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
         let _ = self
             .conn
             .allow_events(Allow::ASYNC_BOTH, x11rb::CURRENT_TIME);
         let _ = self.conn.flush();
     }
+}
+
+/// True when a button press lies outside the panel, all in physical pixels. `local` is the press
+/// relative to the panel window, when the event was reported on that window.
+fn press_is_outside_panel(
+    (px, py, pw, ph): (i32, i32, u32, u32),
+    (rx, ry): (i32, i32),
+    local: Option<(i32, i32)>,
+) -> bool {
+    let (w, h) = (pw as i32, ph as i32);
+    let outside = |x: i32, y: i32| x < 0 || y < 0 || x >= w || y >= h;
+    outside(rx - px, ry - py) || local.is_some_and(|(x, y)| outside(x, y))
 }
 
 // ---------------------------------------------------------------------------
@@ -853,6 +891,9 @@ fn run_daemon(show_immediately: bool) -> i32 {
     let mut panel_geom = (init_px, init_py, panel_w_phys, panel_h_phys);
     let mut panel_shaped_state: (u32, u32, i32) = (0, 0, 0);
     let mut grab_guard: Option<PanelGrab<'_>> = None;
+    let mut grab_check_at = Instant::now();
+    // Set once the buttons were seen up, so the click that opened the panel never closes it.
+    let mut outside_armed = false;
 
     let mut caffeine = CaffeineInhibitor::new();
     let mut sampler = LoadSampler::new();
@@ -1626,7 +1667,10 @@ fn run_daemon(show_immediately: bool) -> i32 {
                 let _ = panel_surf.present(&conn, panel_win, panel_gc, depth);
                 let _ = conn.sync();
                 grab_guard.take();
-                grab_guard = Some(PanelGrab::acquire(&conn, panel_win));
+                let g = PanelGrab::acquire(&conn, panel_win);
+                outside_armed = g.ptr;
+                grab_check_at = Instant::now() + g.next_check();
+                grab_guard = Some(g);
                 open_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 last_poll_open = Instant::now();
                 publish_dbus(
@@ -2034,6 +2078,45 @@ fn run_daemon(show_immediately: bool) -> i32 {
             }
         }
 
+        // Keep the grabs alive while the panel is open. Until the pointer grab succeeds, presses go
+        // to other windows, so watch the pointer state for a click outside.
+        if panel_open && Instant::now() >= grab_check_at {
+            let g = grab_guard.get_or_insert_with(|| PanelGrab::acquire(&conn, panel_win));
+            g.refresh();
+            grab_check_at = Instant::now() + g.next_check();
+            if g.ptr {
+                outside_armed = true;
+            } else if let Some(p) = conn.query_pointer(root_win).ok().and_then(|c| c.reply().ok()) {
+                let down = u16::from(p.mask) & 0x0700 != 0;
+                if !down {
+                    outside_armed = true;
+                } else if outside_armed
+                    && press_is_outside_panel(
+                        panel_geom,
+                        (p.root_x as i32, p.root_y as i32),
+                        None,
+                    )
+                {
+                    hide_panel(
+                        &conn,
+                        &mut panel_surf,
+                        &mut grab_guard,
+                        &mut panel_open,
+                        &mut edit_tiles,
+                        &toast_slots,
+                        &mut icon_loader,
+                    );
+                    publish_dbus(
+                        &store,
+                        seen_uid,
+                        dnd_active(dnd_own, inhibited, &focus_holds),
+                        false,
+                        &dbus_handle,
+                    );
+                }
+            }
+        }
+
         // 3. X11 events
         while let Ok(Some(ev)) = conn.poll_for_event() {
             match ev {
@@ -2096,6 +2179,20 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     let lx = (e.event_x as f32 / scale).round() as i32;
                     let ly = (e.event_y as f32 / scale).round() as i32;
                     if e.event == panel_win && panel_open {
+                        // The release can be lost with the grab: never keep dragging without button 1.
+                        if u16::from(e.state) & 0x0100 == 0
+                            && (drag.is_some()
+                                || sb_drag.is_some()
+                                || swipe.is_some()
+                                || tile_drag.is_some())
+                        {
+                            drag = None;
+                            sb_drag = None;
+                            swipe = None;
+                            tile_drag = None;
+                            pressed = None;
+                            need_panel_repaint = true;
+                        }
                         if let Some((y0, s0, k)) = sb_drag {
                             scroll = (s0 as f32 + (ly - y0) as f32 * k).round() as i32;
                             scroll = scroll.clamp(0, layout.max_scroll);
@@ -2311,16 +2408,19 @@ fn run_daemon(show_immediately: bool) -> i32 {
                         continue;
                     }
 
-                    if e.event != panel_win || !panel_open {
+                    if !panel_open {
                         continue;
                     }
 
-                    // Click outside panel bounds closes the panel (just like Qt::Popup)
-                    if e.event_x < 0
-                        || e.event_y < 0
-                        || (e.event_x as i32) >= panel_w_phys as i32
-                        || (e.event_y as i32) >= panel_h_phys as i32
-                    {
+                    // Click outside panel bounds closes the panel (just like Qt::Popup), whichever
+                    // of our windows the press was reported on.
+                    let local = (e.event == panel_win)
+                        .then_some((e.event_x as i32, e.event_y as i32));
+                    if press_is_outside_panel(
+                        panel_geom,
+                        (e.root_x as i32, e.root_y as i32),
+                        local,
+                    ) {
                         hide_panel(
                             &conn,
                             &mut panel_surf,
@@ -2337,6 +2437,9 @@ fn run_daemon(show_immediately: bool) -> i32 {
                             false,
                             &dbus_handle,
                         );
+                        continue;
+                    }
+                    if e.event != panel_win {
                         continue;
                     }
 
@@ -3606,6 +3709,10 @@ fn run_daemon(show_immediately: bool) -> i32 {
                         "grab_keyboard".into(),
                         json!(grab_guard.as_ref().is_some_and(|g| g.kbd)),
                     );
+                    st.insert(
+                        "grab_pointer".into(),
+                        json!(grab_guard.as_ref().is_some_and(|g| g.ptr)),
+                    );
                     let toast_shm: u32 = toast_slots
                         .iter()
                         .map(|s| s.surf.width() * s.surf.height() * 4)
@@ -3953,6 +4060,14 @@ fn run_daemon(show_immediately: bool) -> i32 {
             }
         }
 
+        if !panel_open {
+            // Whatever closed the panel, no drag may survive it.
+            drag = None;
+            sb_drag = None;
+            swipe = None;
+            tile_drag = None;
+            pressed = None;
+        }
         if need_panel_repaint && panel_open {
             repaint_panel_now!();
         }
@@ -3988,6 +4103,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
         }
         if panel_open {
             consider(1000);
+            consider(grab_check_at.saturating_duration_since(Instant::now()).as_millis());
         }
         let timeout_ms = next_ms.unwrap_or(-1);
 
@@ -4607,6 +4723,37 @@ mod tests {
         let b0 = lay.btn_rects[0];
         assert_eq!(lay.hit_test(b0.x + 5, b0.y + 5), Some(ToastHit::Btn("stop".into())));
         assert_eq!(lay.hit_test(lay.close_rect.x + 4, lay.close_rect.y + 4), Some(ToastHit::Close));
+    }
+
+    #[test]
+    fn test_press_outside_panel_bounds_at_100_and_200_percent() {
+        for (sw, sh, scale) in [(1920, 1080, 1.0f32), (3840, 2160, 2.0)] {
+            for modern in [false, true] {
+                let g = panel_rect_phys_styled(sw, sh, DEFAULT_PANEL_W, scale, modern);
+                let (px, py, w, h) = (g.0, g.1, g.2 as i32, g.3 as i32);
+                // Press reported on the panel window itself: root and local coordinates agree.
+                let on_panel =
+                    |x: i32, y: i32| press_is_outside_panel(g, (x, y), Some((x - px, y - py)));
+                // Press reported on another window: only the root coordinates count.
+                let elsewhere = |x: i32, y: i32| press_is_outside_panel(g, (x, y), None);
+                for (x, y, outside) in [
+                    (px, py, false),
+                    (px + w / 2, py + h / 2, false),
+                    (px + w - 1, py + h - 1, false),
+                    (px - 1, py + 10, true),
+                    (px + w, py + 10, true),
+                    (px + 10, py - 1, true),
+                    (px + 10, py + h, true),
+                    (100, 100, true),
+                ] {
+                    assert_eq!(on_panel(x, y), outside, "({x},{y}) scale {scale}");
+                    assert_eq!(elsewhere(x, y), outside, "({x},{y}) scale {scale}");
+                }
+                // Either coordinate pair alone is enough to close.
+                assert!(press_is_outside_panel(g, (px + 5, py + 5), Some((-1, 5))));
+                assert!(press_is_outside_panel(g, (px - 5, py + 5), Some((5, 5))));
+            }
+        }
     }
 
     #[test]

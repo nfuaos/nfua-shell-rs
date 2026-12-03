@@ -17,7 +17,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +27,7 @@ use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::paths as common_paths;
 use nfua_common_rs::scrollbar::VScrollbar;
+use nfua_common_rs::session;
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT,
     XK_RETURN, XK_RIGHT, XK_SPACE, XK_TAB, XK_UP,
@@ -4384,12 +4384,7 @@ fn handle_worker_done(
                 );
                 if reboot {
                     if names::gate_refusal().is_none() {
-                        let _ = Command::new("xfce4-session-logout")
-                            .arg("--reboot")
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn();
+                        let _ = session::leave_session(session::Leave::Reboot);
                     }
                     state.quit = true;
                 } else {

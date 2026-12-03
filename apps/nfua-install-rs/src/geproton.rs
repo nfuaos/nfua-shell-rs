@@ -22,8 +22,13 @@ use crate::aptplan;
 use crate::deb;
 use crate::dpkg::{GeProtonBuild, GeProtonStatus};
 
+/// A page of releases, not only the newest: stable Steam may need an older series.
 pub const API_URL: &str =
-    "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest";
+    "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases?per_page=30";
+/// Steam Linux Runtime 4.0, required by GE-Proton11 and later.
+const RUNTIME4_APPID: &str = "4183110";
+/// The newest series on Steam Linux Runtime 3.0 (sniper), which every Steam has.
+const SNIPER_SERIES: u32 = 10;
 pub const MAX_TAR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_SHA_BYTES: u64 = 64 * 1024;
 
@@ -34,7 +39,7 @@ const ALLOWED_HOSTS: &[&str] = &[
     "release-assets.githubusercontent.com",
 ];
 
-const STEAM_SUBDIRS: &[&str] = &[
+pub const STEAM_SUBDIRS: &[&str] = &[
     ".steam/root",
     ".steam/steam",
     ".local/share/Steam",
@@ -408,7 +413,75 @@ pub fn status_with_saved(home_override: Option<&Path>) -> GeProtonStatus {
     }
 }
 
-pub fn pick_release(payload: &Value) -> Result<GeRelease, String> {
+/// True when Steam Linux Runtime 4.0 is really installed in `steam_root`. Stable Steam may leave only an
+/// empty folder behind, and then every title mapped to a tool that needs it fails to start.
+pub fn steam_runtime4_ready(steam_root: &Path) -> bool {
+    let dir = steam_root.join("steamapps/common/SteamLinuxRuntime_4");
+    ["toolmanifest.vdf", "_v2-entry-point"]
+        .iter()
+        .all(|f| fs::metadata(dir.join(f)).is_ok_and(|m| m.is_file() && m.len() > 0))
+}
+
+/// A build goes into every Steam folder of `home`, so all of them must have the runtime.
+fn runtime4_ready_in(home: &Path) -> bool {
+    let mut roots = STEAM_SUBDIRS.iter().map(|sub| home.join(sub)).filter(|r| r.is_dir()).peekable();
+    roots.peek().is_some() && roots.all(|r| steam_runtime4_ready(&r))
+}
+
+/// Whether the build in `tool_dir` asks for Steam Linux Runtime 4.0 (`toolmanifest.vdf`).
+pub fn requires_runtime4(tool_dir: &Path) -> bool {
+    let text = fs::read_to_string(tool_dir.join("toolmanifest.vdf")).unwrap_or_default();
+    let words: Vec<&str> = text
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .flat_map(|l| l.split(|c: char| c == '"' || c.is_whitespace()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("require_tool_appid") && w[1] == RUNTIME4_APPID)
+}
+
+/// Newer releases carry one archive per processor type, older ones a single x86_64 archive without a
+/// suffix.
+fn is_x86_64_archive(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(".tar.gz") && !name.contains("aarch64") && !name.contains("arm64")
+}
+
+/// `GE-Proton<series>-<build>`; anything else is a special build.
+fn is_regular_tag(tag: &str) -> bool {
+    normalize_tag(tag)
+        .strip_prefix("GE-Proton")
+        .and_then(|v| v.split_once('-'))
+        .is_some_and(|(a, b)| [a, b].iter().all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())))
+}
+
+/// The newest release this Steam can run: any series with Steam Linux Runtime 4.0, else GE-Proton10,
+/// else an older series, else the newest there is ([`requires_runtime4`] then keeps it from becoming the
+/// default).
+pub fn pick_release(payload: &Value, runtime4_ready: bool) -> Result<GeRelease, String> {
+    let mut all = usable_releases(payload)?;
+    // Stable: of equal versions the one listed first stays first.
+    all.sort_by(|a, b| b.version.cmp(&a.version));
+    let series = |r: &GeRelease| r.version.first().copied().unwrap_or(0);
+    let at = if runtime4_ready {
+        0
+    } else {
+        all.iter()
+            .position(|r| series(r) == SNIPER_SERIES)
+            .or_else(|| all.iter().position(|r| series(r) < SNIPER_SERIES))
+            .unwrap_or(0)
+    };
+    if at < all.len() {
+        Ok(all.swap_remove(at))
+    } else {
+        Err("no GE-Proton release with tarball and .sha512sum was found".to_string())
+    }
+}
+
+/// Published releases that have an x86_64 archive with its checksum.
+fn usable_releases(payload: &Value) -> Result<Vec<GeRelease>, String> {
     let items: Vec<&Value> = if let Some(arr) = payload.as_array() {
         arr.iter().collect()
     } else if payload.is_object() {
@@ -416,23 +489,20 @@ pub fn pick_release(payload: &Value) -> Result<GeRelease, String> {
     } else {
         return Err("GitHub release metadata could not be read".to_string());
     };
+    let mut out = Vec::new();
     for rel in items {
-        if rel.get("draft").and_then(Value::as_bool).unwrap_or(false) {
+        let flag = |key: &str| rel.get(key).and_then(Value::as_bool).unwrap_or(false);
+        if flag("draft") || flag("prerelease") {
             continue;
         }
         let Some(assets) = rel.get("assets").and_then(Value::as_array) else {
             continue;
         };
-        let tar_asset = assets.iter().find(|a| {
-            a.get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|n| n.ends_with(".tar.gz"))
-        });
-        let sha_asset = assets.iter().find(|a| {
-            a.get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|n| n.ends_with(".sha512sum"))
-        });
+        let name_of = |a: &Value| a.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let tar_asset = assets.iter().find(|a| is_x86_64_archive(&name_of(a)));
+        // The checksum file belongs to exactly this archive, not to another processor's build.
+        let want_sha = tar_asset.map(|a| name_of(a).replace(".tar.gz", ".sha512sum"));
+        let sha_asset = assets.iter().find(|a| Some(name_of(a)) == want_sha);
         let tag = rel
             .get("tag_name")
             .and_then(Value::as_str)
@@ -440,8 +510,8 @@ pub fn pick_release(payload: &Value) -> Result<GeRelease, String> {
             .trim()
             .to_string();
         if let (Some(ta), Some(sa)) = (tar_asset, sha_asset) {
-            if !tag.is_empty() {
-                return Ok(GeRelease {
+            if is_regular_tag(&tag) {
+                out.push(GeRelease {
                     version: parse_version(&tag),
                     name: rel
                         .get("name")
@@ -484,7 +554,7 @@ pub fn pick_release(payload: &Value) -> Result<GeRelease, String> {
             }
         }
     }
-    Err("no GE-Proton release with tarball and .sha512sum was found".to_string())
+    Ok(out)
 }
 
 fn allowed_hosts_vec() -> Vec<String> {
@@ -504,7 +574,7 @@ pub fn latest_release() -> Result<GeRelease, String> {
     )?;
     let val: Value = serde_json::from_str(&raw)
         .map_err(|_| "GitHub release metadata could not be read".to_string())?;
-    let rel = pick_release(&val)?;
+    let rel = pick_release(&val, runtime4_ready_in(&paths::home_dir()))?;
     deb::validate_https_url(&rel.tarball_url, &hosts)?;
     deb::validate_https_url(&rel.sha512_url, &hosts)?;
     Ok(rel)
@@ -616,9 +686,19 @@ pub fn safe_extract_tar_gz(tar_path: &Path, dest_parent: &Path) -> Result<PathBu
     extract_res
 }
 
+/// Folder of an installed build of release `tag`.
+pub fn installed_path(tag: &str) -> Option<PathBuf> {
+    status_with_saved(None)
+        .installed
+        .into_iter()
+        .find(|b| b.tag == normalize_tag(tag))
+        .map(|b| PathBuf::from(b.path))
+}
+
 /// Download, SHA-512 verify, and extract the latest GE-Proton release into all detected Steam
 /// `compatibilitytools.d` directories (native Steam + Flatpak Steam if present).
 pub fn install_latest<F>(
+    rel: GeRelease,
     cancelled: &AtomicBool,
     mut on_progress: F,
 ) -> Result<GeInstallResult, String>
@@ -629,8 +709,6 @@ where
         return Err(why.to_string());
     }
     let hosts = allowed_hosts_vec();
-    on_progress(None, "Checking latest GE-Proton release on GitHub...".to_string());
-    let rel = latest_release()?;
     if cancelled.load(Ordering::Relaxed) {
         return Err("Download cancelled.".to_string());
     }
@@ -799,4 +877,159 @@ where
         sha512: want_sha,
         kept_older,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MANIFEST: &str = "\"manifest\"\n{\n  \"version\" \"2\"\n  \"commandline\" \"/proton %verb%\"\n  \
+                            \"require_tool_appid\" \"4183110\"\n  \"use_sessions\" \"1\"\n}\n";
+
+    struct Home(PathBuf);
+    impl Home {
+        fn new() -> Self {
+            let d = env::temp_dir().join(format!("nfua-geproton-{}-{}", std::process::id(), deb::new_token()));
+            fs::create_dir_all(d.join(STEAM_SUBDIRS[0])).unwrap();
+            Self(d)
+        }
+        /// The runtime's folder in the Steam folder `sub`, with these files in it.
+        fn runtime4(&self, sub: &str, files: &[(&str, &str)]) {
+            let d = self.0.join(sub).join("steamapps/common/SteamLinuxRuntime_4");
+            fs::create_dir_all(d.join("pressure-vessel")).unwrap();
+            for (name, text) in files {
+                fs::write(d.join(name), text).unwrap();
+            }
+        }
+        fn pick(&self, page: &Value) -> String {
+            pick_release(page, runtime4_ready_in(&self.0)).unwrap().tarball_name
+        }
+    }
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const WHOLE: [(&str, &str); 2] = [("toolmanifest.vdf", "\"manifest\" { }"), ("_v2-entry-point", "#!/bin/sh\n")];
+
+    /// A release with an archive and a checksum for each of `suffixes`.
+    fn release(tag: &str, suffixes: &[&str]) -> Value {
+        let assets: Vec<Value> = suffixes
+            .iter()
+            .flat_map(|s| [format!("{tag}{s}.sha512sum"), format!("{tag}{s}.tar.gz")])
+            .map(|n| json!({"name": n, "size": 1, "browser_download_url": format!("https://github.com/{n}")}))
+            .collect();
+        json!({"tag_name": tag, "draft": false, "prerelease": false, "assets": assets})
+    }
+
+    const BOTH: [&str; 2] = ["-aarch64", "-x86_64"];
+
+    /// Named like the project's real page: the 10 series has one archive without a suffix.
+    fn page() -> Value {
+        json!([
+            release("GE-Proton11-16", &BOTH),
+            release("GE-Proton11-9", &BOTH),
+            release("GE-Proton11-3", &["-aarch64", ""]),
+            release("GE-Proton10-9", &[""]),
+            release("GE-Proton10-34", &[""]),
+            release("GE-Proton9-27", &[""]),
+        ])
+    }
+
+    #[test]
+    fn only_x86_64_archives_with_their_own_checksum() {
+        let rel = pick_release(&release("GE-Proton11-16", &BOTH), true).unwrap();
+        assert_eq!(rel.tarball_name, "GE-Proton11-16-x86_64.tar.gz");
+        assert_eq!(rel.sha512_name, "GE-Proton11-16-x86_64.sha512sum");
+        for arm in ["-aarch64", "-arm64", "-ARM64"] {
+            assert!(pick_release(&release("GE-Proton10-35", &[arm]), false).is_err(), "{arm}");
+        }
+        // Never pair an archive with another one's checksum.
+        let mixed = ["GE-Proton11-16-other.sha512sum", "GE-Proton11-16-x86_64.tar.gz"]
+            .map(|n| json!({"name": n, "browser_download_url": ""}));
+        assert!(pick_release(&json!({"tag_name": "GE-Proton11-16", "assets": mixed}), true).is_err());
+    }
+
+    #[test]
+    fn stable_steam_gets_the_newest_sniper_build() {
+        let h = Home::new();
+        assert!(!steam_runtime4_ready(&h.0.join(STEAM_SUBDIRS[0])));
+        assert_eq!(h.pick(&page()), "GE-Proton10-34.tar.gz", "by number, not by text or position");
+        // The same with a suffix and an ARM archive next to it, and an ARM-only newer build.
+        let suffixed = json!([
+            release("GE-Proton11-16", &BOTH),
+            release("GE-Proton10-36", &["-aarch64"]),
+            release("GE-Proton10-35", &BOTH),
+        ]);
+        assert_eq!(h.pick(&suffixed), "GE-Proton10-35-x86_64.tar.gz");
+        // No Steam folder at all yet.
+        assert!(!runtime4_ready_in(&h.0.join("nobody")));
+    }
+
+    #[test]
+    fn steam_with_runtime4_gets_the_newest_build() {
+        let h = Home::new();
+        h.runtime4(STEAM_SUBDIRS[0], &WHOLE);
+        assert!(steam_runtime4_ready(&h.0.join(STEAM_SUBDIRS[0])));
+        assert_eq!(h.pick(&page()), "GE-Proton11-16-x86_64.tar.gz");
+        // A second Steam without the runtime would get the same build.
+        fs::create_dir_all(h.0.join(STEAM_SUBDIRS[3])).unwrap();
+        assert_eq!(h.pick(&page()), "GE-Proton10-34.tar.gz");
+        h.runtime4(STEAM_SUBDIRS[3], &WHOLE);
+        assert_eq!(h.pick(&page()), "GE-Proton11-16-x86_64.tar.gz");
+    }
+
+    #[test]
+    fn empty_or_partial_runtime4_is_not_ready() {
+        let [manifest, entry] = WHOLE;
+        for files in [
+            &[][..],
+            &[manifest],
+            &[entry],
+            &[("toolmanifest.vdf", ""), entry],
+            &[manifest, ("_v2-entry-point", "")],
+        ] {
+            let h = Home::new();
+            h.runtime4(STEAM_SUBDIRS[0], files);
+            assert!(!steam_runtime4_ready(&h.0.join(STEAM_SUBDIRS[0])), "{files:?}");
+            assert_eq!(h.pick(&page()), "GE-Proton10-34.tar.gz", "{files:?}");
+        }
+    }
+
+    #[test]
+    fn fallbacks_without_a_sniper_build() {
+        let tag = |list: Value, ready| pick_release(&list, ready).map(|r| r.tag);
+        let (new, old) = (release("GE-Proton11-16", &BOTH), release("GE-Proton9-27", &[""]));
+        assert_eq!(tag(json!([new, old]), false).unwrap(), "GE-Proton9-27");
+        assert_eq!(tag(json!([release("GE-Proton11-9", &BOTH), new]), false).unwrap(), "GE-Proton11-16");
+        assert!(tag(json!([]), false).is_err() && tag(json!([]), true).is_err());
+        assert!(tag(json!("text"), false).is_err());
+        // The page also lists what "latest" left out.
+        let mut early = release("GE-Proton12-1", &BOTH);
+        early["prerelease"] = json!(true);
+        let mut draft = release("GE-Proton12-2", &BOTH);
+        draft["draft"] = json!(true);
+        let special = release("GE-Proton12-3-test", &[""]);
+        assert_eq!(tag(json!([early, draft, special, new]), true).unwrap(), "GE-Proton11-16");
+    }
+
+    #[test]
+    fn manifest_tells_the_required_runtime() {
+        let h = Home::new();
+        assert!(!requires_runtime4(&h.0), "no manifest");
+        let says = |text: &str| {
+            fs::write(h.0.join("toolmanifest.vdf"), text).unwrap();
+            requires_runtime4(&h.0)
+        };
+        assert!(says(MANIFEST));
+        assert!(says("\"manifest\" { \"Require_Tool_AppID\"\t\t\"4183110\" }"));
+        assert!(!says(&MANIFEST.replace("4183110", "1628350")));
+        assert!(!says("\"manifest\"\n{\n// \"require_tool_appid\" \"4183110\"\n\"version\" \"4183110\"\n}\n"));
+    }
+
+    #[test]
+    fn release_list_address_is_allowed() {
+        assert!(deb::validate_https_url(API_URL, &allowed_hosts_vec()).is_ok());
+    }
 }

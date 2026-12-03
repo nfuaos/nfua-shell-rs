@@ -1368,6 +1368,11 @@ impl Ctx {
         t
     }
 
+    /// `nfua-wm` manages this screen. Never asked in a test harness, which brings its own stand-ins.
+    fn nfua_wm(&self) -> bool {
+        !in_harness(Some(&self.env)) && nfua_common_rs::session::nfua_wm_active()
+    }
+
     pub fn which(&self, bin: &str) -> Option<PathBuf> {
         let path_env = self
             .env
@@ -1673,7 +1678,13 @@ pub fn power_info(ctx: &Ctx) -> Option<Value> {
     }
 }
 
+/// Said where a preset wants to switch the compositor under `nfua-wm`.
+const NO_COMPOSITOR: &str = "this window manager always draws without a compositor";
+
 pub fn compositor_now(ctx: &Ctx) -> Option<bool> {
+    if ctx.nfua_wm() {
+        return Some(false);
+    }
     let cmd = ctx.which("xfconf-query")?;
     let (rc, out, _) = ctx
         .run(&[
@@ -1919,6 +1930,10 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
         notes: Vec::new(),
     };
     match setting {
+        "compositor" if ctx.nfua_wm() => {
+            step.available = false;
+            step.notes.push(NO_COMPOSITOR.into());
+        }
         "compositor" => {
             if ctx.which("xfconf-query").is_none() {
                 step.available = false;
@@ -2224,6 +2239,7 @@ pub fn sync_fps_to_hz(hz_arg: Option<&str>, ctx: &mut Ctx, plan_only: bool, forc
 
 fn set_command(setting: &str, value: &Value, ctx: &mut Ctx) -> (bool, String) {
     match setting {
+        "compositor" if ctx.nfua_wm() => (value.as_bool() != Some(true), NO_COMPOSITOR.into()),
         "compositor" => {
             let on = value.as_bool().unwrap_or(false);
             let Some(cmd) = ctx.which("xfconf-query") else {

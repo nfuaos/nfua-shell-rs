@@ -136,6 +136,8 @@ impl TestEnv {
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
             .env("NFUA_TASKBAR_DRYRUN", "1")
+            // Never the drives of the machine the tests run on.
+            .env("NFUA_REMOVABLE_ROOT", self.tmp.join("root"))
             .env(
                 "NFUA_TASKBAR_CONFIG_DIR",
                 self.tmp.join("home/.config/nfua/taskbar"),
@@ -177,14 +179,24 @@ impl TestEnv {
         panic!("nfua-taskbar-rs did not answer PING on {}", self.display);
     }
 
+    /// State of the running taskbar. `--status` waits 800 ms for an answer, which a debug build at
+    /// 4K misses on a busy machine, so a reply without live state is asked for again.
     fn status(&self, tb_bin: &str) -> Value {
-        let out = self
-            .base_cmd(tb_bin)
-            .arg("--status")
-            .output()
-            .expect("run --status");
-        assert!(out.status.success(), "--status failed");
-        serde_json::from_slice(&out.stdout).expect("parse --status json")
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let out = self
+                .base_cmd(tb_bin)
+                .arg("--status")
+                .output()
+                .expect("run --status");
+            assert!(out.status.success(), "--status failed");
+            let st: Value = serde_json::from_slice(&out.stdout).expect("parse --status json");
+            if st.get("volume").is_some() {
+                return st;
+            }
+            assert!(Instant::now() < deadline, "the taskbar does not answer: {}", st["note"]);
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -685,6 +697,353 @@ fn test_taskbar_xtest_wheel_coalescer_winx_and_tray_ipc() {
         "TRAY_ADD item missing from --status tray lists"
     );
     assert_eq!(ask_sock(&env.sock(), "TRAY_REMOVE sample-tray"), "OK");
+
+    assert!(env.base_cmd(tb_bin).arg("--quit").status().unwrap().success());
+}
+
+#[test]
+fn test_taskbar_overflow_drag_out_paints_drop_bar_and_lands_there() {
+    let mut env = TestEnv::start();
+    fs::write(
+        env.tmp.join("home/.config/nfua/taskbar/config.json"),
+        r#"{"tray":{"shown":["aa","bb"],"order":["aa","bb","cc"]}}"#,
+    )
+    .unwrap();
+    let tb_bin = env.spawn_taskbar();
+    let (conn, snum) = RustConnection::connect(Some(&env.display)).unwrap();
+    let root = conn.setup().roots[snum].root;
+    for id in ["aa", "bb", "cc"] {
+        assert_eq!(ask_sock(&env.sock(), &format!("TRAY_ADD {id} {id}")), "OK");
+    }
+    let st = env.status(tb_bin);
+    assert_eq!(st["tray"]["shown"], serde_json::json!(["aa", "bb"]));
+    assert_eq!(st["tray"]["hidden"], serde_json::json!(["cc"]));
+
+    let rect = |v: &Value| -> [i32; 4] {
+        let a = v.as_array().unwrap_or_else(|| panic!("no rect in {v}"));
+        [0, 1, 2, 3].map(|i| a[i].as_i64().unwrap() as i32)
+    };
+    let event = |kind: u8, detail: u8, x: i32, y: i32| {
+        conn.xtest_fake_input(kind, detail, 0, root, x as i16, y as i16, 0)
+            .unwrap();
+        conn.sync().unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+    };
+    // Columns holding the accent (#0078d7, BGRX) over the whole bar height.
+    let accent_columns = |x0: i32, w: i32, y: i32, h: i32| -> Vec<i32> {
+        let img = conn
+            .get_image(
+                x11rb::protocol::xproto::ImageFormat::Z_PIXMAP,
+                root,
+                x0 as i16,
+                y as i16,
+                w as u16,
+                h as u16,
+                !0,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        (0..w)
+            .filter(|x| {
+                (0..h).all(|y| {
+                    let o = ((y * w + x) * 4) as usize;
+                    img.data[o..o + 3] == [0xd7, 0x78, 0x00]
+                })
+            })
+            .map(|x| x0 + x)
+            .collect()
+    };
+
+    let chev = rect(&st["parts"]["chevron"]);
+    let cell = chev[2]; // the chevron and every tray icon share one pitch
+    let icons_x = chev[0] + cell;
+    let (cx, cy) = (chev[0] + cell / 2, chev[1] + chev[3] / 2);
+    let drag_to = |x: i32, y: i32| {
+        event(MOTION_NOTIFY_EVENT, 0, cx, cy);
+        event(BUTTON_PRESS_EVENT, 1, cx, cy);
+        event(BUTTON_RELEASE_EVENT, 1, cx, cy);
+        // Single hidden icon: the popup is centred above the chevron with one slot.
+        let popup = conn
+            .query_tree(root)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .children
+            .into_iter()
+            .rev()
+            .filter(|&w| {
+                let a = conn.get_window_attributes(w).unwrap().reply().unwrap();
+                a.map_state == x11rb::protocol::xproto::MapState::VIEWABLE
+            })
+            .map(|w| conn.get_geometry(w).unwrap().reply().unwrap())
+            .find(|g| (g.y as i32) + (g.height as i32) <= chev[1] && g.width < 400)
+            .expect("overflow popup");
+        let px = popup.x as i32 + popup.width as i32 / 2;
+        let py = popup.y as i32 + popup.height as i32 / 2;
+        event(MOTION_NOTIFY_EVENT, 0, px, py);
+        event(BUTTON_PRESS_EVENT, 1, px, py);
+        event(MOTION_NOTIFY_EVENT, 0, px + 30, py + 30);
+        event(MOTION_NOTIFY_EVENT, 0, x, y);
+    };
+    let bar_at = |gap: i32| -> Vec<i32> {
+        let b = icons_x + gap * cell;
+        (b - 2..b + 2).collect()
+    };
+    let scan = || accent_columns(chev[0], 4 * cell, chev[1], 12);
+
+    // The drop bar follows the pointer across the slots, and Escape clears it.
+    // (The top 12 rows are scanned: the drag ghost hangs below the pointer.)
+    drag_to(icons_x + 4, cy);
+    assert_eq!(scan(), bar_at(0), "before the first icon");
+    event(MOTION_NOTIFY_EVENT, 0, icons_x + 2 * cell - 4, cy);
+    assert_eq!(scan(), bar_at(2), "after the last icon");
+    event(MOTION_NOTIFY_EVENT, 0, 400, 400);
+    assert!(scan().is_empty(), "pointer off the bar");
+    event(MOTION_NOTIFY_EVENT, 0, icons_x + cell, cy);
+    assert_eq!(scan(), bar_at(1), "between the two icons");
+    let esc = find_escape_keycode(&conn);
+    event(KEY_PRESS_EVENT, esc, 0, 0);
+    event(KEY_RELEASE_EVENT, esc, 0, 0);
+    assert!(scan().is_empty(), "cancelled");
+    event(BUTTON_RELEASE_EVENT, 1, icons_x + cell, cy);
+    assert_eq!(env.status(tb_bin)["tray"]["hidden"], serde_json::json!(["cc"]));
+
+    // Dropped: the icon lands in the marked slot and the bar is gone.
+    drag_to(icons_x + cell, cy);
+    assert_eq!(scan(), bar_at(1));
+    event(BUTTON_RELEASE_EVENT, 1, icons_x + cell, cy);
+    assert_eq!(
+        env.status(tb_bin)["tray"]["shown"],
+        serde_json::json!(["aa", "cc", "bb"])
+    );
+    assert!(accent_columns(chev[0] - cell, 5 * cell, chev[1], 12).is_empty());
+
+    assert!(env.base_cmd(tb_bin).arg("--quit").status().unwrap().success());
+}
+
+/// A fake disk laid out like sysfs; `bus` tells the transport.
+fn add_disk(root: &Path, bus: &str, name: &str, vendor: &str, model: &str) {
+    let real = root.join("sys/devices").join(bus).join("block").join(name);
+    fs::create_dir_all(real.join("device")).unwrap();
+    fs::create_dir_all(real.join(format!("{name}1"))).unwrap();
+    for (file, text) in [
+        ("removable", "1"),
+        ("size", "60063744"),
+        ("device/vendor", vendor),
+        ("device/model", model),
+        (&format!("{name}1/partition"), "1"),
+    ] {
+        fs::write(real.join(file), text).unwrap();
+    }
+    fs::create_dir_all(root.join("sys/block")).unwrap();
+    std::os::unix::fs::symlink(&real, root.join("sys/block").join(name)).unwrap();
+}
+
+#[test]
+fn test_usb_tray_icon_follows_the_drives_and_eject_uses_the_safe_path() {
+    let mut env = TestEnv::start();
+    let root_dir = env.tmp.join("root");
+    fs::create_dir_all(root_dir.join("proc")).unwrap();
+    fs::write(
+        root_dir.join("proc/mounts"),
+        "/dev/sda1 / ext4 rw 0 0\n/dev/sde1 /run/media/user/STICK vfat rw 0 0\n",
+    )
+    .unwrap();
+    // An internal disk alone: no icon.
+    add_disk(&root_dir, "pci0/ata1/host0", "sda", "ATA", "Internal SSD");
+    let tb_bin = env.spawn_taskbar();
+    let st = env.status(tb_bin);
+    assert_eq!(st["drives"]["count"], 0);
+    assert!(st["parts"]["drives"].is_null(), "hidden without USB drives");
+
+    let wait_count = |env: &TestEnv, n: i64| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let st = env.status(tb_bin);
+            if st["drives"]["count"] == n {
+                return st;
+            }
+            assert!(Instant::now() < deadline, "drive count never became {n}: {}", st["drives"]);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    // Plugged in: found by the periodic check alone.
+    add_disk(&root_dir, "pci0/usb1/1-2/host6", "sde", "Stick Co", "Ultra");
+    add_disk(&root_dir, "pci0/usb1/1-3/host7", "sdf", "Drive Co", "Flash 3.0");
+    let st = wait_count(&env, 2);
+    assert_eq!(st["drives"]["items"][0]["title"], "Stick Co Ultra (32 GB)");
+    let r: Vec<i32> = st["parts"]["drives"]
+        .as_array()
+        .expect("drives icon")
+        .iter()
+        .map(|v| v.as_i64().unwrap() as i32)
+        .collect();
+
+    let (conn, snum) = RustConnection::connect(Some(&env.display)).unwrap();
+    let root = conn.setup().roots[snum].root;
+    let click = |x: i32, y: i32| {
+        for (kind, detail) in [
+            (MOTION_NOTIFY_EVENT, 0),
+            (BUTTON_PRESS_EVENT, 1),
+            (BUTTON_RELEASE_EVENT, 1),
+        ] {
+            conn.xtest_fake_input(kind, detail, 0, root, x as i16, y as i16, 0).unwrap();
+            conn.sync().unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    };
+    click(r[0] + r[2] / 2, r[1] + r[3] / 2);
+    assert_eq!(env.status(tb_bin)["drives"]["popup_open"], true);
+
+    // 336 x 172 logical at 200 %; the Eject buttons sit at the right end of each row.
+    let pop = conn
+        .query_tree(root)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .children
+        .into_iter()
+        .filter(|&w| {
+            let a = conn.get_window_attributes(w).unwrap().reply().unwrap();
+            a.map_state == x11rb::protocol::xproto::MapState::VIEWABLE
+        })
+        .map(|w| conn.get_geometry(w).unwrap().reply().unwrap())
+        .find(|g| g.width == 672)
+        .expect("drives flyout");
+    let second_row = (44 + 54 + 6 + 27) * 2;
+    click(pop.x as i32 + 672 - (14 + 10 + 34) * 2, pop.y as i32 + second_row);
+    let st = env.status(tb_bin);
+    assert_eq!(st["last_spawned"], "nfua-devices --eject /dev/sdf");
+    assert_eq!(st["drives"]["popup_open"], false);
+
+    // Powered off: the list follows, and the icon goes with the last drive.
+    fs::remove_file(root_dir.join("sys/block/sdf")).unwrap();
+    wait_count(&env, 1);
+    fs::remove_file(root_dir.join("sys/block/sde")).unwrap();
+    assert!(wait_count(&env, 0)["parts"]["drives"].is_null());
+
+    assert!(env.base_cmd(tb_bin).arg("--quit").status().unwrap().success());
+}
+
+/// Stand-in `pactl`: two outputs, streams from `streams.json`, every change only logged to `calls`,
+/// `subscribe` prints what the test appends to `events`.
+fn install_stand_in_pactl(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(dir).unwrap();
+    fs::write(
+        dir.join("sinks.json"),
+        r#"[{"index":1,"name":"out.speakers","description":"Speakers"},
+            {"index":2,"name":"out.headphones","description":"Headphones"}]"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("streams.json"),
+        r#"[{"index":40,"sink":1,"mute":false,"volume":{"mono":{"value_percent":"80%"}},
+            "properties":{"application.name":"Sample Browser","application.process.binary":"sample-browser"}}]"#,
+    )
+    .unwrap();
+    fs::write(dir.join("events"), "").unwrap();
+    fs::write(dir.join("calls"), "").unwrap();
+    let exe = dir.join("pactl");
+    fs::write(
+        &exe,
+        format!(
+            "#!/bin/sh\nD='{}'\ncase \"$*\" in\n  subscribe) exec tail -n 0 -s 0.05 -f \"$D/events\";;\n  get-default-sink) echo out.speakers;;\n  *'list sink-inputs') cat \"$D/streams.json\";;\n  *'list sinks') cat \"$D/sinks.json\";;\n  *) echo \"$*\" >> \"$D/calls\";;\nesac\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    exe
+}
+
+fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !ok() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn test_volume_flyout_routes_an_app_and_reapplies_it_to_new_streams() {
+    let mut env = TestEnv::start();
+    let pa = env.tmp.join("pa");
+    let pactl = install_stand_in_pactl(&pa);
+    let calls = || fs::read_to_string(pa.join("calls")).unwrap();
+    let tb_bin = env!("CARGO_BIN_EXE_nfua-taskbar-rs");
+    let child = env
+        .base_cmd(tb_bin)
+        .env("NFUA_TASKBAR_PACTL", &pactl)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    env.children.push(child);
+    wait_for("taskbar start", || try_ask_sock(&env.sock(), "PING").as_deref() == Some("PONG"));
+
+    let (conn, snum) = RustConnection::connect(Some(&env.display)).unwrap();
+    let root = conn.setup().roots[snum].root;
+    let flyout = || {
+        let tree = conn.query_tree(root).unwrap().reply().unwrap();
+        tree.children.into_iter().find_map(|w| {
+            let a = conn.get_window_attributes(w).ok()?.reply().ok()?;
+            let g = conn.get_geometry(w).ok()?.reply().ok()?;
+            // 200 %: classic flyout with one app row = 330 x (108 + 26 + 46) logical
+            (u8::from(a.map_state) == 2 && (g.width, g.height) == (660, 360)).then_some((g.x, g.y))
+        })
+    };
+    let click = |x: i16, y: i16| {
+        conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x, y, 0).unwrap();
+        conn.xtest_fake_input(BUTTON_PRESS_EVENT, 1, 0, root, x, y, 0).unwrap();
+        conn.xtest_fake_input(BUTTON_RELEASE_EVENT, 1, 0, root, x, y, 0).unwrap();
+        conn.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+    };
+    assert_eq!(ask_sock(&env.sock(), "MIXER"), "OK");
+    wait_for("flyout", || flyout().is_some());
+    let (fx, fy) = flyout().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Mute by the icon, then the wheel over the app row: both only touch stream 40.
+    click(fx + 54, fy + 106);
+    wait_for("mute", || calls().contains("set-sink-input-mute 40 1"));
+    conn.xtest_fake_input(BUTTON_PRESS_EVENT, 5, 0, root, fx + 300, fy + 106, 0).unwrap();
+    conn.xtest_fake_input(BUTTON_RELEASE_EVENT, 5, 0, root, fx + 300, fy + 106, 0).unwrap();
+    conn.flush().unwrap();
+    wait_for("wheel", || calls().contains("set-sink-input-volume 40 75%"));
+
+    // Output selector (right of the name line), then "Headphones" = third row of the list.
+    click(fx + 580, fy + 62);
+    click(fx + 400, fy + 84 + 2 * 52 + 26);
+    wait_for("move", || calls().contains("move-sink-input 40 out.headphones"));
+    let routes = env.tmp.join("home/.config/nfua/sound/app-routing.json");
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&routes).unwrap()).unwrap();
+    assert_eq!(saved, serde_json::json!({"sample-browser": "out.headphones"}));
+
+    // The app starts again: its new stream goes to the remembered output by itself.
+    fs::write(pa.join("calls"), "").unwrap();
+    wait_for("watcher start", || calls().contains("move-sink-input 40 out.headphones"));
+    let next = fs::read_to_string(pa.join("streams.json")).unwrap().replace("40", "41");
+    fs::write(pa.join("streams.json"), next).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let mut ev = fs::OpenOptions::new().append(true).open(pa.join("events")).unwrap();
+    writeln!(ev, "Event 'new' on sink-input #41").unwrap();
+    wait_for("reapply", || calls().contains("move-sink-input 41 out.headphones"));
+
+    // Output unplugged: nothing is moved, the choice stays saved.
+    fs::write(pa.join("calls"), "").unwrap();
+    fs::write(
+        pa.join("sinks.json"),
+        r#"[{"index":1,"name":"out.speakers","description":"Speakers"}]"#,
+    )
+    .unwrap();
+    writeln!(ev, "Event 'change' on server #0").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(calls(), "");
+    assert!(fs::read_to_string(&routes).unwrap().contains("out.headphones"));
 
     assert!(env.base_cmd(tb_bin).arg("--quit").status().unwrap().success());
 }

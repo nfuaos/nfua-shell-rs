@@ -10,7 +10,8 @@ use std::env;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as XprotoExt, EventMask, GrabMode, GrabStatus, Window,
+    AtomEnum, ClientMessageEvent, ConnectionExt as XprotoExt, EventMask, GrabMode, GrabStatus,
+    Window,
 };
 use x11rb::CURRENT_TIME;
 
@@ -199,6 +200,27 @@ pub fn compositor_running<C: Connection>(conn: &C, screen_num: usize) -> bool {
         .unwrap_or(false)
 }
 
+/// Property that marks a self-managed (override-redirect) window as part of the shell: while one is
+/// mapped, `nfua-wm` keeps fullscreen windows below the taskbar.
+pub const SHELL_POPUP_ATOM: &str = "_NFUA_SHELL_POPUP";
+
+/// Set [`SHELL_POPUP_ATOM`]. Call before the window is mapped.
+pub fn mark_shell_popup<C: Connection>(conn: &C, win: Window) {
+    let atom = conn.intern_atom(false, SHELL_POPUP_ATOM.as_bytes()).ok().and_then(|c| c.reply().ok());
+    if let Some(a) = atom {
+        let data = 1u32.to_ne_bytes();
+        let _ = conn.change_property(
+            x11rb::protocol::xproto::PropMode::REPLACE,
+            win,
+            a.atom,
+            AtomEnum::CARDINAL,
+            32,
+            1,
+            &data,
+        );
+    }
+}
+
 /// Query `_NET_WORKAREA` on `root`, falling back to `fallback`.
 pub fn workarea<C: Connection>(conn: &C, root: Window, fallback: Rect) -> Rect {
     let Ok(atom_cookie) = conn.intern_atom(false, b"_NET_WORKAREA") else {
@@ -335,6 +357,77 @@ pub fn app_scale(app: &str) -> f64 {
         }
     }
     1.0
+}
+
+/// X11 ClientMessage atom sent to root so `nfua-wm` switches the cursor to the animated
+/// Windows-style `AppStarting` (arrow + spinner) cursor until the new window maps or times out.
+pub const ATOM_APP_STARTING: &str = "_NFUA_APP_STARTING";
+
+/// Recommended `AppStarting` busy-cursor timeout (in milliseconds) for a launched command or app ID.
+/// `nfua-wm` always cancels the cursor earlier the instant a new non-shell window maps.
+pub fn app_starting_timeout_ms(cmd_or_id: &str) -> u32 {
+    let low = cmd_or_id.to_ascii_lowercase();
+    let base = low.rsplit('/').next().unwrap_or(&low);
+    if base.contains("steam") {
+        25_000
+    } else if base.contains("epic")
+        || base.contains("resolve")
+        || base.contains("lutris")
+        || base.contains("heroic")
+        || base.contains("bottles")
+        || base.contains("blender")
+        || base.contains("gimp")
+        || base.contains("libreoffice")
+        || base.contains("soffice")
+        || base.contains("discord")
+        || base.contains("obs")
+        || base.contains("code")
+        || base.contains("firefox")
+        || base.contains("chrom")
+        || base.contains("brave")
+        || base.contains("flatpak")
+    {
+        15_000
+    } else {
+        6_000
+    }
+}
+
+/// Signal `nfua-wm` on an existing X11 connection to show the animated `AppStarting` cursor.
+pub fn notify_app_starting_on<C: Connection>(conn: &C, root: Window, timeout_ms: u32) {
+    let Ok(cookie) = conn.intern_atom(false, ATOM_APP_STARTING.as_bytes()) else {
+        return;
+    };
+    let Ok(rep) = cookie.reply() else {
+        return;
+    };
+    if rep.atom == x11rb::NONE {
+        return;
+    }
+    let ms = timeout_ms.clamp(500, 30_000);
+    let ev = ClientMessageEvent::new(32, root, rep.atom, [ms, 0, 0, 0, 0]);
+    let _ = conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        ev,
+    );
+    let _ = conn.flush();
+}
+
+/// Signal `nfua-wm` on the active `DISPLAY` to show the animated `AppStarting` cursor.
+/// Fire-and-forget: silently no-ops when headless/offscreen or when no X server is reachable.
+pub fn notify_app_starting(timeout_ms: u32) {
+    if env::var("QT_QPA_PLATFORM").is_ok_and(|v| v == "offscreen") {
+        return;
+    }
+    if env::var("DISPLAY").map_or(true, |d| d.trim().is_empty()) {
+        return;
+    }
+    if let Ok((conn, screen_num)) = x11rb::rust_connection::RustConnection::connect(None) {
+        let root = conn.setup().roots[screen_num].root;
+        notify_app_starting_on(&conn, root, timeout_ms);
+    }
 }
 
 #[cfg(test)]

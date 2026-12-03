@@ -97,6 +97,7 @@ pub enum MainHit {
     TabBarBg,
     ToggleShowDisabled,
     ToggleShowDisconnected,
+    ToggleBtStereoLock,
     DeviceCard(Direction, usize),
     DeviceListBg(Direction),
     DeviceScroll(Direction),
@@ -111,6 +112,9 @@ pub enum MainHit {
     StreamSlider(i64),
     StreamMute(i64),
     StreamOutputCombo(i64),
+    /// Remembered route (index into `Snapshot::idle_routes`) of an app that plays nothing now.
+    IdleRouteCombo(usize),
+    IdleRouteForget(usize),
     ProfilesScroll,
     CardProfilePill(usize, usize),
     CardDevMgr(usize),
@@ -148,6 +152,7 @@ pub struct MainViewState {
     pub show_about: bool,
     pub error: Option<String>,
     pub levels: HashMap<String, f32>,
+    pub bt_stereo_lock: bool,
 }
 
 impl Default for MainViewState {
@@ -170,6 +175,7 @@ impl Default for MainViewState {
             show_about: false,
             error: None,
             levels: HashMap::new(),
+            bt_stereo_lock: false,
         }
     }
 }
@@ -209,6 +215,7 @@ pub struct MainLayout {
     pub mixer_scroll_thumb: Option<VScrollbar>,
     pub stream_slider_rects: Vec<(i64, HitRect)>,
     pub stream_combo_rects: Vec<(i64, HitRect)>,
+    pub idle_combo_rects: Vec<(usize, HitRect)>,
     pub profiles_list_rect: Option<HitRect>,
     pub profiles_scroll_max: i32,
     pub profiles_scroll_thumb: Option<VScrollbar>,
@@ -1472,9 +1479,11 @@ pub fn render_main_dialog(
             layout.hits.push((r_dis, MainHit::ToggleShowDisabled));
             layout.hits.push((r_unp, MainHit::ToggleShowDisconnected));
 
-            // Scrollable cards viewport
+            // Scrollable cards viewport (reserve bottom option card on Output tab for BT A2DP lock)
+            let bt_card_h = if dir == Direction::Playback { s(38, scale) } else { 0 };
+            let bt_gap = if dir == Direction::Playback { s(10, scale) } else { 0 };
             let list_y = body_y + sub_h + s(10, scale);
-            let list_h = (body_bottom - list_y).max(s(60, scale));
+            let list_h = (body_bottom - list_y - bt_card_h - bt_gap).max(s(60, scale));
             let list_r = HitRect::new(body_x, list_y, body_w, list_h);
             layout.device_list_rect = Some(list_r);
             layout.hits.push((list_r, MainHit::DeviceListBg(dir)));
@@ -1935,10 +1944,43 @@ pub fn render_main_dialog(
                     ));
                 }
             }
+
+            if dir == Direction::Playback && bt_card_h > 0 {
+                let bt_y = list_y + list_h + bt_gap;
+                let bt_r = HitRect::new(body_x, bt_y, body_w, bt_card_h);
+                let bt_hov = state.hover_hit == Some(MainHit::ToggleBtStereoLock);
+                fill_rounded_rect(surf, bt_r.x, bt_r.y, bt_r.w, bt_r.h, s(8, scale), pal.card);
+                stroke_rounded_rect(
+                    surf,
+                    bt_r.x,
+                    bt_r.y,
+                    bt_r.w,
+                    bt_r.h,
+                    s(8, scale),
+                    px1,
+                    if bt_hov { pal.accent } else { pal.border },
+                );
+                let cb_y = bt_y + (bt_card_h - s(22, scale)) / 2;
+                let _ = draw_checkbox(
+                    surf,
+                    text,
+                    body_x + s(12, scale),
+                    cb_y,
+                    "Lock Bluetooth headphones to High-Quality Stereo (don't drop to mono headset mic)",
+                    state.bt_stereo_lock,
+                    true,
+                    bt_hov,
+                    pal,
+                    scale,
+                );
+                layout.hits.push((bt_r, MainHit::ToggleBtStereoLock));
+            }
         }
 
         MainTab::Mixer => {
             let streams = snap.map(|sn| sn.sink_inputs.as_slice()).unwrap_or(&[]);
+            let idle = snap.map(Snapshot::idle_routes).unwrap_or_default();
+            let cards = streams.len() + idle.len();
             let sub_h = s(24, scale);
             let sec_label = format!("Active Audio Streams ({})", streams.len());
             let (asc_s, desc_s, _) = text.line_metrics(11.5, scale, FontRole::UiBold);
@@ -1953,7 +1995,7 @@ pub fn render_main_dialog(
                 FontRole::UiBold,
                 pal.text_muted,
             );
-            let hint = "Per-app volume, mute, and output device routing";
+            let hint = "Per-app volume and mute; output choices are remembered";
             let hw = text.measure_width(hint, 10.5, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
@@ -1975,10 +2017,10 @@ pub fn render_main_dialog(
             let card_h = s(84, scale);
             let card_gap = s(10, scale);
             let stride = card_h + card_gap;
-            let total_h = if streams.is_empty() {
+            let total_h = if cards == 0 {
                 0
             } else {
-                (streams.len() as i32) * stride - card_gap
+                (cards as i32) * stride - card_gap
             };
             let need_sb = total_h > list_h;
             let sb_w = if need_sb { s(12, scale) } else { 0 };
@@ -1987,7 +2029,7 @@ pub fn render_main_dialog(
             layout.mixer_scroll_max = max_scroll;
             let scroll = state.scroll_mixer.clamp(0, max_scroll);
 
-            if streams.is_empty() {
+            if cards == 0 {
                 let empty_h = s(148, scale).min(list_h);
                 let ey = list_y + (list_h - empty_h) / 2;
                 fill_rounded_rect(surf, body_x, ey, content_w, empty_h, s(8, scale), pal.card);
@@ -2068,7 +2110,11 @@ pub fn render_main_dialog(
                         right_x,
                         cr.y + s(16, scale) + asc_lbl,
                         right_x + right_w,
-                        "Output Device",
+                        if sn.routes.contains_key(&si.route_key) {
+                            "Output Device (remembered)"
+                        } else {
+                            "Output Device"
+                        },
                         9.5,
                         scale,
                         FontRole::UiBold,
@@ -2235,6 +2281,94 @@ pub fn render_main_dialog(
                         FontRole::UiBold,
                         if si.mute { pal.danger } else { pal.text },
                     );
+                }
+
+                // Remembered outputs of apps that play nothing right now
+                for (i, (key, sink)) in idle.iter().enumerate() {
+                    let cy = list_y + ((streams.len() + i) as i32) * stride - scroll;
+                    if cy + card_h <= list_y || cy >= list_y + list_h {
+                        continue;
+                    }
+                    if cy < list_y - s(2, scale) || cy + card_h > list_y + list_h + s(2, scale) {
+                        let vis_y0 = cy.max(list_y);
+                        let vis_y1 = (cy + card_h).min(list_y + list_h);
+                        surf.fill_rect(body_x, vis_y0, content_w, vis_y1 - vis_y0, pal.card);
+                        surf.stroke_rect(body_x, vis_y0, content_w, vis_y1 - vis_y0, px1, pal.border);
+                        continue;
+                    }
+                    fill_rounded_rect(surf, body_x, cy, content_w, card_h, rx_card, pal.card);
+                    stroke_rounded_rect(surf, body_x, cy, content_w, card_h, rx_card, px1, pal.border);
+                    let tile_x = body_x + s(14, scale);
+                    let tile_y = cy + (card_h - tile_sz) / 2;
+                    fill_rounded_rect(surf, tile_x, tile_y, tile_sz, tile_sz, s(8, scale), pal.surface_alt);
+                    stroke_rounded_rect(surf, tile_x, tile_y, tile_sz, tile_sz, s(8, scale), px1, pal.border);
+                    let off = (tile_sz - icon_sz as i32) / 2;
+                    let ic = icons.device("app", icon_sz, "");
+                    surf.blit_icon(tile_x + off, tile_y + off, ic);
+
+                    let right_x = body_x + content_w - s(14, scale) - right_w;
+                    let (asc_lbl, _, _) = text.line_metrics(9.5, scale, FontRole::UiBold);
+                    surf.draw_text(
+                        text,
+                        right_x,
+                        cy + s(16, scale) + asc_lbl,
+                        right_x + right_w,
+                        "Output Device (remembered)",
+                        9.5,
+                        scale,
+                        FontRole::UiBold,
+                        pal.text_muted,
+                    );
+                    let connected = sn.sink_title(sink);
+                    let combo_r = HitRect::new(right_x, cy + s(34, scale), right_w, s(28, scale));
+                    draw_combobox(
+                        surf,
+                        text,
+                        combo_r,
+                        connected.as_deref().unwrap_or("Not connected"),
+                        pal,
+                        scale,
+                        true,
+                        state.hover_hit == Some(MainHit::IdleRouteCombo(i)),
+                    );
+                    layout.idle_combo_rects.push((i, combo_r));
+                    layout.hits.push((combo_r, MainHit::IdleRouteCombo(i)));
+
+                    let forget_r = HitRect::new(
+                        right_x - s(12, scale) - s(72, scale),
+                        combo_r.y,
+                        s(72, scale),
+                        combo_r.h,
+                    );
+                    draw_pill_button(
+                        surf,
+                        text,
+                        forget_r,
+                        "Forget",
+                        pal,
+                        scale,
+                        PillStyle::Secondary,
+                        true,
+                        state.hover_hit == Some(MainHit::IdleRouteForget(i)),
+                        state.pressed_hit == Some(MainHit::IdleRouteForget(i)),
+                    );
+                    layout.hits.push((forget_r, MainHit::IdleRouteForget(i)));
+
+                    let mid_x = tile_x + tile_sz + s(12, scale);
+                    let mid_w = (forget_r.x - s(12, scale) - mid_x).max(60);
+                    let sub = if connected.is_some() {
+                        "Not playing; used when it plays again"
+                    } else {
+                        "Plays on the default output until this device is back"
+                    };
+                    for (line, y, pt, role, col) in [
+                        (key.as_str(), 22, 12.5, FontRole::UiBold, pal.text),
+                        (sub, 44, 10.5, FontRole::UiRegular, pal.text_muted),
+                    ] {
+                        let el = elide_text(text, line, mid_w, pt, scale, role);
+                        let (asc_l, _, _) = text.line_metrics(pt, scale, role);
+                        surf.draw_text(text, mid_x, cy + s(y, scale) + asc_l, mid_x + mid_w, &el, pt, scale, role, col);
+                    }
                 }
             }
 

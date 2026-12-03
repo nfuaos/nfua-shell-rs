@@ -18,6 +18,7 @@ mod names;
 mod overlay;
 mod plan;
 mod readers;
+mod session_keys;
 mod store;
 mod ui;
 mod xkb;

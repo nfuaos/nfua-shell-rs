@@ -2,6 +2,7 @@
 //! hardware latency audit, and opt-in background watchdog.
 
 mod audio_net;
+mod eac;
 mod gpu_display;
 mod hw_audit;
 mod privacy;
@@ -32,6 +33,8 @@ System Check (`nfua-syscheck`, M-55): on-demand OS health diagnostics, hardware 
     nfua-syscheck --tab N                  open directly to tab 0..4
     nfua-syscheck --preflight --json       fast (<=0.25s) critical health check for Game Mode
     nfua-syscheck --display-link-json      live display link, DSC & HDMI/DP cable telemetry JSON
+    nfua-syscheck --eac [--json]           8-point Anti-Cheat & Fortnite Linux Beta (EAC v2) readiness checklist
+    nfua-syscheck --eac-json               same as --eac --json
     nfua-syscheck --scan [--json]          run read-only diagnostics across tabs
     nfua-syscheck --watchdog [--dry-run]   run periodic background check (skips fullscreen games)
     nfua-syscheck --status | --get KEY | --set KEY=VALUE | --keys [--json]
@@ -97,10 +100,21 @@ fn run_cli(args: &[String]) -> i32 {
         return 0;
     }
 
+    if args.iter().any(|a| a == "--eac" || a == "--eac-json") {
+        let res = eac::scan();
+        if args.iter().any(|a| a == "--eac-json" || a == "--json") {
+            dump_json(&res);
+        } else {
+            println!("{}", eac::text_lines(&res).join("\n"));
+        }
+        return 0;
+    }
+
     if args.iter().any(|a| a == "--scan") {
         let out = json!({
             "processes": processes::scan(),
             "hw_audit": hw_audit::scan(),
+            "eac": eac::scan(),
             "gpu_display": gpu_display::scan(true),
             "audio_net": audio_net::scan(false),
             "storage_mem": storage_mem::scan(false),
@@ -362,6 +376,32 @@ mod tests {
         let igpu = res.pcie_devices.iter().find(|p| p.bdf == "0000:00:02.0").unwrap();
         assert_eq!(igpu.status, "ok");
         assert!(!igpu.note.to_ascii_lowercase().contains("downgraded"));
+    }
+
+    #[test]
+    fn test_eac_fake_root_override_cli_and_support_report() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let fake = eac::tests::FakeRoot::green();
+        fake.cmdline("iommu=pt");
+        env::set_var("NFUA_SYSROOT", "/nonexistent-sysroot");
+        env::set_var("NFUA_SYSCHECK_ROOT", &fake.0);
+        let res = eac::scan();
+        let rc = ["--eac", "--eac-json"].map(|a| run_cli(&[a.into()]));
+        env::remove_var("NFUA_SYSCHECK_ROOT");
+        let shared = eac::scan();
+        env::remove_var("NFUA_SYSROOT");
+
+        assert_eq!(rc, [0, 0]);
+        assert_eq!(res.passed, 6, "{:?}", res.gates);
+        assert_eq!(shared.passed, 0);
+
+        let data = shell_report::FullReportData {
+            eac: Some(res),
+            ..Default::default()
+        };
+        assert!(data.has_any());
+        let rep = shell_report::build_support_report(&data);
+        assert!(rep.contains("6/8 — 2 items need attention"), "{rep}");
     }
 
     #[test]

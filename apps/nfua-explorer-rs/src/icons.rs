@@ -21,6 +21,7 @@ use nfua_common_rs::icon_loader::{self, IconLoader, IconPixmap};
 use nfua_common_rs::paths::{self, XdgKind};
 
 use crate::fs_ops;
+use crate::status_info::StatusProbe;
 
 const PNG_SIZES: &[u32] = &[16, 20, 24, 32, 40, 48, 64, 96, 128, 192, 256];
 const THUMB_DISK_CACHE_LIMIT_BYTES: u64 = 160 * 1024 * 1024;
@@ -79,6 +80,8 @@ struct MediaThumbResp {
 
 pub struct ExplorerIcons {
     pub loader: IconLoader,
+    /// Free space and picture sizes for the status bar; delivered with the thumbnails.
+    pub status: StatusProbe,
     icon_dir: Option<PathBuf>,
     folder_set: String,
     cache: HashMap<(String, u32), Option<IconPixmap>>,
@@ -181,6 +184,7 @@ impl ExplorerIcons {
 
         Self {
             loader: IconLoader::new(),
+            status: StatusProbe::new(),
             icon_dir,
             folder_set: set,
             cache: HashMap::new(),
@@ -232,7 +236,7 @@ impl ExplorerIcons {
     /// Returns `true` if any visible thumbnail finished and requires a repaint.
     pub fn poll_folder_thumbs(&mut self) -> bool {
         let cur_gen = self.folder_gen.load(Ordering::Relaxed);
-        let mut updated = false;
+        let mut updated = self.status.poll();
         while let Ok(resp) = self.resp_rx.try_recv() {
             self.folder_pending.remove(&resp.key);
             if resp.gen_id != cur_gen {
@@ -266,7 +270,7 @@ impl ExplorerIcons {
     }
 
     pub fn has_pending_folder_thumbs(&self) -> bool {
-        !self.folder_pending.is_empty() || !self.thumb_pending.is_empty()
+        !self.folder_pending.is_empty() || !self.thumb_pending.is_empty() || self.status.is_waiting()
     }
 
     /// Request a see-through folder preview asynchronously (non-blocking).

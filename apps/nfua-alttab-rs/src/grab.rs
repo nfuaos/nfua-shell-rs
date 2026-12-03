@@ -148,6 +148,8 @@ pub struct PassiveGrabs {
     pub retry_next_ms: u64,
     pub retry_at: Option<Instant>,
     grabbed: Vec<(u8, u16)>,
+    /// Keys and modifiers the grabs were made for.
+    made_for: Option<(u8, u16, Vec<u16>)>,
 }
 
 impl PassiveGrabs {
@@ -163,6 +165,7 @@ impl PassiveGrabs {
             retry_next_ms: 0,
             retry_at: None,
             grabbed: Vec::new(),
+            made_for: None,
         }
     }
 
@@ -189,6 +192,30 @@ impl PassiveGrabs {
     /// Refresh resolved keycodes/modifier masks without touching any passive grabs.
     pub fn refresh_keys_only(&mut self, conn: &RustConnection, pkeys: &PhysicalKeys) {
         let _ = self.resolve_keys(conn, pkeys);
+    }
+
+    /// Whether one of our own combinations with Tab has these modifiers.
+    pub fn claims(&self, mods: u16) -> bool {
+        if mods & MOD_ALT != 0 {
+            return if mods & MOD_CTRL != 0 { self.sticky_ok } else { self.alt_ok };
+        }
+        self.taskview_ok && mods & self.super_mask != 0 && mods & (MOD_CTRL | MOD_SHIFT) == 0
+    }
+
+    /// Follow a new keyboard mapping. Servers announce one whenever another input device is used, so
+    /// working grabs are only touched when a key really moved: no press can fall into a gap.
+    pub fn keymap_changed(
+        &mut self,
+        conn: &RustConnection,
+        root: Window,
+        pkeys: &PhysicalKeys,
+        want_sticky: bool,
+    ) {
+        let combos = self.resolve_keys(conn, pkeys);
+        let now = Some((self.tab_keycode, self.super_mask, combos));
+        if !self.alt_ok || self.made_for != now {
+            self.regrab(conn, root, pkeys, want_sticky);
+        }
     }
 
     pub fn regrab(
@@ -288,6 +315,7 @@ impl PassiveGrabs {
     ) {
         self.ungrab_all(conn, root);
         let combos = self.resolve_keys(conn, pkeys);
+        self.made_for = Some((self.tab_keycode, self.super_mask, combos.clone()));
 
         let tab_kc = self.tab_keycode;
         let alt_fwd = self.grab_combo(conn, root, tab_kc, MOD_ALT, &combos);
@@ -370,5 +398,24 @@ impl PassiveGrabs {
             let _ = conn.ungrab_key(kc, root, ModMask::from(mods));
         }
         let _ = conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_granted_combinations_are_ours() {
+        let mut g = PassiveGrabs::empty();
+        g.super_mask = 0x40;
+        assert!(!g.claims(MOD_ALT) && !g.claims(0x40), "nothing granted, nothing claimed");
+        (g.alt_ok, g.taskview_ok) = (true, true);
+        assert!(g.claims(MOD_ALT) && g.claims(MOD_ALT | MOD_SHIFT | MOD_LOCK));
+        assert!(!g.claims(MOD_ALT | MOD_CTRL), "the sticky grab is off");
+        g.sticky_ok = true;
+        assert!(g.claims(MOD_ALT | MOD_CTRL));
+        assert!(g.claims(0x40) && !g.claims(0x40 | MOD_CTRL));
+        assert!(!g.claims(0) && !g.claims(MOD_LOCK));
     }
 }

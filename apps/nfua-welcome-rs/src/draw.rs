@@ -1571,18 +1571,21 @@ pub fn draw_style_card(
         }
     }
 
-    // Title & subtitle (elided cleanly so narrow windows never clip)
+    // Title & subtitle (positioned cleanly below the 104 lpx preview box, zero overlap)
     let title_col = if checked { pal.heading } else { pal.text };
     let max_tw = (r.w - px(24.0)).max(px(40.0));
-    let t_el = text.elide_right(title, max_tw, 11.0, s, FontRole::UiBold);
-    let sub_el = text.elide_right(subtitle, max_tw, 9.0, s, FontRole::UiRegular);
+    let title_y = scr.bottom() + px(10.0);
+    let (_, _, tlh) = text.line_metrics(11.5, s, FontRole::UiBold);
+    let sub_y = title_y + tlh + px(3.0);
+    let t_el = text.elide_right(title, max_tw, 11.5, s, FontRole::UiBold);
+    let sub_el = text.elide_right(subtitle, max_tw, 9.5, s, FontRole::UiRegular);
     draw_text_clipped(
         surf,
         text,
         &t_el,
         r.x + px(12.0),
-        r.y + px(65.0),
-        11.0,
+        title_y,
+        11.5,
         s,
         FontRole::UiBold,
         title_col,
@@ -1593,8 +1596,8 @@ pub fn draw_style_card(
         text,
         &sub_el,
         r.x + px(12.0),
-        r.y + px(82.0),
-        9.0,
+        sub_y,
+        9.5,
         s,
         FontRole::UiRegular,
         pal.text_dim,

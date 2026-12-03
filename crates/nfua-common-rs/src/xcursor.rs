@@ -18,7 +18,7 @@ use std::ffi::CString;
 use std::fs;
 
 use x11rb::connection::Connection;
-use x11rb::protocol::render::{self, CreatePictureAux, PictType};
+use x11rb::protocol::render::{self, Animcursorelt, CreatePictureAux, PictType};
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ConnectionExt, CreateGCAux, ImageFormat, Window,
 };
@@ -50,6 +50,8 @@ pub enum CursorKind {
     ResizeNESW,
     /// Busy / wait cursor (`wait` / `watch`).
     Wait,
+    /// Arrow + spinning ring cursor for background app startup (`progress` / `left_ptr_watch`).
+    Progress,
     /// Invisible 1x1 transparent cursor.
     Blank,
 }
@@ -78,6 +80,7 @@ impl CursorKind {
                 "fd_double_arrow",
             ],
             Self::Wait => &["wait", "watch", "left_ptr_watch"],
+            Self::Progress => &["progress", "left_ptr_watch", "half-busy", "wait", "watch"],
             Self::Blank => &[],
         }
     }
@@ -95,6 +98,15 @@ struct XcursorImageRaw {
     pixels: *const u32,
 }
 
+#[repr(C)]
+struct XcursorImagesRaw {
+    nimage: libc::c_int,
+    images: *mut *mut XcursorImageRaw,
+    name: *mut libc::c_char,
+}
+
+type AnimFrame = (u16, u16, u16, u16, u32, Vec<u8>);
+
 struct XcursorLib {
     handle: *mut libc::c_void,
     load_image: unsafe extern "C" fn(
@@ -103,6 +115,14 @@ struct XcursorLib {
         libc::c_int,
     ) -> *mut XcursorImageRaw,
     destroy_image: unsafe extern "C" fn(*mut XcursorImageRaw),
+    load_images: Option<
+        unsafe extern "C" fn(
+            *const libc::c_char,
+            *const libc::c_char,
+            libc::c_int,
+        ) -> *mut XcursorImagesRaw,
+    >,
+    destroy_images: Option<unsafe extern "C" fn(*mut XcursorImagesRaw)>,
 }
 
 impl XcursorLib {
@@ -118,11 +138,88 @@ impl XcursorLib {
                 libc::dlclose(h);
                 return None;
             }
+            let load_imgs_sym = libc::dlsym(h, c"XcursorLibraryLoadImages".as_ptr());
+            let destroy_imgs_sym = libc::dlsym(h, c"XcursorImagesDestroy".as_ptr());
+            let (load_images, destroy_images) =
+                if !load_imgs_sym.is_null() && !destroy_imgs_sym.is_null() {
+                    (
+                        Some(std::mem::transmute(load_imgs_sym)),
+                        Some(std::mem::transmute(destroy_imgs_sym)),
+                    )
+                } else {
+                    (None, None)
+                };
             Some(Self {
                 handle: h,
                 load_image: std::mem::transmute(load_sym),
                 destroy_image: std::mem::transmute(destroy_sym),
+                load_images,
+                destroy_images,
             })
+        }
+    }
+
+    fn load_anim(
+        &self,
+        names: &[&str],
+        theme: Option<&str>,
+        size: i32,
+    ) -> Option<Vec<AnimFrame>> {
+        let (load_fn, destroy_fn) = (self.load_images?, self.destroy_images?);
+        let c_theme = theme.and_then(|t| CString::new(t).ok());
+        unsafe {
+            let mut imgs_ptr: *mut XcursorImagesRaw = std::ptr::null_mut();
+            'outer: for try_theme in [true, false] {
+                if try_theme && c_theme.is_none() {
+                    continue;
+                }
+                let t_ptr = if try_theme {
+                    c_theme.as_ref().map_or(std::ptr::null(), |c| c.as_ptr())
+                } else {
+                    std::ptr::null()
+                };
+                for &name in names {
+                    let Ok(c_name) = CString::new(name) else {
+                        continue;
+                    };
+                    let p = load_fn(c_name.as_ptr(), t_ptr, size);
+                    if !p.is_null() {
+                        imgs_ptr = p;
+                        break 'outer;
+                    }
+                }
+            }
+            if imgs_ptr.is_null() {
+                return None;
+            }
+            let imgs = &*imgs_ptr;
+            let count = (imgs.nimage.max(0) as usize).min(120);
+            let mut out = Vec::with_capacity(count);
+            if count > 0 && !imgs.images.is_null() {
+                let ptrs = std::slice::from_raw_parts(imgs.images, count);
+                for &ip in ptrs {
+                    if ip.is_null() {
+                        continue;
+                    }
+                    let img = &*ip;
+                    let w = img.width;
+                    let h = img.height;
+                    if w > 0 && h > 0 && w <= 512 && h <= 512 && !img.pixels.is_null() {
+                        let xhot = img.xhot.min(w.saturating_sub(1)) as u16;
+                        let yhot = img.yhot.min(h.saturating_sub(1)) as u16;
+                        let delay = if img.delay == 0 { 50 } else { img.delay.clamp(16, 2000) };
+                        let n = (w as usize) * (h as usize);
+                        let px_u32 = std::slice::from_raw_parts(img.pixels, n);
+                        let mut bytes = Vec::with_capacity(n * 4);
+                        for &p in px_u32 {
+                            bytes.extend_from_slice(&p.to_le_bytes());
+                        }
+                        out.push((w as u16, h as u16, xhot, yhot, delay, bytes));
+                    }
+                }
+            }
+            destroy_fn(imgs_ptr);
+            if out.is_empty() { None } else { Some(out) }
         }
     }
 
@@ -254,6 +351,39 @@ impl CursorManager {
         let Some(fmt) = self.argb32_fmt else {
             return x11rb::NONE;
         };
+        if matches!(kind, CursorKind::Progress | CursorKind::Wait) {
+            if let Some(frames) = self
+                .lib
+                .as_ref()
+                .and_then(|l| l.load_anim(kind.xcursor_names(), self.theme.as_deref(), self.size_px))
+            {
+                if frames.len() > 1 {
+                    let mut elts = Vec::with_capacity(frames.len());
+                    let mut child_ids = Vec::with_capacity(frames.len());
+                    for (w, h, xhot, yhot, delay, bytes) in &frames {
+                        if let Some(fid) = upload_argb32_cursor(conn, self.root, fmt, *w, *h, *xhot, *yhot, bytes) {
+                            child_ids.push(fid);
+                            elts.push(Animcursorelt { cursor: fid, delay: *delay });
+                        }
+                    }
+                    if elts.len() > 1 {
+                        if let Ok(anim_id) = conn.generate_id() {
+                            if render::create_anim_cursor(conn, anim_id, &elts).is_ok() {
+                                for fid in child_ids {
+                                    let _ = conn.free_cursor(fid);
+                                }
+                                let _ = conn.flush();
+                                self.cache.insert(kind, anim_id);
+                                return anim_id;
+                            }
+                        }
+                    }
+                    for fid in child_ids {
+                        let _ = conn.free_cursor(fid);
+                    }
+                }
+            }
+        }
         let loaded = if kind == CursorKind::Blank {
             Some((1u16, 1u16, 0u16, 0u16, vec![0u8, 0, 0, 0]))
         } else {
@@ -270,6 +400,49 @@ impl CursorManager {
             cid
         } else {
             x11rb::NONE
+        }
+    }
+
+    /// Give the root window a real arrow, so a bare X server never shows its built-in cross.
+    ///
+    /// [`CursorKind::Arrow`] everywhere else means "inherit from the root"; this is what they inherit.
+    /// Uses the themed HiDPI arrow, or the core font arrow when no cursor theme can be loaded.
+    pub fn set_root_arrow<C: Connection>(&self, conn: &C) {
+        let themed = || {
+            let names = CursorKind::Arrow.xcursor_names();
+            let (w, h, xhot, yhot, px) = self.lib.as_ref()?.load(names, self.theme.as_deref(), self.size_px)?;
+            upload_argb32_cursor(conn, self.root, self.argb32_fmt?, w, h, xhot, yhot, &px)
+        };
+        /// `XC_left_ptr` in the core cursor font; the following glyph is its mask.
+        const LEFT_PTR: u16 = 68;
+        let core = || {
+            let (font, id) = (conn.generate_id().ok()?, conn.generate_id().ok()?);
+            conn.open_font(font, b"cursor").ok()?;
+            let max = u16::MAX;
+            conn.create_glyph_cursor(id, font, font, LEFT_PTR, LEFT_PTR + 1, 0, 0, 0, max, max, max).ok()?;
+            let _ = conn.close_font(font);
+            Some(id)
+        };
+        if let Some(id) = themed().or_else(core) {
+            let _ = conn.change_window_attributes(self.root, &ChangeWindowAttributesAux::new().cursor(id));
+            let _ = conn.free_cursor(id); // the root keeps its own reference
+        }
+    }
+
+    /// Set the root window cursor to `kind` (restoring the themed arrow for [`CursorKind::Arrow`]).
+    ///
+    /// Every window whose own cursor is `x11rb::NONE` (Desktop, Taskbar, window frames, etc.)
+    /// immediately inherits this cursor — ideal for OS-wide `AppStarting` (`CursorKind::Progress`).
+    pub fn set_root_cursor<C: Connection>(&mut self, conn: &C, kind: CursorKind) {
+        if kind == CursorKind::Arrow {
+            self.set_root_arrow(conn);
+            let _ = conn.flush();
+            return;
+        }
+        let cid = self.cursor_id(conn, kind);
+        if cid != x11rb::NONE {
+            let _ = conn.change_window_attributes(self.root, &ChangeWindowAttributesAux::new().cursor(cid));
+            let _ = conn.flush();
         }
     }
 
@@ -651,7 +824,7 @@ fn synthesize_fallback_cursor(kind: CursorKind, size: u32) -> (u16, u16, u16, u1
                 draw_line(m, si - m, m, si - m - ah, rad, col);
             }
         }
-        CursorKind::Wait => {
+        CursorKind::Wait | CursorKind::Progress => {
             // Crisp ring
             let r_out = (si / 3) as f32;
             let r_in = (si / 5) as f32;

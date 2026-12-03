@@ -52,6 +52,9 @@ impl FileWatcher {
     }
 
     /// (Re-)register watches for every target's parent directory.
+    ///
+    /// Directories that are still in place keep their watch descriptor, so calling this again
+    /// queues no events and loses none.
     pub fn arm_all(&mut self) {
         let mut by_dir: HashMap<PathBuf, Vec<String>> = HashMap::new();
         for p in &self.targets {
@@ -67,15 +70,7 @@ impl FileWatcher {
                 .push(name.to_string());
         }
 
-        // Remove stale watch descriptors before re-adding.
-        for (&wd, _) in &self.watches {
-            // SAFETY: `fd` is open and `wd` was added to it.
-            unsafe {
-                libc::inotify_rm_watch(self.fd.as_raw_fd(), wd);
-            }
-        }
-        self.watches.clear();
-
+        let old = std::mem::take(&mut self.watches);
         for (dir, names) in by_dir {
             let _ = fs::create_dir_all(&dir);
             let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) else {
@@ -85,6 +80,15 @@ impl FileWatcher {
             let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), c_dir.as_ptr(), WATCH_MASK) };
             if wd >= 0 {
                 self.watches.insert(wd, (dir, names));
+            }
+        }
+
+        // Only now drop the watches nothing uses any more. The kernel answers each removal with
+        // `IN_IGNORED`, which `drain_changes` skips because the descriptor is unknown by then.
+        for wd in old.into_keys().filter(|wd| !self.watches.contains_key(wd)) {
+            // SAFETY: `fd` is open; a descriptor the kernel already dropped only yields `EINVAL`.
+            unsafe {
+                libc::inotify_rm_watch(self.fd.as_raw_fd(), wd);
             }
         }
     }
@@ -114,17 +118,20 @@ impl FileWatcher {
                 let name_end = (name_start + name_len).min(total);
                 offset = name_end;
 
+                // Late events of a watch that was already replaced, above all the `IN_IGNORED` of
+                // our own `inotify_rm_watch`: re-arming for those would never end.
+                let Some((dir, names)) = self.watches.get(&ev.wd) else {
+                    continue;
+                };
+
                 if ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED) != 0 {
                     need_rearm = true;
-                    if let Some((dir, names)) = self.watches.get(&ev.wd) {
-                        for nm in names {
-                            changed.push(dir.join(nm));
+                    for full in names.iter().map(|nm| dir.join(nm)) {
+                        if !changed.contains(&full) {
+                            changed.push(full);
                         }
                     }
-                    continue;
-                }
-
-                if let Some((dir, names)) = self.watches.get(&ev.wd) {
+                } else {
                     let raw_name = &buf[name_start..name_end];
                     let trimmed = raw_name
                         .split(|&b| b == 0)
@@ -181,5 +188,83 @@ mod tests {
         assert_eq!(hits, vec![target]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Scratch folder removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("nfua-inotify-swap-{}-{n}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn readable(w: &FileWatcher) -> bool {
+        let mut p = libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd.
+        unsafe { libc::poll(&mut p, 1, 20) > 0 }
+    }
+
+    /// Drain like a `poll(2)` loop does and return everything reported until the queue is quiet.
+    fn settle(w: &mut FileWatcher) -> Vec<PathBuf> {
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            if !readable(w) {
+                return seen;
+            }
+            seen.extend(w.drain_changes());
+        }
+        panic!("the watcher keeps waking itself up");
+    }
+
+    #[test]
+    fn test_replaced_directory_does_not_loop() {
+        let base = Scratch::new();
+        let (a, b) = (base.0.join("a"), base.0.join("b"));
+        let (ta, tb) = (a.join("x.json"), b.join("y.json"));
+        let mut w = FileWatcher::new(&[ta.clone(), tb.clone()]).unwrap();
+
+        for round in 0..3 {
+            // Another folder takes the place of the watched one.
+            let fresh = base.0.join("fresh");
+            fs::create_dir(&fresh).unwrap();
+            fs::rename(&a, base.0.join(format!("old{round}"))).unwrap();
+            fs::rename(&fresh, &a).unwrap();
+            assert_eq!(settle(&mut w), [ta.clone()], "round {round}");
+
+            // The new folder is watched, the one moved away is not.
+            fs::write(base.0.join(format!("old{round}/x.json")), "{}").unwrap();
+            assert!(settle(&mut w).is_empty());
+            fs::write(&ta, "{}").unwrap();
+            assert!(settle(&mut w).contains(&ta));
+        }
+
+        // Deleted: the kernel drops the watch itself and reports it.
+        fs::remove_dir_all(&a).unwrap();
+        assert!(settle(&mut w).contains(&ta));
+        fs::write(&ta, "{}").unwrap();
+        assert!(settle(&mut w).contains(&ta));
+
+        fs::write(&tb, "{}").unwrap();
+        assert!(settle(&mut w).contains(&tb));
+    }
+
+    #[test]
+    fn test_rearm_keeps_healthy_watches_and_their_queued_events() {
+        let base = Scratch::new();
+        let (ta, tb) = (base.0.join("a/x.json"), base.0.join("b/y.json"));
+        let mut w = FileWatcher::new(&[ta, tb.clone()]).unwrap();
+        fs::write(&tb, "{}").unwrap();
+        w.arm_all();
+        assert_eq!(settle(&mut w), [tb]);
     }
 }

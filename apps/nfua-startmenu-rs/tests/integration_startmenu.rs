@@ -930,3 +930,76 @@ fn test_startmenu_hover_flyouts_end_to_end() {
     assert_no_leaked_grabs(&conn, root, "after flyout item click & close");
     assert_eq!(ask_sock(&env.sock(), "QUIT"), "OK");
 }
+
+/// Over a fullscreen window the classic menu opens right above the Start button, centred over it or in the
+/// corner as the taskbar is aligned, flush with the taskbar, on top, and marked for the window manager.
+#[test]
+fn test_classic_menu_sits_above_the_start_button_over_fullscreen() {
+    let env = TestEnv::start("anchor");
+    let (conn, screen_num) = RustConnection::connect(Some(&env.display)).unwrap();
+    let scr = conn.setup().roots[screen_num].clone();
+    let game = conn.generate_id().unwrap();
+    conn.create_window(
+        scr.root_depth,
+        game,
+        scr.root,
+        0,
+        0,
+        3840,
+        2160,
+        0,
+        x11rb::protocol::xproto::WindowClass::INPUT_OUTPUT,
+        scr.root_visual,
+        &x11rb::protocol::xproto::CreateWindowAux::new().background_pixel(0x204060),
+    )
+    .unwrap();
+    conn.map_window(game).unwrap();
+    conn.flush().unwrap();
+    let dir = env.tmp.join("rt/nfua/taskbar");
+    fs::create_dir_all(&dir).unwrap();
+    // 407 logical pixels wide at 200 %; the centred Start button's middle is at 1650.
+    for (alignment, start_x, want_x) in [("center", 1596, 1650 - 407), ("left", 0, 0)] {
+        fs::write(
+            dir.join("geometry.json"),
+            format!(
+                r#"{{"edge":"bottom","alignment":"{alignment}","look":"modern","monitor":[0,0,3840,2160],
+                "rect":[0,2040,3840,120],"shown_rect":[0,2040,3840,120],"workarea":[0,0,3840,2040],
+                "parts":{{"start":[{start_x},2040,108,120]}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let mut child = env
+            .base_cmd(env!("CARGO_BIN_EXE_nfua-startmenu-rs"))
+            .args(["--standalone", "--dry-run"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        let (win, x, y, w, h) = loop {
+            if let Some(r) = find_mapped_popup_rect(&conn, scr.root) {
+                break r;
+            }
+            assert!(Instant::now() < end, "the menu never appeared");
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        let tree = conn.query_tree(scr.root).unwrap().reply().unwrap();
+        let mark = conn.intern_atom(false, b"_NFUA_SHELL_POPUP").unwrap().reply().unwrap().atom;
+        let marked = conn
+            .get_property(false, win, mark, x11rb::protocol::xproto::AtomEnum::CARDINAL, 0, 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!((w, x, i32::from(y) + i32::from(h)), (814, want_x, 2040), "{alignment}");
+        assert_eq!(tree.children.last(), Some(&win));
+        assert_eq!(marked.value_len, 1);
+        let end = Instant::now() + Duration::from_secs(3);
+        while find_mapped_popup_rect(&conn, scr.root).is_some() {
+            assert!(Instant::now() < end, "the menu stayed after its process ended");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+}

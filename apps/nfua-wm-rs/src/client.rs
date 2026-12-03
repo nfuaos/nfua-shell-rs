@@ -1,0 +1,533 @@
+//! Managed client model: window types, states, hints and how they are read from properties.
+
+use crate::composite::Redirect;
+use crate::ewmh::{Atoms, Ewmh, ALL_DESKTOPS};
+use crate::geom::{Extents, Rect, SizeHints, Strut, MAX_DIM};
+use crate::icon::Icon;
+use crate::snap::{Place, Zone};
+use crate::stack::Layer;
+use std::sync::Arc;
+use std::time::Instant;
+use x11rb::properties::{WmHints, WmHintsState, WmSizeHints, WmSizeHintsSpecification};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
+
+/// Effective `_NET_WM_WINDOW_TYPE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinType {
+    Desktop,
+    Dock,
+    /// Toolbars, torn-off menus.
+    Toolbar,
+    Utility,
+    Splash,
+    Dialog,
+    /// Menus, tooltips, notifications, combo lists, drag icons: never framed or focused by the WM.
+    Popup,
+    Normal,
+}
+
+impl WinType {
+    /// First known atom wins; without one a transient window is a dialog (EWMH).
+    pub fn from_atoms(a: &Atoms, types: &[u32], transient: bool) -> Self {
+        for &t in types {
+            let known = match t {
+                t if t == a._NET_WM_WINDOW_TYPE_DESKTOP => Self::Desktop,
+                t if t == a._NET_WM_WINDOW_TYPE_DOCK => Self::Dock,
+                t if t == a._NET_WM_WINDOW_TYPE_TOOLBAR || t == a._NET_WM_WINDOW_TYPE_MENU => Self::Toolbar,
+                t if t == a._NET_WM_WINDOW_TYPE_UTILITY => Self::Utility,
+                t if t == a._NET_WM_WINDOW_TYPE_SPLASH => Self::Splash,
+                t if t == a._NET_WM_WINDOW_TYPE_DIALOG => Self::Dialog,
+                t if [
+                    a._NET_WM_WINDOW_TYPE_DROPDOWN_MENU, a._NET_WM_WINDOW_TYPE_POPUP_MENU,
+                    a._NET_WM_WINDOW_TYPE_TOOLTIP, a._NET_WM_WINDOW_TYPE_NOTIFICATION,
+                    a._NET_WM_WINDOW_TYPE_COMBO, a._NET_WM_WINDOW_TYPE_DND,
+                ]
+                .contains(&t) => Self::Popup,
+                t if t == a._NET_WM_WINDOW_TYPE_NORMAL => Self::Normal,
+                _ => continue,
+            };
+            return known;
+        }
+        if transient { Self::Dialog } else { Self::Normal }
+    }
+
+    /// Types that get a title bar unless the client opts out.
+    pub fn framed(self) -> bool {
+        matches!(self, Self::Normal | Self::Dialog | Self::Utility | Self::Toolbar)
+    }
+
+    /// Desktop and docks: on every desktop, never minimized, moved or resized by the user.
+    pub fn is_shell(self) -> bool {
+        matches!(self, Self::Desktop | Self::Dock)
+    }
+
+    /// Types a click may focus (docks and splash screens never take the keyboard from a window).
+    pub fn takes_focus_on_click(self) -> bool {
+        self.takes_focus_on_map() || matches!(self, Self::Toolbar | Self::Desktop)
+    }
+
+    /// Whether mapping or closing windows may hand the keyboard to this type.
+    pub fn takes_focus_on_map(self) -> bool {
+        matches!(self, Self::Normal | Self::Dialog | Self::Utility)
+    }
+}
+
+/// `_MOTIF_WM_HINTS` reduced to what matters here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Motif {
+    pub decorated: bool,
+    pub resize: bool,
+    pub minimize: bool,
+    pub maximize: bool,
+}
+
+impl Default for Motif {
+    fn default() -> Self {
+        Self { decorated: true, resize: true, minimize: true, maximize: true }
+    }
+}
+
+impl Motif {
+    pub fn parse(v: &[u32]) -> Self {
+        let mut m = Self::default();
+        let &[flags, functions, decorations, ..] = v else {
+            return m;
+        };
+        if flags & 1 != 0 {
+            // Bit 0 (ALL) inverts: the remaining bits name what is *removed*.
+            let has = |bit: u32| (functions & 1 != 0) != (functions & bit != 0);
+            m.resize = has(1 << 1);
+            m.minimize = has(1 << 3);
+            m.maximize = has(1 << 4);
+        }
+        if flags & 2 != 0 {
+            // ALL, border or title: anything else means the client draws its own frame.
+            m.decorated = decorations & (1 | (1 << 1) | (1 << 3)) != 0;
+        }
+        m
+    }
+}
+
+/// `_NET_WM_STATE` as booleans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct State {
+    pub modal: bool,
+    pub sticky: bool,
+    pub max_v: bool,
+    pub max_h: bool,
+    pub skip_taskbar: bool,
+    pub skip_pager: bool,
+    /// Minimized (`_NET_WM_STATE_HIDDEN`, ICCCM IconicState).
+    pub hidden: bool,
+    pub fullscreen: bool,
+    pub above: bool,
+    pub below: bool,
+    pub attention: bool,
+    pub focused: bool,
+}
+
+impl State {
+    pub fn maximized(&self) -> bool {
+        self.max_h && self.max_v
+    }
+
+    /// The field behind a state atom.
+    pub fn field(&mut self, a: &Atoms, atom: u32) -> Option<&mut bool> {
+        Some(match atom {
+            x if x == a._NET_WM_STATE_MODAL => &mut self.modal,
+            x if x == a._NET_WM_STATE_STICKY => &mut self.sticky,
+            x if x == a._NET_WM_STATE_MAXIMIZED_VERT => &mut self.max_v,
+            x if x == a._NET_WM_STATE_MAXIMIZED_HORZ => &mut self.max_h,
+            x if x == a._NET_WM_STATE_SKIP_TASKBAR => &mut self.skip_taskbar,
+            x if x == a._NET_WM_STATE_SKIP_PAGER => &mut self.skip_pager,
+            x if x == a._NET_WM_STATE_HIDDEN => &mut self.hidden,
+            x if x == a._NET_WM_STATE_FULLSCREEN => &mut self.fullscreen,
+            x if x == a._NET_WM_STATE_ABOVE => &mut self.above,
+            x if x == a._NET_WM_STATE_BELOW => &mut self.below,
+            x if x == a._NET_WM_STATE_DEMANDS_ATTENTION => &mut self.attention,
+            x if x == a._NET_WM_STATE_FOCUSED => &mut self.focused,
+            _ => return None,
+        })
+    }
+
+    pub fn from_atoms(a: &Atoms, atoms: &[u32]) -> Self {
+        let mut s = Self::default();
+        for &at in atoms {
+            if let Some(f) = s.field(a, at) {
+                *f = true;
+            }
+        }
+        s.focused = false; // ours to decide
+        s
+    }
+
+    pub fn to_atoms(mut self, a: &Atoms) -> Vec<u32> {
+        [
+            a._NET_WM_STATE_MODAL, a._NET_WM_STATE_STICKY, a._NET_WM_STATE_MAXIMIZED_VERT,
+            a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_SKIP_TASKBAR, a._NET_WM_STATE_SKIP_PAGER,
+            a._NET_WM_STATE_HIDDEN, a._NET_WM_STATE_FULLSCREEN, a._NET_WM_STATE_ABOVE,
+            a._NET_WM_STATE_BELOW, a._NET_WM_STATE_DEMANDS_ATTENTION, a._NET_WM_STATE_FOCUSED,
+        ]
+        .into_iter()
+        .filter(|&at| self.field(a, at).is_some_and(|f| *f))
+        .collect()
+    }
+}
+
+/// `WM_PROTOCOLS` entries the WM uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Protocols {
+    pub delete: bool,
+    pub take_focus: bool,
+    pub ping: bool,
+    /// Answers `_NET_WM_SYNC_REQUEST` during resizes.
+    pub sync: bool,
+}
+
+/// Whether the client still answers `_NET_WM_PING`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Life {
+    #[default]
+    Fine,
+    /// Asked, no answer yet.
+    Asked(Instant),
+    Hung,
+}
+
+/// One managed window. It always lives inside a frame window of ours; an undecorated client simply
+/// has zero [`Extents`], so switching decorations or fullscreen never reparents it.
+#[derive(Debug)]
+pub struct Client {
+    pub win: Window,
+    pub frame: Window,
+    /// Title bar strip inside the frame (exists always, mapped only when decorated).
+    pub title: Window,
+    /// Invisible resize ring right below the frame, a child of the root.
+    pub grip: Window,
+    /// Where the ring is mapped; `None` while it is not.
+    pub grip_at: Option<Rect>,
+    pub kind: WinType,
+    pub state: State,
+    pub motif: Motif,
+    pub hints: SizeHints,
+    pub protocols: Protocols,
+    /// `WM_HINTS.input`
+    pub input: bool,
+    pub name: String,
+    pub instance: String,
+    pub class: String,
+    pub transient_for: Option<Window>,
+    /// `None` = every desktop.
+    pub desktop: Option<u32>,
+    pub strut: Option<Strut>,
+    /// Geometry without maximize / fullscreen: frame origin with the *client* size.
+    pub float: Rect,
+    /// Fills this half or quarter instead of the floating geometry.
+    pub snap: Option<Zone>,
+    /// Current outer frame geometry.
+    pub outer: Rect,
+    pub extents: Extents,
+    /// Border width the client came with, given back when it is released.
+    pub orig_border: u16,
+    /// The frame is currently mapped.
+    pub shown: bool,
+    /// The client window itself is mapped inside the frame (not while minimized).
+    pub client_mapped: bool,
+    /// UnmapNotify events still to come that the WM caused itself.
+    pub ignore_unmaps: u32,
+    /// Passive click-to-focus grab is installed.
+    pub grabbed: bool,
+    /// Client has a non-rectangular bounding or input shape mirrored onto the frame.
+    pub shaped: bool,
+    /// Matches `selective_composite_classes`.
+    pub listed: bool,
+    /// `_NET_WM_SYNC_REQUEST_COUNTER`: the basic and, when given, the extended counter.
+    pub counters: Vec<u32>,
+    /// `_NET_WM_BYPASS_COMPOSITOR` asks for direct drawing.
+    pub bypass: bool,
+    /// Set while the client is drawn off-screen.
+    pub redirect: Option<Redirect>,
+    /// `_NET_WM_ICON` at title bar size.
+    pub icon: Option<Arc<Icon>>,
+    pub life: Life,
+    /// What the title pixmap currently shows; `None` forces a repaint.
+    pub painted: Option<crate::frame::TitleLook>,
+}
+
+impl Client {
+    pub fn decorated(&self) -> bool {
+        self.wants_frame() && !self.state.fullscreen
+    }
+
+    /// Type and hints ask for a title bar, whatever the state is right now.
+    pub fn wants_frame(&self) -> bool {
+        self.kind.framed() && self.motif.decorated
+    }
+
+    pub fn on_desktop(&self, d: u32) -> bool {
+        self.state.sticky || self.desktop.is_none_or(|own| own == d)
+    }
+
+    /// ICCCM 4.1.7: the window wants focus either directly or through `WM_TAKE_FOCUS`.
+    pub fn focusable(&self) -> bool {
+        self.input || self.protocols.take_focus
+    }
+
+    pub fn can_resize(&self) -> bool {
+        self.motif.resize && self.hints.resizable() && !self.kind.is_shell()
+    }
+
+    pub fn can_maximize(&self) -> bool {
+        self.motif.maximize && self.can_resize() && self.kind.framed()
+    }
+
+    pub fn can_minimize(&self) -> bool {
+        self.motif.minimize && self.kind.framed()
+    }
+
+    /// Neither maximized nor fullscreen nor snapped: `float` is what the user sees.
+    pub fn is_normal(&self) -> bool {
+        let s = &self.state;
+        !s.fullscreen && !s.max_h && !s.max_v && self.snap.is_none()
+    }
+
+    pub fn can_snap(&self) -> bool {
+        self.can_resize() && self.kind.framed() && !self.state.fullscreen
+    }
+
+    pub fn place(&self) -> Place {
+        match self.snap {
+            _ if self.state.maximized() => Place::Maximized,
+            Some(z) => Place::Zone(z),
+            None => Place::Floating,
+        }
+    }
+
+    /// Windows whose geometry is worth remembering: main windows, not dialogs or helpers.
+    pub fn memorable(&self) -> bool {
+        self.kind == WinType::Normal && self.transient_for.is_none() && !self.state.modal
+    }
+
+    /// Client area relative to the frame.
+    pub fn inner_in_frame(&self) -> Rect {
+        let (w, h) = self.extents.inner_size(self.outer.w, self.outer.h);
+        Rect::new(self.extents.left, self.extents.top, w, h)
+    }
+
+    /// Client-area rectangle in root coordinates.
+    pub fn inner(&self) -> Rect {
+        let (w, h) = self.extents.inner_size(self.outer.w, self.outer.h);
+        Rect::new(self.outer.x + self.extents.left, self.outer.y + self.extents.top, w, h)
+    }
+
+    /// Stacking layer. `fullscreen_on_top` says whether a fullscreen window currently covers docks.
+    pub fn layer(&self, fullscreen_on_top: bool) -> Layer {
+        match self.kind {
+            WinType::Desktop => Layer::Desktop,
+            WinType::Popup => Layer::Popup,
+            _ if self.state.fullscreen && fullscreen_on_top => Layer::Fullscreen,
+            _ if self.state.below => Layer::Below,
+            // Games like to ask for "above" as well; out of use they give way all the same.
+            _ if self.state.fullscreen => Layer::Normal,
+            WinType::Dock => Layer::Dock,
+            _ if self.state.above => Layer::Above,
+            _ => Layer::Normal,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Property readers
+// ---------------------------------------------------------------------------------------------
+
+impl Ewmh {
+    pub fn read_title(&self, win: Window) -> String {
+        let text = |prop: u32, kind: u32| {
+            self.conn
+                .get_property(false, win, prop, kind, 0, 1024)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.value)
+                .filter(|v| !v.is_empty())
+        };
+        if let Some(v) = text(self.atoms._NET_WM_NAME, self.atoms.UTF8_STRING) {
+            return clean_title(&String::from_utf8_lossy(&v));
+        }
+        match text(AtomEnum::WM_NAME.into(), AtomEnum::ANY.into()) {
+            // Legacy STRING is Latin-1; many clients put UTF-8 there anyway.
+            Some(v) => clean_title(&String::from_utf8(v).unwrap_or_else(|e| {
+                e.into_bytes().iter().map(|&b| char::from(b)).collect()
+            })),
+            None => String::new(),
+        }
+    }
+
+    pub fn read_class(&self, win: Window) -> (String, String) {
+        let cls = x11rb::properties::WmClass::get(&self.conn, win)
+            .ok()
+            .and_then(|c| c.reply().ok().flatten());
+        cls.map_or_else(Default::default, |c| {
+            let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            (s(c.instance()), s(c.class()))
+        })
+    }
+
+    pub fn read_transient(&self, win: Window) -> Option<Window> {
+        self.get32(win, AtomEnum::WM_TRANSIENT_FOR.into(), AtomEnum::WINDOW, 1)
+            .first()
+            .copied()
+            .filter(|&w| w != x11rb::NONE && w != win && w != self.root)
+    }
+
+    pub fn read_kind(&self, win: Window, transient: bool) -> WinType {
+        let types = self.get32(win, self.atoms._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, 32);
+        WinType::from_atoms(&self.atoms, &types, transient)
+    }
+
+    pub fn read_motif(&self, win: Window) -> Motif {
+        let a = self.atoms._MOTIF_WM_HINTS;
+        Motif::parse(&self.get32(win, a, a, 5))
+    }
+
+    pub fn read_protocols(&self, win: Window) -> Protocols {
+        let v = self.get32(win, self.atoms.WM_PROTOCOLS, AtomEnum::ATOM, 64);
+        Protocols {
+            delete: v.contains(&self.atoms.WM_DELETE_WINDOW),
+            take_focus: v.contains(&self.atoms.WM_TAKE_FOCUS),
+            ping: v.contains(&self.atoms._NET_WM_PING),
+            sync: v.contains(&self.atoms._NET_WM_SYNC_REQUEST),
+        }
+    }
+
+    pub fn read_counters(&self, win: Window) -> Vec<u32> {
+        self.get32(win, self.atoms._NET_WM_SYNC_REQUEST_COUNTER, AtomEnum::CARDINAL, 2)
+    }
+
+    pub fn read_bypass(&self, win: Window) -> bool {
+        self.get32(win, self.atoms._NET_WM_BYPASS_COMPOSITOR, AtomEnum::CARDINAL, 1) == [1]
+    }
+
+    /// `(accepts input, urgent, starts iconic)`
+    pub fn read_wm_hints(&self, win: Window) -> (bool, bool, bool) {
+        let h = WmHints::get(&self.conn, win).ok().and_then(|c| c.reply().ok().flatten());
+        h.map_or((true, false, false), |h| {
+            (h.input.unwrap_or(true), h.urgent, matches!(h.initial_state, Some(WmHintsState::Iconic)))
+        })
+    }
+
+    pub fn read_size_hints(&self, win: Window) -> SizeHints {
+        WmSizeHints::get_normal_hints(&self.conn, win)
+            .ok()
+            .and_then(|c| c.reply().ok().flatten())
+            .map(|h| size_hints(&h))
+            .unwrap_or_default()
+    }
+
+    pub fn read_strut(&self, win: Window, screen: Rect) -> Option<Strut> {
+        let a = &self.atoms;
+        [(a._NET_WM_STRUT_PARTIAL, 12), (a._NET_WM_STRUT, 4)].into_iter().find_map(|(prop, n)| {
+            Strut::from_cardinals(&self.get32(win, prop, AtomEnum::CARDINAL, n), screen.w, screen.h)
+        })
+    }
+
+    /// `_NET_WM_DESKTOP`: outer `None` = not set, inner `None` = all desktops.
+    pub fn read_desktop(&self, win: Window) -> Option<Option<u32>> {
+        let v = self.get32(win, self.atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL, 1);
+        v.first().map(|&d| (d != ALL_DESKTOPS).then_some(d))
+    }
+
+    /// `_NET_WM_USER_TIME`, following the helper window when one is set.
+    pub fn read_user_time(&self, win: Window) -> Option<u32> {
+        let a = &self.atoms;
+        let at = |w| self.get32(w, a._NET_WM_USER_TIME, AtomEnum::CARDINAL, 1).first().copied();
+        at(win).or_else(|| {
+            let helper = self.get32(win, a._NET_WM_USER_TIME_WINDOW, AtomEnum::WINDOW, 1);
+            helper.first().and_then(|&w| at(w))
+        })
+    }
+
+    /// `WM_STATE` value: 0 withdrawn, 1 normal, 3 iconic.
+    pub fn read_wm_state(&self, win: Window) -> Option<u32> {
+        let a = self.atoms.WM_STATE;
+        self.get32(win, a, a, 2).first().copied()
+    }
+}
+
+/// Single-line title without control characters.
+fn clean_title(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn size_hints(h: &WmSizeHints) -> SizeHints {
+    let d = SizeHints::default();
+    // ICCCM: base and min stand in for each other when only one is given.
+    let min = h.min_size.or(h.base_size).unwrap_or(d.min);
+    let ratio = |n: i32, dn: i32| (n > 0 && dn > 0).then(|| f64::from(n) / f64::from(dn));
+    SizeHints {
+        min: (min.0.clamp(1, MAX_DIM), min.1.clamp(1, MAX_DIM)),
+        max: h.max_size.map_or(d.max, |(w, h)| {
+            let lim = |v: i32, lo: i32| if v <= 0 { MAX_DIM } else { v.clamp(lo.clamp(1, MAX_DIM), MAX_DIM) };
+            (lim(w, min.0), lim(h, min.1))
+        }),
+        base: h.base_size.or(h.min_size).map_or(d.base, |(w, h)| (w.max(0), h.max(0))),
+        inc: h.size_increment.map_or(d.inc, |(w, h)| (w.max(1), h.max(1))),
+        aspect: h.aspect.and_then(|(lo, hi)| {
+            let (lo, hi) = (ratio(lo.numerator, lo.denominator)?, ratio(hi.numerator, hi.denominator)?);
+            (lo <= hi).then_some((lo, hi))
+        }),
+        gravity: h.win_gravity.unwrap_or(d.gravity),
+        positioned: h.position.is_some(),
+        user_position: matches!(h.position, Some((WmSizeHintsSpecification::UserSpecified, ..))),
+        user_size: matches!(h.size, Some((WmSizeHintsSpecification::UserSpecified, ..))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use x11rb::properties::AspectRatio;
+
+    #[test]
+    fn motif_hints_decide_decorations_and_functions() {
+        assert_eq!(Motif::parse(&[]), Motif::default());
+        assert!(!Motif::parse(&[2, 0, 0, 0, 0]).decorated, "borderless request");
+        assert!(Motif::parse(&[2, 0, 1, 0, 0]).decorated);
+        assert!(Motif::parse(&[0, 0, 0, 0, 0]).decorated, "decorations field not flagged");
+        // Explicit function list: only resize and move.
+        let m = Motif::parse(&[1, (1 << 1) | (1 << 2), 0, 0, 0]);
+        assert!(m.resize && !m.minimize && !m.maximize && m.decorated);
+        // ALL minus maximize.
+        let m = Motif::parse(&[1, 1 | (1 << 4), 0, 0, 0]);
+        assert!(m.resize && m.minimize && !m.maximize);
+    }
+
+    #[test]
+    fn size_hints_survive_hostile_values() {
+        let mut h = WmSizeHints::new();
+        h.min_size = Some((-5, 0));
+        h.max_size = Some((0, -1));
+        h.size_increment = Some((0, 0));
+        h.aspect = Some((AspectRatio::new(0, 0), AspectRatio::new(1, 0)));
+        let s = size_hints(&h);
+        assert_eq!((s.min, s.max, s.inc, s.aspect), ((1, 1), (MAX_DIM, MAX_DIM), (1, 1), None));
+        assert_eq!(s.constrain(100, 100, true), (100, 100));
+        h.min_size = Some((500, 400));
+        h.max_size = Some((100, 100));
+        assert_eq!(size_hints(&h).max, (500, 400), "max below min is raised to min");
+        h.position = Some((WmSizeHintsSpecification::UserSpecified, 1, 1));
+        let s = size_hints(&h);
+        assert!(s.positioned && s.user_position && !s.user_size);
+        h.position = Some((WmSizeHintsSpecification::ProgramSpecified, 1, 1));
+        assert!(size_hints(&h).positioned && !size_hints(&h).user_position);
+    }
+
+    #[test]
+    fn titles_are_single_line() {
+        assert_eq!(clean_title(" a\nb\tc\u{0} "), "a b c");
+        assert_eq!(clean_title("Привіт їжак"), "Привіт їжак");
+    }
+}

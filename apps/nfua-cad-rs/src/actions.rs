@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::session::{self, Leave};
 use serde_json::{json, Value};
 
 use crate::procs;
@@ -20,16 +21,14 @@ pub fn defaults() -> HashMap<String, Vec<String>> {
     let entries: &[(&str, &[&str])] = &[
         ("lock", &["loginctl", "lock-session"]),
         ("switch", &["dm-tool", "switch-to-greeter"]),
-        ("signout", &["xfce4-session-logout", "--logout"]),
         ("password", &["nfua-accounts", "--dialog", "password"]),
         ("taskmgr", &["nfua-taskmgr", "--show"]),
         ("power:shutdown", &["shutdown-countdown"]),
-        ("power:restart", &["xfce4-session-logout", "--reboot", "--fast"]),
         ("power:dialog", &["nfua-taskbar", "--shutdown-dialog"]),
         ("ts:taskbar", &["nfua-shell", "--restart", "taskbar"]),
         ("ts:desktop", &["nfua-shell", "--restart", "desktop"]),
         ("ts:explorer", &["nfua-shell", "--restart", "explorer"]),
-        ("ts:wm", &["xfwm4", "--replace"]),
+        ("ts:wm", &["nfua-wm", "--replace"]),
         ("ts:display", &["display-fix"]),
         ("status:shell", &["nfua-shell", "--status"]),
     ];
@@ -40,6 +39,9 @@ pub fn defaults() -> HashMap<String, Vec<String>> {
             v.iter().map(|s| (*s).to_string()).collect(),
         );
     }
+    // Ending the session is up to whoever runs it.
+    map.insert("signout".into(), session::leave_argv(Leave::Logout));
+    map.insert("power:restart".into(), session::leave_argv(Leave::Reboot));
     map
 }
 
@@ -352,6 +354,9 @@ mod tests {
         assert!(t.contains_key("ts:taskbar"));
         assert!(t.contains_key("power:dialog"));
         assert!(t.contains_key("signout"));
+        assert_eq!(t["ts:wm"], ["nfua-wm", "--replace"]);
+        assert_eq!(t["signout"], session::leave_argv(Leave::Logout));
+        assert_eq!(t["power:restart"], session::leave_argv(Leave::Reboot));
         assert!(t.contains_key("taskmgr"));
     }
 }

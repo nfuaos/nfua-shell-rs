@@ -292,8 +292,33 @@ fn title_case(s: &str) -> String {
     out
 }
 
+/// Title of the shell app an action of ours belongs to. Only the action ID counts: it is registered
+/// by root, while a requester can put any text into the details.
+pub fn shell_app_title(action_id: &str) -> Option<&'static str> {
+    let part = action_id.trim().strip_prefix("io.github.nfuaos.")?.split('.').next()?;
+    Some(match part {
+        "accounts" => "User Accounts",
+        "cleanup" => "Disk Cleanup",
+        "devmgr" => "Device Manager",
+        "diskmgmt" => "Disk Management",
+        "firewall" => "Firewall",
+        "games" => "Games",
+        "gpu" => "Graphics Settings",
+        "install" => "App Installer",
+        "locale" => "Language Settings",
+        "restore" => "System Restore",
+        "settings" => "Settings",
+        "sharing" => "Folder Sharing",
+        "sysprop" => "System Properties",
+        _ => return None,
+    })
+}
+
 /// Derive a clean human-readable application/component name from Polkit metadata.
 pub fn friendly_app_name(action_id: &str, details: &HashMap<String, String>) -> String {
+    if let Some(title) = shell_app_title(action_id) {
+        return title.to_string();
+    }
     let cmdline = details
         .get("command-line")
         .map(|s| s.trim())
@@ -530,7 +555,18 @@ pub fn format_details(
 }
 
 /// Format the requester subtitle line displayed inside the action card (if any).
-pub fn requester_card_line(req: &RequesterInfo) -> Option<String> {
+///
+/// The shell's apps reach their helper through a D-Bus command-line tool, whose path says nothing
+/// to the user: such a caller is named after the app the action belongs to. Every other program is
+/// shown as it is, and the raw path and PID always stay in the details.
+pub fn requester_card_line(action_id: &str, req: &RequesterInfo) -> Option<String> {
+    let is_bus_tool = matches!(
+        req.exe.strip_suffix(" (deleted)").unwrap_or(&req.exe),
+        "/usr/bin/gdbus" | "/usr/bin/busctl" | "/usr/bin/dbus-send"
+    );
+    if let Some(title) = shell_app_title(action_id).filter(|_| is_bus_tool) {
+        return Some(format!("Requested by: {title}"));
+    }
     let exe_is_multicall = req.exe.ends_with("/nfua-shell-bin")
         || req.exe.ends_with("/nfua-shell-bin (deleted)")
         || req.exe == "nfua-shell-bin";
@@ -620,8 +656,14 @@ mod tests {
         let empty = HashMap::new();
         assert_eq!(
             friendly_app_name("io.github.nfuaos.diskmgmt.format", &empty),
-            "NFUA Diskmgmt"
+            "Disk Management"
         );
+        assert_eq!(friendly_app_name("io.github.nfuaos.install.run", &empty), "App Installer");
+        // A new component without a title still gets a readable name.
+        assert_eq!(friendly_app_name("io.github.nfuaos.new-part.run", &empty), "NFUA New Part");
+        let mut fake = HashMap::new();
+        fake.insert("polkit.app_name".into(), "Something else".into());
+        assert_eq!(friendly_app_name("io.github.nfuaos.install.run", &fake), "App Installer");
         let mut det = HashMap::new();
         det.insert("program".into(), "/usr/bin/nfua-settings".into());
         assert_eq!(friendly_app_name("org.example.tool.run", &det), "nfua-settings");
@@ -636,6 +678,28 @@ mod tests {
             friendly_app_name("org.freedesktop.policykit.exec", &env_det),
             "custom-tool"
         );
+    }
+
+    #[test]
+    fn test_requester_line_names_the_app_behind_a_bus_tool() {
+        let req = |exe: &str| RequesterInfo {
+            pid: Some(4242),
+            exe: exe.into(),
+            comm: "x".into(),
+            ..Default::default()
+        };
+        let line = |action: &str, exe: &str| requester_card_line(action, &req(exe)).unwrap();
+        let install = "io.github.nfuaos.install.run";
+        assert_eq!(line(install, "/usr/bin/gdbus"), "Requested by: App Installer");
+        assert_eq!(line(install, "/usr/bin/gdbus (deleted)"), "Requested by: App Installer");
+        // Nothing else may hide behind the title.
+        assert_eq!(line(install, "/tmp/gdbus"), "Requested by: /tmp/gdbus (PID 4242)");
+        assert_eq!(
+            line("org.freedesktop.systemd1.manage-units", "/usr/bin/gdbus"),
+            "Requested by: /usr/bin/gdbus (PID 4242)"
+        );
+        let rows = format_details(install, &HashMap::new(), &req("/usr/bin/gdbus"));
+        assert!(rows.contains(&("Requester".into(), "/usr/bin/gdbus (PID 4242)".into())));
     }
 
     #[test]

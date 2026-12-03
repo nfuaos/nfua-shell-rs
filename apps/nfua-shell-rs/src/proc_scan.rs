@@ -2,7 +2,7 @@
 //! `loginctl` fallback), session environment discovery, and context-switch
 //! sampling for `--status`, `--restart`, `--doctor`, and `--test`.
 
-use crate::env_paths::{is_interpreter, run_cmd, AppSpec, ShellContext};
+use crate::env_paths::{is_interpreter, run_cmd, AppSpec, ProcSpec, ShellContext};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,8 +15,74 @@ pub struct ProcEntry {
     pub name: String,
     pub files: BTreeSet<PathBuf>,
     pub argv: Vec<String>,
+    /// Name of the native program or of the applet a multi-call binary runs as.
+    pub applet: Option<String>,
     pub rss: u64,
     pub started: f64,
+}
+
+const MULTI_CALL: &str = "nfua-shell-bin";
+
+/// Which of our native programs `exe` (as in `/proc/<pid>/exe`) runs as. All applets share one file,
+/// so only the command line tells them apart.
+pub fn applet_of(exe: &Path, argv: &[String]) -> Option<String> {
+    let base = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+    let exe = base(exe.to_str()?.trim_end_matches(" (deleted)"));
+    // Programs that guard their memory (password prompts) hide the link; their own name has to do.
+    let name = if exe == MULTI_CALL || exe.is_empty() {
+        let first = base(argv.first()?);
+        if first == MULTI_CALL { base(argv.get(1)?) } else { first }
+    } else {
+        exe
+    };
+    let name = name.strip_suffix("-rs").unwrap_or(&name);
+    name.starts_with("nfua-").then(|| name.to_string())
+}
+
+/// Native programs that took over the process `spec` describes by its old script, and whether they
+/// still take its arguments.
+fn applets_for(app: &AppSpec, spec: &ProcSpec) -> Vec<(String, bool)> {
+    let mut own: Vec<(String, bool)> = match (app.new_dir.as_str(), spec.role.as_str()) {
+        ("nfua-search", "main") => vec![("nfua-search-daemon".into(), false)],
+        ("nfua-search", "flyout") => vec![("nfua-search-ui".into(), false)],
+        ("nfua-eventviewer", "main") if spec.script.ends_with("watcher.py") => vec![("nfua-evtwatch".into(), false)],
+        ("nfua-games", "steam watcher") => vec![("nfua-steamwatch".into(), false)],
+        ("nfua-network", "main") if spec.args.iter().any(|a| a == "--agent") => {
+            vec![("nfua-network-agent".into(), false)]
+        }
+        _ => Vec::new(),
+    };
+    let file = Path::new(&spec.script).file_name().and_then(|f| f.to_str()).unwrap_or("");
+    let stem = file.strip_suffix(".py").unwrap_or(file).replace('_', "-");
+    own.push((
+        match stem.as_str() {
+            "run" => app.new_dir.clone(),
+            s if s.starts_with("nfua-") => s.to_string(),
+            s => format!("nfua-{s}"),
+        },
+        true,
+    ));
+    own
+}
+
+/// A command that asks a running copy something and is gone at once.
+fn is_query(argv: &[String]) -> bool {
+    argv.iter().skip(1).any(|a| {
+        matches!(a.as_str(), "--status" | "--get" | "--set" | "--keys" | "--version" | "--help" | "--quit")
+    })
+}
+
+/// Whether process `p` is the one `spec` of `app` describes. `scripts`: the resolved program files.
+pub fn is_proc_of(p: &ProcEntry, app: &AppSpec, spec: &ProcSpec, scripts: &BTreeSet<PathBuf>) -> bool {
+    let has_args = || spec.args.iter().all(|a| p.argv.contains(a));
+    match &p.applet {
+        // Never by file: that one is the same for every applet.
+        Some(name) => {
+            !is_query(&p.argv)
+                && applets_for(app, spec).iter().any(|(n, args)| n == name && (!args || has_args()))
+        }
+        None => scripts.iter().any(|w| p.files.contains(w)) && has_args(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +93,8 @@ pub struct LiveProc {
     pub started: f64,
     pub files: BTreeSet<PathBuf>,
     pub env_known: bool,
+    /// See [`ProcEntry::applet`].
+    pub applet: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -190,7 +258,9 @@ pub fn scan() -> Vec<ProcEntry> {
                 break;
             }
         }
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
         out.push(ProcEntry {
+            applet: applet_of(&exe, &argv),
             pid,
             ppid,
             name,
@@ -413,10 +483,7 @@ pub fn find_procs(
             }
         }
         for p in table {
-            if !wants.iter().any(|w| p.files.contains(w)) {
-                continue;
-            }
-            if spec.args.iter().any(|a| !p.argv.iter().any(|x| x == a)) {
+            if !is_proc_of(p, app, spec, &wants) {
                 continue;
             }
             let state = is_live(p.pid, ctx, real);
@@ -433,6 +500,7 @@ pub fn find_procs(
                     started: p.started,
                     files: p.files.clone(),
                     env_known: state.is_some(),
+                    applet: p.applet.clone(),
                 });
             }
         }
@@ -517,15 +585,17 @@ pub fn restart_env_problems(app: &AppSpec, ctx: &ShellContext, real: &[String]) 
     probs
 }
 
-/// Session environment taken from `xfce4-session` / `xfsettingsd` / `xfwm4` on
-/// a real display with the real HOME and zero agent-session markers.
+/// Programs whose environment is the session's, best first.
+pub const SESSION_PROGRAMS: [&str; 5] = ["nfua-sessiond", "nfua-wm", "xfce4-session", "xfsettingsd", "xfwm4"];
+
+/// Session environment taken from one of [`SESSION_PROGRAMS`] on a real display with the real HOME
+/// and zero agent-session markers.
 pub fn session_env(ctx: &ShellContext, real: &[String]) -> Option<(BTreeMap<String, String>, String)> {
-    let names = ["xfce4-session", "xfsettingsd", "xfwm4"];
     let table = scan();
     let home_str = ctx.home.to_string_lossy();
     let mut best: Option<((usize, usize, i32), BTreeMap<String, String>, String, i32)> = None;
     for p in &table {
-        let Some(name_rank) = names.iter().position(|&n| n == p.name) else {
+        let Some(name_rank) = SESSION_PROGRAMS.iter().position(|&n| n == p.name) else {
             continue;
         };
         let Some(env) = proc_env(p.pid) else {

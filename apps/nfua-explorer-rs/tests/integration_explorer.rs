@@ -704,3 +704,159 @@ fn test_explorer_live_xtest_tabs_rename_undo_copy_paste_and_archive() {
         let _ = c.wait();
     }
 }
+
+/// Poll STATUS until `ok` likes it.
+fn wait_status(sock: &Path, what: &str, ok: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+    let t0 = Instant::now();
+    let mut last = serde_json::Value::Null;
+    while t0.elapsed() < Duration::from_secs(5) {
+        if let AskResult::Reply(r) = ipc::ask(sock, "STATUS", Duration::from_secs(2)) {
+            last = serde_json::from_str(&r).unwrap();
+            if ok(&last) {
+                return last;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    panic!("{what}: {last}");
+}
+
+#[test]
+fn test_explorer_live_archive_browsing_open_copy_and_read_only() {
+    let disp_n = free_display(208);
+    let disp = format!(":{disp_n}");
+    let tmp = PathBuf::from(format!("/tmp/nfua-explorer-test-arclive-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let _dir_guard = DirGuard(tmp.clone());
+    let (rt, cfg_dir, work, dest, src, stub) =
+        (tmp.join("rt"), tmp.join("cfg"), tmp.join("work"), tmp.join("dest"), tmp.join("src"), tmp.join("stub"));
+    for d in [&rt, &cfg_dir, &work, &dest, &src.join("docs"), &stub] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(src.join("docs/guide.md"), b"# guide").unwrap();
+    fs::write(src.join("note one.txt"), b"a note").unwrap();
+    let arc = work.join("bundle.tar.gz");
+    let st = Command::new("tar").arg("-czf").arg(&arc).arg("-C").arg(&src).args(["docs", "note one.txt"]).status();
+    assert!(st.unwrap().success());
+    let packed = fs::read(&arc).unwrap();
+
+    // The app launcher only notes what it was asked to open
+    let opened = tmp.join("opened");
+    let launcher = stub.join("xdg-open");
+    fs::write(&launcher, format!("#!/bin/sh\nprintf %s \"$1\" > '{}'\n", opened.display())).unwrap();
+    assert!(Command::new("chmod").arg("+x").arg(&launcher).status().unwrap().success());
+
+    let _xvfb = spawn_xvfb(disp_n);
+    let sock = rt.join("explorer_arc.sock");
+    let mut daemon = ProcGuard(Some(
+        Command::new("prlimit")
+            .args(["--core=1:1", env!("CARGO_BIN_EXE_nfua-explorer-rs"), work.to_str().unwrap()])
+            .env("PATH", format!("{}:{}", stub.display(), std::env::var("PATH").unwrap()))
+            .env("DISPLAY", &disp)
+            .env("HOME", &tmp)
+            .env("XDG_CONFIG_HOME", &cfg_dir)
+            .env("XDG_DATA_HOME", tmp.join("data"))
+            .env("XDG_CACHE_HOME", tmp.join("cache"))
+            .env("XDG_RUNTIME_DIR", &rt)
+            .env("QT_SCREEN_SCALE_FACTORS", "2")
+            .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_EXPLORER_SERVER", &sock)
+            .env("NFUA_EXPLORER_FENCE", &tmp)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn explorer"),
+    ));
+    wait_pong(&sock);
+    let j = wait_status(&sock, "start", |j| j["entries"] == 1);
+    let win_id = j["windows"][0]["id"].as_u64().unwrap() as u32;
+    let (conn, scr_num) = RustConnection::connect(Some(&disp)).expect("connect Xvfb");
+    let root = conn.setup().roots[scr_num].root;
+    let pkeys = PhysicalKeys::from_connection(&conn);
+    let _ = conn.set_input_focus(InputFocus::PARENT, win_id, x11rb::CURRENT_TIME);
+    let _ = conn.flush();
+    std::thread::sleep(Duration::from_millis(100));
+    let key = |sym: u32| pkeys.code_for_keysym(sym).expect("keycode");
+    let (down, ret, del, f2) = (key(0xff54), key(XK_RETURN), key(0xffff), key(XK_F2));
+    let (ctrl, alt) = (key(XK_CONTROL_L), key(XK_ALT_L));
+    let address = |p: &Path| p.display().to_string();
+    let (at_root, at_docs) = (address(&arc), address(&arc.join("docs")));
+
+    // 1. Enter opens the archive in place, and a folder in it
+    xtest_key(&conn, down);
+    xtest_key(&conn, ret);
+    let j = wait_status(&sock, "enter the archive", |j| j["address"] == at_root.as_str() && j["entries"] == 2);
+    assert_eq!((&j["location"], &j["tabs"]), (&"zip".into(), &1.into()));
+    assert_eq!(j["windows"][0]["title"], "bundle.tar.gz");
+    if let Some(shot) = std::env::var_os("NFUA_TEST_ARCHIVE_SHOT") {
+        let _ = ipc::ask(&sock, &format!("SHOT {}", Path::new(&shot).display()), Duration::from_secs(2));
+    }
+    xtest_key(&conn, down);
+    xtest_key(&conn, ret);
+    wait_status(&sock, "enter docs", |j| j["address"] == at_docs.as_str() && j["entries"] == 1);
+
+    // 2. Back, Forward, Up
+    xtest_combo(&conn, &[alt], key(0xff51));
+    wait_status(&sock, "back", |j| j["address"] == at_root.as_str());
+    xtest_combo(&conn, &[alt], key(0xff53));
+    wait_status(&sock, "forward", |j| j["address"] == at_docs.as_str());
+    xtest_combo(&conn, &[alt], key(XK_UP));
+    wait_status(&sock, "up", |j| j["address"] == at_root.as_str() && j["selection_count"] == 1);
+
+    // 3. Delete, Shift+Delete, F2 and Ctrl+X change nothing and start no job
+    xtest_key(&conn, down);
+    xtest_key(&conn, del);
+    xtest_combo(&conn, &[key(XK_SHIFT_L)], del);
+    xtest_key(&conn, f2);
+    xtest_combo(&conn, &[ctrl], key(b'x' as u32));
+    let j = wait_status(&sock, "read-only", |j| j["entries"] == 2);
+    assert_eq!(j["jobs"].as_array().unwrap().len(), 0);
+    assert_eq!(fs::read(&arc).unwrap(), packed);
+
+    // 4. Enter on a file hands a private copy to the app launcher
+    xtest_key(&conn, ret);
+    let t0 = Instant::now();
+    while !opened.exists() && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let file = PathBuf::from(fs::read_to_string(&opened).expect("nothing was opened"));
+    assert!(file.starts_with(rt.join("nfua-explorer-archive-preview")), "{file:?}");
+    assert_eq!(file.file_name().unwrap(), "note one.txt");
+    assert_eq!(fs::read(&file).unwrap(), b"a note");
+
+    // 5. Ctrl+A, Ctrl+C, then paste into a real folder
+    xtest_combo(&conn, &[ctrl], key(b'a' as u32));
+    xtest_combo(&conn, &[ctrl], key(b'c' as u32));
+    wait_status(&sock, "copy", |j| j["selection_count"] == 2 && j["jobs"].as_array().unwrap().is_empty());
+    std::thread::sleep(Duration::from_millis(150));
+    let AskResult::Reply(r) = ipc::ask(&sock, &format!("PROPS:PASTE\t{}", dest.display()), Duration::from_secs(2)) else {
+        panic!("PROPS:PASTE");
+    };
+    assert_eq!(r, "OK PASTE 2");
+    wait_status(&sock, "paste", |j| j["jobs"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read(dest.join("docs/guide.md")).unwrap(), b"# guide");
+    assert_eq!(fs::read(dest.join("note one.txt")).unwrap(), b"a note");
+
+    // 6. A double click on the archive does the same as Enter
+    let _ = ipc::ask(&sock, &format!("OPEN\t{}", work.display()), Duration::from_secs(2));
+    wait_status(&sock, "outside again", |j| j["location"] == "dir" && j["entries"] == 1);
+    std::thread::sleep(Duration::from_millis(500));
+    let geom = conn.get_geometry(win_id).unwrap().reply().unwrap();
+    let (x, y) = (geom.x + geom.width as i16 / 2 - 100, geom.y + ROW1_Y);
+    xtest_click(&conn, root, x, y, 1);
+    xtest_click(&conn, root, x, y, 1);
+    wait_status(&sock, "double click", |j| j["address"] == at_root.as_str() && j["entries"] == 2);
+
+    // 7. An address inside the archive can be opened directly
+    let _ = ipc::ask(&sock, &format!("OPEN\t{at_docs}"), Duration::from_secs(2));
+    wait_status(&sock, "address", |j| j["address"] == at_docs.as_str() && j["entries"] == 1);
+
+    let _ = ipc::ask(&sock, "QUIT", Duration::from_secs(2));
+    if let Some(mut c) = daemon.0.take() {
+        let _ = c.wait();
+    }
+}
+
+/// Middle of the first row in Details view at 200 %.
+const ROW1_Y: i16 = 250;

@@ -5,8 +5,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -881,6 +883,214 @@ pub fn set_fstab_automount(v: &Volume, enabled: bool) -> Result<String, String> 
 }
 
 // ---------------------------------------------------------------------------
+// Pure `/etc/fstab` Parser & Root-Owned Mount Detection (for games & apps)
+// ---------------------------------------------------------------------------
+
+pub const AUTOMOUNT_STATUS_ENABLED: &str = "Enabled (fstab)";
+pub const AUTOMOUNT_STATUS_NOT_CONFIGURED: &str =
+    "Not configured (manual mount — game libraries on this drive won't appear after reboot)";
+pub const ROOT_OWNED_MOUNT_TIP: &str =
+    "Mount root is root-owned — Steam hides it from auto-detect unless you pick a user-writable subfolder (e.g. Games) or set ownership.";
+
+/// One non-comment entry parsed from `/etc/fstab`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FstabEntry {
+    pub spec: String,
+    pub mount_point: String,
+    pub fstype: String,
+    pub options: Vec<String>,
+    pub noauto: bool,
+}
+
+/// Pure, testable `/etc/fstab` parser: extracts active mount lines, skipping comments and
+/// blank lines, unescaping `\040` / `\011` / `\012` / `\134`, and flagging `noauto` entries.
+pub fn parse_fstab_mounts(content: &str) -> Vec<FstabEntry> {
+    let mut entries = Vec::new();
+    for raw in content.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let spec = unescape_mountinfo(cols[0]);
+        let mount_point = unescape_mountinfo(cols[1]);
+        let fstype = cols[2].to_string();
+        let options: Vec<String> = cols
+            .get(3)
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|o| !o.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let noauto = options.iter().any(|o| o == "noauto");
+        entries.push(FstabEntry {
+            spec,
+            mount_point,
+            fstype,
+            options,
+            noauto,
+        });
+    }
+    entries
+}
+
+/// Read and parse the active fstab file (`$NFUA_DISKMGMT_FSTAB` or `/etc/fstab`).
+pub fn read_fstab_mounts() -> Vec<FstabEntry> {
+    let p = fstab_path();
+    fs::read_to_string(&p)
+        .map(|s| parse_fstab_mounts(&s))
+        .unwrap_or_default()
+}
+
+/// True for standard internal data partition filesystems that users store games/apps on.
+pub fn is_internal_data_fs(fstype: &str) -> bool {
+    matches!(
+        fstype,
+        "ext4" | "ext3" | "ext2" | "btrfs" | "xfs" | "f2fs" | "ntfs" | "ntfs3" | "exfat"
+    )
+}
+
+fn strip_fstab_quotes(s: &str) -> &str {
+    s.trim().trim_matches(|c| c == '"' || c == '\'')
+}
+
+/// Match a volume against parsed `/etc/fstab` entries by `UUID=`, `PARTUUID=`, `LABEL=`,
+/// `/dev/disk/by-uuid/...`, `/dev/disk/by-label/...`, or direct device path (`/dev/sdXn`).
+/// Ignores `noauto` and `swap` entries.
+pub fn find_volume_fstab_entry<'a>(v: &Volume, entries: &'a [FstabEntry]) -> Option<&'a FstabEntry> {
+    for e in entries {
+        if e.noauto || e.fstype == "swap" || matches!(e.mount_point.as_str(), "swap" | "none") {
+            continue;
+        }
+        let spec = e.spec.as_str();
+        if let Some((k, raw_val)) = spec.split_once('=') {
+            let val = strip_fstab_quotes(raw_val);
+            if k.eq_ignore_ascii_case("UUID")
+                && !v.uuid.is_empty()
+                && val.eq_ignore_ascii_case(&v.uuid)
+            {
+                return Some(e);
+            }
+            if k.eq_ignore_ascii_case("PARTUUID")
+                && !v.partuuid.is_empty()
+                && val.eq_ignore_ascii_case(&v.partuuid)
+            {
+                return Some(e);
+            }
+            if k.eq_ignore_ascii_case("LABEL") && !v.label.is_empty() && val == v.label {
+                return Some(e);
+            }
+        } else {
+            if !v.path.is_empty() && spec == v.path {
+                return Some(e);
+            }
+            if !v.uuid.is_empty() {
+                if let Some(rest) = spec.strip_prefix("/dev/disk/by-uuid/") {
+                    if rest.eq_ignore_ascii_case(&v.uuid) {
+                        return Some(e);
+                    }
+                }
+            }
+            if !v.label.is_empty() {
+                if let Some(rest) = spec.strip_prefix("/dev/disk/by-label/") {
+                    if rest == v.label {
+                        return Some(e);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Human-facing status text for the `"Auto-mount at boot"` row in Volume Properties / Details.
+pub fn automount_status_line(v: &Volume, entries: &[FstabEntry]) -> String {
+    if find_volume_fstab_entry(v, entries).is_some() {
+        return AUTOMOUNT_STATUS_ENABLED.to_string();
+    }
+    if !v.refuse.is_empty() || v.is_efi() || v.swap {
+        return "Managed by system".to_string();
+    }
+    if v.disk_removable || v.disk_is_rom {
+        return "Removable media (mounts when plugged in)".to_string();
+    }
+    if !is_internal_data_fs(&v.fstype) {
+        return "Not applicable".to_string();
+    }
+    AUTOMOUNT_STATUS_NOT_CONFIGURED.to_string()
+}
+
+/// Pure predicate for whether a mount root is root-owned and not writable by the current user.
+pub fn is_mount_root_owned_and_unwritable_for(
+    owner_uid: u32,
+    current_uid: u32,
+    writable_by_current: bool,
+) -> bool {
+    owner_uid == 0 && current_uid != 0 && !writable_by_current
+}
+
+/// Check live filesystem metadata + `access(W_OK)` for a mounted partition root.
+pub fn is_mount_root_owned_and_unwritable(mount_point: &Path) -> bool {
+    let Ok(meta) = fs::metadata(mount_point) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    // SAFETY: `geteuid` is always safe and side-effect free.
+    let current_uid = unsafe { libc::geteuid() };
+    let writable = CString::new(mount_point.as_os_str().as_encoded_bytes())
+        .map(|c| {
+            // SAFETY: valid NUL-terminated path passed to read-only `access(W_OK)`.
+            unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+        })
+        .unwrap_or(false);
+    is_mount_root_owned_and_unwritable_for(meta.uid(), current_uid, writable)
+}
+
+/// Returns the root-owned warning tip when a mounted non-system data partition's root
+/// directory is owned by `root` and not user-writable.
+pub fn root_owned_warning_for_volume(v: &Volume) -> Option<&'static str> {
+    if !v.mounted() || v.protected() || v.is_efi() || v.swap || v.disk_is_rom {
+        return None;
+    }
+    let mp = v.mount_point();
+    if mp.is_empty() {
+        return None;
+    }
+    if is_mount_root_owned_and_unwritable(Path::new(mp)) {
+        Some(ROOT_OWNED_MOUNT_TIP)
+    } else {
+        None
+    }
+}
+
+/// Read-only dry-run preview describing what enabling/disabling auto-mount at boot would do.
+pub fn automount_dry_run_preview(v: &Volume, enabled: bool) -> String {
+    if let Some(why) = automount_eligible_why(v) {
+        return format!("Refused: {why}");
+    }
+    let st = automount_status(v, false);
+    if enabled {
+        format!(
+            "Dry run — would add /etc/fstab entry:\nUUID={} {} auto {AUTOMOUNT_OPTS} 0 2",
+            v.uuid, st.mountpoint
+        )
+    } else {
+        format!(
+            "Dry run — would remove /etc/fstab startup mount entry for UUID={} ({}).",
+            v.uuid, st.mountpoint
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Live Block-Device Hotplug Monitor (`udevadm monitor --udev --subsystem-match=block`)
 // ---------------------------------------------------------------------------
 
@@ -958,6 +1168,138 @@ impl Drop for UdevHotplugMonitor {
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::VolumeContents;
+
+    fn sample_data_vol(uuid: &str, label: &str, path: &str, fstype: &str) -> Volume {
+        Volume {
+            id: "sdb1".into(),
+            kname: "sdb1".into(),
+            path: path.into(),
+            disk_id: "sdb".into(),
+            disk_number: 1,
+            disk_pttype: "gpt".into(),
+            disk_removable: false,
+            disk_is_rom: false,
+            disk_refuse: String::new(),
+            disk_model: "Data SSD".into(),
+            disk_boots: String::new(),
+            size: 2_000_000_000_000,
+            start: Some(2048),
+            fstype: fstype.into(),
+            fsver: String::new(),
+            label: label.into(),
+            uuid: uuid.into(),
+            partuuid: "part-uuid-99".into(),
+            parttype: String::new(),
+            parttypename: String::new(),
+            partflags: String::new(),
+            mounts: vec!["/run/media/user/kubuntu_qvo".into()],
+            fsavail: Some(500_000_000_000),
+            fssize: Some(2_000_000_000_000),
+            number: 1,
+            whole_disk: false,
+            letter: String::new(),
+            flags: Vec::new(),
+            swap: false,
+            refuse: String::new(),
+            danger: Vec::new(),
+            contents: VolumeContents::default(),
+            mount_why: String::new(),
+            unmount_why: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_parse_fstab_mounts_and_volume_matching() {
+        let sample = "\
+# /etc/fstab: static file system information.
+UUID=aaaa-1111 / ext4 errors=remount-ro 0 1
+UUID=bbbb-2222 /mnt/nfua-disks/Games ext4 nofail,nosuid,nodev,x-gvfs-show 0 2
+LABEL=Media\\040Drive /mnt/media ntfs3 defaults,nofail 0 0
+/dev/sdc1 /mnt/extra xfs defaults 0 2
+UUID=cccc-3333 /mnt/manual ext4 noauto,user 0 0
+UUID=dddd-4444 none swap sw 0 0
+";
+        let entries = parse_fstab_mounts(sample);
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[2].spec, "LABEL=Media Drive");
+        assert!(entries[4].noauto);
+
+        // Matched by UUID (case-insensitive)
+        let v_uuid = sample_data_vol("BBBB-2222", "Games", "/dev/sdb1", "ext4");
+        assert!(find_volume_fstab_entry(&v_uuid, &entries).is_some());
+        assert_eq!(automount_status_line(&v_uuid, &entries), AUTOMOUNT_STATUS_ENABLED);
+
+        // Matched by LABEL=
+        let v_label = sample_data_vol("9999-9999", "Media Drive", "/dev/sdd1", "ntfs3");
+        assert!(find_volume_fstab_entry(&v_label, &entries).is_some());
+        assert_eq!(automount_status_line(&v_label, &entries), AUTOMOUNT_STATUS_ENABLED);
+
+        // Matched by device path
+        let v_dev = sample_data_vol("8888-8888", "", "/dev/sdc1", "xfs");
+        assert!(find_volume_fstab_entry(&v_dev, &entries).is_some());
+        assert_eq!(automount_status_line(&v_dev, &entries), AUTOMOUNT_STATUS_ENABLED);
+
+        // `noauto` entry does NOT count as auto-mounted at boot!
+        let v_noauto = sample_data_vol("cccc-3333", "Manual", "/dev/sde1", "ext4");
+        assert!(find_volume_fstab_entry(&v_noauto, &entries).is_none());
+        assert_eq!(
+            automount_status_line(&v_noauto, &entries),
+            AUTOMOUNT_STATUS_NOT_CONFIGURED
+        );
+
+        // Unconfigured internal data drive shows clear manual-mount warning
+        let v_unconf = sample_data_vol("eeee-5555", "kubuntu_qvo", "/dev/sdf1", "ext4");
+        assert_eq!(
+            automount_status_line(&v_unconf, &entries),
+            AUTOMOUNT_STATUS_NOT_CONFIGURED
+        );
+        let preview = automount_dry_run_preview(&v_unconf, true);
+        assert!(preview.contains("Dry run"));
+        assert!(preview.contains("UUID=eeee-5555"));
+    }
+
+    #[test]
+    fn test_root_owned_mount_warning_predicate_and_tier_a_guard() {
+        // Root-owned (uid 0), non-root current user (uid 1000), not writable -> warn!
+        assert!(is_mount_root_owned_and_unwritable_for(0, 1000, false));
+        // Root-owned but user-writable (e.g. group/ACL/0777) -> no warning
+        assert!(!is_mount_root_owned_and_unwritable_for(0, 1000, true));
+        // Owned by current user -> no warning
+        assert!(!is_mount_root_owned_and_unwritable_for(1000, 1000, false));
+        // Running as root -> no warning
+        assert!(!is_mount_root_owned_and_unwritable_for(0, 0, false));
+
+        // Verify live filesystem check against a real root-owned unwritable dir (`/`)
+        // vs a user-owned temp dir.
+        let tmp = std::env::temp_dir().join(format!("nfua-diskmgmt-rw-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        assert!(!is_mount_root_owned_and_unwritable(&tmp));
+        let _ = fs::remove_dir_all(&tmp);
+
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(is_mount_root_owned_and_unwritable(Path::new("/")));
+            // Tier A protected volume mounted at `/` must NEVER emit the games tip.
+            let mut sys_vol = sample_data_vol("aaaa-1111", "Root", "/dev/nvme0n1p2", "ext4");
+            sys_vol.mounts = vec!["/".into()];
+            sys_vol.refuse = "holds the running system (/)".into();
+            assert!(root_owned_warning_for_volume(&sys_vol).is_none());
+            assert!(automount_dry_run_preview(&sys_vol, true).starts_with("Refused:"));
+
+            // Non-protected volume mounted at a root-owned unwritable path emits the exact tip.
+            let mut data_ro = sample_data_vol("eeee-5555", "kubuntu_qvo", "/dev/sdf1", "ext4");
+            data_ro.mounts = vec!["/".into()];
+            assert_eq!(
+                root_owned_warning_for_volume(&data_ro),
+                Some(ROOT_OWNED_MOUNT_TIP)
+            );
         }
     }
 }

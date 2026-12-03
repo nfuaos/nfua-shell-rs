@@ -94,6 +94,10 @@ pub struct AppItem {
     pub how: String,
 }
 
+/// The first Essentials cards, in this order.
+pub const ESSENTIALS_TOP: [&str; 5] =
+    ["steam-installer", "ge-proton", "prog:epic-games", "prog:discord", "prog:chrome"];
+
 /// Curated section (`Essentials`, `Pro Tools`, `All apps`, etc.).
 #[derive(Debug, Clone)]
 pub struct CardSection {
@@ -536,6 +540,48 @@ pub fn check_winboat_prereqs(inst: &HashMap<String, InstalledPkg>) -> WinBoatPre
     }
 }
 
+/// Live OBS Studio hardware encoder & Virtual Camera diagnostics for the Details pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObsDiagnostics {
+    pub hw_encoder: String,
+    pub v4l2_ready: bool,
+    pub summary_lines: Vec<String>,
+}
+
+pub fn check_obs_diagnostics_with(
+    inst: &HashMap<String, InstalledPkg>,
+    has_nvidia: bool,
+    has_dri: bool,
+    v4l2_module_loaded: bool,
+) -> ObsDiagnostics {
+    let hw_encoder = if has_nvidia {
+        "NVIDIA NVENC ready".to_string()
+    } else if has_dri {
+        "VA-API ready".to_string()
+    } else {
+        "software (x264) only".to_string()
+    };
+    let v4l2_ready = v4l2_module_loaded || inst.contains_key("v4l2loopback-dkms");
+    let v4l2_line = if v4l2_ready {
+        "Virtual Camera (v4l2loopback): ready".to_string()
+    } else {
+        "Virtual Camera (v4l2loopback): install v4l2loopback-dkms to enable".to_string()
+    };
+    let summary_lines = vec![format!("Hardware encoder: {hw_encoder}"), v4l2_line];
+    ObsDiagnostics {
+        hw_encoder,
+        v4l2_ready,
+        summary_lines,
+    }
+}
+
+pub fn check_obs_diagnostics(inst: &HashMap<String, InstalledPkg>) -> ObsDiagnostics {
+    let has_nvidia = Path::new("/proc/driver/nvidia/version").exists();
+    let has_dri = Path::new("/dev/dri/renderD128").exists();
+    let v4l2_module_loaded = Path::new("/sys/module/v4l2loopback").exists();
+    check_obs_diagnostics_with(inst, has_nvidia, has_dri, v4l2_module_loaded)
+}
+
 fn user_in_group(group_name: &str) -> bool {
     let cname = std::ffi::CString::new(group_name).ok();
     let Some(cn) = cname else { return false };
@@ -883,11 +929,25 @@ impl CatalogStore {
             let title = pr.get("title").and_then(Value::as_str).unwrap_or(pid).to_string();
             let about = pr.get("about").and_then(Value::as_str).unwrap_or("").to_string();
             let publisher = pr.get("publisher").and_then(Value::as_str).unwrap_or("").to_string();
-            let note = pr
-                .get("note")
-                .and_then(Value::as_str)
-                .map(String::from)
-                .or_else(|| if pid == "obs" { Some(OBS_GAMECAPTURE_NOTE.to_string()) } else { None });
+            let note = {
+                let raw_note = pr
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .or_else(|| if pid == "obs" { Some(OBS_GAMECAPTURE_NOTE.to_string()) } else { None });
+                if pid == "discord" {
+                    let lockout_note = "App Installer automatically configures SKIP_HOST_UPDATE so Discord will not lock you out with a mandatory .deb download wall — apply updates anytime from App Installer's Updates tab.";
+                    match raw_note {
+                        Some(existing) if existing.contains("Updates tab") => Some(existing),
+                        Some(existing) if !existing.trim().is_empty() => {
+                            Some(format!("{existing} {lockout_note}"))
+                        }
+                        _ => Some(lockout_note.to_string()),
+                    }
+                } else {
+                    raw_note
+                }
+            };
             let tag_badge = pr.get("badge").and_then(Value::as_str).unwrap_or("").to_string();
             let checked = pr.get("checked").and_then(Value::as_str).unwrap_or("").to_string();
             let url = route.and_then(|r| r.get("url")).and_then(Value::as_str).map(String::from);
@@ -1279,13 +1339,8 @@ impl CatalogStore {
 
         if active_cat == "all" {
             let mut ess = Vec::new();
-            for ck in &self.curated_keys {
-                if self.by_key.contains_key(ck) {
-                    essential_keys.insert(ck.clone());
-                    ess.push(ck.clone());
-                }
-            }
-            for ek in ["steam-installer", "prog:discord", "prog:chrome", "obs-studio"] {
+            let curated = self.curated_keys.iter().map(String::as_str);
+            for ek in ESSENTIALS_TOP.into_iter().chain(curated).chain(["obs-studio"]) {
                 if self.by_key.contains_key(ek) && essential_keys.insert(ek.to_string()) {
                     ess.push(ek.to_string());
                 }
@@ -1839,7 +1894,7 @@ fn fallback_programs_json() -> Value {
     json!({
         "programs": [
             {"id": "epic-games", "title": "Epic Games Store (Fortnite Linux Beta)", "badge": "New", "names": ["epic", "epic games", "epic games store", "epic games launcher", "egs", "fortnite"], "publisher": "Epic Games, Inc.", "about": "Official native Linux Epic Games Launcher (.deb) — supports Fortnite Beta via Proton + Easy Anti-Cheat Linux v2 on Ubuntu 26.04", "note": "Official native Linux Epic Games Launcher (.deb, ~71 MB) direct from Epic Games. For Fortnite Beta (EAC Linux v2): enable UEFI Secure Boot in BIOS.", "route": {"via": "deb", "url": "https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncher-x86_64.deb", "hosts": ["launcher-public-service-prod06.ol.epicgames.com", "content-download-egs.distro.on.epicgames.com", "launcher.epicgames.com"], "package": "epic-games-launcher", "source": "Official Epic Games Launcher self-updates; Check for updates also checks Epic's Linux .deb redirect."}},
-            {"id": "discord", "title": "Discord", "names": ["discord"], "publisher": "Discord Inc.", "about": "Voice, video and text chat for communities and friends", "note": "Discord's package is a small starter (about 4.4 MB): on its first start it downloads the app itself (about 94 MB) into your home folder.", "route": {"via": "deb", "url": "https://discord.com/api/download?platform=linux&format=deb", "hosts": ["discord.com", "stable.dl2.discordapp.net"], "package": "discord", "source": "Check for updates asks Discord for its current version."}},
+            {"id": "discord", "title": "Discord", "names": ["discord"], "publisher": "Discord Inc.", "about": "Voice, video and text chat for communities and friends", "note": "App Installer automatically configures SKIP_HOST_UPDATE so Discord will not lock you out with a mandatory .deb download wall — apply updates anytime from App Installer's Updates tab.", "route": {"via": "deb", "url": "https://discord.com/api/download?platform=linux&format=deb", "hosts": ["discord.com", "stable.dl2.discordapp.net"], "package": "discord", "source": "Check for updates asks Discord for its current version."}},
             {"id": "chrome", "title": "Google Chrome", "names": ["chrome", "google chrome"], "publisher": "Google LLC", "about": "Google's web browser", "route": {"via": "deb", "url": "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb", "hosts": ["dl.google.com"], "package": "google-chrome-stable", "source": "Adds Google's own signed update source."}},
             {"id": "firefox", "title": "Firefox", "names": ["firefox"], "publisher": "Mozilla", "about": "Mozilla's web browser", "route": {"via": "flathub", "id": "org.mozilla.firefox", "package": "firefox"}},
             {"id": "photocraft", "title": "PhotoCraft", "badge": "Early Alpha", "names": ["photocraft"], "publisher": "storytold (MIT / Apache-2.0)", "about": "Native Rust open-source layered raster and PSD image editor", "route": {"via": "deb", "url": "https://github.com/storytold/photocraft/releases", "hosts": gh_hosts, "package": "photocraft", "digest": {"kind": "github-release", "api": "https://api.github.com/repos/storytold/photocraft/releases?per_page=10", "asset_pattern": "\\.deb$", "allow_prerelease": true}, "source": "GitHub Releases"}},

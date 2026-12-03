@@ -318,7 +318,14 @@ fn test_readers_planner_and_conflicts_on_fixture() {
     assert!(r.bindings.iter().any(|b| b.source.id == "xkb" && b.keys == vec!["CAPS".to_string()]));
 
     // Planner tests
-    let p_cad = plan::make("Ctrl+Alt+Delete=program:xterm", &r).unwrap();
+    if !nfua_common_rs::session::cad_rebind_allowed() {
+        for spec in ["Ctrl+Alt+Delete=program:xterm", "<Alt><Control>KP_Delete=none", "ctrl+alt+delete=wm:close_window_key"] {
+            let why = plan::make(spec, &r).unwrap_err();
+            assert!(why.contains("reserved") && why.contains("/etc/nfua/allow-rebind-cad"), "{spec}: {why}");
+        }
+    }
+    assert!(plan::make("Ctrl+Alt+Delete=shell:security-screen", &r).is_ok());
+    let p_cad = plan::make("Ctrl+Alt+Delete=default", &r).unwrap();
     assert_eq!(p_cad["safety"]["level"], "red");
     assert_eq!(p_cad["safety"]["keep_or_revert_s"], 15);
 

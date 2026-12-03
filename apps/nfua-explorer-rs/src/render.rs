@@ -11,6 +11,7 @@ use nfua_common_rs::theme;
 use crate::archive_fs;
 use crate::fs_ops::{self, DirEntryItem, DriveInfo, SortBy, ViewMode};
 use crate::icons::ExplorerIcons;
+use crate::status_info;
 use crate::theme_pal::{ExplorerPalette, FramesSettings, Rgb};
 
 pub fn sp(logical: i32, scale: f32) -> i32 {
@@ -63,6 +64,33 @@ impl Location {
             Self::Archive { archive_path, inner_dir } => Some((archive_path, inner_dir.as_str())),
             _ => None,
         }
+    }
+
+    /// The location of `entry`, a folder listed in `self`.
+    pub fn folder_of_entry(&self, entry: &DirEntryItem) -> Self {
+        match (self, &entry.archive_member) {
+            (Self::Archive { archive_path, .. }, Some(member)) => Self::Archive {
+                archive_path: archive_path.clone(),
+                inner_dir: member.clone(),
+            },
+            _ => Self::Dir(entry.path.clone()),
+        }
+    }
+
+    /// Text for the address bar; typing it again leads back here.
+    pub fn address_text(&self) -> String {
+        match self {
+            Self::Dir(p) => p.display().to_string(),
+            Self::Archive { archive_path, inner_dir } => {
+                archive_fs::display_address(archive_path, inner_dir).display().to_string()
+            }
+            _ => self.title(),
+        }
+    }
+
+    /// Folders open in place in the Details view.
+    pub fn has_tree(&self) -> bool {
+        matches!(self, Self::Dir(_) | Self::Archive { .. })
     }
 
     pub fn is_search(&self) -> bool {
@@ -193,6 +221,10 @@ pub struct ExplorerTab {
     pub back: Vec<Location>,
     pub fwd: Vec<Location>,
     pub last_load_ms: f64,
+    /// The archive shown here is still being read; reload when its index is ready.
+    pub archive_loading: bool,
+    /// Why the archive shown here has nothing to show.
+    pub load_error: Option<String>,
 }
 
 impl ExplorerTab {
@@ -224,6 +256,8 @@ impl ExplorerTab {
             back: Vec::new(),
             fwd: Vec::new(),
             last_load_ms: 0.0,
+            archive_loading: false,
+            load_error: None,
         };
         t.reload(show_hidden, folders_first);
         t
@@ -260,13 +294,17 @@ impl ExplorerTab {
         if self.expanded_dirs.contains(&dir_path) {
             return false;
         }
-        let (children, _) = fs_ops::list_directory(
-            &dir_path,
-            show_hidden,
-            self.sort,
-            self.sort_desc,
-            folders_first,
-        );
+        let children = match self.loc.folder_of_entry(entry) {
+            Location::Archive { archive_path, inner_dir } => {
+                let found =
+                    archive_fs::list_for_window(&archive_path, &inner_dir, None, self.sort, self.sort_desc, folders_first);
+                match found {
+                    Some(Ok(items)) => items,
+                    _ => return false,
+                }
+            }
+            _ => fs_ops::list_directory(&dir_path, show_hidden, self.sort, self.sort_desc, folders_first).0,
+        };
         self.expanded_dirs.insert(dir_path);
         if self.entry_depths.len() < self.entries.len() {
             self.entry_depths.resize(self.entries.len(), 0);
@@ -330,7 +368,7 @@ impl ExplorerTab {
 
     fn reapply_expanded_dirs(&mut self, show_hidden: bool, folders_first: bool) {
         self.entry_depths = vec![0; self.entries.len()];
-        if self.expanded_dirs.is_empty() || self.loc.as_dir().is_none() {
+        if self.expanded_dirs.is_empty() || !self.loc.has_tree() {
             return;
         }
         let wanted = self.expanded_dirs.clone();
@@ -361,7 +399,12 @@ impl ExplorerTab {
             .and_then(|i| self.entries.get(i))
             .map(|e| e.path.clone());
 
+        // Enter in the search box looks through all folders of an archive.
+        let archive_query = (self.deep_search_active && !self.filter.trim().is_empty())
+            .then(|| self.filter.trim().to_string());
         self.deep_search_active = self.loc.is_search();
+        self.archive_loading = false;
+        self.load_error = None;
         match &self.loc {
             Location::ThisPc | Location::QuickAccess => {
                 self.entries.clear();
@@ -408,15 +451,29 @@ impl ExplorerTab {
             }
             Location::Archive { archive_path, inner_dir } => {
                 let t0 = std::time::Instant::now();
-                self.entries = archive_fs::list_archive_dir(
+                self.deep_search_active = archive_query.is_some();
+                self.entries = match archive_fs::list_for_window(
                     archive_path,
                     inner_dir,
+                    archive_query.as_deref(),
                     self.sort,
                     self.sort_desc,
                     folders_first,
-                )
-                .unwrap_or_default();
+                ) {
+                    Some(Ok(items)) => items,
+                    Some(Err(e)) => {
+                        self.load_error = Some(e);
+                        Vec::new()
+                    }
+                    None => {
+                        self.archive_loading = true;
+                        Vec::new()
+                    }
+                };
                 self.entry_depths = vec![0; self.entries.len()];
+                if !self.deep_search_active {
+                    self.reapply_expanded_dirs(show_hidden, folders_first);
+                }
                 self.last_load_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
                 self.apply_filter();
             }
@@ -424,6 +481,37 @@ impl ExplorerTab {
 
         if !sel_paths.is_empty() || anchor_path.is_some() {
             self.restore_selection_by_paths(&sel_paths, anchor_path.as_deref());
+        }
+    }
+
+    /// Show the archive once its index has arrived. `true` asks for a repaint.
+    pub fn poll_archive(&mut self, show_hidden: bool, folders_first: bool) -> bool {
+        let ready = match &self.loc {
+            Location::Archive { archive_path, .. } if self.archive_loading => archive_fs::is_index_ready(archive_path),
+            _ => false,
+        };
+        if ready {
+            self.reload(show_hidden, folders_first);
+        }
+        ready
+    }
+
+    /// What an empty content area says.
+    pub fn empty_message(&self, search_loading: bool) -> &str {
+        if let Some(e) = &self.load_error {
+            e
+        } else if self.archive_loading {
+            "Opening the archive..."
+        } else if search_loading && self.loc.is_search() {
+            "Searching..."
+        } else if self.loc.is_search() || !self.filter.is_empty() || !self.quick_filter.is_empty() {
+            "No items match your search."
+        } else if self.loc == Location::Recent {
+            "No recent files yet."
+        } else if self.loc == Location::Network {
+            "No network locations found."
+        } else {
+            "This folder is empty."
         }
     }
 
@@ -1423,11 +1511,7 @@ pub fn build_breadcrumbs(
             crumbs
         }
         Location::Archive { archive_path, inner_dir } => {
-            let parent = archive_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("/"));
-            let mut crumbs = build_breadcrumbs(&Location::Dir(parent), local_drives, net_drives);
+            let mut crumbs = build_breadcrumbs(&archive_parent(archive_path), local_drives, net_drives);
             let arc_name = archive_path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -1459,6 +1543,17 @@ pub fn build_breadcrumbs(
             }
             crumbs
         }
+    }
+}
+
+/// The folder that holds an archive: on the disk, or inside another archive.
+pub fn archive_parent(archive_path: &Path) -> Location {
+    match archive_fs::nested_origin(archive_path) {
+        Some((outer, member)) => Location::Archive {
+            archive_path: outer,
+            inner_dir: archive_fs::split_member(&member).0.to_string(),
+        },
+        None => Location::Dir(archive_path.parent().unwrap_or(Path::new("/")).to_path_buf()),
     }
 }
 
@@ -2387,44 +2482,37 @@ pub fn render_explorer(
     } else {
         tab.filtered.len()
     };
-    let items_str = if total_count == 1 {
-        "1 item".to_string()
-    } else {
-        format!("{} items", fs_ops::fmt_num_commas(total_count as u64))
+    let sel_entries = if tab.loc == Location::ThisPc { Vec::new() } else { tab.selected_entries() };
+    let free = match &tab.loc {
+        Location::Dir(p) if sel_entries.is_empty() => icons.status.free_space(p),
+        _ => None,
     };
+    let dims = match sel_entries[..] {
+        [e] => icons.status.dimensions(e),
+        _ => None,
+    };
+    let mut segs = status_info::segments(total_count, &sel_entries, free, dims);
+    if st.status_notice.is_some() {
+        // A message needs the room more than the details do.
+        segs.truncate(if sel_entries.is_empty() { 1 } else { 2 });
+    }
 
     let mut sx = ix + sp(14, scale);
-    let draw_status_seg = |surf: &mut ShmSurface, text: &mut TextEngine, s: &str, sx: &mut i32| {
-        if s.is_empty() {
-            return;
+    let status_max_x = ix + iw - sp(180, scale);
+    for (n, seg) in segs.iter().enumerate() {
+        // A part that does not fit is left out instead of cut in the middle.
+        let seg_w = text.measure_width(seg, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+        if n > 0 && sx + seg_w > status_max_x {
+            break;
         }
-        let tw = draw_vcentered(surf, text, s, *sx, sy, status_h, ix + iw - sp(180, scale), scale, pal.dim);
-        *sx += tw + sp(10, scale);
-        surf.fill_rect(*sx, sy + sp(5, scale), thick1, sp(13, scale), pal.status_line);
-        *sx += sp(11, scale);
-    };
-    draw_status_seg(surf, text, &items_str, &mut sx);
-
-    if !tab.selected.is_empty() && tab.loc != Location::ThisPc {
-        let sel_entries = tab.selected_entries();
-        let n = sel_entries.len();
-        let sel_bytes: u64 = sel_entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
-        let has_files = sel_entries.iter().any(|e| !e.is_dir);
-        let n_str = fs_ops::fmt_num_commas(n as u64);
-        let sel_str = if has_files {
-            format!(
-                "{n_str} {} selected  {}",
-                if n == 1 { "item" } else { "items" },
-                fs_ops::fmt_size(sel_bytes)
-            )
-        } else {
-            format!("{n_str} {} selected", if n == 1 { "item" } else { "items" })
-        };
-        draw_status_seg(surf, text, &sel_str, &mut sx);
+        let tw = draw_vcentered(surf, text, seg, sx, sy, status_h, status_max_x, scale, pal.dim);
+        sx += tw + sp(10, scale);
+        surf.fill_rect(sx, sy + sp(5, scale), thick1, sp(13, scale), pal.status_line);
+        sx += sp(11, scale);
     }
 
     if let Some(notice) = st.status_notice {
-        draw_vcentered(surf, text, notice, sx, sy, status_h, ix + iw - sp(180, scale), scale, pal.link);
+        draw_vcentered(surf, text, notice, sx, sy, status_h, status_max_x, scale, pal.link);
     }
 
     if tab.loc != Location::ThisPc {
@@ -2765,17 +2853,7 @@ fn render_details_view(
     }
 
     if tab.filtered.is_empty() {
-        let msg = if st.search_loading && tab.loc.is_search() {
-            "Searching..."
-        } else if tab.loc.is_search() || !tab.filter.is_empty() || !tab.quick_filter.is_empty() {
-            "No items match your search."
-        } else if tab.loc == Location::Recent {
-            "No recent files yet."
-        } else if tab.loc == Location::Network {
-            "No network locations found."
-        } else {
-            "This folder is empty."
-        };
+        let msg = tab.empty_message(st.search_loading);
         let mw = text.measure_width(msg, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
         draw_vcentered(surf, text, msg, rx + (usable_w - mw) / 2, ry + head_h + sp(20, scale), sp(24, scale), rx + usable_w, scale, pal.empty_text);
         return;
@@ -2804,7 +2882,7 @@ fn render_details_view(
 
         let chev_cx = rx + sp(8, scale) + indent_px;
         let is_expanded = e.is_dir && tab.is_expanded(&e.path);
-        if e.is_dir && tab.loc.as_dir().is_some() {
+        if e.is_dir && tab.loc.has_tree() {
             let dir_ch = if is_expanded { 'd' } else { 'r' };
             let ccol = if st.hover_id == Some(exp_id.as_str()) {
                 let row_bg = if !is_sel {
@@ -2904,7 +2982,7 @@ fn render_details_view(
         }
 
         out.hits.push(HitRect { id: rid, x: rx, y: row_y, w: usable_w, h: row_h });
-        if e.is_dir && tab.loc.as_dir().is_some() {
+        if e.is_dir && tab.loc.has_tree() {
             // Pushed AFTER `row:{idx}` so reverse hit-testing catches chevron clicks first
             out.hits.push(HitRect {
                 id: exp_id,
@@ -2979,7 +3057,7 @@ fn render_icon_view(
     let compact = tab.view.is_compact_icon_list();
 
     if tab.filtered.is_empty() {
-        let msg = "This folder is empty.";
+        let msg = tab.empty_message(st.search_loading);
         let mw = text.measure_width(msg, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
         draw_vcentered(surf, text, msg, rx + (rw - mw) / 2, ry + sp(26, scale), sp(24, scale), rx + rw, scale, pal.empty_text);
         return;
@@ -3166,7 +3244,7 @@ fn render_tiles_view(
     out.max_scroll = (total_rows - vis_rows).max(0);
 
     if tab.filtered.is_empty() {
-        let msg = "This folder is empty.";
+        let msg = tab.empty_message(st.search_loading);
         let mw = text.measure_width(msg, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
         draw_vcentered(surf, text, msg, rx + (rw - mw) / 2, ry + sp(26, scale), sp(24, scale), rx + rw, scale, pal.empty_text);
         return;

@@ -445,6 +445,11 @@ impl<'a> ModalWindow<'a> {
 
     fn map_and_present(&self) {
         let _ = self.conn.map_window(self.win);
+        let _ = self.conn.set_input_focus(
+            x11rb::protocol::xproto::InputFocus::POINTER_ROOT,
+            self.win,
+            x11rb::CURRENT_TIME,
+        );
         let _ = self.surf.present(self.conn, self.win, self.gc, self.depth);
         let _ = self.conn.flush();
     }
@@ -614,7 +619,16 @@ pub fn show_unsaved_changes_dialog(
     let mut open = true;
     while open {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(_) => {
+                    // The display is gone: end like Cancel instead of spinning.
+                    open = false;
+                    break;
+                }
+            };
             match ev {
                 Event::Expose(e) if e.window == mw.win && e.count == 0 => {
                     dirty = true;
@@ -931,7 +945,16 @@ pub fn show_confirm_dialog(
     let mut open = true;
     while open {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(_) => {
+                    // The display is gone: end like Cancel instead of spinning.
+                    open = false;
+                    break;
+                }
+            };
             match ev {
                 Event::Expose(e) if e.window == mw.win && e.count == 0 => {
                     dirty = true;
@@ -1379,7 +1402,16 @@ pub fn show_about_dialog(
     let mut open = true;
     while open {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(_) => {
+                    // The display is gone: end like Cancel instead of spinning.
+                    open = false;
+                    break;
+                }
+            };
             match ev {
                 Event::Expose(e) if e.window == mw.win && e.count == 0 => dirty = true,
                 Event::Expose(e) if e.window == parent && e.count == 0 => on_parent_expose(),
@@ -1783,7 +1815,16 @@ pub fn show_shortcuts_dialog(
     let mut open = true;
     while open {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(_) => {
+                    // The display is gone: end like Cancel instead of spinning.
+                    open = false;
+                    break;
+                }
+            };
             match ev {
                 Event::Expose(e) if e.window == mw.win && e.count == 0 => dirty = true,
                 Event::Expose(e) if e.window == parent && e.count == 0 => on_parent_expose(),

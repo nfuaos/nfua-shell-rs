@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::session::Leave;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::ThemeMode;
@@ -25,7 +26,15 @@ pub struct PowerDef {
     pub key: &'static str,
     pub label: &'static str,
     pub first_group: bool,
-    pub cmd: &'static [&'static str],
+    pub run: PowerRun,
+}
+
+/// What a power entry starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerRun {
+    Command(&'static [&'static str]),
+    /// End the session through whoever runs it.
+    Leave(Leave),
 }
 
 pub const POWER_DEFS: &[PowerDef] = &[
@@ -33,37 +42,37 @@ pub const POWER_DEFS: &[PowerDef] = &[
         key: "switch",
         label: "Switch user",
         first_group: true,
-        cmd: &["dm-tool", "switch-to-greeter"],
+        run: PowerRun::Command(&["dm-tool", "switch-to-greeter"]),
     },
     PowerDef {
         key: "lock",
         label: "Lock",
         first_group: true,
-        cmd: &["loginctl", "lock-session"],
+        run: PowerRun::Command(&["loginctl", "lock-session"]),
     },
     PowerDef {
         key: "logoff",
         label: "Log off",
         first_group: true,
-        cmd: &["xfce4-session-logout", "--logout", "--fast"],
+        run: PowerRun::Leave(Leave::Logout),
     },
     PowerDef {
         key: "restart",
         label: "Restart",
         first_group: false,
-        cmd: &["systemctl", "reboot"],
+        run: PowerRun::Leave(Leave::Reboot),
     },
     PowerDef {
         key: "shutdown",
         label: "Shut down",
         first_group: false,
-        cmd: &["systemctl", "poweroff"],
+        run: PowerRun::Leave(Leave::Poweroff),
     },
     PowerDef {
         key: "sleep",
         label: "Sleep",
         first_group: false,
-        cmd: &["systemctl", "suspend"],
+        run: PowerRun::Command(&["systemctl", "suspend"]),
     },
 ];
 

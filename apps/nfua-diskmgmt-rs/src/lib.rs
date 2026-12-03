@@ -1630,6 +1630,7 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
                                                 "act:mount"
                                             }
                                         }
+                                        ToolId::AutoMount => "act:automount",
                                         ToolId::Format => "act:format",
                                         ToolId::NewVolume => "act:new",
                                         ToolId::Properties => "properties",
@@ -2354,9 +2355,12 @@ fn build_context_menu_items(lay: &Layout, sel: Option<&str>) -> Vec<MenuItem> {
                 act_item("act:unmount", "Unmount", "unmount"),
             ];
             let auto_st = ntfs_fstab::automount_status(v, false);
+            let fstab_entries = ntfs_fstab::read_fstab_mounts();
+            let auto_checked = auto_st.enabled
+                || ntfs_fstab::find_volume_fstab_entry(v, &fstab_entries).is_some();
             items.push(
-                MenuItem::action("act:automount", "Mount automatically at startup")
-                    .with_mark(if auto_st.enabled {
+                MenuItem::action("act:automount", "Auto-mount at boot (for games & apps)")
+                    .with_mark(if auto_checked {
                         MenuMark::Check
                     } else {
                         MenuMark::None
@@ -2825,6 +2829,12 @@ fn dispatch_menu_command(
                             }
                         }
                         Err(err) => {
+                            let preview = ntfs_fstab::automount_dry_run_preview(&vol, target_enabled);
+                            let detail = if ntfs_fstab::helper_mutation_gate().is_some() {
+                                format!("{err}\n\n{preview}")
+                            } else {
+                                err.clone()
+                            };
                             log_change("refused", "automount", &vol.path, vol.tier().as_str(), &err);
                             *last_action = json!({
                                 "action": "automount",
@@ -2832,14 +2842,15 @@ fn dispatch_menu_command(
                                 "enabled": target_enabled,
                                 "ok": false,
                                 "message": err,
+                                "preview": preview,
                             });
                             show_message_modal(
                                 conn,
                                 screen_num,
                                 win,
                                 text,
-                                "Mount automatically at startup",
-                                &err,
+                                "Auto-mount at boot (for games & apps)",
+                                &detail,
                                 None,
                                 true,
                                 scale,

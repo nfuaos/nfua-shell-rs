@@ -22,12 +22,18 @@
 //!   hover peek strip -> show desktop; drop `.desktop` -> pin) + `.desktop` `Exec=` app launching.
 
 mod arrange;
+mod audio_route;
 mod autohide;
 mod battery;
+// One Bluetooth A2DP stereo-lock WirePlumber helper for both the flyout and the Sound app.
+#[path = "../../nfua-sound-rs/src/bt_stereo.rs"]
+mod bt_stereo;
 mod calendar;
 mod config;
 mod dbus_hooks;
 mod desktop_launch;
+// One scanner for the tray icon and for `nfua-devices --eject`, so both agree on every disk.
+#[path = "../../nfua-devices-rs/src/removable.rs"]
 mod drives;
 mod edge;
 mod glyphs;
@@ -36,6 +42,9 @@ mod jump;
 mod logo_patterns;
 mod palette;
 mod popup;
+// One set of app keys and one file format for the flyout and the Sound app.
+#[path = "../../nfua-sound-rs/src/routing.rs"]
+mod routing;
 mod sni;
 mod solar;
 mod sysinfo;
@@ -51,6 +60,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nfua_common_rs::cli::{self, KeyTable};
@@ -61,6 +71,7 @@ use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch::{self, LockCheckOptions};
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::session::{self, Leave};
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE,
 };
@@ -83,7 +94,9 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 use crate::arrange::{compute_arrange_rects, ArrangeKind, ArrangeSnapshot, SavedWindowGeom};
 use crate::autohide::AutoHideState;
 use crate::battery::{
-    draw_battery_glyph, read_backlight_percent, read_battery, BatteryInfo, ChargeState,
+    draw_battery_glyph, format_tooltip_with_devices, merge_device_batteries,
+    read_backlight_percent, read_battery, read_bluez_device_batteries, read_device_batteries,
+    BatteryInfo, ChargeState, DeviceBattery,
 };
 use crate::calendar::{show_calendars_dialog, CalendarStore};
 use crate::config::{
@@ -95,9 +108,10 @@ use crate::config::{
 };
 use crate::dbus_hooks::{HooksRequest, TaskbarDbusBridge};
 use crate::desktop_launch::{
-    apply_tray_move, command_on_path, parse_desktop_exec, resolve_app_command,
+    apply_tray_move, command_on_path, desktop_icon_in, desktop_search_dirs, parse_desktop_exec,
+    resolve_app_command, tray_drop_gap, tray_drop_indicator_rect, tray_landing_index,
 };
-use crate::drives::{eject_drive_async, scan_removable_drives, RemovableDrive};
+use crate::drives::{scan as scan_removable_drives, RemovableDrive};
 use crate::edge::{compute_struts, query_primary_monitor, HardEdgeGuard};
 use crate::glyphs::{
     blit_straight_rgba_alpha, draw_ac_bubble_glyph, draw_chevron_glyph, draw_grip_dots,
@@ -358,6 +372,21 @@ fn load_app_icon(loader: &mut IconLoader, id: &str, target_px: u32) -> Option<Ic
         })
 }
 
+/// Names to look up a playing app's icon by, best first. The icon name comes last: apps built on a
+/// shared web runtime send that runtime's icon name, not their own.
+fn stream_icon_names(binary: &str, name: &str, icon_name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let binary = binary.trim().trim_end_matches(" (deleted)").rsplit('/').next().unwrap_or("");
+    let binary = if routing::is_host_binary(binary) { "" } else { binary };
+    let slug = name.split_whitespace().collect::<Vec<_>>().join("-").to_lowercase();
+    for n in [binary, name.trim(), &slug, icon_name.trim()] {
+        if !n.is_empty() && !out.iter().any(|o| o == n) {
+            out.push(n.to_string());
+        }
+    }
+    out
+}
+
 fn read_theme_custom_bg() -> Option<Rgb> {
     let map = common_cfg::read(&theme::theme_file());
     for key in ["taskbar_color", "taskbar_bg"] {
@@ -433,6 +462,54 @@ struct BarDragState {
     live_vwidth: i32,
 }
 
+/// Icon for a tray item: a pixmap of at least `min_px` is used as sent (live icons), a smaller one
+/// only when no sharp themed icon matches its icon name or, with no name, its id.
+fn resolve_sni_icon_with(
+    item: &SniItem,
+    target_px: u32,
+    min_px: u32,
+    load: &mut dyn FnMut(&str, u32) -> Option<IconRgba>,
+) -> Option<IconRgba> {
+    if let Some(ref pm) = item.pixmap {
+        // The shell's own tray icons are drawn live (graphs, counters) at every scale.
+        let own_live = item.icon_name.is_empty() && item.id.starts_with("nfua-");
+        if own_live || (pm.w >= min_px && pm.h >= min_px) {
+            return Some(scale_rgba(&pm.rgba, pm.w, pm.h, target_px));
+        }
+    }
+    if !item.icon_name.is_empty() {
+        if !item.icon_theme_path.is_empty() {
+            for ext in ["png", "svg"] {
+                let cand =
+                    Path::new(&item.icon_theme_path).join(format!("{}.{ext}", item.icon_name));
+                if cand.is_file() {
+                    if let Some(ic) = load(&cand.to_string_lossy(), target_px) {
+                        return Some(ic);
+                    }
+                }
+            }
+        }
+        if let Some(ic) = load(&item.icon_name, target_px) {
+            return Some(ic);
+        }
+    }
+    if let Some(ref pm) = item.pixmap {
+        let id_low = item.id.trim().to_lowercase();
+        if item.icon_name.is_empty() && !id_low.is_empty() {
+            let cands = [
+                id_low.clone(),
+                format!("{id_low}-tray"),
+                id_low.replace(' ', "-"),
+            ];
+            if let Some(ic) = cands.iter().find_map(|c| load(c, target_px)) {
+                return Some(ic);
+            }
+        }
+        return Some(scale_rgba(&pm.rgba, pm.w, pm.h, target_px));
+    }
+    load("application-x-executable", target_px)
+}
+
 struct TrayDragState {
     id: String,
     bus: String,
@@ -442,6 +519,7 @@ struct TrayDragState {
     start_root: (i32, i32),
     active: bool,
     over_overflow: bool,
+    /// Visual gap among the visible tray icons (`0..=len`), where the drop bar is painted.
     drop_bar_idx: Option<usize>,
     drop_overflow_idx: Option<usize>,
 }
@@ -860,6 +938,8 @@ struct TaskbarDaemon {
     audio: AudioState,
     network: NetworkState,
     battery: Option<BatteryInfo>,
+    device_batteries: Vec<DeviceBattery>,
+    bluez_batteries: Arc<Mutex<Vec<DeviceBattery>>>,
     last_battery_poll: Instant,
     drives: Vec<RemovableDrive>,
     last_drives_poll: Instant,
@@ -897,6 +977,7 @@ struct TaskbarDaemon {
     clock_popup: ClockFlyoutPopup,
     calendar: CalendarStore,
     volume_popup: VolumeFlyoutPopup,
+    audio_routes: audio_route::RouteWatcher,
     battery_popup: BatteryFlyoutPopup,
     last_clock_key: String,
     last_sys_poll: Instant,
@@ -1024,6 +1105,19 @@ impl TaskbarDaemon {
         let mut network = NetworkState::default();
         network.refresh();
         let battery = read_battery();
+        let device_batteries = read_device_batteries();
+        let bluez_batteries: Arc<Mutex<Vec<DeviceBattery>>> = Arc::new(Mutex::new(Vec::new()));
+        if !is_dryrun() && !paths::in_test() && !paths::in_automation() {
+            let slot = Arc::clone(&bluez_batteries);
+            let _ = std::thread::Builder::new()
+                .name("nfua-bt-bat".into())
+                .spawn(move || {
+                    let devs = read_bluez_device_batteries();
+                    if let Ok(mut g) = slot.lock() {
+                        *g = devs;
+                    }
+                });
+        }
 
         let solar_loc = resolve_location(cfg.solar_lat, cfg.solar_lon);
         let solar_state = Some(SolarState::now(solar_loc.0, solar_loc.1));
@@ -1082,6 +1176,8 @@ impl TaskbarDaemon {
             audio,
             network,
             battery,
+            device_batteries,
+            bluez_batteries,
             last_battery_poll: Instant::now(),
             drives,
             last_drives_poll: Instant::now(),
@@ -1119,6 +1215,7 @@ impl TaskbarDaemon {
             clock_popup: ClockFlyoutPopup::new(),
             calendar,
             volume_popup: VolumeFlyoutPopup::new(),
+            audio_routes: Default::default(),
             battery_popup: BatteryFlyoutPopup::new(),
             last_clock_key: String::new(),
             last_sys_poll: Instant::now(),
@@ -1934,41 +2031,17 @@ impl TaskbarDaemon {
     }
 
     fn resolve_sni_icon(&mut self, item: &SniItem, target_px: u32) -> Option<IconRgba> {
-        if let Some(ref pm) = item.pixmap {
-            return Some(scale_rgba(&pm.rgba, pm.w, pm.h, target_px));
-        }
-        if !item.icon_name.is_empty() {
-            if !item.icon_theme_path.is_empty() {
-                for ext in ["png", "svg"] {
-                    let cand = Path::new(&item.icon_theme_path)
-                        .join(format!("{}.{ext}", item.icon_name));
-                    if cand.is_file() {
-                        if let Some(pix) = self.icon_loader.load(&cand.to_string_lossy(), target_px)
-                        {
-                            return Some(IconRgba {
-                                w: pix.w,
-                                h: pix.h,
-                                rgba: pix.rgba.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-            if let Some(pix) = self.icon_loader.load(&item.icon_name, target_px) {
-                return Some(IconRgba {
-                    w: pix.w,
-                    h: pix.h,
-                    rgba: pix.rgba.clone(),
-                });
-            }
-        }
-        self.icon_loader
-            .load("application-x-executable", target_px)
-            .map(|p| IconRgba {
+        // Pixmaps are stored at the bar icon size, so one that fills a bar slot is not low-res
+        // even for a slightly larger target such as the drag ghost.
+        let bar_px = (16.0 * self.scale).round().max(16.0) as u32;
+        let loader = &mut self.icon_loader;
+        resolve_sni_icon_with(item, target_px, target_px.min(bar_px), &mut |key, px| {
+            loader.load(key, px).map(|p| IconRgba {
                 w: p.w,
                 h: p.h,
                 rgba: p.rgba.clone(),
             })
+        })
     }
 
     fn tray_owns_pid_or_app(&self, pid: u32, app_id: &str) -> bool {
@@ -3518,24 +3591,16 @@ impl TaskbarDaemon {
                     if being_dragged { 0.30 } else { 1.0 },
                 );
             }
-            if drop_bar_idx == Some(idx) {
-                let ind_w = p(2).max(2);
-                self.surface.fill_rect(tx, ty + p(4), ind_w, (th - p(8)).max(4), pal.effective_accent);
-            }
         }
-        if let Some(di) = drop_bar_idx {
-            if di >= lay.tray_icon_rects.len() {
-                if let Some(&[lx, ly, lw, lh]) = lay.tray_icon_rects.last() {
-                    let ind_w = p(2).max(2);
-                    self.surface.fill_rect(
-                        lx + lw - ind_w,
-                        ly + p(4),
-                        ind_w,
-                        (lh - p(8)).max(4),
-                        pal.effective_accent,
-                    );
-                }
-            }
+        if let Some(gap) = drop_bar_idx {
+            let [ix, iy, iw, ih] = tray_drop_indicator_rect(
+                &lay.tray_icon_rects,
+                gap,
+                lay.chevron.unwrap_or([lay.tray[0], lay.tray[1], 0, lay.tray[3]]),
+                vert,
+                p(2).max(2),
+            );
+            self.surface.fill_rect(ix, iy, iw, ih, pal.effective_accent);
         }
 
         if let Some([dx, dy, dw, dh]) = lay.drives {
@@ -4068,9 +4133,18 @@ impl TaskbarDaemon {
             .stderr(Stdio::null())
             .spawn()
         {
+            nfua_common_rs::x11::notify_app_starting(nfua_common_rs::x11::app_starting_timeout_ms(prog));
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
+        }
+    }
+
+    fn leave_session(&mut self, how: Leave) {
+        let argv = session::leave_argv(how);
+        self.last_spawned = Some(argv.join(" "));
+        if !is_dryrun() {
+            let _ = session::leave_session(how);
         }
     }
 
@@ -4143,6 +4217,30 @@ impl TaskbarDaemon {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "balanced".into())
+    }
+
+    fn merged_device_batteries(&self) -> Vec<DeviceBattery> {
+        let bt = self
+            .bluez_batteries
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        merge_device_batteries(self.device_batteries.clone(), bt)
+    }
+
+    fn refresh_device_batteries(&mut self, spawn_bluez: bool) {
+        self.device_batteries = read_device_batteries();
+        if spawn_bluez && !is_dryrun() && !paths::in_test() && !paths::in_automation() {
+            let slot = Arc::clone(&self.bluez_batteries);
+            let _ = std::thread::Builder::new()
+                .name("nfua-bt-bat".into())
+                .spawn(move || {
+                    let devs = read_bluez_device_batteries();
+                    if let Ok(mut g) = slot.lock() {
+                        *g = devs;
+                    }
+                });
+        }
     }
 
     fn open_battery_flyout(&mut self) {
@@ -4336,6 +4434,62 @@ impl TaskbarDaemon {
         self.paint();
     }
 
+    /// Give every app row of the volume flyout the app's own icon: its window's, else the one of
+    /// its desktop entry or icon name, else that of the program that started it. Without any the
+    /// row shows the speaker glyph.
+    fn resolve_stream_icons(&mut self) {
+        let px = (20.0 * self.scale).round() as u32;
+        let mut streams = std::mem::take(&mut self.volume_popup.streams);
+        for st in &mut streams {
+            let own_binary = !st.binary.is_empty() && !routing::is_host_binary(&st.binary);
+            let names = stream_icon_names(&st.binary, &st.name, &st.icon_name);
+            let window = self
+                .tracked_windows
+                .values()
+                .find(|w| st.pid > 1 && w.pid == st.pid)
+                .or_else(|| {
+                    self.tracked_windows
+                        .values()
+                        .find(|w| own_binary && w.app_id.eq_ignore_ascii_case(&st.binary))
+                })
+                .map(|w| w.win);
+            st.icon = window
+                .and_then(|w| self.window_app_icon(w, px))
+                .or_else(|| self.cached_stream_icon(&names, px))
+                .or_else(|| {
+                    let mut pid = st.pid;
+                    for _ in 0..4 {
+                        pid = wall::read_stat(pid)?.ppid;
+                        let w = self.tracked_windows.values().find(|w| pid > 1 && w.pid == pid);
+                        if let Some(w) = w.map(|w| w.win) {
+                            return self.window_app_icon(w, px);
+                        }
+                    }
+                    None
+                });
+        }
+        self.volume_popup.streams = streams;
+    }
+
+    /// Same choice as the window's taskbar button: the app's icon, else the window's own.
+    fn window_app_icon(&mut self, win: Window, px: u32) -> Option<IconRgba> {
+        let app_id = self.tracked_windows.get(&win)?.app_id.clone();
+        self.cached_exact_app_icon(&app_id, px)
+            .or_else(|| self.read_window_icon(win, px))
+    }
+
+    fn cached_stream_icon(&mut self, names: &[String], px: u32) -> Option<IconRgba> {
+        let key = (format!("stream:{}", names.join("\n")), px);
+        if !self.app_icon_cache.contains_key(&key) {
+            let loader = &mut self.icon_loader;
+            let loaded = desktop_icon_in(names, &desktop_search_dirs())
+                .and_then(|icon| load_app_icon_exact(loader, &icon, px))
+                .or_else(|| names.iter().find_map(|n| load_app_icon_exact(loader, n, px)));
+            self.app_icon_cache.insert(key.clone(), loaded);
+        }
+        self.app_icon_cache.get(&key).cloned().flatten()
+    }
+
     fn open_volume_flyout(&mut self) {
         if self.cfg.autohide {
             self.autohide.reveal("flyout", true, Instant::now());
@@ -4353,6 +4507,11 @@ impl TaskbarDaemon {
             vr[3],
         ];
         self.audio.refresh();
+        self.refresh_device_batteries(true);
+        self.volume_popup.refresh_mixer();
+        self.volume_popup
+            .set_device_batteries(self.merged_device_batteries());
+        self.resolve_stream_icons();
         let ui_style = self.current_ui_style();
         let pal = self.current_palette();
         self.volume_popup.show(
@@ -4692,10 +4851,10 @@ impl TaskbarDaemon {
             "explorer" => self.launch_app_id("nfua-explorer"),
             "search" => self.spawn_cmd("nfua-search", &[]),
             "run" => self.spawn_cmd("nfua-run", &[]),
-            "sign_out" => self.spawn_cmd("xfce4-session-logout", &["--logout"]),
+            "sign_out" => self.leave_session(Leave::Logout),
             "lock" => self.spawn_cmd("nfua-lockscreen", &["--lock"]),
-            "restart" => self.spawn_cmd("xfce4-session-logout", &["--reboot", "--fast"]),
-            "shutdown" => self.spawn_cmd("xfce4-session-logout", &["--halt", "--fast"]),
+            "restart" => self.leave_session(Leave::Reboot),
+            "shutdown" => self.leave_session(Leave::Poweroff),
             // Volume menu
             "vol_mixer" => {
                 self.dismiss_popups();
@@ -5303,19 +5462,12 @@ impl TaskbarDaemon {
     }
 
     fn compute_tray_bar_insert_idx(&self, rx: i32, ry: i32) -> usize {
-        let lx = rx - self.bar_rect[0];
-        let ly = ry - self.bar_rect[1];
-        let mut idx = 0usize;
-        for r in &self.layout.tray_icon_rects {
-            if self.cfg.edge.is_vertical() {
-                if ly > r[1] + r[3] / 2 {
-                    idx += 1;
-                }
-            } else if lx > r[0] + r[2] / 2 {
-                idx += 1;
-            }
-        }
-        idx
+        tray_drop_gap(
+            &self.layout.tray_icon_rects,
+            rx - self.bar_rect[0],
+            ry - self.bar_rect[1],
+            self.cfg.edge.is_vertical(),
+        )
     }
 
     fn handle_tray_drag_motion(&mut self, rx: i32, ry: i32) {
@@ -5460,7 +5612,8 @@ impl TaskbarDaemon {
                 .collect();
             let target_shown = !td.over_overflow;
             let target_idx = if target_shown {
-                td.drop_bar_idx
+                let own = bar_ids.iter().position(|id| *id == td.id);
+                td.drop_bar_idx.map(|gap| tray_landing_index(gap, own))
             } else {
                 td.drop_overflow_idx
             };
@@ -5787,14 +5940,25 @@ impl TaskbarDaemon {
                     ("Search (Win+S)".into(), self.layout.search)
                 }
                 "taskview" => ("Task View".into(), self.layout.taskview),
-                "volume" => (self.audio.tooltip(), self.layout.volume),
-                "battery" => (
-                    self.battery
+                "volume" => {
+                    let devs = self.merged_device_batteries();
+                    (
+                        format_tooltip_with_devices(&self.audio.tooltip(), &devs),
+                        self.layout.volume,
+                    )
+                }
+                "battery" => {
+                    let base = self
+                        .battery
                         .as_ref()
                         .map(|b| b.describe())
-                        .unwrap_or_default(),
-                    self.layout.battery,
-                ),
+                        .unwrap_or_default();
+                    let devs = self.merged_device_batteries();
+                    (
+                        format_tooltip_with_devices(&base, &devs),
+                        self.layout.battery,
+                    )
+                }
                 "network" => (self.network.label.clone(), self.layout.network),
                 "layout" => ("Keyboard layout (Ctrl+Shift)".into(), self.layout.layout_ind),
                 "chevron" => ("Show hidden icons".into(), self.layout.chevron),
@@ -6057,6 +6221,9 @@ impl TaskbarDaemon {
         parts_obj.insert("tray".into(), json!(abs(self.layout.tray)));
         if let Some(r) = self.layout.chevron {
             parts_obj.insert("chevron".into(), json!(abs(r)));
+        }
+        if let Some(r) = self.layout.drives {
+            parts_obj.insert("drives".into(), json!(abs(r)));
         }
         if let Some(r) = self.layout.battery {
             parts_obj.insert("battery".into(), json!(abs(r)));
@@ -6338,6 +6505,10 @@ impl TaskbarDaemon {
             };
             if let Some(exp_ms) = self.next_logo_state_expiry_ms() {
                 timeout_ms = timeout_ms.min(exp_ms.max(10));
+            }
+            if self.cfg.drives_enabled {
+                // Keep the 2 s removable drive check on time while nothing else wakes the bar.
+                timeout_ms = timeout_ms.min(2000);
             }
 
             let mut fds = [
@@ -6911,7 +7082,11 @@ impl TaskbarDaemon {
                         } else if Some(bp.event) == self.volume_popup.window() {
                             if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
                                 if self.wheel.accept(dir, bp.time) {
-                                    self.audio.step(dir * self.cfg.volume_step);
+                                    let (x, y) = (bp.event_x as i32, bp.event_y as i32);
+                                    let step = self.cfg.volume_step;
+                                    if !self.volume_popup.handle_wheel(x, y, dir, step) {
+                                        self.audio.step(dir * step);
+                                    }
                                     let pal = self.current_palette();
                                     self.volume_popup.paint(
                                         &self.conn,
@@ -6982,6 +7157,33 @@ impl TaskbarDaemon {
                                             self.ui_style,
                                         );
                                         need_paint = true;
+                                    }
+                                    VolumeFlyoutHit::ToggleBtStereoLock => {
+                                        let enabled = self.volume_popup.bt_stereo_lock;
+                                        if !is_dryrun()
+                                            && !paths::in_automation()
+                                            && !paths::in_test()
+                                        {
+                                            let cfg_dir = bt_stereo::default_config_dir();
+                                            if let Err(e) = bt_stereo::set_bt_stereo_lock_and_reload(
+                                                &cfg_dir, enabled,
+                                            ) {
+                                                eprintln!("nfua-taskbar: BT stereo lock: {e}");
+                                            }
+                                        }
+                                        let pal = self.current_palette();
+                                        self.volume_popup.paint(
+                                            &self.conn,
+                                            self.depth,
+                                            &mut self.text_engine,
+                                            self.audio.level,
+                                            self.audio.muted,
+                                            self.scale,
+                                            self.theme_mode,
+                                            pal.flyout_bg,
+                                            pal.effective_accent,
+                                            self.ui_style,
+                                        );
                                     }
                                     VolumeFlyoutHit::StreamChanged => {
                                         let pal = self.current_palette();
@@ -7061,7 +7263,9 @@ impl TaskbarDaemon {
                                 {
                                     if let Some(drive) = self.drives_popup.drives.get(idx).cloned() {
                                         self.drives_popup.hide(&self.conn);
-                                        eject_drive_async(drive, is_dryrun());
+                                        // Flushes, unmounts, powers off and notifies; the 2 s drive
+                                        // check below takes the icon away once the disk is gone.
+                                        self.spawn_cmd("nfua-devices", &["--eject", &drive.dev_path]);
                                         need_paint = true;
                                     }
                                 }
@@ -7511,6 +7715,7 @@ impl TaskbarDaemon {
             // Periodic low-frequency XKB/network/solar/theme check
             if self.last_sys_poll.elapsed() >= Duration::from_secs(2) {
                 self.last_sys_poll = Instant::now();
+                self.audio_routes.sync();
                 if self.theme_cache.refresh() {
                     self.reload_config_and_theme();
                 }
@@ -7567,9 +7772,10 @@ impl TaskbarDaemon {
                 }
             }
 
-            // Periodic 30s laptop battery refresh (no-op on desktops without BAT*)
+            // Periodic 30s laptop + wireless peripheral battery refresh
             if self.last_battery_poll.elapsed() >= Duration::from_secs(30) {
                 self.last_battery_poll = Instant::now();
+                self.refresh_device_batteries(true);
                 let next_bat = read_battery();
                 if next_bat != self.battery {
                     let presence_changed = next_bat.is_some() != self.battery.is_some();
@@ -8170,6 +8376,65 @@ fn list_open_windows_json() -> Result<Value, String> {
 // Entrypoint & Front-End CLI Hooks
 // ---------------------------------------------------------------------------
 
+/// Ways to leave offered by the Shut Down box: menu id, label, what it does, question before an
+/// action named on the command line.
+const LEAVE_CHOICES: [(&str, &str, Leave, &str); 3] = [
+    ("sign_out", "Sign out", Leave::Logout, "Sign out of this session?"),
+    ("restart", "Restart", Leave::Reboot, "Restart this PC?"),
+    ("shutdown", "Shut down", Leave::Poweroff, "Shut down this PC?"),
+];
+
+fn leave_choice(word: &str) -> Option<&'static (&'static str, &'static str, Leave, &'static str)> {
+    let id = match word {
+        "logoff" | "logout" | "signout" | "sign-out" => "sign_out",
+        "reboot" => "restart",
+        "poweroff" | "halt" | "power-off" => "shutdown",
+        other => other,
+    };
+    LEAVE_CHOICES.iter().find(|c| c.0 == id)
+}
+
+/// `--shutdown-dialog [ACTION]`: a box in the middle of the screen. Nothing happens without a click.
+fn shutdown_dialog(action: Option<&str>) {
+    // SAFETY: back to the default action; the bar's own handler only sets a flag nobody reads here.
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+    }
+    let Ok((conn, screen)) = x11rb::connect(None) else { return };
+    let Some(mut text) = TextEngine::new(None) else { return };
+    let scale = shm_surface::detect_scale_strict(Some(&conn), screen);
+    let root = &conn.setup().roots[screen];
+    let chosen = if let Some(&(_, label, how, question)) = action.and_then(leave_choice) {
+        let opts = nfua_common_rs::dialogs::ConfirmOpts {
+            title: label,
+            heading: question,
+            body: "This closes all open programs. Save your work first.",
+            confirm_label: label,
+            cancel_label: "Cancel",
+            danger: false,
+        };
+        let light = theme::current_theme().shell_mode == ThemeMode::Light;
+        nfua_common_rs::dialogs::show_confirm_dialog(
+            &conn, screen, root.root, &mut text, scale, light, &opts, &mut || {},
+        )
+        .then_some(how)
+    } else {
+        let mut icons = IconLoader::new();
+        let mut items: Vec<MenuItem> = LEAVE_CHOICES.iter().map(|c| MenuItem::action(c.0, c.1)).collect();
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::action("cancel", "Cancel"));
+        let at = |len: u16, menu: f32| ((f32::from(len) - menu * scale) / 2.0) as i32;
+        let (x, y) = (at(root.width_in_pixels, 160.0), at(root.height_in_pixels, 130.0));
+        context_menu::show_context_menu(&conn, screen, &mut text, &mut icons, &items, x, y, scale, None)
+            .and_then(|id| leave_choice(&id))
+            .map(|c| c.2)
+    };
+    if let Some(how) = chosen {
+        let _ = session::leave_session(how);
+    }
+}
+
 pub fn __nfua_applet_main() -> std::process::ExitCode {
     std::process::Termination::report(__nfua_orig_main())
 }
@@ -8264,13 +8529,9 @@ fn __nfua_orig_main() {
             }
             return;
         }
-        TaskbarCli::ShutdownDialog(_choice) => {
-            if !is_dryrun() {
-                let _ = Command::new("xfce4-session-logout")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+        TaskbarCli::ShutdownDialog(choice) => {
+            if !is_dryrun() && !lockwatch::is_session_locked() {
+                shutdown_dialog(choice.as_deref());
             }
             return;
         }
@@ -8710,6 +8971,146 @@ mod tests {
         let back = switched_clock_items(&to_solar, "clock");
         assert!(back.contains(&"clock".to_string()));
         assert!(!back.contains(&"solarclock".to_string()));
+    }
+
+    #[test]
+    fn test_stream_icon_names_and_desktop_entry_lookup() {
+        assert_eq!(
+            stream_icon_names("/opt/x/browser", "Sample Browser", "web-runtime"),
+            ["browser", "Sample Browser", "sample-browser", "web-runtime"]
+        );
+        assert_eq!(stream_icon_names("python3", "player", ""), ["player"]);
+        assert!(stream_icon_names("", " ", "").is_empty());
+
+        let dir = env::temp_dir().join(format!("nfua-stream-icons-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (file, body) in [
+            ("org.sample.browser", "Name=Sample Browser\nExec=/opt/b/browser-stable %U\nIcon=browser-icon"),
+            ("voice", "Name=Voice\nExec=voice-app --x\nIcon=voice-icon\nStartupWMClass=VoiceWin"),
+            ("plain", "Name=Plain\nExec=plain"),
+        ] {
+            let text = format!("[Desktop Entry]\n{body}\n[Desktop Action new]\nIcon=wrong\n");
+            fs::write(dir.join(format!("{file}.desktop")), text).unwrap();
+        }
+        let dirs = [dir.clone()];
+        let find = |names: &[&str]| {
+            desktop_icon_in(&names.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &dirs)
+        };
+        assert_eq!(find(&["browser", "Sample Browser"]).as_deref(), Some("browser-icon"));
+        assert_eq!(find(&["Voice-App"]).as_deref(), Some("voice-icon"));
+        assert_eq!(find(&["voicewin"]).as_deref(), Some("voice-icon"));
+        assert_eq!(find(&["plain", "unknown", ""]), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_low_res_tray_pixmap_prefers_themed_icon() {
+        let item = |id: &str, name: &str, px: u32| SniItem {
+            service: String::new(),
+            bus: String::new(),
+            path: String::new(),
+            id: id.into(),
+            title: String::new(),
+            status: "Active".into(),
+            icon_name: name.into(),
+            icon_theme_path: String::new(),
+            pixmap: Some(IconRgba {
+                w: px,
+                h: px,
+                rgba: vec![7; (px * px * 4) as usize],
+            }),
+            pid: 0,
+            menu_path: None,
+            item_is_menu: false,
+        };
+        // Runs the resolver against a fake theme; returns (first red byte, size, names asked for).
+        let run = |it: &SniItem, target: u32, min: u32, theme: &[&str]| {
+            let mut asked: Vec<String> = Vec::new();
+            let ic = resolve_sni_icon_with(it, target, min, &mut |key, px| {
+                asked.push(key.to_string());
+                theme.contains(&key).then(|| IconRgba {
+                    w: px,
+                    h: px,
+                    rgba: vec![200; (px * px * 4) as usize],
+                })
+            })
+            .unwrap();
+            (ic.rgba[0], ic.w, asked)
+        };
+
+        // 22x22 with an empty name: resolved through the id, the "-tray" and the dashed variant.
+        let (v, w, _) = run(&item("SampleApp", "", 22), 32, 32, &["sampleapp"]);
+        assert_eq!((v, w), (200, 32));
+        let (v, _, _) = run(&item("SampleApp", "", 22), 32, 32, &["sampleapp-tray"]);
+        assert_eq!(v, 200);
+        let (v, _, _) = run(&item("Sample App", "", 22), 32, 32, &["sample-app"]);
+        assert_eq!(v, 200);
+        // An explicit icon name wins over the id, and the id never replaces a named status icon.
+        let (v, _, asked) = run(&item("sampleapp", "app-busy", 22), 32, 32, &["app-busy"]);
+        assert_eq!((v, asked), (200, vec!["app-busy".to_string()]));
+        let (v, w, _) = run(&item("sampleapp", "app-busy", 22), 32, 32, &["sampleapp"]);
+        assert_eq!((v, w), (7, 32));
+        // Nothing in the theme: upscaled pixmap, not the generic executable icon.
+        let (v, w, _) = run(&item("x", "", 22), 32, 32, &["application-x-executable"]);
+        assert_eq!((v, w), (7, 32));
+
+        // 32x32 live pixmap: kept verbatim, the theme is never asked.
+        let live = item("sampleapp", "", 32);
+        let ic = resolve_sni_icon_with(&live, 32, 32, &mut |_, _| panic!("theme lookup")).unwrap();
+        assert_eq!(ic.rgba, live.pixmap.as_ref().unwrap().rgba);
+        // ... also for the larger drag ghost (36 px) at 200 %, and own live icons at 250 %.
+        let (v, w, asked) = run(&live, 36, 32, &["sampleapp"]);
+        assert_eq!((v, w, asked.len()), (7, 36, 0));
+        let (v, _, asked) = run(&item("nfua-taskmgr", "", 32), 40, 40, &["nfua-taskmgr"]);
+        assert_eq!((v, asked.len()), (7, 0));
+    }
+
+    #[test]
+    fn test_tray_drop_slot_index_and_indicator_position() {
+        // Three 48 px cells right of a chevron at x = 952 (200 % scale, 80 px bar, 4 px drop bar).
+        let chev = [952, 0, 48, 80];
+        let row = [[1000, 0, 48, 80], [1048, 0, 48, 80], [1096, 0, 48, 80]];
+        for (lx, gap, bar_x) in [
+            (1001, 0, 998),
+            (1024, 0, 998),
+            (1025, 1, 1046),
+            (1072, 1, 1046),
+            (1073, 2, 1094),
+            (1121, 3, 1142),
+            (1400, 3, 1142),
+        ] {
+            assert_eq!(tray_drop_gap(&row, lx, 40, false), gap, "lx={lx}");
+            assert_eq!(
+                tray_drop_indicator_rect(&row, gap, chev, false, 4),
+                [bar_x, 0, 4, 80],
+                "lx={lx}"
+            );
+        }
+        // No visible icon yet: directly after the chevron.
+        assert_eq!(tray_drop_gap(&[], 1010, 40, false), 0);
+        assert_eq!(tray_drop_indicator_rect(&[], 0, chev, false, 4), [998, 0, 4, 80]);
+
+        // Vertical bar, one column: horizontal line between rows.
+        let col = [[0, 500, 80, 48], [0, 548, 80, 48]];
+        assert_eq!(tray_drop_gap(&col, 40, 530, true), 1);
+        assert_eq!(tray_drop_indicator_rect(&col, 1, [0, 452, 80, 48], true, 4), [0, 546, 80, 4]);
+        assert_eq!(tray_drop_indicator_rect(&col, 2, [0, 452, 80, 48], true, 4), [0, 594, 80, 4]);
+        // Vertical bar, two columns: reading order.
+        let grid = [[0, 500, 48, 48], [48, 500, 48, 48], [0, 548, 48, 48]];
+        assert_eq!(tray_drop_gap(&grid, 30, 510, true), 1);
+        assert_eq!(tray_drop_gap(&grid, 10, 560, true), 2);
+        assert_eq!(tray_drop_indicator_rect(&grid, 1, [0, 452, 96, 48], true, 4), [46, 500, 4, 48]);
+
+        // The icon lands exactly in the marked gap, from overflow and when reordering on the bar.
+        assert_eq!(tray_landing_index(2, None), 2);
+        assert_eq!(tray_landing_index(2, Some(0)), 1);
+        assert_eq!(tray_landing_index(1, Some(2)), 1);
+        let ids: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        let (mut shown, mut order) = (Some(ids.clone()), ids.clone());
+        let idx = tray_landing_index(2, Some(0));
+        apply_tray_move(&ids, &ids, &[], &mut shown, &mut order, "a", true, Some(idx));
+        assert_eq!(order, vec!["b", "a", "c"]);
     }
 
     #[test]
@@ -9322,7 +9723,6 @@ Exec=/usr/bin/code-editor --empty
 
     #[test]
     fn test_logo_patterns_rules_drives_and_hwkeys() {
-        use crate::drives::{format_bytes, scan_removable_drives_in};
         use crate::hwkeys::{
             is_hardware_keysym, XK_XF86_AUDIO_NEXT, XK_XF86_AUDIO_RAISE_VOLUME,
             XK_XF86_MON_BRIGHTNESS_UP,
@@ -9393,34 +9793,17 @@ Exec=/usr/bin/code-editor --empty
         assert!(is_hardware_keysym(XK_XF86_MON_BRIGHTNESS_UP));
         assert!(!is_hardware_keysym(0x0041)); // 'A'
 
-        // Removable drive sysfs scan + layout slot
-        let base = env::temp_dir().join(format!("nfua-drives-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let sys = base.join("sys_block");
-        fs::create_dir_all(sys.join("sde/device")).unwrap();
-        fs::create_dir_all(sys.join("sde/sde1")).unwrap();
-        fs::write(sys.join("sde/removable"), "1\n").unwrap();
-        fs::write(sys.join("sde/size"), "62500000\n").unwrap();
-        fs::write(sys.join("sde/device/vendor"), "Generic\n").unwrap();
-        fs::write(sys.join("sde/device/model"), "USB Flash\n").unwrap();
-        fs::write(sys.join("sde/sde1/partition"), "1\n").unwrap();
-        fs::write(sys.join("sde/sde1/size"), "62490000\n").unwrap();
-        let mounts = base.join("mounts");
-        fs::write(&mounts, "/dev/sde1 /run/media/user/USB_DRIVE vfat rw 0 0\n").unwrap();
-        let drives = scan_removable_drives_in(&sys, &mounts, &base.join("no-labels"));
-        assert_eq!(drives.len(), 1);
-        assert_eq!(drives[0].name, "Generic USB Flash");
-        assert_eq!(drives[0].partitions.len(), 1);
-        assert_eq!(
-            drives[0].partitions[0].mount_point.as_deref(),
-            Some("/run/media/user/USB_DRIVE")
-        );
-        assert!(format_bytes(drives[0].size_bytes).contains("GB"));
-
         let cfg = TaskbarConfig::from_raw(&Map::new());
-        let lay = compute_layout_with_drives(&cfg, 3840, 80, 2.0, 2, 0, false, false, true);
-        assert!(lay.drives.is_some());
-        let _ = fs::remove_dir_all(&base);
+        // The tray slot exists only while a drive is connected, on horizontal and vertical bars
+        for (w, h) in [(3840, 80), (80, 2160)] {
+            let mut cfg = cfg.clone();
+            if h > w {
+                cfg.edge = BarEdge::Left;
+            }
+            let slot = |has| compute_layout_with_drives(&cfg, w, h, 2.0, 2, 0, false, false, has).drives;
+            assert!(slot(true).is_some());
+            assert!(slot(false).is_none());
+        }
     }
 
     #[test]

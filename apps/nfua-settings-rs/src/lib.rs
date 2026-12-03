@@ -2,10 +2,14 @@
 //! + Classic Control Panel > System (`--classic-system` / `--system`) with NFUA Performance
 //! Index ELO Card, Live Wallpapers, and zero-stall async native dpkg/apt Update & Security.
 
+mod accessx;
 mod adv_display;
 mod assets;
 mod backends;
 mod catalog;
+mod default_lock;
+mod display_layout;
+mod framepace;
 mod render;
 mod render_live;
 mod sys_backends;
@@ -45,6 +49,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::adv_display::AdvancedDisplayInfo;
 use crate::assets::SettingsAssets;
 use crate::catalog::{ItemAction, ItemKind, PageItem, SearchHit, COMMUNITY_LINKS, PATCH_NOTES_URL};
+use crate::display_layout::{Monitor, Pending};
 use crate::render::{
     FrameLayout, OpenDropdown, RenderView, ViewMode, CLASSIC_H, CLASSIC_W, FIRST_H, FIRST_W,
 };
@@ -157,6 +162,8 @@ struct AsyncData {
     steam_shader_started: bool,
     gaming_status: Option<sys_backends::GamingLiveStatus>,
     gaming_status_started: bool,
+    framepace: Option<framepace::State>,
+    framepace_started: bool,
     touchpad_state: Option<sys_backends::TouchpadState>,
     touchpad_started: bool,
     bluetooth_state: Option<sys_backends::BluetoothState>,
@@ -207,6 +214,11 @@ struct AppState {
     adv_sel_res: Option<(u32, u32)>,
     adv_sel_rate: Option<f64>,
     adv_mode_msg: String,
+    /// Scales picked per output and not applied yet.
+    adv_sel_scales: HashMap<String, f64>,
+    /// A display change that goes away by itself unless it is kept, and the seconds last drawn.
+    display_pending: Option<Pending>,
+    display_secs: u64,
     gpu_pl_draft: Option<u32>,
     mit_draft: Option<bool>,
     page_items: Vec<PageItem>,
@@ -304,6 +316,9 @@ impl AppState {
             adv_sel_res: None,
             adv_sel_rate: None,
             adv_mode_msg: String::new(),
+            adv_sel_scales: HashMap::new(),
+            display_pending: None,
+            display_secs: 0,
             gpu_pl_draft: None,
             mit_draft: None,
             page_items,
@@ -541,6 +556,17 @@ impl AppState {
                     wake_fd(wake_w);
                 });
             }
+            ViewMode::Page("gaming-latency") if !g.framepace_started => {
+                g.framepace_started = true;
+                drop(g);
+                std::thread::spawn(move || {
+                    let fp = framepace::load();
+                    if let Ok(mut guard) = ad.lock() {
+                        guard.framepace = Some(fp);
+                    }
+                    wake_fd(wake_w);
+                });
+            }
             ViewMode::Page("touchpad") if !g.touchpad_started => {
                 g.touchpad_started = true;
                 drop(g);
@@ -698,6 +724,12 @@ impl AppState {
                         g.update_auto = Some(ua);
                     }
                 }
+                "framepace" => {
+                    let fp = framepace::load();
+                    if let Ok(mut g) = ad.lock() {
+                        g.framepace = Some(fp);
+                    }
+                }
                 "vfx" => {
                     let vs = sys_backends::load_visual_effects();
                     if let Ok(mut g) = ad.lock() {
@@ -758,7 +790,116 @@ impl AppState {
         });
     }
 
+    /// Apply the picked mode of the selected output and the picked scales.
+    fn apply_display_choice(&mut self) {
+        // Read afresh: the way back must lead to what is on the screen now, not when the page opened.
+        let info = AdvancedDisplayInfo::collect();
+        let global = display_layout::session_scale();
+        let now = display_layout::active_monitors(&info.outputs, global);
+        let out = self
+            .adv_sel_output
+            .as_deref()
+            .and_then(|n| info.outputs.iter().find(|o| o.output == n))
+            .or_else(|| info.outputs.iter().find(|o| o.current.is_some()))
+            .or_else(|| info.outputs.first());
+        let Some(o) = out else { return };
+        let Some((w, h)) = self.adv_sel_res.or_else(|| o.current.as_ref().map(|c| (c.w, c.h))) else {
+            return;
+        };
+        let rates = o.offered_rates(w, h, info.exact_xrandr_rates());
+        let as_now = o.current.as_ref().filter(|c| (c.w, c.h) == (w, h)).map(|c| c.rate);
+        let close = |want: Option<f64>| want.and_then(|r| rates.iter().copied().find(|c| (c - r).abs() < 0.06));
+        let Some(rate) = close(self.adv_sel_rate).or_else(|| close(as_now)).or_else(|| rates.first().copied()) else {
+            return;
+        };
+
+        let mut want = now.clone();
+        for m in &mut want {
+            if m.output == o.output {
+                (m.w, m.h, m.rate) = (w, h, rate);
+            }
+            m.scale = self.adv_sel_scales.get(&m.output).copied().unwrap_or(m.scale);
+        }
+        // Duplicated displays stay on top of each other.
+        let arrange = !display_layout::duplicated(&now) && (now.len() > 1 || now.iter().any(Monitor::scaled));
+        let result = if arrange {
+            display_layout::plan(&want).and_then(|want| {
+                display_layout::apply(&info, &want, &now, &mut display_layout::live_run, Instant::now())
+            })
+        } else {
+            // One picture: a plain mode change.
+            adv_display::apply_display_mode(&info, &o.output, w, h, rate).map(|msg| {
+                for m in want.iter_mut().filter(|m| m.output == o.output) {
+                    m.fit_native();
+                }
+                self.adv_mode_msg = match display_layout::save(&display_layout::mode_file(), &info.backend, &want) {
+                    Ok(()) => msg,
+                    Err(e) => format!("{msg} Not saved for the next sign-in: {e}"),
+                };
+                None
+            })
+        };
+        match result {
+            Ok(Some(p)) => {
+                self.open_dropdown = None;
+                self.display_secs = p.seconds_left(Instant::now());
+                self.display_pending = Some(p);
+            }
+            Ok(None) => self.display_choice_done(),
+            Err(e) => self.adv_mode_msg = e,
+        }
+    }
+
+    /// The one scale for everything was changed: keep it next to the display mode too.
+    fn save_scale_with_mode(&mut self) {
+        let shown = self.async_data.lock().ok().and_then(|g| g.adv_display.clone());
+        let Some(info) = shown.filter(|_| display_layout::refusal().is_none()) else { return };
+        let now = display_layout::active_monitors(&info.outputs, display_layout::session_scale());
+        if let Err(e) = display_layout::save(&display_layout::mode_file(), &info.backend, &now) {
+            self.status_banner = format!("Display settings not saved: {e}");
+        }
+    }
+
+    fn display_choice_done(&mut self) {
+        self.adv_sel_res = None;
+        self.adv_sel_rate = None;
+        self.adv_sel_scales.clear();
+        self.trigger_adv_display_refresh();
+    }
+
+    /// Answer "Keep these display settings?".
+    fn finish_display(&mut self, keep: bool) {
+        let Some(p) = self.display_pending.take() else { return };
+        self.adv_mode_msg = if keep {
+            let what = display_layout::describe(&p.monitors);
+            match p.keep(&display_layout::mode_file()).and_then(display_layout::set_session_scale) {
+                Ok(()) => format!("Applied {what}. Sign out and back in to resize apps that are open."),
+                Err(e) => format!("Applied {what}, but not saved: {e}"),
+            }
+        } else {
+            match p.revert(&mut display_layout::live_run) {
+                Ok(()) => "The previous display settings are back.".into(),
+                Err(e) => format!("The previous display settings could not be restored: {e}"),
+            }
+        };
+        self.display_choice_done();
+    }
+
+    /// Count down. `true` when something has to be drawn.
+    fn tick_display(&mut self, now: Instant) -> bool {
+        let Some(left) = self.display_pending.as_ref().map(|p| p.seconds_left(now)) else {
+            return false;
+        };
+        if left == 0 {
+            self.finish_display(false);
+            return true;
+        }
+        std::mem::replace(&mut self.display_secs, left) != left
+    }
+
     fn trigger_adv_display_refresh(&mut self) {
+        // The scale choice comes back when only one monitor is left.
+        self.rebuild_page_items();
         if let Ok(mut g) = self.async_data.lock() {
             g.adv_display_started = true;
             g.adv_display_loading = true;
@@ -1094,6 +1235,17 @@ fn paint_state(
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let monitors = match (st.mode, snap.adv_display.as_ref()) {
+        (ViewMode::Page("display" | "advanced-display"), Some(info)) => {
+            display_layout::active_monitors(&info.outputs, display_layout::session_scale())
+        }
+        _ => Vec::new(),
+    };
+    let per_monitor = monitors.len() > 1 && !display_layout::duplicated(&monitors);
+    if per_monitor {
+        // Every monitor has its own scale then.
+        st.page_items.retain(|i| i.key != "display.scale");
+    }
     let view = RenderView {
         mode: st.mode,
         shell_light: st.shell_light,
@@ -1133,6 +1285,9 @@ fn paint_state(
         adv_sel_res: st.adv_sel_res,
         adv_sel_rate: st.adv_sel_rate,
         adv_mode_msg: &st.adv_mode_msg,
+        adv_sel_scales: &st.adv_sel_scales,
+        monitors: if per_monitor { &monitors } else { &[] },
+        display_secs: st.display_pending.as_ref().map(|_| st.display_secs),
         updates: snap.updates.as_ref(),
         update_auto: snap.update_auto.as_ref(),
         apps_cache: snap.apps_cache.as_ref(),
@@ -1153,6 +1308,7 @@ fn paint_state(
         network_state: snap.network_state.as_ref(),
         steam_shader: snap.steam_shader.as_ref(),
         gaming_status: snap.gaming_status.as_ref(),
+        framepace: snap.framepace.as_ref(),
         touchpad_state: snap.touchpad_state.as_ref(),
         bluetooth_state: snap.bluetooth_state.as_ref(),
         notif_senders: snap.notif_senders.as_ref(),
@@ -1294,6 +1450,16 @@ fn handle_click(
     clip: &mut ClipboardManager,
     text: &mut TextEngine,
 ) -> bool {
+    if st.display_pending.is_some() {
+        // Nothing else answers while the question is open.
+        let hit = layout.hits.iter().rev().find(|h| h.contains(mx, my)).map(|h| h.id.as_str());
+        match hit {
+            Some("display:keep") => st.finish_display(true),
+            Some("display:revert") => st.finish_display(false),
+            _ => return false,
+        }
+        return true;
+    }
     commit_focused_text(st);
 
     // Search hits take top priority if visible
@@ -1441,6 +1607,15 @@ fn handle_click(
                 }
                 return true;
             }
+            if key == "advdisp_scale" {
+                if let Some((out, v)) = val.rsplit_once('=') {
+                    if let Ok(v) = v.parse::<f64>() {
+                        st.adv_sel_scales.insert(out.to_string(), v);
+                        st.adv_mode_msg.clear();
+                    }
+                }
+                return true;
+            }
             if key == "advdisp_rate" {
                 if let Ok(r) = val.parse::<f64>() {
                     st.adv_sel_rate = Some(r);
@@ -1465,6 +1640,7 @@ fn handle_click(
                                 match sys_backends::propagate_scale_env(sf) {
                                     Ok(msg) | Err(msg) => st.status_banner = msg,
                                 }
+                                st.save_scale_with_mode();
                             }
                         }
                     }
@@ -1497,7 +1673,7 @@ fn handle_click(
             });
             return true;
         }
-        if matches!(key, "advdisp_output" | "advdisp_res" | "advdisp_rate") {
+        if matches!(key, "advdisp_output" | "advdisp_res" | "advdisp_rate" | "advdisp_scale") {
             let info_opt = st.async_data.lock().ok().and_then(|g| g.adv_display.clone());
             if let Some(info) = info_opt {
                 let target_out = st
@@ -1529,6 +1705,27 @@ fn handle_click(
                             w: h.w,
                             options,
                             current: out.output.clone(),
+                        });
+                        return true;
+                    }
+                    if key == "advdisp_scale" {
+                        let mons = display_layout::active_monitors(&info.outputs, display_layout::session_scale());
+                        let cur = st
+                            .adv_sel_scales
+                            .get(&out.output)
+                            .copied()
+                            .or_else(|| mons.iter().find(|m| m.output == out.output).map(|m| m.scale));
+                        let of = |v: f64| format!("{}={v}", out.output);
+                        st.open_dropdown = Some(OpenDropdown {
+                            key: "advdisp_scale".into(),
+                            x: h.x,
+                            y: h.y + h.h,
+                            w: h.w,
+                            options: display_layout::SCALES
+                                .iter()
+                                .map(|&v| (of(v), format!("{:.0}%", v * 100.0)))
+                                .collect(),
+                            current: cur.map(of).unwrap_or_default(),
                         });
                         return true;
                     }
@@ -1776,40 +1973,7 @@ fn handle_click(
                 return true;
             }
             "apply_mode" => {
-                if let Some(info) = info_opt {
-                    let out = st
-                        .adv_sel_output
-                        .as_deref()
-                        .and_then(|n| info.outputs.iter().find(|o| o.output == n))
-                        .or_else(|| info.outputs.iter().find(|o| o.current.is_some()))
-                        .or_else(|| info.outputs.first());
-                    if let Some(o) = out {
-                        let exact = info.exact_xrandr_rates();
-                        let res = st
-                            .adv_sel_res
-                            .or_else(|| o.current.as_ref().map(|c| (c.w, c.h)));
-                        if let Some((rw, rh)) = res {
-                            let rates = o.offered_rates(rw, rh, exact);
-                            let rate = st
-                                .adv_sel_rate
-                                .filter(|r| rates.iter().any(|c| (c - r).abs() < 0.06))
-                                .or_else(|| rates.first().copied());
-                            if let Some(sr) = rate {
-                                match adv_display::apply_display_mode(&info, &o.output, rw, rh, sr) {
-                                    Ok(msg) => {
-                                        st.adv_mode_msg = msg;
-                                        st.adv_sel_res = None;
-                                        st.adv_sel_rate = None;
-                                        st.trigger_adv_display_refresh();
-                                    }
-                                    Err(err) => {
-                                        st.adv_mode_msg = err;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                st.apply_display_choice();
                 return true;
             }
             "toggle_vrr" => {
@@ -2650,6 +2814,12 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
 
 fn handle_live_action(st: &mut AppState, act: &str) -> bool {
     match act {
+        "defapps_lock" => {
+            match default_lock::set_locked(!default_lock::is_locked()) {
+                Ok(msg) | Err(msg) => st.status_banner = msg,
+            }
+            true
+        }
         "mouse_middle_paste" => {
             let next = st
                 .async_data
@@ -2740,6 +2910,16 @@ fn handle_live_action(st: &mut AppState, act: &str) -> bool {
                 match sys_backends::set_sound_mute(is_in, &name, mute) {
                     Ok(msg) | Err(msg) => st.status_banner = msg,
                 }
+            }
+            true
+        }
+        "smooth_gaming" => {
+            let on = st.async_data.lock().ok().and_then(|g| g.framepace.as_ref().map(framepace::State::on));
+            if let Some(on) = on {
+                match framepace::set(!on) {
+                    Ok(msg) | Err(msg) => st.status_banner = msg,
+                }
+                st.refresh_live_async("framepace");
             }
             true
         }
@@ -3159,6 +3339,7 @@ fn run_gui(
                 ViewMode::Page("network") => g.network_state.is_some(),
                 ViewMode::Page("gaming-compat") => g.adv_display.is_some() && g.steam_shader.is_some(),
                 ViewMode::Page("gaming-gamemode" | "gaming-presets") => g.gaming_status.is_some(),
+                ViewMode::Page("gaming-latency") => g.framepace.is_some(),
                 ViewMode::Page("touchpad") => g.touchpad_state.is_some(),
                 ViewMode::Page("bluetooth") => g.bluetooth_state.is_some(),
                 ViewMode::Page("notifications") => g.notif_senders.is_some(),
@@ -3229,7 +3410,7 @@ fn run_gui(
     let mut queued_ev: Option<Event> = None;
 
     while !STOP.load(Ordering::SeqCst) {
-        let mut need_repaint = false;
+        let mut need_repaint = state.tick_display(Instant::now());
 
         // 1. Drain IPC requests
         if let Some(ref mut srv) = ipc_server {
@@ -3426,7 +3607,12 @@ fn run_gui(
                     let ks = pkeys.group0_keysym(e.detail);
                     let ch_ks = pkeys.shifted_keysym(e.detail, shift);
 
-                    if ks == XK_F1 {
+                    if state.display_pending.is_some() {
+                        if ks == XK_ESCAPE {
+                            state.finish_display(false);
+                            need_repaint = true;
+                        }
+                    } else if ks == XK_F1 {
                         let light_now = state.apps_light;
                         let mut repaint_cb = || {
                             let _ = surface.present(&conn, win, gc, depth);
@@ -3662,6 +3848,9 @@ fn run_gui(
             let _ = conn.flush();
         }
     }
+
+    // Closing is no "Keep changes".
+    state.finish_display(false);
 
     // Save exact outer window geometry on close (drift-free at 200% HiDPI!)
     if let Some(ref gs) = geom_store {
@@ -4065,7 +4254,7 @@ fn __nfua_orig_main() {
     }
     if args.iter().any(|a| a == "--apply-display-mode") {
         let dry_run = args.iter().any(|a| a == "--dry-run");
-        println!("{}", adv_display::apply_saved_display_mode(dry_run));
+        println!("{}", display_layout::apply_saved(dry_run));
         return;
     }
     if args.iter().any(|a| a == "--project") {
@@ -4634,6 +4823,14 @@ mod audit_tests {
     }
 
     #[test]
+    fn test_default_apps_lock_and_scale_are_found() {
+        let hw = HardwareInfo::default();
+        let has = |page: &str, key: &str| catalog::build_page_items(page, &hw).iter().any(|i| i.key == key);
+        assert!(has("defaultapps", "def.lock") && has("display", "display.scale"));
+        assert!(catalog::search_catalog("lock default apps", &hw, 5).iter().any(|h| h.page_id.starts_with("defaultapps")));
+    }
+
+    #[test]
     fn test_about_advanced_system_settings_link_and_search() {
         let hw = HardwareInfo::default();
         let items = catalog::build_page_items("about", &hw);
@@ -4658,5 +4855,137 @@ mod audit_tests {
             "searching 'advanced system settings' must find about.sysprop_adv, got: {:?}",
             hits.iter().map(|h| (&h.display, h.page_id, h.item_key)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_classic_system_top_bar_hit_rects() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let hw = HardwareInfo::default();
+        let bench = sysdata::BenchElo {
+            rated: false,
+            elo: 0,
+            points: 0,
+            is_v3: false,
+            tier: sysdata::tier_for_elo(0),
+            world_percentile: 99.0,
+            top_pct_label: String::new(),
+            date: String::new(),
+        };
+        let open_exp = HashSet::new();
+        let view = RenderView {
+            mode: ViewMode::ClassicSystem,
+            shell_light: false,
+            apps_light: false,
+            custom_colour_mode: false,
+            ui_style: theme::UiStyle::Classic,
+            modern_palette: ModernPaletteId::from_str_opt("obsidian").unwrap(),
+            accent_hex: "#0078d7",
+            palette_target: "accent",
+            icon_style: "line",
+            home_layout: "stacked",
+            show_details: false,
+            search_text: "",
+            search_focused: false,
+            search_hits: &[],
+            search_sel: 0,
+            hover_id: None,
+            scroll_y: 0,
+            sidebar_scroll_y: 0,
+            ensure_sidebar_active_visible: false,
+            dragging_scrollbar: false,
+            dragging_sidebar_scrollbar: false,
+            open_expanders: &open_exp,
+            show_update_history: false,
+            show_font_details: false,
+            status_banner: "",
+            open_dropdown: None,
+            focused_text_key: None,
+            focused_text_buf: "",
+            hw: &hw,
+            bench: &bench,
+            drives: &[],
+            randr_displays: &[],
+            adv_display: None,
+            adv_loading: false,
+            adv_sel_output: None,
+            adv_sel_res: None,
+            adv_sel_rate: None,
+            adv_mode_msg: "",
+            adv_sel_scales: &HashMap::new(),
+            monitors: &[],
+            display_secs: None,
+            updates: None,
+            update_auto: None,
+            apps_cache: None,
+            mouse_state: None,
+            brightness: None,
+            gpu_power: None,
+            gpu_pl_draft: None,
+            sound_state: None,
+            vfx_state: None,
+            a11y_kb_state: None,
+            battery_state: None,
+            mitigations: None,
+            mit_draft: None,
+            mem_zram: None,
+            accounts_state: None,
+            timelang_state: None,
+            default_apps: None,
+            network_state: None,
+            steam_shader: None,
+            gaming_status: None,
+            framepace: None,
+            touchpad_state: None,
+            bluetooth_state: None,
+            notif_senders: None,
+            page_items: &[],
+        };
+        let mut surf = ShmSurface::new_offscreen(1090, 600);
+        let mut assets = SettingsAssets::new();
+        let layout = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+
+        let top_hits: Vec<&render::HitRect> = layout.hits.iter().filter(|h| h.y < 38).collect();
+        assert!(
+            top_hits.iter().any(|h| h.id == "nav:back" && h.cursor == CursorKind::Pointer),
+            "Back arrow hit rect missing: {:?}",
+            top_hits
+        );
+        // Up arrow (x < 104) + Control Panel breadcrumb (x >= 104) both target classic:home
+        assert!(
+            top_hits
+                .iter()
+                .any(|h| h.id == "classic:home" && h.x < 104 && h.cursor == CursorKind::Pointer),
+            "Up arrow hit rect missing: {:?}",
+            top_hits
+        );
+        assert!(
+            top_hits
+                .iter()
+                .any(|h| h.id == "classic:home" && h.x >= 104 && h.cursor == CursorKind::Pointer),
+            "Control Panel breadcrumb hit rect missing: {:?}",
+            top_hits
+        );
+        assert!(
+            top_hits
+                .iter()
+                .any(|h| h.id == "cat:system" && h.x >= 104 && h.cursor == CursorKind::Pointer),
+            "System and Security breadcrumb hit rect missing: {:?}",
+            top_hits
+        );
+
+        // "Keep these display settings?" covers everything, whatever the window size.
+        let view = RenderView { display_secs: Some(9), ..view };
+        for (w, h) in [(1090, 600), (500, 400)] {
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let hits = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0).hits;
+            let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+            assert_eq!(ids, ["display:question", "display:keep", "display:revert"]);
+            assert_eq!((hits[0].w, hits[0].h), (w as i32, h as i32));
+            for b in &hits[1..] {
+                assert!(b.x >= 0 && b.y >= 0 && b.x + b.w <= w as i32 && b.y + b.h <= h as i32);
+            }
+        }
     }
 }

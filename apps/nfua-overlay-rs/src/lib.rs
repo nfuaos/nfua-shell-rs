@@ -10,6 +10,7 @@ mod hotkeys;
 mod hud;
 mod icons;
 mod panel;
+mod replay;
 mod settings;
 mod settings_win;
 mod theme;
@@ -652,6 +653,9 @@ impl UiRes {
     }
 }
 
+/// The session may first ask whether the screen is locked and then starts a program.
+const HOTKEY_ECHO: Duration = Duration::from_millis(600);
+
 struct DaemonCtx {
     dry_run: bool,
     standalone: bool,
@@ -674,6 +678,8 @@ struct DaemonCtx {
     last_gpu: Instant,
     last_hud_tick: Instant,
     idle_since: Option<Instant>,
+    /// When the own hotkey opened the panel, until the session's `TOGGLE` for that press came.
+    hotkey_opened: Option<Instant>,
     idle_quit_ms: u64,
     no_grab: bool,
     events: Vec<Value>,
@@ -716,6 +722,7 @@ impl DaemonCtx {
             last_gpu: Instant::now(),
             last_hud_tick: Instant::now(),
             idle_since: None,
+            hotkey_opened: None,
             idle_quit_ms,
             no_grab,
             events: Vec::new(),
@@ -798,6 +805,128 @@ impl DaemonCtx {
             self.panel.last_clip = settings::last_clip_on_disk();
         }
         self.panel.bench_running = capture::bench_is_running();
+    }
+
+    fn replay_status(&self) -> Value {
+        let mut st = replay::status_json(
+            &self.panel.cfg,
+            &self.panel.cap,
+            &replay::availability(),
+            replay::detect_encoder(),
+            true,
+        );
+        st["saving"] = json!(self.capture.saving());
+        st
+    }
+
+    /// Put changed replay settings into effect: a running buffer is started again, at once or
+    /// when the recording / save in progress is done.
+    fn refresh_replay_buffer(&mut self, conn: &RustConnection, res: &mut UiRes) {
+        if self.dry_run || !self.capture.replay_outdated(&self.panel.cfg) {
+            return;
+        }
+        let disp = env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
+        let (scr, _) = query_screen_info(conn, res.screen_num);
+        let size = (scr.2.max(2) as u32, scr.3.max(2) as u32);
+        let result = self.capture.restart_replay(&self.panel.cfg, &disp, size);
+        self.refresh_capture_state();
+        if let Err(e) = result {
+            self.show_splash(
+                conn,
+                res,
+                "error",
+                &json!({"title": "Instant Replay stopped", "subtitle": e, "tone": "warn", "icon": "replay"}),
+            );
+        }
+        self.sync_status_pill(conn, res);
+    }
+
+    /// Serve `REPLAY ...`: the answer says what really happened, not just that it was asked for.
+    fn serve_replay(
+        &mut self,
+        conn: &RustConnection,
+        res: &mut UiRes,
+        req: replay::Request,
+    ) -> String {
+        use replay::Request;
+        let want = match req {
+            Request::Start => true,
+            Request::Stop => false,
+            Request::Toggle => !self.panel.cap.replay,
+            Request::Save(secs) => {
+                return match self.save_replay(conn, res, secs) {
+                    Ok(ans) => format!("OK {ans}"),
+                    Err(e) => format!("ERR {e}"),
+                };
+            }
+            Request::Reload => {
+                let before = self.panel.cfg.replay.enabled;
+                self.panel.cfg = OverlaySettings::load();
+                self.refresh_replay_buffer(conn, res);
+                let now = self.panel.cfg.replay.enabled;
+                if now == before {
+                    return format!("OK {}", json!({"replay": self.panel.cap.replay}));
+                }
+                now
+            }
+            Request::Status => return format!("OK {}", self.replay_status()),
+        };
+        if want != self.panel.cap.replay {
+            self.execute_action(conn, res, PanelAction::ToggleReplay, None);
+        }
+        if want != self.panel.cap.replay {
+            let why = self.panel.cap.last_error.as_deref().unwrap_or("Instant Replay failed");
+            return format!("ERR {why}");
+        }
+        format!("OK {}", json!({"replay": want, "seconds": self.panel.cfg.replay_seconds}))
+    }
+
+    fn save_replay(
+        &mut self,
+        conn: &RustConnection,
+        res: &mut UiRes,
+        secs: Option<i64>,
+    ) -> Result<Value, String> {
+        let result = if self.dry_run {
+            let dur = secs.unwrap_or(self.panel.cfg.replay_seconds);
+            Ok(("replay_saved", json!({"seconds": dur, "filename": "Replay_clip.mp4"})))
+        } else if self.use_external_daemon() {
+            let cmd = match secs {
+                Some(s) => format!("SAVE {s}"),
+                None => "SAVE".to_string(),
+            };
+            match send_capture_cmd(&cmd) {
+                (true, ans) => Ok(("replay_saved", ans)),
+                (false, ans) => Err(ans
+                    .get("why")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Replay save failed")
+                    .to_string()),
+            }
+        } else {
+            let game = active_game_name(conn, res.screen_num);
+            // "Replay saved" follows when the file is there (`CaptureEvent::ReplaySaved`).
+            self.capture
+                .save_replay(&self.panel.cfg, secs, &game)
+                .map(|ans| ("replay_saving", ans))
+        };
+        match result {
+            Ok((kind, ans)) => {
+                self.refresh_capture_state();
+                self.show_splash(conn, res, kind, &ans);
+                Ok(ans)
+            }
+            Err(e) => {
+                self.panel.cap.last_error = Some(e.clone());
+                self.show_splash(
+                    conn,
+                    res,
+                    "error",
+                    &json!({"title": "Replay not saved", "subtitle": e, "tone": "warn", "icon": "replay"}),
+                );
+                Err(e)
+            }
+        }
     }
 
     fn sync_status_pill(&mut self, conn: &RustConnection, res: &mut UiRes) {
@@ -931,6 +1060,7 @@ impl DaemonCtx {
             let prev_rec = self.panel.cap.recording;
             let prev_secs = self.panel.cap.record_seconds;
             let prev_rep = self.panel.cap.replay;
+            self.refresh_replay_buffer(conn, res);
             self.refresh_capture_state();
             if self.panel.cap.recording != prev_rec
                 || self.panel.cap.record_seconds != prev_secs
@@ -1146,6 +1276,7 @@ impl DaemonCtx {
         self.pal = res.reload_theme_and_fonts();
         self.panel.cfg = OverlaySettings::load();
         self.panel.bench_cfg = settings::BenchSettings::load();
+        self.panel.recorder = replay::availability();
         self.refresh_capture_state();
         self.panel.gpu = gpu::probe_gpu();
         self.panel.set_drawer(None);
@@ -1275,49 +1406,24 @@ impl DaemonCtx {
                 }
             }
             PanelAction::SaveReplay(secs) => {
-                if self.dry_run {
-                    let dur = secs.unwrap_or(self.panel.cfg.replay_seconds);
-                    self.show_splash(
-                        conn,
-                        res,
-                        "replay_saved",
-                        &json!({"seconds": dur, "filename": "Replay_clip.mkv"}),
-                    );
-                } else if self.use_external_daemon() {
-                    let cmd = match secs {
-                        Some(s) => format!("SAVE {s}"),
-                        None => "SAVE".to_string(),
-                    };
-                    let (ok, ans) = send_capture_cmd(&cmd);
-                    if ok {
-                        self.show_splash(conn, res, "replay_saved", &ans);
-                    } else {
-                        let why = ans
-                            .get("why")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Replay save failed");
+                let _ = self.save_replay(conn, res, secs);
+            }
+            PanelAction::SetReplaySeconds(secs) => {
+                let mut m = Map::new();
+                m.insert("replay.seconds".into(), json!(secs));
+                let _ = settings::apply_settings(m);
+                self.panel.cfg = OverlaySettings::load();
+                self.refresh_replay_buffer(conn, res);
+            }
+            PanelAction::InstallRecorder => {
+                if !self.dry_run {
+                    if let Err(e) = replay::open_installer() {
                         self.show_splash(
                             conn,
                             res,
                             "error",
-                            &json!({"title": "Replay not saved", "subtitle": why, "tone": "warn", "icon": "replay"}),
+                            &json!({"title": "App Installer", "subtitle": e, "tone": "warn", "icon": "replay"}),
                         );
-                    }
-                } else {
-                    match self.capture.save_replay(&self.panel.cfg, secs, &game) {
-                        Ok(ans) => {
-                            self.refresh_capture_state();
-                            self.show_splash(conn, res, "replay_saved", &ans);
-                        }
-                        Err(e) => {
-                            self.panel.cap.last_error = Some(e.clone());
-                            self.show_splash(
-                                conn,
-                                res,
-                                "error",
-                                &json!({"title": "Replay not saved", "subtitle": e, "tone": "warn", "icon": "replay"}),
-                            );
-                        }
                     }
                 }
             }
@@ -1650,6 +1756,13 @@ impl DaemonCtx {
             self.paint_panel(conn, res, false);
         }
     }
+
+    /// The session runs `--toggle` for the same key press the own hotkey just opened the panel with.
+    /// That one must not close it again; the next one does.
+    fn is_hotkey_echo(&mut self) -> bool {
+        self.hotkey_opened.take().is_some_and(|at| at.elapsed() < HOTKEY_ECHO)
+    }
+
     fn dispatch_hotkey_action(
         &mut self,
         conn: &RustConnection,
@@ -1663,6 +1776,7 @@ impl DaemonCtx {
                     self.close_panel(conn, res);
                 } else {
                     self.open_panel(conn, res);
+                    self.hotkey_opened = Some(Instant::now());
                 }
             }
             "save_replay" => self.execute_action(conn, res, PanelAction::SaveReplay(None), None),
@@ -1727,6 +1841,21 @@ fn build_plan_json(cfg: &OverlaySettings) -> Value {
         &audio_tracks,
         cfg.replay_seconds,
     );
+    let encoder = replay::detect_encoder();
+    let replay_dir = cfg.replay.dir_path();
+    let replay_tracks: Vec<String> = Some(cfg.replay.audio.clone())
+        .filter(|a| !a.is_empty())
+        .into_iter()
+        .chain(cfg.mic.then(|| capture::MIC_NODE.to_string()))
+        .collect();
+    let replay_argv = replay::build_argv(
+        cfg,
+        cfg.replay.targets(encoder)[0],
+        (ow, oh),
+        &replay_dir,
+        &clips,
+        &replay_tracks,
+    );
     let ffmpeg_argv = capture::build_ffmpeg_record_argv(
         cfg,
         &env::var("DISPLAY").unwrap_or_else(|_| ":0".into()),
@@ -1753,6 +1882,8 @@ fn build_plan_json(cfg: &OverlaySettings) -> Value {
         "folder": clips.to_string_lossy(),
         "gsr_argv": gsr_argv,
         "ffmpeg_argv": ffmpeg_argv,
+        "replay_argv": replay_argv,
+        "replay_encoder": encoder.map(replay::HwEncoder::label),
     })
 }
 
@@ -1839,7 +1970,7 @@ fn handle_ipc_line(
             "OK".to_string()
         }
         "TOGGLE" => {
-            if let (Some(c), Some(r)) = (conn, res) {
+            if let (false, Some(c), Some(r)) = (ctx.is_hotkey_echo(), conn, res) {
                 if ctx.panel_visible {
                     ctx.close_panel(c, r);
                 } else {
@@ -1946,24 +2077,19 @@ fn handle_ipc_line(
             "ERR usage: RECORD start|stop|toggle".to_string()
         }
         "REPLAY" => {
+            let Some(req) = replay::parse_request(rest) else {
+                return "ERR usage: REPLAY on|off|toggle|save [SECONDS]|status|reload".to_string();
+            };
+            if req == replay::Request::Status {
+                return format!("OK {}", ctx.replay_status());
+            }
             if let Some(why) = settings::readonly_reason(ctx.dry_run) {
                 return format!("ERR {why}");
             }
-            if let (Some(c), Some(r)) = (conn, res) {
-                let want = match rest {
-                    "on" => Some(true),
-                    "off" => Some(false),
-                    "" | "toggle" => Some(!ctx.panel.cap.replay),
-                    _ => None,
-                };
-                if let Some(w) = want {
-                    if w != ctx.panel.cap.replay {
-                        ctx.execute_action(c, r, PanelAction::ToggleReplay, None);
-                    }
-                    return format!("OK {}", json!({"replay": ctx.panel.cap.replay}));
-                }
+            match (conn, res) {
+                (Some(c), Some(r)) => ctx.serve_replay(c, r, req),
+                _ => "ERR no display".to_string(),
             }
-            "ERR usage: REPLAY on|off|toggle".to_string()
         }
         "SAVE" => {
             if let Some(why) = settings::readonly_reason(ctx.dry_run) {
@@ -1975,8 +2101,7 @@ fn handle_ipc_line(
                 } else {
                     rest.parse::<f64>().ok().map(|v| v.round() as i64)
                 };
-                ctx.execute_action(c, r, PanelAction::SaveReplay(secs), None);
-                return "OK".to_string();
+                return ctx.serve_replay(c, r, replay::Request::Save(secs));
             }
             "ERR no display".to_string()
         }
@@ -2018,6 +2143,7 @@ fn handle_ipc_line(
             "recording": ctx.panel.cap.recording,
             "record_seconds": ctx.panel.cap.record_seconds,
             "mic_muted": ctx.panel.cap.mic_muted,
+            "busy": if ctx.capture.saving() { json!({"saving": true}) } else { json!({}) },
         })
         .to_string(),
         "SETTINGS" => {
@@ -2498,7 +2624,8 @@ fn run_panel_active_session(
             break;
         }
         let mut repaint_needed = false;
-        if now.duration_since(ctx.last_refresh) >= Duration::from_millis(500) {
+        if ctx.capture.saving() || now.duration_since(ctx.last_refresh) >= Duration::from_millis(500)
+        {
             ctx.last_refresh = now;
             if ctx.dry_run && ctx.panel.cap.recording {
                 ctx.panel.cap.record_seconds += 1;
@@ -2527,7 +2654,7 @@ fn run_panel_active_session(
         if dirty_panel || open_ctx_menu.is_some() {
             continue;
         }
-        poll_fds(server, Some(conn), 250);
+        poll_fds(server, Some(conn), if ctx.capture.saving() { 30 } else { 250 });
     }
     // Both kb_guard and ptr_guard are automatically dropped here!
     ctx.panel.grabbed = false;
@@ -2709,6 +2836,17 @@ fn run_daemon(
         shm_surface::trim_heap();
     }
 
+    if !start_visible
+        && !start_hud
+        && ctx.panel.cfg.replay.enabled
+        && settings::readonly_reason(dry_run).is_none()
+        && ensure_ui(&mut ui_opt)
+    {
+        if let Some((ref conn, ref mut res)) = ui_opt {
+            let _ = ctx.serve_replay(conn, res, replay::Request::Start);
+        }
+    }
+
     while !STOP.load(Ordering::SeqCst) {
         if ctx.panel_visible {
             if let Some((ref conn, ref mut res)) = ui_opt {
@@ -2723,7 +2861,7 @@ fn run_daemon(
         if let Some(ref mut srv) = server {
             srv.poll_once(|line, _pid| {
                 let verb = line.trim().split_whitespace().next().unwrap_or("");
-                let needs_ui = matches!(
+                let needs_ui = line.trim() != "REPLAY status" && matches!(
                     verb,
                     "SHOW"
                         | "TOGGLE"
@@ -2805,7 +2943,9 @@ fn run_daemon(
                     ctx.hide_splash(conn, res);
                 }
             }
-            if now.duration_since(ctx.last_refresh) >= Duration::from_millis(250) {
+            if ctx.capture.saving()
+                || now.duration_since(ctx.last_refresh) >= Duration::from_millis(250)
+            {
                 ctx.last_refresh = now;
                 if ctx.dry_run && ctx.panel.cap.recording {
                     ctx.panel.cap.record_seconds += 1;
@@ -2838,7 +2978,9 @@ fn run_daemon(
             }
         }
 
-        let timeout_ms: libc::c_int = if ctx.hud_visible
+        let timeout_ms: libc::c_int = if ctx.capture.saving() {
+            30 // the clip lands within moments: confirm it right away
+        } else if ctx.hud_visible
             || ctx.splash_visible
             || ctx.dot_visible
             || ctx.capture.is_busy()
@@ -2889,6 +3031,9 @@ fn print_help() {
           nfua-overlay-rs --plan               print capture backend & command plan JSON (read-only)\n\
           nfua-overlay-rs --events [SEQ]       print recent daemon events after SEQ as JSON\n\
           nfua-overlay-rs --save-replay [S] [--wait] save instant replay (optionally wait until written)\n\
+          nfua-overlay-rs --replay-start | --replay-stop | --replay-toggle  instant replay buffer on / off\n\
+          nfua-overlay-rs --replay-save [S]    save the buffer (or its last S seconds)\n\
+          nfua-overlay-rs --replay-status [--json]  recorder, encoder, buffer and settings (read-only)\n\
           nfua-overlay-rs --toggle             toggle running overlay panel\n\
           nfua-overlay-rs --show | --hide      show or hide running overlay panel\n\
           nfua-overlay-rs --hud                print Performance HUD configuration JSON (read-only)\n\
@@ -2908,6 +3053,80 @@ fn print_help() {
           nfua-overlay-rs --shot-splash PNG    render 200% HiDPI corner splash PNG\n\
           nfua-overlay-rs --shot-hud PNG       render 200% HiDPI corner performance HUD PNG"
     );
+}
+
+/// `--replay-start|stop|toggle|save|status`: JSON on stdout, exit code 1 when it did not work.
+fn run_replay_cli(args: &[String], wire: &str, dry_run: bool, socks: &[&Path]) -> i32 {
+    let is_status = wire == "REPLAY status";
+    if !is_status {
+        if let Some(why) = settings::readonly_reason(dry_run) {
+            println!("{}", json!({"done": false, "why": why}));
+            return 1;
+        }
+    }
+    // Starting waits for the recorder to settle, so give it more time than a plain query.
+    let wait = Duration::from_secs(if is_status { 2 } else { 12 });
+    let reply = socks.iter().find_map(|s| match ipc::ask(s, wire, wait) {
+        AskResult::Reply(r) => Some(r),
+        _ => None,
+    });
+    if is_status {
+        let st = reply
+            .and_then(|r| serde_json::from_str::<Value>(r.strip_prefix("OK ")?).ok())
+            .unwrap_or_else(|| {
+                replay::status_json(
+                    &OverlaySettings::load(),
+                    &CaptureState::default(),
+                    &replay::availability(),
+                    replay::detect_encoder(),
+                    false,
+                )
+            });
+        if args.iter().any(|a| a == "--json") {
+            println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+        } else {
+            println!("{}", replay::status_line(&st));
+        }
+        return 0;
+    }
+    let why = match reply {
+        Some(r) => match r.strip_prefix("OK") {
+            Some(body) => {
+                println!("{}", body.trim());
+                return 0;
+            }
+            None => r.strip_prefix("ERR ").unwrap_or(&r).to_string(),
+        },
+        None => "the overlay daemon is not running (start it with --daemon)".to_string(),
+    };
+    println!("{}", json!({"done": false, "why": why}));
+    1
+}
+
+/// After `--set`: keep both length keys equal and let a running daemon apply replay settings.
+fn after_replay_set(set_args: &[String], cfg: &Path, keys: &cli::KeyTable, socks: &[&Path]) {
+    let names: Vec<&str> = set_args
+        .iter()
+        .map(|a| a.split('=').next().unwrap_or(""))
+        .collect();
+    if !names.iter().any(|k| k.starts_with("replay.") || *k == "replay_seconds") {
+        return;
+    }
+    let eff = keys.effective(&nfua_common_rs::config::read(cfg));
+    let changed: Map<String, Value> = ["replay.seconds", "replay_seconds"]
+        .iter()
+        .filter(|k| names.contains(k))
+        .filter_map(|k| Some((k.to_string(), eff.get(*k)?.clone())))
+        .collect();
+    if let Some((k, v)) = replay::mirrored_seconds(&changed) {
+        let pair = Map::from_iter([(k.to_string(), v)]);
+        if let Err(e) = nfua_common_rs::config::merge_write(cfg, &pair, &[], false) {
+            eprintln!("{APP}: {k} was not updated: {e}");
+        }
+    }
+    for s in socks {
+        let _ = ipc::ask(s, "REPLAY reload", Duration::from_secs(12));
+    }
 }
 
 fn wait_for_save_completion(sock: &Path, timeout: Duration) -> bool {
@@ -3109,7 +3328,10 @@ fn __nfua_orig_main() {
     }
 
     let cfg_path = settings::settings_path();
-    let keys = settings::key_table();
+    let mut keys = settings::key_table();
+    if matches!(args.first().map(String::as_str), Some("--status" | "--get")) {
+        settings::show_carried_over_values(&mut keys);
+    }
     let hook_args: Vec<String> = if args.len() == 2 && args[0] == "--status" && args[1] == "--json" {
         vec!["--status".to_string()]
     } else {
@@ -3153,6 +3375,7 @@ fn __nfua_orig_main() {
             if touches_hud {
                 let _ = settings::write_mango_conf(None);
             }
+            after_replay_set(&hook_args[1..], &cfg_path, &keys, &[&panel_sock, &standalone_sock]);
         }
         std::process::exit(rc);
     }
@@ -3162,6 +3385,15 @@ fn __nfua_orig_main() {
         let _ = ipc::ask(&standalone_sock, "QUIT", Duration::from_secs(2));
         let _ = ipc::ask(&cap_sock, "QUIT", Duration::from_secs(2));
         return;
+    }
+
+    if let Some(wire) = replay::wire_for_cli(&args) {
+        std::process::exit(run_replay_cli(
+            &args,
+            &wire,
+            dry_run,
+            &[&panel_sock, &standalone_sock],
+        ));
     }
 
     if matches!(
@@ -3325,7 +3557,7 @@ mod tests {
         assert!(kt.get("panel_corner").is_some());
         assert!(kt.get("hotkeys_enabled").is_some());
         let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
-        assert_eq!(s.replay_seconds, 120);
+        assert_eq!(s.replay_seconds, 60);
         assert_eq!(s.hud_preset, "pro");
         assert_eq!(s.key_for("panel"), "Alt+Z");
         assert_eq!(s.key_for("save_replay"), "Alt+F10");
@@ -3451,10 +3683,13 @@ mod tests {
         let (w0, h0) = p.compute_size(2.0, true);
         assert_eq!(w0, 1680);
         assert!((380..=410).contains(&h0));
+        p.recorder = replay::Availability::Missing;
         p.set_drawer(Some(Drawer::Replay));
         let (w1, h1) = p.compute_size(2.0, true);
         assert_eq!(w1, 1680);
         assert_eq!(h1 - h0, 104);
+        p.recorder = replay::Availability::Ready("/bin/true".into());
+        assert_eq!(p.compute_size(2.0, true).1 - h0, 172);
         p.set_drawer(Some(Drawer::Hud));
         let (_, h2) = p.compute_size(2.0, true);
         assert_eq!(h2 - h0, 172);
@@ -3468,7 +3703,7 @@ mod tests {
             &json!({"seconds": 120, "path": "/tmp/Game_Clip.mkv"}),
             &s,
         );
-        assert_eq!(sp.title, "Instant Replay saved");
+        assert_eq!(sp.title, "Replay saved (120s)");
         assert_eq!(sp.subtitle, "Last 2 min \u{00b7} Game_Clip.mkv");
         assert_eq!(sp.tone, "good");
 
@@ -3497,8 +3732,6 @@ mod tests {
     fn test_format_helpers() {
         assert_eq!(settings::format_mmss(0), "0:00");
         assert_eq!(settings::format_mmss(125), "2:05");
-        assert_eq!(settings::format_short_len(120), "2m");
-        assert_eq!(settings::format_short_len(90), "1m 30s");
         assert_eq!(settings::format_length_text(30), "30 s");
         assert_eq!(settings::format_length_text(120), "2 min");
         assert_eq!(settings::mango_key("Alt+Shift+F2"), "Alt_L+Shift_L+F2");
@@ -3506,7 +3739,7 @@ mod tests {
     }
 
     #[test]
-    fn test_gsr_argv_and_save_signals_parity() {
+    fn test_gsr_argv_parity() {
         let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
         let argv = capture::build_gsr_argv(
             &s,
@@ -3528,11 +3761,6 @@ mod tests {
         assert!(argv.windows(2).any(|w| w == ["-ro", "/tmp/rec"]));
         assert!(argv.windows(2).any(|w| w == ["-cursor", "yes"]));
         assert!(argv.windows(2).any(|w| w == ["-ac", "aac"]));
-
-        assert_eq!(capture::gsr_save_signal(None, 120), libc::SIGUSR1);
-        assert_eq!(capture::gsr_save_signal(Some(120), 120), libc::SIGUSR1);
-        assert_eq!(capture::gsr_save_signal(Some(30), 120), libc::SIGRTMIN() + 2);
-        assert_eq!(capture::gsr_save_signal(Some(60), 120), libc::SIGRTMIN() + 3);
     }
 
     #[test]
@@ -3568,6 +3796,61 @@ mod tests {
             .expect("replay pill");
         assert_eq!(rep.mode_str(), "replay");
         assert_eq!(rep.full_label(), "REPLAY");
+    }
+
+    #[test]
+    fn test_replay_card_states_and_drawer_actions() {
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        let mut p = PanelState::new(s, None, 160.0);
+        p.recorder = replay::Availability::Ready("/bin/true".into());
+        assert_eq!(p.replay_card_text(), "OFF");
+        p.cap.replay = true;
+        p.cap.capturing = true;
+        assert_eq!(p.replay_card_text(), "ON \u{b7} 60s");
+        p.cap.buffer_seconds = 120;
+        assert_eq!(p.replay_card_text(), "ON \u{b7} 120s");
+        p.set_drawer(Some(Drawer::Replay));
+        assert_eq!(p.press("len30"), PanelAction::SetReplaySeconds(30));
+        assert_eq!(p.press("len120"), PanelAction::SetReplaySeconds(120));
+        assert_eq!(p.press("sall"), PanelAction::SaveReplay(None));
+
+        p.cap = CaptureState::default();
+        p.recorder = replay::Availability::Missing;
+        assert_eq!(p.replay_card_text(), "Not installed");
+        assert!(p.status_text().contains("Install via App Installer"));
+        assert!(p.nav_order().contains(&"replay_install"));
+        assert!(!p.nav_order().contains(&"replay_toggle"));
+        assert_eq!(p.press("replay_install"), PanelAction::InstallRecorder);
+        p.readonly = Some("read-only".into());
+        assert_eq!(p.press("replay_install"), PanelAction::None);
+    }
+
+    #[test]
+    fn one_key_press_opens_the_panel_once() {
+        let mut ctx = DaemonCtx::new(true, true);
+        assert!(!ctx.is_hotkey_echo(), "an ordinary toggle");
+        ctx.hotkey_opened = Some(Instant::now());
+        assert!(ctx.is_hotkey_echo(), "the same press");
+        assert!(!ctx.is_hotkey_echo(), "the next press closes");
+        ctx.hotkey_opened = Instant::now().checked_sub(HOTKEY_ECHO);
+        assert!(!ctx.is_hotkey_echo(), "long ago");
+    }
+
+    #[test]
+    fn test_replay_ipc_routing_without_a_display() {
+        let mut ctx = DaemonCtx::new(true, true);
+        let mut pending = None;
+        let mut ask = |line: &str| handle_ipc_line(line, &mut ctx, None, None, &mut pending);
+        let st: Value =
+            serde_json::from_str(ask("REPLAY status").strip_prefix("OK ").unwrap()).unwrap();
+        assert_eq!(st["daemon"], true);
+        assert_eq!(st["active"], false);
+        assert_eq!(st["saving"], false);
+        assert!(ask("REPLAY bogus").starts_with("ERR usage"));
+        assert!(ask("REPLAY save nope").starts_with("ERR usage"));
+        for line in ["REPLAY on", "REPLAY off", "REPLAY toggle", "REPLAY save 30", "SAVE"] {
+            assert_eq!(ask(line), "ERR no display", "{line}");
+        }
     }
 
     #[test]

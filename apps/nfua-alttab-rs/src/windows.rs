@@ -498,6 +498,12 @@ impl WindowTracker {
         a
     }
 
+    /// Whether the active window fills a monitor.
+    pub fn active_is_fullscreen(&mut self, conn: &RustConnection, skip_self: Window) -> bool {
+        let active = self.active;
+        self.enumerate(conn, false, skip_self).iter().any(|w| w.xid == active && w.fullscreen)
+    }
+
     pub fn prune(&mut self, conn: &RustConnection) {
         let have: HashSet<Window> = self.client_list(conn, false).into_iter().collect();
         self.mru.retain(|w| have.contains(w));
@@ -510,7 +516,7 @@ impl WindowTracker {
         if xid == 0 || xid == skip_self {
             return None;
         }
-        let frame = self.frame_of(conn, xid);
+        let mut frame = self.frame_of(conn, xid);
         // Pipeline ALL 11 X11 property + attribute + geometry requests in ONE roundtrip!
         let c_type = conn
             .get_property(false, xid, self.atoms.net_wm_window_type, AtomEnum::ANY, 0, 8)
@@ -519,6 +525,11 @@ impl WindowTracker {
             .get_property(false, xid, self.atoms.net_wm_state, AtomEnum::ANY, 0, 16)
             .ok()?;
         let c_attrs = conn.get_window_attributes(frame).ok()?;
+        let c_client_attrs = if frame != xid {
+            Some(conn.get_window_attributes(xid).ok()?)
+        } else {
+            None
+        };
         let c_geom = conn.get_geometry(frame).ok()?;
         let c_class = conn
             .get_property(false, xid, AtomEnum::WM_CLASS, AtomEnum::ANY, 0, 1024)
@@ -561,11 +572,25 @@ impl WindowTracker {
             return None;
         }
 
-        let attrs = c_attrs.reply().ok()?;
-        if attrs.override_redirect {
+        let (attrs, geom) = match (c_attrs.reply().ok(), c_geom.reply().ok()) {
+            (Some(a), Some(g)) => (a, g),
+            _ => {
+                // Cached WM frame may have been destroyed by a live `nfua-wm --replace`;
+                // evict stale entry and re-resolve once.
+                self.frame_cache.remove(&xid);
+                frame = self.frame_of(conn, xid);
+                let a = conn.get_window_attributes(frame).ok()?.reply().ok()?;
+                let g = conn.get_geometry(frame).ok()?.reply().ok()?;
+                (a, g)
+            }
+        };
+        let client_or = match c_client_attrs {
+            Some(c) => c.reply().ok().is_some_and(|a| a.override_redirect),
+            None => attrs.override_redirect,
+        };
+        if client_or {
             return None;
         }
-        let geom = c_geom.reply().ok()?;
 
         let wm_class_raw = c_class
             .reply()
@@ -1511,7 +1536,7 @@ impl WindowTracker {
         let _ = conn.flush();
 
         // Also update xfwm4 xfconf workspace_names in live desktop sessions (xfwm4 re-publishes from it)
-        if !paths::in_test() && !paths::in_automation() {
+        if !paths::in_test() && !paths::in_automation() && !nfua_common_rs::session::nfua_wm_active() {
             let mut args: Vec<String> = vec![
                 "-c".into(),
                 "xfwm4".into(),

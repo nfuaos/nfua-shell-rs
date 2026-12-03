@@ -17,6 +17,7 @@ mod icons;
 mod item_dialogs;
 mod item_ops;
 mod labels;
+mod lasso;
 mod layout;
 mod live_engine;
 mod menu_order;
@@ -71,12 +72,13 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::drag_ghost::{DragGhostPayload, DragGhostPopup, GhostBadge};
 use crate::icons::{
-    blend_stroke_rect, blit_icon_centered_alpha, discover_explorer_icons_dir, draw_dotted_focus_rect,
+    blend_fill, blend_stroke_rect, blit_icon_centered_alpha, discover_explorer_icons_dir, draw_dotted_focus_rect,
     draw_fallback_glyph, draw_shortcut_arrow, explorer_folder_style, load_desktop_icon,
-    local_trash_has_items, LabelRasterScratch, BAND_EDGE, BAND_FILL, DIM_EDGE, DIM_FILL, HOT_EDGE,
+    local_trash_has_items, LabelRasterScratch, DIM_EDGE, DIM_FILL, HOT_EDGE,
     HOT_FILL, SELHOT_EDGE, SELHOT_FILL, SEL_EDGE, SEL_FILL,
 };
 use crate::labels::wrap_label;
+use crate::lasso::PxRect;
 use crate::layout::{layout_key, sort_ids, Layout, LayoutStore, SortMeta};
 use crate::live_engine::{
     is_game_mode_active, is_on_battery_power, is_session_locked_full, AuroraEngine, LiveScene,
@@ -1097,7 +1099,7 @@ fn allow_file_mutation(desktop_dir: &Path, test_mode: bool) -> bool {
 // Geometry & Workarea (Taskbar Geometry File + _NET_WORKAREA)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct RectF {
     x: f64,
     y: f64,
@@ -1835,14 +1837,127 @@ impl DesktopState {
         }
     }
 
-    fn active_rename_box(&self) -> Option<RectF> {
+    /// The rubber band in device pixels, `None` while it has no area.
+    fn lasso_px(&self) -> Option<PxRect> {
+        let (sx, sy, cx, cy) = self.lasso?;
+        let dpr = self.scale as f64;
+        let r = PxRect::sized(
+            (sx.min(cx) * dpr).round() as i32,
+            (sy.min(cy) * dpr).round() as i32,
+            ((cx - sx).abs() * dpr).round() as i32,
+            ((cy - sy).abs() * dpr).round() as i32,
+        );
+        (!r.is_empty()).then_some(r)
+    }
+
+    /// Border width of the rubber band in device pixels.
+    fn band_px(&self) -> i32 {
+        self.scale.round().max(1.0) as i32
+    }
+
+    /// Move the rubber band's loose corner and select what it touches.
+    fn move_lasso(&mut self, lx: f64, ly: f64, toggle: bool, mut eng: Option<&mut TextEngine>) {
+        let Some((sx, sy, _, _)) = self.lasso else {
+            return;
+        };
+        self.lasso = Some((sx, sy, lx, ly));
+        let band = RectF {
+            x: sx.min(lx),
+            y: sy.min(ly),
+            w: (lx - sx).abs(),
+            h: (ly - sy).abs(),
+        };
+        let mut hit_set = HashSet::new();
+        for id in self.live_order() {
+            if self.frame_rect(&id, false, None, eng.as_deref_mut()).intersects(&band) {
+                hit_set.insert(id);
+            }
+        }
+        self.selected = if toggle {
+            self.lasso_base.symmetric_difference(&hit_set).cloned().collect()
+        } else {
+            self.lasso_base.union(&hit_set).cloned().collect()
+        };
+    }
+
+    fn label_mode(&self) -> TextMode {
+        if self.cfg.label_smooth {
+            TextMode::Smooth
+        } else {
+            TextMode::HardPixel
+        }
+    }
+
+    /// The pixels an item paints when selected or not, a few to spare. Much less than
+    /// [`Self::paint_rect`], so neighbours seldom touch. The engine must be in [`Self::label_mode`].
+    fn ink_rect(&mut self, id: &str, selected: bool, mut eng: Option<&mut TextEngine>) -> PxRect {
+        // Beyond the frame: descenders and shadow. Beyond the text: bearings and shadow.
+        const SPARE: i32 = 4;
+        let dpr = self.scale as f64;
+        let f = self.frame_rect(id, selected, None, eng.as_deref_mut());
+        let mut r = PxRect {
+            x0: (f.x * dpr).floor() as i32,
+            y0: (f.y * dpr).floor() as i32,
+            x1: ((f.x + f.w) * dpr).ceil() as i32,
+            y1: ((f.y + f.h) * dpr).ceil() as i32 + SPARE,
+        };
+        let lines = self.lines_for(id, selected, eng.as_deref_mut());
+        if let Some(e) = eng {
+            let cell = self.cell_rect(id, None);
+            let mid = (cell.x + cell.w * 0.5) * dpr;
+            for line in &lines {
+                let half = e.measure_width(line, self.cfg.label_logical_px(), self.scale, FontRole::UiRegular) as f64 / 2.0;
+                r.x0 = r.x0.min((mid - half).floor() as i32 - SPARE);
+                r.x1 = r.x1.max((mid + half).ceil() as i32 + SPARE);
+            }
+        }
+        r
+    }
+
+    /// Every pixel an item can paint: cell, full label, frame and shadow.
+    fn paint_rect(&mut self, id: &str, eng: Option<&mut TextEngine>) -> PxRect {
+        let r = self.hit_rect(id, true, eng);
+        let dpr = self.scale as f64;
+        let pad = (8.0 * dpr).round() as i32;
+        PxRect {
+            x0: (r.x * dpr).floor() as i32 - pad,
+            y0: (r.y * dpr).floor() as i32 - pad,
+            x1: ((r.x + r.w) * dpr).ceil() as i32 + pad,
+            y1: ((r.y + r.h) * dpr).ceil() as i32 + pad,
+        }
+    }
+
+    /// Where the open inline rename box is and how its text is wrapped.
+    fn rename_layout(&self, eng: Option<&mut TextEngine>) -> Option<RenameLayout> {
         let ren = self.rename.as_ref()?;
-        let c = self.cell_rect(&ren.item_id, None);
-        let top = c.y + self.icon_top + self.cfg.icon_size as f64 + 2.0;
-        let w = (self.cw + 8.0).max(68.0);
-        let x = (c.x + (self.cw - w) * 0.5).clamp(2.0, (self.area.w - w - 2.0).max(2.0));
-        let h = self.cfg.label_line_height + 6.0;
-        Some(RectF { x, y: top, w, h })
+        let cell = self.cell_rect(&ren.item_id, None);
+        let top = cell.y + self.icon_top + self.cfg.icon_size as f64 + 2.0;
+        let dpr = self.scale as f64;
+        let lpx = self.cfg.label_logical_px();
+        let scale = self.scale;
+        let mut eng = eng;
+        let measure = |s: &str| match eng.as_deref_mut() {
+            Some(e) => e.measure_width(s, lpx, scale, FontRole::UiRegular) as f64 / dpr,
+            None => s.chars().count() as f64 * lpx as f64 * 0.55,
+        };
+        Some(compute_rename_layout(
+            &ren.text,
+            ren.cursor,
+            &cell,
+            top,
+            &self.area,
+            self.cfg.label_line_height,
+            measure,
+        ))
+    }
+
+    fn active_rename_box(&self, eng: Option<&mut TextEngine>) -> Option<RectF> {
+        self.rename_layout(eng).map(|l| l.rect)
+    }
+
+    /// The item whose label is replaced by the inline rename box. No drawing pass may paint that label.
+    fn editing_id(&self) -> Option<&str> {
+        self.rename.as_ref().map(|r| r.item_id.as_str())
     }
 
     fn arrange(&mut self, by: Option<&str>, explicit_desc: Option<bool>) {
@@ -2226,9 +2341,13 @@ fn draw_single_item(
     let border_t = scale.round().max(1.0) as i32;
 
     let lines = st.lines_for(id, full && !ghost, eng.as_mut());
-    let fr = st.frame_rect(id, full && !ghost, override_pos, eng.as_mut());
+    let mut fr = st.frame_rect(id, full && !ghost, override_pos, eng.as_mut());
     let ic = st.icon_rect(id, override_pos);
     let cell = st.cell_rect(id, override_pos);
+    if editing {
+        // The rename box stands in for the label: only the icon keeps its highlight.
+        fr.h = ic.y + ic.h + 2.0 - fr.y;
+    }
 
     if !ghost && (selected || hot || drop_hot) {
         let (fill, edge) = if selected || drop_hot {
@@ -2246,7 +2365,7 @@ fn draw_single_item(
         let fy = to_px(fr.y);
         let fw = to_px(fr.w);
         let fh = to_px(fr.h);
-        surface.blend_rect(fx, fy, fw, fh, fill.0, fill.1);
+        blend_fill(surface, fx, fy, fw, fh, fill.0, fill.1);
         blend_stroke_rect(surface, fx, fy, fw, fh, border_t, edge.0, edge.1);
     }
 
@@ -2346,26 +2465,21 @@ fn draw_desktop_base_icons(
     icon_loader: &mut IconLoader,
     shell_text_mode: TextMode,
     include_hover: bool,
+    only: Option<&HashSet<String>>,
 ) {
     if !st.cfg.show_icons {
         return;
     }
-    let label_mode = if st.cfg.label_smooth {
-        TextMode::Smooth
-    } else {
-        TextMode::HardPixel
-    };
     if let Some(e) = eng.as_mut() {
-        e.set_mode(label_mode);
+        e.set_mode(st.label_mode());
     }
 
     let full_set = st.full_ids();
-    let order = st.live_order();
-    let editing_id = if include_hover {
-        st.rename.as_ref().map(|r| r.item_id.clone())
-    } else {
-        None
-    };
+    let mut order = st.live_order();
+    if let Some(only) = only {
+        order.retain(|id| only.contains(id));
+    }
+    let editing_id = st.editing_id().map(str::to_string);
     let mut late = Vec::new();
 
     for id in &order {
@@ -2429,13 +2543,8 @@ fn draw_desktop_dynamic_overlay(
     if !st.cfg.show_icons {
         return;
     }
-    let label_mode = if st.cfg.label_smooth {
-        TextMode::Smooth
-    } else {
-        TextMode::HardPixel
-    };
     if let Some(e) = eng.as_mut() {
-        e.set_mode(label_mode);
+        e.set_mode(st.label_mode());
     }
 
     if draw_hover_frames {
@@ -2459,7 +2568,7 @@ fn draw_desktop_dynamic_overlay(
             let fy = to_px(fr.y);
             let fw = to_px(fr.w);
             let fh = to_px(fr.h);
-            surface.blend_rect(fx, fy, fw, fh, fill.0, fill.1);
+            blend_fill(surface, fx, fy, fw, fh, fill.0, fill.1);
             blend_stroke_rect(surface, fx, fy, fw, fh, border_t, edge.0, edge.1);
         };
         if let Some(hid) = st.hover.clone() {
@@ -2494,97 +2603,100 @@ fn draw_desktop_dynamic_overlay(
     }
 
     // Inline F2 rename editor box
-    if let (Some(ren), Some(box_r)) = (st.rename.clone(), st.active_rename_box()) {
-        if let Some(e) = eng.as_mut() {
-            e.set_mode(shell_text_mode);
-            let th = theme::current_theme();
-            let light = th.apps_mode == ThemeMode::Light;
-            let accent = theme::hex_to_rgb(&th.accent).unwrap_or((0, 120, 215));
-            let edit_bg = if light { (255, 255, 255) } else { (32, 32, 32) };
-            let edit_fg = if light { (0, 0, 0) } else { (255, 255, 255) };
-            let dpr = st.scale as f64;
-            let bx = (box_r.x * dpr).round() as i32;
-            let by = (box_r.y * dpr).round() as i32;
-            let bw = (box_r.w * dpr).round() as i32;
-            let bh = (box_r.h * dpr).round() as i32;
-            let t = st.scale.round().max(1.0) as i32;
-
-            surface.fill_rect(bx, by, bw, bh, edit_bg);
-            surface.stroke_rect(bx, by, bw, bh, t, accent);
-
-            let lpx = st.cfg.label_logical_px();
-            let (asc, desc, _) = e.line_metrics(lpx, st.scale, FontRole::UiRegular);
-            let total_w = e.measure_width(&ren.text, lpx, st.scale, FontRole::UiRegular);
-            let pad_x = (4.0 * st.scale).round() as i32;
-            let inner_w = (bw - pad_x * 2).max(8);
-            let tx = if total_w <= inner_w {
-                bx + (bw - total_w) / 2
-            } else {
-                bx + pad_x - (total_w - inner_w)
-            };
-            let baseline = by + (bh + asc - desc) / 2;
-
-            let (sa, sb) = ren.sel_range();
-            let prefix: String = ren.text.chars().take(sa).collect();
-            let sel_s: String = ren.text.chars().skip(sa).take(sb - sa).collect();
-            let sel_x0 = tx + e.measure_width(&prefix, lpx, st.scale, FontRole::UiRegular);
-            if sa != sb {
-                let sel_w = e.measure_width(&sel_s, lpx, st.scale, FontRole::UiRegular);
-                let sx = sel_x0.max(bx + t);
-                let sw = (sel_x0 + sel_w).min(bx + bw - t) - sx;
-                if sw > 0 {
-                    surface.fill_rect(sx, by + t * 2, sw, (bh - t * 4).max(2), accent);
-                }
-            }
-
-            surface.draw_text(
-                e,
-                tx,
-                baseline,
-                bx + bw - t,
-                &ren.text,
-                lpx,
-                st.scale,
-                FontRole::UiRegular,
-                edit_fg,
-            );
-            if sa != sb {
-                surface.draw_text(
-                    e,
-                    sel_x0,
-                    baseline,
-                    bx + bw - t,
-                    &sel_s,
-                    lpx,
-                    st.scale,
-                    FontRole::UiRegular,
-                    (255, 255, 255),
-                );
-            }
-            // Caret bar
-            let before_cur: String = ren.text.chars().take(ren.cursor).collect();
-            let cx = (tx + e.measure_width(&before_cur, lpx, st.scale, FontRole::UiRegular))
-                .clamp(bx + t * 2, bx + bw - t * 2);
-            surface.fill_rect(cx, by + t * 2, t, (bh - t * 4).max(4), edit_fg);
-        }
+    if let Some(e) = eng.as_mut() {
+        e.set_mode(shell_text_mode);
+    }
+    if let (Some(ren), Some(lay), Some(e)) =
+        (st.rename.clone(), st.rename_layout(eng.as_mut()), eng.as_mut())
+    {
+        draw_rename_box(surface, st, e, &ren, &lay);
     }
 
     // Marquee rubber-band selection rectangle
-    if let Some((sx, sy, cx, cy)) = st.lasso {
-        let dpr = st.scale as f64;
-        let x0 = (sx.min(cx) * dpr).round() as i32;
-        let y0 = (sy.min(cy) * dpr).round() as i32;
-        let w = ((cx - sx).abs() * dpr).round() as i32;
-        let h = ((cy - sy).abs() * dpr).round() as i32;
-        let t = st.scale.round().max(1.0) as i32;
-        if w > 0 && h > 0 {
-            surface.blend_rect(x0, y0, w, h, BAND_FILL.0, BAND_FILL.1);
-            surface.stroke_rect(x0, y0, w, h, t, BAND_EDGE);
-        }
+    if let Some(r) = st.lasso_px() {
+        lasso::draw_band(surface, r, st.band_px(), r);
     }
 
     if let Some(e) = eng.as_mut() {
         e.set_mode(shell_text_mode);
+    }
+}
+
+fn draw_rename_box(
+    surface: &mut ShmSurface,
+    st: &DesktopState,
+    e: &mut TextEngine,
+    ren: &InlineRename,
+    lay: &RenameLayout,
+) {
+    let th = theme::current_theme();
+    let light = th.apps_mode == ThemeMode::Light;
+    let accent = theme::hex_to_rgb(&th.accent).unwrap_or((0, 120, 215));
+    let edit_bg = if light { (255, 255, 255) } else { (32, 32, 32) };
+    let edit_fg = if light { (0, 0, 0) } else { (255, 255, 255) };
+    let dpr = st.scale as f64;
+    let px = |v: f64| (v * dpr).round() as i32;
+    let (bx, by, bw, bh) = (px(lay.rect.x), px(lay.rect.y), px(lay.rect.w), px(lay.rect.h));
+    let t = st.scale.round().max(1.0) as i32;
+    surface.fill_rect(bx, by, bw, bh, edit_bg);
+    surface.stroke_rect(bx, by, bw, bh, t, accent);
+
+    let lpx = st.cfg.label_logical_px();
+    let scale = st.scale;
+    let (asc, desc, _) = e.line_metrics(lpx, scale, FontRole::UiRegular);
+    let chars: Vec<char> = ren.text.chars().collect();
+    let part = |a: usize, b: usize| chars[a..b].iter().collect::<String>();
+    let (sa, sb) = ren.sel_range();
+    let caret_line = rename_caret_line(&lay.lines, ren.cursor);
+    let right = bx + bw - t;
+    for (n, &(a, b)) in lay.lines.iter().enumerate() {
+        let y0 = by + px(RENAME_VPAD * 0.5 + n as f64 * lay.line_h);
+        let y1 = by + px(RENAME_VPAD * 0.5 + (n + 1) as f64 * lay.line_h);
+        let baseline = y0 + (y1 - y0 + asc - desc) / 2;
+        let line_w = e.measure_width(part(a, b).trim_end(), lpx, scale, FontRole::UiRegular);
+        let tx = bx + ((bw - line_w) / 2).max(t);
+
+        // Before, inside and after the selection, each in its own colour.
+        let (ia, ib) = (sa.clamp(a, b), sb.clamp(a, b));
+        let mut x = tx;
+        for (from, to, selected) in [(a, ia, false), (ia, ib, true), (ib, b, false)] {
+            if from == to {
+                continue;
+            }
+            let s = part(from, to);
+            let w = e.measure_width(&s, lpx, scale, FontRole::UiRegular);
+            if selected {
+                surface.fill_rect(x, y0, w.min(right - x), y1 - y0, accent);
+            }
+            let fg = if selected { (255, 255, 255) } else { edit_fg };
+            surface.draw_text(e, x, baseline, right, &s, lpx, scale, FontRole::UiRegular, fg);
+            x += w;
+        }
+        if n == caret_line {
+            let to = ren.cursor.clamp(a, b);
+            let cx = tx + e.measure_width(&part(a, to), lpx, scale, FontRole::UiRegular);
+            surface.fill_rect(cx.clamp(bx + t, right - t), y0, t, y1 - y0, edit_fg);
+        }
+    }
+}
+
+/// Copy the changed parts of the surface to the window and wait until the server has read them.
+fn present_dirty(
+    conn: &RustConnection,
+    surface: &ShmSurface,
+    win: Window,
+    gc: u32,
+    depth: u8,
+    rects: &[PxRect],
+) {
+    if surface.uses_shm() {
+        for r in rects {
+            let _ = surface.present_rect(conn, win, gc, depth, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+        }
+        let _ = conn.sync();
+    } else if !rects.is_empty() {
+        let _ = surface.present(conn, win, gc, depth);
+        let _ = conn.flush();
     }
 }
 
@@ -2595,7 +2707,7 @@ fn draw_desktop_overlay(
     icon_loader: &mut IconLoader,
     shell_text_mode: TextMode,
 ) {
-    draw_desktop_base_icons(surface, st, eng, icon_loader, shell_text_mode, true);
+    draw_desktop_base_icons(surface, st, eng, icon_loader, shell_text_mode, true, None);
     draw_desktop_dynamic_overlay(surface, st, eng, icon_loader, shell_text_mode, false);
 }
 
@@ -3194,6 +3306,12 @@ fn spawn_detached(cmd: &str, args: &[&str], cwd: Option<&Path>) {
         c.current_dir(dir);
     }
     if let Ok(mut child) = c.spawn() {
+        let hint = if cmd == "xdg-open" {
+            args.first().copied().unwrap_or(cmd)
+        } else {
+            cmd
+        };
+        nfua_common_rs::x11::notify_app_starting(nfua_common_rs::x11::app_starting_timeout_ms(hint));
         // Reap every detached child cleanly so zero <defunct> zombies accumulate.
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -3240,6 +3358,112 @@ fn wait_bg_file_jobs(limit: Duration) {
     while BG_FILE_JOBS.load(Ordering::SeqCst) > 0 && t0.elapsed() < limit {
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn format_trash_confirm_body(targets: &[PathBuf]) -> String {
+    if targets.len() == 1 {
+        let fname = targets[0]
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| targets[0].display().to_string());
+        format!("Are you sure you want to move '{fname}' to the Recycle Bin?")
+    } else {
+        format!(
+            "Are you sure you want to move these {} items to the Recycle Bin?",
+            targets.len()
+        )
+    }
+}
+
+/// Space between the rename box's border and its text (logical px).
+const RENAME_PAD: f64 = 4.0;
+/// Extra height around the text lines of the rename box (logical px).
+const RENAME_VPAD: f64 = 6.0;
+const RENAME_MIN_W: f64 = 32.0;
+
+/// Geometry and wrapped text of the inline rename box.
+#[derive(Debug, Clone, PartialEq)]
+struct RenameLayout {
+    rect: RectF,
+    /// Char ranges of the visible lines.
+    lines: Vec<(usize, usize)>,
+    line_h: f64,
+}
+
+/// Split `text` into lines of at most `width` without losing a character: the ranges follow each other,
+/// so every caret position has a place. Breaks where the icon's label breaks.
+fn wrap_rename_lines(text: &str, width: f64, measure: &mut dyn FnMut(&str) -> f64) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let mut fit = start;
+        let mut line = String::new();
+        while fit < chars.len() {
+            line.push(chars[fit]);
+            if measure(line.trim_end()) > width {
+                break;
+            }
+            fit += 1;
+        }
+        if fit == chars.len() {
+            lines.push((start, fit));
+            break;
+        }
+        let fit = fit.max(start + 1);
+        // A space stays at the end of its line; other breaks must keep the line half full.
+        let end = (start + 1..=fit)
+            .rev()
+            .find(|&i| {
+                chars[i - 1] == ' '
+                    || (labels::soft_break_kind(&chars, i) == 1 && 2 * (i - start) >= fit - start)
+            })
+            .unwrap_or(fit);
+        lines.push((start, end));
+        start = end;
+    }
+    if lines.is_empty() {
+        lines.push((0, 0));
+    }
+    lines
+}
+
+/// Line that shows the caret: at a line break it belongs to the following line.
+fn rename_caret_line(lines: &[(usize, usize)], cursor: usize) -> usize {
+    lines.iter().rposition(|&(a, _)| a <= cursor).unwrap_or(0)
+}
+
+/// The box hugs its text, stays centered under the icon, never leaves the icon's cell sideways (so it
+/// cannot cut a neighbour's label) and grows downward. `top` is its place right below the icon.
+fn compute_rename_layout(
+    text: &str,
+    cursor: usize,
+    cell: &RectF,
+    top: f64,
+    area: &RectF,
+    line_h: f64,
+    mut measure: impl FnMut(&str) -> f64,
+) -> RenameLayout {
+    let max_w = cell.w.max(RENAME_MIN_W);
+    let mut lines = wrap_rename_lines(text, max_w - 2.0 * RENAME_PAD, &mut measure);
+    let chars: Vec<char> = text.chars().collect();
+    let widest = lines
+        .iter()
+        .map(|&(a, b)| measure(chars[a..b].iter().collect::<String>().trim_end()))
+        .fold(0.0, f64::max);
+    let w = (widest + 2.0 * RENAME_PAD).clamp(RENAME_MIN_W, max_w);
+
+    // A name taller than the desktop scrolls with the caret.
+    let room = (((area.h - RENAME_VPAD) / line_h).floor() as usize).max(1);
+    if lines.len() > room {
+        let first = (rename_caret_line(&lines, cursor) + 1).saturating_sub(room);
+        lines = lines[first..first + room].to_vec();
+    }
+    let h = lines.len() as f64 * line_h + RENAME_VPAD;
+    let x = cell.x + (cell.w - w) * 0.5;
+    let y = top.min(area.y + area.h - h).max(area.y);
+    RenameLayout { rect: RectF { x, y, w, h }, lines, line_h }
 }
 
 /// Move `targets` to the Recycle Bin on a worker (from another drive this copies every byte).
@@ -3474,7 +3698,155 @@ fn dispatch_copy_move_job(
     true
 }
 
-fn open_desktop_item(it: &DesktopItem, test_mode: bool) {
+struct DesktopOpenUi<'a> {
+    conn: &'a RustConnection,
+    screen_num: usize,
+    win: Window,
+    gc: u32,
+    depth: u8,
+    surface: &'a mut ShmSurface,
+    text_engine: &'a mut Option<TextEngine>,
+    scale: f32,
+    shell_text_mode: TextMode,
+}
+
+fn open_desktop_file_path(p: &Path, is_dir: bool, ui: &mut DesktopOpenUi<'_>, test_mode: bool) {
+    if test_mode || paths::in_automation() {
+        return;
+    }
+    let ps = p.to_string_lossy().to_string();
+    if is_dir {
+        spawn_detached("nfua-explorer", &[&ps], Some(&paths::home_dir()));
+        return;
+    }
+    let name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    match item_ops::classify_file_open(p) {
+        item_ops::FileOpenKind::AppImage => {
+            let install_bin = item_ops::find_nfua_binary(&["nfua-install", "nfua-install-rs"]);
+            match item_ops::plan_appimage_open(
+                p,
+                item_ops::is_executable(p),
+                install_bin.as_deref(),
+            ) {
+                item_ops::AppImageOpenPlan::RunDirectly(path) => {
+                    let _ = item_ops::launch_executable_direct(&path);
+                }
+                item_ops::AppImageOpenPlan::OpenInInstaller { file, .. } => {
+                    let _ = item_ops::launch_app_installer_file(&file);
+                }
+                item_ops::AppImageOpenPlan::PromptRunOnce(path) => {
+                    let ok = if let Some(ref mut eng) = ui.text_engine {
+                        eng.set_mode(ui.shell_text_mode);
+                        let light = theme::current_theme().apps_mode == ThemeMode::Light;
+                        let conn = ui.conn;
+                        let win = ui.win;
+                        let gc = ui.gc;
+                        let depth = ui.depth;
+                        let surface = &mut *ui.surface;
+                        let mut repaint = || {
+                            let _ = surface.present(conn, win, gc, depth);
+                            let _ = conn.flush();
+                        };
+                        dialogs::show_confirm_dialog(
+                            conn,
+                            ui.screen_num,
+                            win,
+                            eng,
+                            ui.scale,
+                            light,
+                            &ConfirmOpts {
+                                title: "Run AppImage",
+                                heading: &format!("Run {name}?"),
+                                body: "This AppImage is not marked executable yet. Only run AppImages from sources you trust.",
+                                confirm_label: "Run once",
+                                cancel_label: "Cancel",
+                                danger: false,
+                            },
+                            &mut repaint,
+                        )
+                    } else {
+                        false
+                    };
+                    if ok && item_ops::make_executable(&path).is_ok() {
+                        let _ = item_ops::launch_executable_direct(&path);
+                    }
+                }
+            }
+        }
+        item_ops::FileOpenKind::ExecutableInstaller => {
+            let ext = item_ops::ext_of(&name);
+            let query = item_ops::clean_installer_search_query(&name);
+            let choice = if let Some(ref mut eng) = ui.text_engine {
+                eng.set_mode(ui.shell_text_mode);
+                let conn = ui.conn;
+                let win = ui.win;
+                let gc = ui.gc;
+                let depth = ui.depth;
+                let surface = &mut *ui.surface;
+                let mut repaint = || {
+                    let _ = surface.present(conn, win, gc, depth);
+                    let _ = conn.flush();
+                };
+                item_dialogs::show_exe_installer_dialog(
+                    conn,
+                    ui.screen_num,
+                    win,
+                    eng,
+                    ui.scale,
+                    &name,
+                    &ext,
+                    &query,
+                    &mut repaint,
+                )
+            } else {
+                item_dialogs::ExeInstallerChoice::Cancel
+            };
+            match choice {
+                item_dialogs::ExeInstallerChoice::SearchAppInstaller => {
+                    let _ = item_ops::launch_app_installer_search(&query);
+                }
+                item_dialogs::ExeInstallerChoice::OpenWith => {
+                    if let Some(ref mut eng) = ui.text_engine {
+                        eng.set_mode(ui.shell_text_mode);
+                        let conn = ui.conn;
+                        let win = ui.win;
+                        let gc = ui.gc;
+                        let depth = ui.depth;
+                        let surface = &mut *ui.surface;
+                        let mut repaint = || {
+                            let _ = surface.present(conn, win, gc, depth);
+                            let _ = conn.flush();
+                        };
+                        if let Some(cmd) = item_dialogs::show_path_prompt_dialog(
+                            conn,
+                            ui.screen_num,
+                            win,
+                            eng,
+                            ui.scale,
+                            "Open with",
+                            "Command or application binary to open with:",
+                            "",
+                            "Open",
+                            &mut repaint,
+                        ) {
+                            let _ = item_ops::launch_command_with_path(&cmd, p);
+                        }
+                    }
+                }
+                item_dialogs::ExeInstallerChoice::Cancel => {}
+            }
+        }
+        item_ops::FileOpenKind::Normal => {
+            spawn_detached("xdg-open", &[&ps], Some(&paths::home_dir()));
+        }
+    }
+}
+
+fn open_desktop_item(it: &DesktopItem, ui: &mut DesktopOpenUi<'_>, test_mode: bool) {
     if test_mode || paths::in_automation() {
         return;
     }
@@ -3505,12 +3877,7 @@ fn open_desktop_item(it: &DesktopItem, test_mode: bool) {
             }
         }
     } else if let Some(ref p) = it.path {
-        let ps = p.to_string_lossy().to_string();
-        if it.is_dir {
-            spawn_detached("nfua-explorer", &[&ps], Some(&paths::home_dir()));
-        } else {
-            spawn_detached("xdg-open", &[&ps], Some(&paths::home_dir()));
-        }
+        open_desktop_file_path(p, it.is_dir, ui, test_mode);
     }
 }
 
@@ -3659,7 +4026,18 @@ fn dispatch_item_menu_action(
         "item_open" => {
             if let Some(hid) = hit_id {
                 if let Some(&idx) = st.by_id.get(hid) {
-                    open_desktop_item(&st.items[idx], test_mode);
+                    let mut open_ui = DesktopOpenUi {
+                        conn,
+                        screen_num,
+                        win,
+                        gc,
+                        depth,
+                        surface,
+                        text_engine,
+                        scale,
+                        shell_text_mode,
+                    };
+                    open_desktop_item(&st.items[idx], &mut open_ui, test_mode);
                 }
             }
         }
@@ -3692,32 +4070,38 @@ fn dispatch_item_menu_action(
             if !paths_sel.is_empty() {
                 if let Some(eng) = text_engine.as_mut() {
                     eng.set_mode(shell_text_mode);
-                    let mut repaint = || {
-                        let _ = surface.present(conn, win, gc, depth);
-                        let _ = conn.flush();
+                    let quick_open = {
+                        let mut repaint = || {
+                            let _ = surface.present(conn, win, gc, depth);
+                            let _ = conn.flush();
+                        };
+                        item_dialogs::show_quick_look_dialog(
+                            conn,
+                            screen_num,
+                            win,
+                            eng,
+                            icon_loader,
+                            st.explorer_icons.as_deref(),
+                            &st.folder_style,
+                            scale,
+                            &paths_sel,
+                            0,
+                            &mut repaint,
+                        )
                     };
-                    if let Some(open_p) = item_dialogs::show_quick_look_dialog(
-                        conn,
-                        screen_num,
-                        win,
-                        eng,
-                        icon_loader,
-                        st.explorer_icons.as_deref(),
-                        &st.folder_style,
-                        scale,
-                        &paths_sel,
-                        0,
-                        &mut repaint,
-                    ) {
-                        if allow_spawn {
-                            if open_p.is_dir() {
-                                let ps = open_p.to_string_lossy().to_string();
-                                spawn_detached("nfua-explorer", &[&ps], Some(&paths::home_dir()));
-                            } else {
-                                let ps = open_p.to_string_lossy().to_string();
-                                spawn_detached("xdg-open", &[&ps], Some(&paths::home_dir()));
-                            }
-                        }
+                    if let Some(open_p) = quick_open {
+                        let mut open_ui = DesktopOpenUi {
+                            conn,
+                            screen_num,
+                            win,
+                            gc,
+                            depth,
+                            surface,
+                            text_engine,
+                            scale,
+                            shell_text_mode,
+                        };
+                        open_desktop_file_path(&open_p, open_p.is_dir(), &mut open_ui, test_mode);
                     }
                 }
             }
@@ -3747,8 +4131,12 @@ fn dispatch_item_menu_action(
                     .and_then(|s| s.to_str())
                     .is_some_and(item_ops::is_archive_name)
                 {
-                    let dest = p.parent().unwrap_or(&st.cfg.desktop_dir);
-                    if item_ops::run_extract_sync(p, dest).is_ok() {
+                    let parent_d = p.parent().unwrap_or(&st.cfg.desktop_dir);
+                    let dest = item_ops::smart_extract_here_dest(p, parent_d);
+                    if item_ops::run_extract_sync(p, &dest).is_ok() {
+                        if dest != parent_d {
+                            st.undo.push(DesktopUndoAction::Create { path: dest });
+                        }
                         out.need_rescan = true;
                     }
                 }
@@ -4120,8 +4508,36 @@ fn dispatch_item_menu_action(
                             out.cfg_changed = true;
                         }
                     }
-                } else if allow_mut {
-                    trash_in_background(paths_sel, true, bg_wake);
+                } else if allow_mut && !paths_sel.is_empty() {
+                    let ok = if let Some(eng) = text_engine.as_mut() {
+                        eng.set_mode(shell_text_mode);
+                        let mut repaint = || {
+                            let _ = surface.present(conn, win, gc, depth);
+                        };
+                        let body = format_trash_confirm_body(&paths_sel);
+                        dialogs::show_confirm_dialog(
+                            conn,
+                            screen_num,
+                            win,
+                            eng,
+                            scale,
+                            light_menu,
+                            &ConfirmOpts {
+                                title: "Delete File",
+                                heading: "Move to Recycle Bin?",
+                                body: &body,
+                                confirm_label: "Move to Recycle Bin",
+                                cancel_label: "Cancel",
+                                danger: false,
+                            },
+                            &mut repaint,
+                        )
+                    } else {
+                        false
+                    };
+                    if ok {
+                        trash_in_background(paths_sel, true, bg_wake);
+                    }
                 }
             }
         }
@@ -4494,6 +4910,10 @@ impl SparseOverlayCache {
         mix(st.items.len() as u64);
         mix(st.selected.len() as u64);
         mix(st.cut_paths.len() as u64);
+        for b in st.editing_id().unwrap_or("").bytes() {
+            mix(u64::from(b));
+        }
+        mix(0xfd);
         mix(st.area.x.to_bits());
         mix(st.area.y.to_bits());
         mix(st.area.w.to_bits());
@@ -4558,12 +4978,12 @@ impl SparseOverlayCache {
         }
         // Pass 1: render static icons (no hover/drag/lasso!) over solid black -> C_black = alpha * C_fg
         surface.clear((0, 0, 0));
-        draw_desktop_base_icons(surface, st, eng, icon_loader, shell_text_mode, false);
+        draw_desktop_base_icons(surface, st, eng, icon_loader, shell_text_mode, false, None);
         let over_black = surface.pixels().to_vec();
 
         // Pass 2: render static icons over solid white -> C_white = alpha * C_fg + (1 - alpha) * 255
         surface.clear((255, 255, 255));
-        draw_desktop_base_icons(surface, st, eng, icon_loader, shell_text_mode, false);
+        draw_desktop_base_icons(surface, st, eng, icon_loader, shell_text_mode, false, None);
         let over_white = surface.pixels();
 
         let len = over_black.len().min(over_white.len());
@@ -4617,6 +5037,13 @@ impl SparseOverlayCache {
     }
 }
 
+/// Keys of the tiles `r` touches (`r` already clipped to the surface).
+fn tiles_of(r: PxRect) -> impl Iterator<Item = (u32, u32)> {
+    let span = |a: i32, b: i32| if a < b { a as u32 / TILE_SZ..(b as u32).div_ceil(TILE_SZ) } else { 0..0 };
+    let xs = span(r.x0, r.x1);
+    span(r.y0, r.y1).flat_map(move |ty| xs.clone().map(move |tx| (tx, ty)))
+}
+
 struct CleanTileCache {
     tiles: HashMap<(u32, u32), (u32, u32, Vec<u8>)>,
     dirty: HashSet<(u32, u32)>,
@@ -4655,6 +5082,46 @@ impl CleanTileCache {
                     dst[d_off..d_off + row_bytes]
                         .copy_from_slice(&buf[s_off..s_off + row_bytes]);
                 }
+            }
+        }
+    }
+
+    /// Put the cached pixels inside `r` back. Tiles that were never captured stay as they are.
+    fn restore_rect(&self, surface: &mut ShmSurface, r: PxRect) {
+        let sw = surface.width() as usize;
+        let r = r.clip(surface.width() as i32, surface.height() as i32);
+        let dst = surface.pixels_mut();
+        for key @ (tx, ty) in tiles_of(r) {
+            let Some((tw, th, buf)) = self.tiles.get(&key) else {
+                continue;
+            };
+            let (tx0, ty0) = ((tx * TILE_SZ) as i32, (ty * TILE_SZ) as i32);
+            let x0 = r.x0.max(tx0);
+            let len = (r.x1.min(tx0 + *tw as i32) - x0) as usize * 4;
+            for y in r.y0.max(ty0)..r.y1.min(ty0 + *th as i32) {
+                let d = (y as usize * sw + x0 as usize) * 4;
+                let s = ((y - ty0) as usize * *tw as usize + (x0 - tx0) as usize) * 4;
+                dst[d..d + len].copy_from_slice(&buf[s..s + len]);
+            }
+        }
+    }
+
+    /// Take the pixels inside `r` from the surface into the captured tiles.
+    fn update_rect(&mut self, surface: &ShmSurface, r: PxRect) {
+        let sw = surface.width() as usize;
+        let r = r.clip(surface.width() as i32, surface.height() as i32);
+        let src = surface.pixels();
+        for key @ (tx, ty) in tiles_of(r) {
+            let Some((tw, th, buf)) = self.tiles.get_mut(&key) else {
+                continue;
+            };
+            let (tx0, ty0) = ((tx * TILE_SZ) as i32, (ty * TILE_SZ) as i32);
+            let x0 = r.x0.max(tx0);
+            let len = (r.x1.min(tx0 + *tw as i32) - x0) as usize * 4;
+            for y in r.y0.max(ty0)..r.y1.min(ty0 + *th as i32) {
+                let s = (y as usize * sw + x0 as usize) * 4;
+                let d = ((y - ty0) as usize * *tw as usize + (x0 - tx0) as usize) * 4;
+                buf[d..d + len].copy_from_slice(&src[s..s + len]);
             }
         }
     }
@@ -4712,16 +5179,9 @@ impl CleanTileCache {
         }
         let dpr = st.scale as f64;
         let pad = (8.0 * dpr).round() as i32;
-        let order = st.live_order();
-        for id in &order {
-            let r = st.hit_rect(id, true, eng.as_mut());
-            self.mark_rect(
-                surface,
-                (r.x * dpr).floor() as i32 - pad,
-                (r.y * dpr).floor() as i32 - pad,
-                ((r.x + r.w) * dpr).ceil() as i32 + pad,
-                ((r.y + r.h) * dpr).ceil() as i32 + pad,
-            );
+        for id in &st.live_order() {
+            let r = st.paint_rect(id, eng.as_mut());
+            self.mark_rect(surface, r.x0, r.y0, r.x1, r.y1);
         }
         if let Some(drag) = st.drag.clone() {
             if drag.active && !drag.over_external {
@@ -4737,7 +5197,7 @@ impl CleanTileCache {
                 }
             }
         }
-        if let Some(r) = st.active_rename_box() {
+        if let Some(r) = st.active_rename_box(eng.as_mut()) {
             self.mark_rect(
                 surface,
                 (r.x * dpr).floor() as i32 - pad,
@@ -5180,7 +5640,8 @@ fn run_daemon(standalone: bool) -> i32 {
     let mut icon_loader = IconLoader::new();
     let mut clean_tiles = CleanTileCache::new();
     let mut sparse_overlay = SparseOverlayCache::new();
-    if matches!(live_scene, LiveScene::Off) {
+    let mut lasso_layer = lasso::LassoLayer::new();
+    if matches!(live_scene, LiveScene::Off | LiveScene::Video(_)) {
         clean_tiles.mark_overlay_regions(&surface, &mut st, &mut text_engine);
     }
     draw_desktop_overlay(
@@ -5216,6 +5677,7 @@ fn run_daemon(standalone: bool) -> i32 {
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         let mut need_full_redraw = false;
+        let mut need_lasso_redraw = false;
         let mut need_wp_reload = false;
         let mut need_rescan = false;
         let mut cfg_changed = false;
@@ -5595,7 +6057,7 @@ fn run_daemon(standalone: bool) -> i32 {
                     // If inline rename is open and click is outside it -> commit it!
                     if st.rename.is_some() {
                         let inside_box = st
-                            .active_rename_box()
+                            .active_rename_box(text_engine.as_mut())
                             .is_some_and(|r| r.contains(lx, ly));
                         if !inside_box {
                             let (redr, resc) = commit_rename(&mut st);
@@ -6317,7 +6779,18 @@ fn run_daemon(standalone: bool) -> i32 {
                                 st.selected.insert(hid.clone());
                                 st.current = Some(hid.clone());
                                 if let Some(&idx) = st.by_id.get(&hid) {
-                                    open_desktop_item(&st.items[idx], test_mode);
+                                    let mut open_ui = DesktopOpenUi {
+                                        conn: &conn,
+                                        screen_num,
+                                        win,
+                                        gc,
+                                        depth,
+                                        surface: &mut surface,
+                                        text_engine: &mut text_engine,
+                                        scale,
+                                        shell_text_mode,
+                                    };
+                                    open_desktop_item(&st.items[idx], &mut open_ui, test_mode);
                                 }
                                 need_full_redraw = true;
                                 continue;
@@ -6433,26 +6906,9 @@ fn run_daemon(standalone: bool) -> i32 {
                     if let Some((pmx, pmy, prx, pry, pstate, ptime)) = pending_motion.take() {
                         let plx = pmx as f64 / scale as f64;
                         let ply = pmy as f64 / scale as f64;
-                        if let Some((sx, sy, _, _)) = st.lasso {
-                            st.lasso = Some((sx, sy, plx, ply));
-                            let band = RectF {
-                                x: sx.min(plx),
-                                y: sy.min(ply),
-                                w: (plx - sx).abs(),
-                                h: (ply - sy).abs(),
-                            };
-                            let mut hit_set = HashSet::new();
-                            for id in st.live_order() {
-                                let fr = st.frame_rect(&id, false, None, text_engine.as_mut());
-                                if fr.intersects(&band) {
-                                    hit_set.insert(id);
-                                }
-                            }
-                            st.selected = if pstate.contains(KeyButMask::CONTROL) {
-                                st.lasso_base.symmetric_difference(&hit_set).cloned().collect()
-                            } else {
-                                st.lasso_base.union(&hit_set).cloned().collect()
-                            };
+                        if st.lasso.is_some() {
+                            let toggle = pstate.contains(KeyButMask::CONTROL);
+                            st.move_lasso(plx, ply, toggle, text_engine.as_mut());
                         } else if let Some(ref mut drag) = st.drag {
                             drag.cur_x = plx;
                             drag.cur_y = ply;
@@ -6577,7 +7033,18 @@ fn run_daemon(standalone: bool) -> i32 {
                             {
                                 if let Some(first) = drag.ids.first() {
                                     if let Some(&idx) = st.by_id.get(first) {
-                                        open_desktop_item(&st.items[idx], test_mode);
+                                        let mut open_ui = DesktopOpenUi {
+                                            conn: &conn,
+                                            screen_num,
+                                            win,
+                                            gc,
+                                            depth,
+                                            surface: &mut surface,
+                                            text_engine: &mut text_engine,
+                                            scale,
+                                            shell_text_mode,
+                                        };
+                                        open_desktop_item(&st.items[idx], &mut open_ui, test_mode);
                                     }
                                 }
                             }
@@ -6594,7 +7061,7 @@ fn run_daemon(standalone: bool) -> i32 {
                         {
                             st.current = st.selected.iter().next().cloned();
                         }
-                        need_full_redraw = true;
+                        need_lasso_redraw = true;
                     }
                 }
                 Event::KeyPress(e) if e.event == win => {
@@ -6980,7 +7447,36 @@ fn run_daemon(standalone: bool) -> i32 {
                                         });
                                     }
                                 } else {
-                                    trash_in_background(targets, true, &bg_wake_handle);
+                                    let ok = if let Some(ref mut eng) = text_engine {
+                                        eng.set_mode(shell_text_mode);
+                                        let light = theme::current_theme().apps_mode == ThemeMode::Light;
+                                        let mut repaint = || {
+                                            let _ = surface.present(&conn, win, gc, depth);
+                                        };
+                                        let body = format_trash_confirm_body(&targets);
+                                        dialogs::show_confirm_dialog(
+                                            &conn,
+                                            screen_num,
+                                            win,
+                                            eng,
+                                            scale,
+                                            light,
+                                            &ConfirmOpts {
+                                                title: "Delete File",
+                                                heading: "Move to Recycle Bin?",
+                                                body: &body,
+                                                confirm_label: "Move to Recycle Bin",
+                                                cancel_label: "Cancel",
+                                                danger: false,
+                                            },
+                                            &mut repaint,
+                                        )
+                                    } else {
+                                        false
+                                    };
+                                    if ok {
+                                        trash_in_background(targets, true, &bg_wake_handle);
+                                    }
                                 }
                             }
                         }
@@ -6992,7 +7488,18 @@ fn run_daemon(standalone: bool) -> i32 {
                             .filter_map(|id| st.by_id.get(&id).map(|&i| st.items[i].clone()))
                             .collect();
                         for it in &to_open {
-                            open_desktop_item(it, test_mode);
+                            let mut open_ui = DesktopOpenUi {
+                                conn: &conn,
+                                screen_num,
+                                win,
+                                gc,
+                                depth,
+                                surface: &mut surface,
+                                text_engine: &mut text_engine,
+                                scale,
+                                shell_text_mode,
+                            };
+                            open_desktop_item(it, &mut open_ui, test_mode);
                         }
                     } else if sym0 == XK_MENU || (shift && sym0 == XK_F10) {
                         // Keyboard context menu at current item
@@ -7083,29 +7590,11 @@ fn run_daemon(standalone: bool) -> i32 {
             let ly = my as f64 / scale as f64;
             let left_down = state.contains(KeyButMask::BUTTON1);
 
-            if let Some((sx, sy, _, _)) = st.lasso {
+            if st.lasso.is_some() {
                 if left_down {
-                    st.lasso = Some((sx, sy, lx, ly));
-                    let band = RectF {
-                        x: sx.min(lx),
-                        y: sy.min(ly),
-                        w: (lx - sx).abs(),
-                        h: (ly - sy).abs(),
-                    };
-                    let mut hit_set = HashSet::new();
-                    for id in st.live_order() {
-                        let fr = st.frame_rect(&id, false, None, text_engine.as_mut());
-                        if fr.intersects(&band) {
-                            hit_set.insert(id);
-                        }
-                    }
-                    let want = if state.contains(KeyButMask::CONTROL) {
-                        st.lasso_base.symmetric_difference(&hit_set).cloned().collect()
-                    } else {
-                        st.lasso_base.union(&hit_set).cloned().collect()
-                    };
-                    st.selected = want;
-                    need_full_redraw = true;
+                    let toggle = state.contains(KeyButMask::CONTROL);
+                    st.move_lasso(lx, ly, toggle, text_engine.as_mut());
+                    need_lasso_redraw = true;
                 }
             } else if st.drag.is_some() {
                 if left_down {
@@ -7222,7 +7711,7 @@ fn run_daemon(standalone: bool) -> i32 {
                 }
             } else if st.rename.is_some() {
                 let over_box = st
-                    .active_rename_box()
+                    .active_rename_box(text_engine.as_mut())
                     .is_some_and(|r| r.contains(lx, ly));
                 cursors.set(
                     &conn,
@@ -7243,21 +7732,25 @@ fn run_daemon(standalone: bool) -> i32 {
         }
 
         // Refresh live pause status before answering socket commands so STATUS is always current!
-        pause_reason = detect_pause_reason(
-            &conn,
-            root,
-            win,
-            &atoms,
-            scr_w as i32,
-            scr_h as i32,
-            st.cfg.pause_on_covered,
-            st.cfg.pause_on_battery,
-        );
-        let pre_paused = pause_reason.is_some();
-        if pre_paused != live_paused {
-            live_paused = pre_paused;
-            if let Some(ref mut g) = mpv_guard {
-                g.set_paused(live_paused);
+        // Not during a rubber band over a still wallpaper: asking every window costs more than the frame.
+        let band_only = need_lasso_redraw && !need_full_redraw && matches!(live_scene, LiveScene::Off);
+        if !band_only {
+            pause_reason = detect_pause_reason(
+                &conn,
+                root,
+                win,
+                &atoms,
+                scr_w as i32,
+                scr_h as i32,
+                st.cfg.pause_on_covered,
+                st.cfg.pause_on_battery,
+            );
+            let pre_paused = pause_reason.is_some();
+            if pre_paused != live_paused {
+                live_paused = pre_paused;
+                if let Some(ref mut g) = mpv_guard {
+                    g.set_paused(live_paused);
+                }
             }
         }
 
@@ -7791,22 +8284,43 @@ fn run_daemon(standalone: bool) -> i32 {
         }
 
         // Re-check coverage + Game Mode + LockWatch + battery auto-pause contract!
-        pause_reason = detect_pause_reason(
-            &conn,
-            root,
-            win,
-            &atoms,
-            scr_w as i32,
-            scr_h as i32,
-            st.cfg.pause_on_covered,
-            st.cfg.pause_on_battery,
-        );
-        let next_paused = pause_reason.is_some();
-        if next_paused != live_paused {
-            live_paused = next_paused;
-            if let Some(ref mut g) = mpv_guard {
-                g.set_paused(live_paused);
+        if !band_only {
+            pause_reason = detect_pause_reason(
+                &conn,
+                root,
+                win,
+                &atoms,
+                scr_w as i32,
+                scr_h as i32,
+                st.cfg.pause_on_covered,
+                st.cfg.pause_on_battery,
+            );
+            let next_paused = pause_reason.is_some();
+            if next_paused != live_paused {
+                live_paused = next_paused;
+                if let Some(ref mut g) = mpv_guard {
+                    g.set_paused(live_paused);
+                }
             }
+        }
+
+        // Only the rubber band moved: repaint what it changed. Moving wallpapers draw every frame whole.
+        if need_lasso_redraw
+            && (need_full_redraw
+                || !matches!(live_scene, LiveScene::Off)
+                || !lasso_layer.advance(
+                    &mut surface,
+                    &mut st,
+                    &mut text_engine,
+                    &mut icon_loader,
+                    shell_text_mode,
+                    &mut clean_tiles,
+                ))
+        {
+            need_full_redraw = true;
+        }
+        if !need_full_redraw && need_lasso_redraw {
+            present_dirty(&conn, &surface, win, gc, depth, lasso_layer.dirty());
         }
 
         let drag_active = drag_pause_until.is_some_and(|until| Instant::now() < until);
@@ -7959,6 +8473,8 @@ fn run_daemon(standalone: bool) -> i32 {
             if matches!(live_scene, LiveScene::Off | LiveScene::Video(_)) {
                 clean_tiles.mark_overlay_regions(&surface, &mut st, &mut text_engine);
             }
+            // The band goes on last, over a desktop the following frames can restore.
+            let band = st.lasso.take();
             draw_desktop_overlay(
                 &mut surface,
                 &mut st,
@@ -7966,6 +8482,8 @@ fn run_daemon(standalone: bool) -> i32 {
                 &mut icon_loader,
                 shell_text_mode,
             );
+            st.lasso = band;
+            lasso_layer.restart(&mut surface, &st, matches!(live_scene, LiveScene::Off));
             let _ = surface.present(&conn, win, gc, depth);
             let _ = conn.flush();
             presented_this_iter = true;
@@ -8524,7 +9042,7 @@ fn __nfua_orig_main() {
 mod tests {
     use super::*;
 
-    fn make_test_desktop_state(dir: &Path) -> DesktopState {
+    pub(crate) fn make_test_desktop_state(dir: &Path) -> DesktopState {
         let mut cfg = load_config();
         cfg.desktop_dir = dir.to_path_buf();
         let store = LayoutStore::load(&dir.join("positions.json"));
@@ -9354,5 +9872,120 @@ mod tests {
             let tint = theme::hex_to_rgb(&visible_menu_tint(accent, bg)).unwrap();
             assert!(theme::contrast_ratio_rgb(tint, bg) >= 3.5, "{accent} on {bg:?}");
         }
+    }
+
+    #[test]
+    fn test_trash_confirm_prompt_formatting() {
+        let single = vec![PathBuf::from("/tmp/Desktop/New Text Document.txt")];
+        assert_eq!(
+            format_trash_confirm_body(&single),
+            "Are you sure you want to move 'New Text Document.txt' to the Recycle Bin?"
+        );
+        let multi = vec![
+            PathBuf::from("/tmp/Desktop/a.txt"),
+            PathBuf::from("/tmp/Desktop/b.txt"),
+            PathBuf::from("/tmp/Desktop/c.txt"),
+        ];
+        assert_eq!(
+            format_trash_confirm_body(&multi),
+            "Are you sure you want to move these 3 items to the Recycle Bin?"
+        );
+    }
+
+    const CELL: RectF = RectF { x: 152.0, y: 101.0, w: 76.0, h: 101.0 };
+    const AREA: RectF = RectF { x: 0.0, y: 0.0, w: 1920.0, h: 1040.0 };
+
+    fn rename_at(text: &str, cursor: usize, cell: &RectF, area: &RectF) -> RenameLayout {
+        compute_rename_layout(text, cursor, cell, cell.y + 53.5, area, 15.0, |s| s.chars().count() as f64 * 6.0)
+    }
+
+    #[test]
+    fn rename_box_hugs_its_text_inside_the_icon_cell() {
+        // Short name: one line, 4 px beside the text, centered under the icon.
+        let short = rename_at("a-b.txt", 3, &CELL, &AREA);
+        assert_eq!(short.lines, [(0, 7)]);
+        assert_eq!(short.rect.w, 7.0 * 6.0 + 2.0 * RENAME_PAD);
+        assert_eq!(short.rect.x + short.rect.w / 2.0, CELL.x + CELL.w / 2.0);
+        assert_eq!(short.rect.y, CELL.y + 53.5);
+        assert_eq!(rename_at("", 0, &CELL, &AREA).rect.w, RENAME_MIN_W);
+
+        // Long name: never wider than the cell, so no neighbour's label is cut; it grows downward.
+        let text = "1-BEFORE-Beta1.3-Python.png";
+        let long = rename_at(text, 23, &CELL, &AREA);
+        assert!(long.rect.w <= CELL.w && long.rect.x >= CELL.x);
+        assert!(long.rect.x + long.rect.w <= CELL.x + CELL.w);
+        assert!(long.lines.len() >= 3, "{:?}", long.lines);
+        assert_eq!(long.rect.h, long.lines.len() as f64 * 15.0 + RENAME_VPAD);
+
+        // Every character keeps its place, so every caret position exists.
+        for name in [text, "two words and more.txt", "ЗвітЗаГрудень_2026 фінал.docx", "x", "WWWWWWWWWWWWWWWWWWWWWWWWW"] {
+            let l = rename_at(name, 0, &CELL, &AREA);
+            let mut at = 0;
+            for &(a, b) in &l.lines {
+                assert!(a == at && b > a, "{name}: {:?}", l.lines);
+                at = b;
+            }
+            assert_eq!(at, name.chars().count());
+        }
+        assert_eq!(rename_caret_line(&[(0, 9), (9, 18), (18, 27)], 9), 1);
+        assert_eq!(rename_caret_line(&[(0, 9), (9, 18), (18, 27)], 27), 2);
+    }
+
+    #[test]
+    fn rename_box_stays_on_the_desktop() {
+        let low = RectF { y: 960.0, ..CELL };
+        let l = rename_at("1-BEFORE-Beta1.3-Python.png", 0, &low, &AREA);
+        assert_eq!(l.rect.y + l.rect.h, AREA.h);
+        // Taller than the desktop: shows the part with the caret.
+        let tiny = RectF { h: 60.0, ..AREA };
+        let name = "word ".repeat(30);
+        let n = name.chars().count();
+        let end = rename_at(&name, n, &CELL, &tiny);
+        assert_eq!((end.lines.len(), end.lines.last().unwrap().1), (3, n));
+        assert_eq!(rename_at(&name, 0, &CELL, &tiny).lines[0].0, 0);
+    }
+
+    /// While an item is renamed no pass may paint its label: not the still desktop, not the cached
+    /// overlay of the moving wallpapers.
+    #[test]
+    fn renamed_item_never_shows_its_label() {
+        let dir = env::temp_dir().join(format!("nfua-desktop-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let name = "1-BEFORE-Beta1.3-Python.txt";
+        fs::write(dir.join(name), "x").unwrap();
+        let mut st = make_test_desktop_state(&dir);
+        st.cfg.show_icons = true;
+        (st.cw, st.ch, st.icon_top, st.cfg.icon_size) = (76.0, 101.0, 3.5, 48);
+        st.rescan();
+        let mut eng = TextEngine::new(None);
+        if eng.is_none() {
+            return;
+        }
+        let mut icons = IconLoader::new();
+        let cell = st.cell_rect(name, None);
+        let below = ((cell.y + st.icon_top + 48.0 + 2.0) * 2.0).ceil() as usize;
+        let painted_below = |st: &mut DesktopState, eng: &mut Option<TextEngine>, icons: &mut IconLoader, hover| {
+            let mut s = ShmSurface::new_offscreen(1920, 1000);
+            s.clear((10, 20, 30));
+            draw_desktop_base_icons(&mut s, st, eng, icons, TextMode::HardPixel, hover, Some(&HashSet::from([name.to_string()])));
+            let from = (below + 2) * 1920 * 4;
+            s.pixels()[from..].chunks_exact(4).any(|p| p[..3] != [30, 20, 10])
+        };
+        let idle = SparseOverlayCache::compute_static_sig(&st);
+        for selected in [false, true] {
+            if selected {
+                st.selected.insert(name.to_string());
+            }
+            for hover in [true, false] {
+                st.rename = None;
+                assert!(painted_below(&mut st, &mut eng, &mut icons, hover), "label expected");
+                st.rename = Some(InlineRename::start(&st.items[st.by_id[name]]));
+                assert!(!painted_below(&mut st, &mut eng, &mut icons, hover), "label under the rename box");
+            }
+        }
+        st.selected.clear();
+        assert_ne!(SparseOverlayCache::compute_static_sig(&st), idle, "cached overlay must be rebuilt");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -10,7 +10,7 @@ use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme;
 use nfua_common_rs::xcursor::CursorKind;
 
-use crate::assets::{draw_radio_circle, fill_round_rect};
+use crate::assets::{draw_radio_circle, draw_toggle_switch, fill_round_rect};
 use crate::backends;
 use crate::catalog::CustomKind;
 use crate::render::{
@@ -333,7 +333,7 @@ pub fn render_live_custom(
                 "Middle-click paste",
                 m.middle_paste,
                 "Off: middle-click does not paste highlighted text into terminals or apps.",
-                Some("Stored in: xfconf xsettings /Gtk/EnablePrimaryPaste + ~/.config/gtk-3.0/settings.ini"),
+                Some("Stored in: session XSETTINGS Gtk/EnablePrimaryPaste + ~/.config/gtk-3.0/settings.ini"),
                 view.show_details,
                 scale,
             );
@@ -720,6 +720,13 @@ pub fn render_live_custom(
             let Some(vfx) = view.vfx_state else {
                 return draw_loading_card(surf, text, &at, x, y, w, ph, "Loading visual effects settings…", scale);
             };
+            if vfx.own_wm {
+                let rows = vec![
+                    ("Window contents", "Always shown while moving and resizing (NFUA window manager)".into()),
+                    ("Window compositing", if vfx.compositor_on { "On" } else { "Off (low latency)" }.into()),
+                ];
+                return draw_kv_card(surf, text, &at, x, y + s(4), w, ph, &rows, scale);
+            }
             y = draw_live_toggle_block(
                 surf, text, hits, pal, x, y, w, ph,
                 "live:vfx_drag",
@@ -751,13 +758,23 @@ pub fn render_live_custom(
             let Some(ak) = view.a11y_kb_state else {
                 return draw_loading_card(surf, text, &at, x, y, w, ph, "Loading keyboard accessibility settings…", scale);
             };
+            let nfua = !ak.until_sign_out && !sys_backends::xfconf_in_use();
+            let stored = |at: &'static str| {
+                Some(if ak.until_sign_out {
+                    "Set in the X server (XKB) until you sign out"
+                } else if nfua {
+                    "Stored in: ~/.config/nfua/session/config.json (a11y_…)"
+                } else {
+                    at
+                })
+            };
             y = draw_live_toggle_block(
                 surf, text, hits, pal, x, y, w, ph,
                 "live:a11y_sticky",
                 "Sticky Keys (press modifier keys one at a time)",
                 ak.sticky_keys,
                 "Press Shift, Ctrl, or Alt one key at a time instead of holding them together.",
-                Some("Stored in: xfconf accessibility /StickyKeys"),
+                stored("Stored in: xfconf accessibility /StickyKeys"),
                 view.show_details,
                 scale,
             );
@@ -767,7 +784,7 @@ pub fn render_live_custom(
                 "Slow Keys",
                 ak.slow_keys,
                 "Requires holding a key briefly before it registers to prevent accidental presses.",
-                Some("Stored in: xfconf accessibility /SlowKeys"),
+                stored("Stored in: xfconf accessibility /SlowKeys"),
                 view.show_details,
                 scale,
             );
@@ -777,7 +794,7 @@ pub fn render_live_custom(
                 "Bounce Keys",
                 ak.bounce_keys,
                 "Ignores fast accidental duplicate key presses.",
-                Some("Stored in: xfconf accessibility /BounceKeys"),
+                stored("Stored in: xfconf accessibility /BounceKeys"),
                 view.show_details,
                 scale,
             );
@@ -787,7 +804,7 @@ pub fn render_live_custom(
                 "Mouse Keys (move pointer with keypad)",
                 ak.mouse_keys,
                 "Lets the numeric keypad move the mouse cursor.",
-                Some("Stored in: xfconf accessibility /MouseKeys"),
+                stored("Stored in: xfconf accessibility /MouseKeys"),
                 view.show_details,
                 scale,
             )
@@ -1334,6 +1351,17 @@ pub fn render_live_custom(
             draw_kv_card(surf, text, &at, x, y + s(4), w, ph, &rows, scale)
         }
 
+        CustomKind::DefaultAppsLock => draw_live_toggle_block(
+            surf, text, hits, pal, x, y, w, ph,
+            "live:defapps_lock",
+            "Lock Default Apps",
+            crate::default_lock::is_locked(),
+            "Installers and updates cannot change your default apps: your choices are put back. Changes you make on this page are kept.",
+            Some("Stored in: ~/.config/nfua/settings/default-apps-lock.json"),
+            view.show_details,
+            scale,
+        ),
+
         CustomKind::DefaultAppsLive => {
             let Some(rows) = view.default_apps else {
                 return draw_loading_card(surf, text, &at, x, y, w, ph, "Reading default applications (gio mime)…", scale);
@@ -1452,6 +1480,56 @@ pub fn render_live_custom(
             };
             let rows = vec![("Live status", gs.gamemode_summary.clone())];
             draw_kv_card(surf, text, &at, x, y, w, ph, &rows, scale)
+        }
+
+        CustomKind::SmoothGaming => {
+            let Some(fp) = view.framepace else {
+                return draw_loading_card(surf, text, &at, x, y, w, ph, "Reading the monitor's refresh rate…", scale);
+            };
+            let pad = s(16);
+            let title = "Smooth Gaming (Refresh - 3 FPS + VSync)";
+            let desc = "Caps games just below the monitor's refresh rate: no tearing, low latency, even frame pacing. \
+                        Uses ~/.config/framepace/config, which running games pick up within 250 ms, no restart needed.";
+            let sw_w = s(44);
+            let body_w = w - pad * 3 - sw_w;
+            let (ta, _, tlh) = text.line_metrics(16.0, scale, FontRole::UiBold);
+            let (da, _, dlh) = text.line_metrics(13.0, scale, FontRole::UiRegular);
+            let (la, _, llh) = text.line_metrics(13.0, scale, FontRole::UiBold);
+            let lines = wrap_lines(text, desc, body_w, 13.0, scale, FontRole::UiRegular, 5);
+            let status = wrap_lines(text, &fp.status_line(), w - pad * 2, 13.0, scale, FontRole::UiBold, 3);
+            let step = dlh + s(2);
+            let card_h = pad * 2 + tlh + s(4) + lines.len() as i32 * step + s(8) + status.len() as i32 * (llh + s(2));
+            if vis(y, card_h) {
+                draw_styled_card(surf, &at, x, y, w, card_h, at.card_bg, if fp.on() { pal.accent } else { at.border });
+                let tcol = theme::ensure_visible_on_bg(at.text, at.card_bg, 4.5);
+                let dcol = theme::ensure_visible_on_bg(at.dim, at.card_bg, 3.5);
+                let scol = if fp.on() { theme::ensure_visible_on_bg(pal.accent, at.card_bg, 4.5) } else { dcol };
+                let (tx, mut ty) = (x + pad, y + pad);
+                let el = text.elide_right(title, body_w, 16.0, scale, FontRole::UiBold);
+                surf.draw_text(text, tx, ty + ta, tx + body_w, &el, 16.0, scale, FontRole::UiBold, tcol);
+                draw_toggle_switch(
+                    surf, x + w - pad - sw_w, y + pad, scale, fp.on(), fp.hz.is_some(), pal.accent, pal.text, pal.light,
+                );
+                ty += tlh + s(4);
+                for ln in &lines {
+                    surf.draw_text(text, tx, ty + da, tx + body_w, ln, 13.0, scale, FontRole::UiRegular, dcol);
+                    ty += step;
+                }
+                ty += s(8);
+                for ln in &status {
+                    surf.draw_text(text, tx, ty + la, x + w - pad, ln, 13.0, scale, FontRole::UiBold, scol);
+                    ty += llh + s(2);
+                }
+                hits.push(HitRect {
+                    id: "live:smooth_gaming".into(),
+                    x,
+                    y,
+                    w,
+                    h: card_h,
+                    cursor: CursorKind::Pointer,
+                });
+            }
+            y + card_h + s(12)
         }
 
         CustomKind::PresetsStatus => {

@@ -753,23 +753,34 @@ fn read_sys(p: &str) -> String {
     fs::read_to_string(sys_root(p)).unwrap_or_default()
 }
 
+pub fn parse_os_release_edition_and_base(os_rel: &str) -> (String, String, String) {
+    let field = |key: &str| -> Option<String> {
+        os_rel.lines().find_map(|l| {
+            l.strip_prefix(key)
+                .map(|v| v.trim_matches('"').trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+    };
+    let os_pretty = field("PRETTY_NAME=").unwrap_or_else(|| "Linux".into());
+    let edition = if os_pretty.starts_with("NFUA OS") {
+        os_pretty.clone()
+    } else {
+        "NFUA OS 26.04 Beta 2.0".into()
+    };
+    let base_os = if os_pretty.starts_with("NFUA OS") {
+        match field("VERSION_ID=") {
+            Some(ver) => format!("Ubuntu {ver} LTS"),
+            None => "Ubuntu 26.04 LTS".into(),
+        }
+    } else {
+        os_pretty.clone()
+    };
+    (os_pretty, edition, base_os)
+}
+
 pub fn load_hardware_info() -> HardwareInfo {
     let os_rel = read_sys("/etc/os-release");
-    let os_pretty = os_rel
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("PRETTY_NAME=")
-                .map(|v| v.trim_matches('"').trim().to_string())
-        })
-        .unwrap_or_else(|| "Linux".into());
-    let edition = os_rel
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("NAME=")
-                .map(|v| v.trim_matches('"').trim().to_string())
-        })
-        .filter(|n| n.starts_with("NFUA OS"))
-        .unwrap_or_else(|| "NFUA OS".into());
+    let (os_pretty, edition, base_os) = parse_os_release_edition_and_base(&os_rel);
 
     let kernel = read_sys("/proc/sys/kernel/osrelease").trim().to_string();
     let kernel = if kernel.is_empty() {
@@ -801,7 +812,7 @@ pub fn load_hardware_info() -> HardwareInfo {
         .to_uppercase();
 
     let xfce_ver = detect_xfce_version();
-    let mut parts = vec![os_pretty.clone()];
+    let mut parts = vec![base_os];
     if !xfce_ver.is_empty() {
         parts.push(xfce_ver);
     }
@@ -952,17 +963,25 @@ fn estimate_installed_ram_gb(usable_gb: f64) -> Option<f64> {
 }
 
 fn detect_xfce_version() -> String {
-    // Fast zero-subprocess check via dpkg status or standard desktop env
+    // Check the active desktop session first so Pure-Rust NFUA sessions never report Xfce
+    // just because a fallback xfce.desktop xsession file is still installed on disk.
+    let active = env::var("XDG_CURRENT_DESKTOP")
+        .or_else(|_| env::var("DESKTOP_SESSION"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if active.contains("nfua") {
+        return "NFUA Desktop (Pure Rust)".into();
+    }
+    if active.contains("xfce") {
+        return "Xfce 4.20".into();
+    }
+    if fs::metadata("/usr/share/xsessions/nfua-rust.desktop").is_ok() {
+        return "NFUA Desktop (Pure Rust)".into();
+    }
     if let Ok(txt) = fs::read_to_string("/usr/share/xsessions/xfce.desktop") {
         if !txt.is_empty() {
             return "Xfce 4.20".into();
         }
-    }
-    if env::var("XDG_CURRENT_DESKTOP")
-        .map(|v| v.to_ascii_lowercase().contains("xfce"))
-        .unwrap_or(false)
-    {
-        return "Xfce 4.20".into();
     }
     String::new()
 }
@@ -1138,5 +1157,22 @@ mod tests {
         assert!(s.contains("CPU:"));
         assert!(s.contains("RAM:"));
         assert!(s.contains("Display: 3840x2160 @ 160 Hz"));
+    }
+
+    #[test]
+    fn test_os_release_edition_and_non_redundant_base() {
+        // NFUA OS live/installed image: reads PRETTY_NAME for edition and avoids redundant "Based on NFUA OS ..."
+        let nfua_rel = "PRETTY_NAME=\"NFUA OS 26.04 Beta 2.0\"\nNAME=\"NFUA OS\"\nVERSION_ID=\"26.04\"\n";
+        let (pretty, ed, base) = parse_os_release_edition_and_base(nfua_rel);
+        assert_eq!(pretty, "NFUA OS 26.04 Beta 2.0");
+        assert_eq!(ed, "NFUA OS 26.04 Beta 2.0");
+        assert_eq!(base, "Ubuntu 26.04 LTS");
+
+        // Ubuntu/Kubuntu host: falls back to "NFUA OS 26.04 Beta 2.0" for edition and keeps Ubuntu base
+        let ubuntu_rel = "PRETTY_NAME=\"Ubuntu 26.04.1 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"26.04\"\n";
+        let (pretty2, ed2, base2) = parse_os_release_edition_and_base(ubuntu_rel);
+        assert_eq!(pretty2, "Ubuntu 26.04.1 LTS");
+        assert_eq!(ed2, "NFUA OS 26.04 Beta 2.0");
+        assert_eq!(base2, "Ubuntu 26.04.1 LTS");
     }
 }

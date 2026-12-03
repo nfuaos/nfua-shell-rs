@@ -1,4 +1,4 @@
-//! Sysfs/procfs/etc root helper honoring `$NFUA_SYSROOT` for deterministic read-only tests.
+//! Sysfs/procfs/etc root helper honoring `$NFUA_SYSCHECK_ROOT` (or `$NFUA_SYSROOT`) for deterministic read-only tests.
 
 use std::collections::HashMap;
 use std::env;
@@ -6,11 +6,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const ENV_SYSROOT: &str = "NFUA_SYSROOT";
+/// App-specific override; wins over `$NFUA_SYSROOT`.
+pub const ENV_SYSCHECK_ROOT: &str = "NFUA_SYSCHECK_ROOT";
 
 pub fn root_from_env(env_map: Option<&HashMap<String, String>>) -> String {
-    let val = match env_map {
-        Some(m) => m.get(ENV_SYSROOT).cloned().unwrap_or_default(),
-        None => env::var(ENV_SYSROOT).unwrap_or_default(),
+    let get = |key: &str| match env_map {
+        Some(m) => m.get(key).cloned().unwrap_or_default(),
+        None => env::var(key).unwrap_or_default(),
+    };
+    let own = get(ENV_SYSCHECK_ROOT);
+    let val = if own.trim().is_empty() {
+        get(ENV_SYSROOT)
+    } else {
+        own
     };
     let trimmed = val.trim();
     if trimmed.is_empty() || trimmed == "/" {

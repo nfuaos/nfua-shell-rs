@@ -790,3 +790,102 @@ fn test_mock_unit_restart_dry_and_standin() {
         None
     ));
 }
+
+fn applet(argv: &[&str]) -> crate::proc_scan::ProcEntry {
+    let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    let exe = Path::new("/opt/x/libexec/nfua/nfua-shell-bin");
+    crate::proc_scan::ProcEntry {
+        pid: 1,
+        ppid: 1,
+        name: "x".into(),
+        // What the link of every applet resolves to.
+        files: [exe.to_path_buf()].into(),
+        applet: crate::proc_scan::applet_of(exe, &argv),
+        argv,
+        rss: 0,
+        started: 0.0,
+    }
+}
+
+#[test]
+fn test_multi_call_applets_are_told_apart_by_their_command_line() {
+    use crate::env_paths::ProcSpec;
+    use crate::proc_scan::{applet_of, is_proc_of, SESSION_PROGRAMS};
+    let tmp = TempDir::new("applets");
+    let name = |exe: &str, argv: &[&str]| {
+        applet_of(Path::new(exe), &argv.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    };
+    assert_eq!(name("/x/nfua-shell-bin", &["nfua-osd", "--daemon"]).as_deref(), Some("nfua-osd"));
+    assert_eq!(name("/x/nfua-shell-bin (deleted)", &["/b/nfua-osd"]).as_deref(), Some("nfua-osd"));
+    assert_eq!(name("/x/nfua-shell-bin", &["/x/nfua-shell-bin", "nfua-cad"]).as_deref(), Some("nfua-cad"));
+    assert_eq!(name("/x/nfua-wm", &["nfua-wm"]).as_deref(), Some("nfua-wm"));
+    assert_eq!(name("", &["nfua-polkit-agent", "--daemon"]).as_deref(), Some("nfua-polkit-agent"), "guarded");
+    assert_eq!(name("", &["sshd"]), None);
+    assert_eq!(name("/usr/bin/python3.12", &["python3", "/a/nfua-osd/run.py"]), None);
+
+    let spec = |script: &str, args: &[&str], role: &str| ProcSpec {
+        script: script.into(),
+        packaged_script: None,
+        args: args.iter().map(|s| s.to_string()).collect(),
+        role: role.into(),
+        optional: false,
+    };
+    let app = |dir: &str| mock_app(dir, dir, "resident", 1, tmp.path());
+    let shared = [PathBuf::from("/opt/x/libexec/nfua/nfua-shell-bin")].into();
+    let is = |argv: &[&str], dir: &str, s: &ProcSpec| is_proc_of(&applet(argv), &app(dir), s, &shared);
+
+    let osd = spec("nfua-osd/run.py", &["--daemon"], "main");
+    assert!(is(&["nfua-osd", "--daemon"], "nfua-osd", &osd));
+    assert!(!is(&["nfua-osd", "volume", "up"], "nfua-osd", &osd));
+    assert!(!is(&["/b/nfua-cad", "--daemon"], "nfua-osd", &osd));
+    // Started through a link that resolves to the shared file: still only its own app.
+    let tm = spec("~/.local/bin/nfua-taskmgr", &[], "main");
+    assert!(is(&["/b/nfua-taskmgr", "--hidden"], "nfua-taskmgr", &tm));
+    assert!(!is(&["/b/nfua-snip", "--daemon"], "nfua-taskmgr", &tm));
+    assert!(!is(&["/b/nfua-taskmgr", "--status"], "nfua-taskmgr", &tm), "a question is no daemon");
+    for (argv, dir, script, args, role) in [
+        (&["nfua-alttab", "--daemon"][..], "nfua-alttab", "nfua-alttab/nfua_alttab.py", &["--daemon"][..], "main"),
+        (&["nfua-desktop"], "nfua-desktop", "nfua-desktop/desktop.py", &[], "main"),
+        (&["nfua-searchd"], "nfua-search", "nfua-search/searchd.py", &[], "main"),
+        (&["nfua-search-ui", "--daemon"], "nfua-search", "nfua-search/run.py", &["--daemon"], "flyout"),
+        (&["nfua-evtwatch"], "nfua-eventviewer", "nfua-eventviewer/watcher.py", &[], "main"),
+        (&["nfua-fmproxy"], "nfua-explorer", "nfua-explorer/fmproxy.py", &[], "fmproxy"),
+        (&["nfua-steamwatch"], "nfua-games", "nfua-games/run.py", &["--steam-watch"], "steam watcher"),
+        (&["nfua-network-agent"], "nfua-network", "nfua-network/run.py", &["--agent"], "main"),
+        (&["nfua-snip", "--daemon"], "snip", "snip/snip.py", &["--daemon"], "main"),
+    ] {
+        assert!(is(argv, dir, &spec(script, args, role)), "{argv:?}");
+    }
+    let window = spec("nfua-eventviewer/eventviewer.py", &[], "main");
+    assert!(!is(&["nfua-evtwatch"], "nfua-eventviewer", &window), "the watcher is not the window");
+    assert_eq!(SESSION_PROGRAMS[..2], ["nfua-sessiond", "nfua-wm"]);
+}
+
+#[test]
+fn test_apps_toml_is_found_from_a_libexec_binary() {
+    let tmp = TempDir::new("here");
+    let (home, pkg) = (tmp.path().join("home"), tmp.path().join("pkg"));
+    let find = || crate::env_paths::installed_here(&home, &pkg);
+    let put = |d: PathBuf| {
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("apps.toml"), "").unwrap();
+        fs::canonicalize(d).unwrap()
+    };
+    let packaged = put(pkg.join("nfua-shell"));
+    assert_eq!(find(), Some(packaged));
+    let own = put(home.join("Claude/nfua-shell"));
+    assert_eq!(find(), Some(own));
+}
+
+#[test]
+fn test_session_hotkeys_read_like_the_old_shortcut_channel() {
+    use crate::doctor::{hotkey_lines, shortcut_at};
+    let lines = hotkey_lines(
+        r#"[{"accel":"<Alt>k","command":"prog --x 1"},{"accel":"<Alt>j","command":"y","enabled":false}]"#,
+    )
+    .unwrap();
+    assert_eq!(shortcut_at(&lines, "/commands/custom/<Alt>k"), Some("prog --x 1"));
+    assert_eq!(shortcut_at(&lines, "/commands/custom/<Alt>j"), None);
+    assert_eq!(shortcut_at(&lines, "/commands/custom/override"), Some("true"));
+    assert_eq!(hotkey_lines("{"), None);
+}

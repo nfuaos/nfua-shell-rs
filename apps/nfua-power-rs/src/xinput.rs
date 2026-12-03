@@ -17,7 +17,7 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::errors::ParseError;
 use x11rb::protocol::xinput::{self, ConnectionExt as _, DeviceType, EventMask as XiEventMask};
-use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, ModMask, Window};
+use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, ModMask, ScreenSaver, Window};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::TryParse;
@@ -189,6 +189,20 @@ impl PowerX11 {
 
     pub fn raw_fd(&self) -> RawFd {
         self.conn.stream().as_raw_fd()
+    }
+
+    pub fn conn(&self) -> &RustConnection {
+        &self.conn
+    }
+
+    pub fn root(&self) -> Window {
+        self.root
+    }
+
+    /// Reset the X11 screen saver and DPMS idle timer without injecting fake user input.
+    pub fn reset_screen_saver(&self) {
+        let _ = self.conn.force_screen_saver(ScreenSaver::RESET);
+        let _ = self.conn.flush();
     }
 
     pub fn select_devices(&mut self) {

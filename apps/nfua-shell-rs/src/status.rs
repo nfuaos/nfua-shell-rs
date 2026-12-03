@@ -4,6 +4,7 @@
 
 use crate::env_paths::{run_cmd, AppSpec, ShellContext};
 use crate::proc_scan::{cgroup_unit, find_procs, real_displays, scan, status_env, ProcEntry};
+use nfua_common_rs::session;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet};
@@ -520,7 +521,18 @@ pub fn app_status(
         .min_by(|a, b| a.started.total_cmp(&b.started));
 
     let mut said = OwnTiming::default();
-    let (mut own, own_pid, mut detail) = own_status(app, ctx, st_env, installed, Some(&mut said));
+    let (mut own, mut own_pid, mut detail) = own_status(app, ctx, st_env, installed, Some(&mut said));
+    // The status command of the old program cannot see a native one: ask that itself.
+    let native = main.and_then(|m| m.applet.as_deref());
+    if let (Some(name), Some("down")) = (native, own.as_deref()) {
+        if let Some(bin) = ctx.launcher_path(name) {
+            let asks = AppSpec {
+                status: Some(vec![bin.to_string_lossy().into_owned(), "--status".into()]),
+                ..app.clone()
+            };
+            (own, own_pid, detail) = own_status(&asks, ctx, st_env, installed, Some(&mut said));
+        }
+    }
     if own.as_deref() == Some("silent") && main.is_none() {
         own = Some("down".into());
     }
@@ -555,7 +567,15 @@ pub fn app_status(
         .filter(|p| p.role == "main")
         .all(|p| p.env_known);
 
-    let state = if app.kind == "theme" {
+    // A native program is known for certain by its file and name, whatever its status command says.
+    let mute = native.is_some() && own.as_deref() == Some("down");
+    // Guarded processes hide their environment; their own status naming the same pid settles it.
+    let vouched = own.as_deref() == Some("up")
+        && main.is_some_and(|m| own_pid.as_ref().is_some_and(|ps| ps.contains(&m.pid)));
+    let state = if app.kind == "theme" && session::nfua_wm_active() {
+        detail = "the window manager draws its own frames".into();
+        "not selected".into()
+    } else if app.kind == "theme" {
         let (rc, out, _) = run_cmd(
             &[
                 "xfconf-query".into(),
@@ -601,6 +621,9 @@ pub fn app_status(
                 .map(|l| ctx.launcher_path(l).is_some())
                 .unwrap_or(true);
         if there { "installed".into() } else { "missing".into() }
+    } else if mute && app.kind != "off" {
+        detail = "the process runs, its own status command does not see it".into();
+        "running".into()
     } else if matches!(own.as_deref(), Some("up") | Some("down"))
         && (own.as_deref() == Some("up")) != seen
         && !(implicit_up && !seen)
@@ -654,7 +677,7 @@ pub fn app_status(
             .unwrap_or_else(|| "None".into());
         detail = format!("own status names pid {}, found {}", first_op, found_pid);
         "unknown".into()
-    } else if seen && !mains_env_known {
+    } else if seen && !mains_env_known && !(native.is_some() && vouched) {
         detail = "cannot read the process environment".into();
         "unknown".into()
     } else {
@@ -680,6 +703,8 @@ pub fn app_status(
                 && app.kind == "resident"
                 && seen
                 && !p.optional
+                // Native programs do these jobs themselves.
+                && !(native.is_some() && matches!(p.role.as_str(), "keeper" | "reader" | "indexer"))
                 && !live_roles.contains(p.role.as_str())
         })
         .map(|p| p.role.clone())

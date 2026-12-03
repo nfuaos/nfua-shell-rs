@@ -409,3 +409,74 @@ fn test_settings_pages_shots_and_live_xtest_interaction() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+/// `--apply-display-mode` against a stand-in `xrandr` that notes its calls. No display is involved.
+#[test]
+fn saved_per_monitor_layout_is_planned_and_never_applied_in_a_harness() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("nfua-settings-layout-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for d in ["bin", "sys", "run", "home/.config/nfua/settings", "home/.config/nfua/shell"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let fake = |small: &str| {
+        let mode = |id: &str, w: u32, h: u32| {
+            format!(
+                "  {w}x{h} ({id}) 148.500MHz +HSync +VSync *current +preferred\n\
+                 \x20       h: width  {w} start 1 end 2 total 3 skew    0 clock  67.50KHz\n\
+                 \x20       v: height {h} start 1 end 2 total 3           clock  60.00Hz\n"
+            )
+        };
+        let axes = "normal (normal left inverted right x axis y axis) 600mm x 340mm";
+        let text = format!(
+            "Screen 0: minimum 8 x 8, current 7680 x 2160, maximum 32767 x 32767\n\
+             DP-1 connected primary 3840x2160+0+0 (0x1) {axes}\n{}HDMI-1 connected {small} (0x2) {axes}\n{}",
+            mode("0x1", 3840, 2160),
+            mode("0x2", 1920, 1080)
+        );
+        fs::write(root.join("xrandr.txt"), text).unwrap();
+    };
+    let (log, exe) = (root.join("calls"), root.join("bin/xrandr"));
+    let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\nexec /bin/cat '{}'\n", log.display(), root.join("xrandr.txt").display());
+    fs::write(&exe, script).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(root.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(root.join("home/.config/nfua/shell/scale.json"), r#"{"scale": 2.0}"#).unwrap();
+    let saved = root.join("home/.config/nfua/settings/display-mode.json");
+    let entry = |o: &str, w: u32, h: u32, s: f64, x: i32| {
+        format!(r#"{{"output":"{o}","w":{w},"h":{h},"rate":60.0,"scale":{s:.1},"rotation":"normal","x":{x},"y":0}}"#)
+    };
+    let list = [entry("DP-1", 3840, 2160, 2.0, 0), entry("HDMI-1", 1920, 1080, 1.0, 3840)].join(",");
+    fs::write(&saved, format!(r#"{{"output":"DP-1","w":3840,"h":2160,"rate":60.0,"monitors":[{list}]}}"#)).unwrap();
+
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_nfua-settings-rs"))
+            .args(args)
+            .env_clear()
+            .env("NFUA_HARNESS", "1")
+            .env("NFUA_SETTINGS_DRY_RUN", "1")
+            .env("NFUA_SETTINGS_ROOT", root.join("sys"))
+            .env("HOME", root.join("home"))
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .env("PATH", root.join("bin"))
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    fake("1920x1080+3840+0");
+    let plan = run(&["--apply-display-mode", "--dry-run"]);
+    assert!(plan.contains("1920x1080 at 60 Hz (100%) on HDMI-1"), "{plan}");
+    assert!(
+        plan.contains(
+            "xrandr --output DP-1 --mode 3840x2160 --rate 60.00 --scale 1x1 --pos 0x0 \
+             --output HDMI-1 --mode 1920x1080 --rate 60.00 --scale 2x2 --pos 3840x0 --panning 3840x2160+3840+0"
+        ),
+        "{plan}"
+    );
+    fake("3840x2160+3840+0");
+    assert!(run(&["--apply-display-mode", "--dry-run"]).starts_with("Already shown"));
+    assert!(run(&["--apply-display-mode"]).starts_with("Refused"));
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(calls.lines().all(|l| l.starts_with("--verbose")), "only reads: {calls}");
+    fs::remove_dir_all(&root).unwrap();
+}

@@ -10,7 +10,7 @@
 
 pub const ELLIPSIS: &str = "…";
 
-fn soft_break_kind(chars: &[char], i: usize) -> u8 {
+pub fn soft_break_kind(chars: &[char], i: usize) -> u8 {
     if i == 0 || i >= chars.len() {
         return 0;
     }

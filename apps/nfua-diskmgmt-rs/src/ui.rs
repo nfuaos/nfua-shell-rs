@@ -12,6 +12,7 @@ use crate::icons::{
 use crate::model::{
     format_gb, format_pct, Disk, ItemRef, Layout, Segment, Volume, BASIC_DATA,
 };
+use crate::ntfs_fstab;
 use crate::palette::{Palette, Rgb};
 
 pub const TOP_MENU_LABELS: &[&str] = &["File", "Action", "View", "Help"];
@@ -106,6 +107,7 @@ pub enum ToolId {
     Resize,
     ChangeLetter,
     MountToggle,
+    AutoMount,
     Format,
     NewVolume,
     Properties,
@@ -983,6 +985,25 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
         ),
     };
 
+    // 4b. Auto-mount at boot (for games & apps)
+    let (auto_en, auto_locked, auto_tip) = match &sel_item {
+        Some(ItemRef::Volume(v)) => {
+            let st = ntfs_fstab::automount_status(v, false);
+            let locked = v.protected() || v.is_efi() || v.swap;
+            let tip = if st.eligible {
+                Some("Auto-mount at boot (for games & apps)".into())
+            } else {
+                Some(st.why)
+            };
+            (st.eligible, locked && !st.eligible, tip)
+        }
+        _ => (
+            false,
+            false,
+            Some("Select a data volume to configure auto-mount at boot (for games & apps).".into()),
+        ),
+    };
+
     // 5. Format
     let (fmt_en, fmt_locked, fmt_tip) = match &sel_item {
         Some(item @ ItemRef::Volume(v)) => {
@@ -1057,6 +1078,15 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
             locked: mount_locked,
             primary: false,
             tooltip: mount_tip,
+        },
+        ToolbarSpec {
+            id: ToolId::AutoMount,
+            glyph: ToolGlyph::Mount,
+            label: if compact { "Auto-Mount".into() } else { "Auto-Mount at Boot".into() },
+            enabled: auto_en,
+            locked: auto_locked,
+            primary: false,
+            tooltip: auto_tip,
         },
         ToolbarSpec {
             id: ToolId::Format,

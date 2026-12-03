@@ -24,6 +24,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::shm_surface::{PhysicalKeys, XK_ESCAPE};
@@ -48,6 +49,9 @@ fn lock_is_live(d: u32) -> bool {
     let _ = fs::remove_file(format!("/tmp/.X11-unix/X{d}"));
     false
 }
+
+/// Held by each X11 test: two at once would pick the same free display number.
+static X11_TEST: Mutex<()> = Mutex::new(());
 
 fn spawn_xvfb() -> (u32, Child) {
     for d in 226..=229 {
@@ -225,12 +229,14 @@ def run_pactl(args):
         open(EVENTS, "a").close()
         with open(EVENTS) as f:
             f.seek(0, 2)
-            while True:
+            # Ends with the test's folder, also when the test killed the app.
+            while os.path.exists(W):
                 ln = f.readline()
                 if ln:
                     sys.stdout.write(ln); sys.stdout.flush()
                 else:
                     time.sleep(0.03)
+        return 0
     if args[:2] == ["-f", "json"]:
         args = args[2:]
     with open(STATE + ".lock", "a") as lk:
@@ -302,7 +308,7 @@ def run_pactl(args):
             idx = int(args[1])
             target = args[2]
             for d in st["sinks"]:
-                if d["name"] == target or str(d["index"]) == target:
+                if d["name"] == (st["default_sink"] if target == "@DEFAULT_SINK@" else target):
                     for si in st.get("sink_inputs", []):
                         if si["index"] == idx:
                             si["sink"] = d["index"]
@@ -486,6 +492,7 @@ fn test_cli_contract_with_mock_pactl() {
 #[test]
 fn test_live_x11_xtest_tabs_setdefault_props_volume_mute_wheel_and_geom() {
     let bin_path = PathBuf::from(env!("CARGO_BIN_EXE_nfua-sound-rs"));
+    let _serial = X11_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let (disp_num, mut xvfb) = spawn_xvfb();
     let disp = format!(":{disp_num}");
     let tmp = env::temp_dir().join(format!("nfua-rust-lab-sound-xtest-{}", std::process::id()));
@@ -753,6 +760,114 @@ fn test_live_x11_xtest_tabs_setdefault_props_volume_mute_wheel_and_geom() {
         let _ = proc2.wait();
     }));
 
+    unsafe {
+        libc::kill(xvfb.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = xvfb.wait();
+    let _ = fs::remove_dir_all(&tmp);
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}
+
+#[test]
+fn test_live_mixer_remembers_changes_and_forgets_app_outputs() {
+    let _serial = X11_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let (disp_num, mut xvfb) = spawn_xvfb();
+    let disp = format!(":{disp_num}");
+    let tmp = env::temp_dir().join(format!("nfua-rust-lab-sound-routes-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let mock_bin = install_mock_pactl(&tmp);
+    let cfg_dir = tmp.join("home/.config");
+    let rt = tmp.join("rt");
+    fs::create_dir_all(cfg_dir.join("nfua/shell")).unwrap();
+    fs::create_dir_all(cfg_dir.join("nfua/sound")).unwrap();
+    fs::create_dir_all(&rt).unwrap();
+    fs::write(cfg_dir.join("nfua/shell/fonts.json"), r#"{"smoothing":"off"}"#).unwrap();
+    let routes = cfg_dir.join("nfua/sound/app-routing.json");
+    // One app that plays now, one that does not, one whose output is gone.
+    fs::write(
+        &routes,
+        r#"{"mock-browser":"alsa_output.hdmi.stereo","game.exe":"alsa_output.usb.speakers","old-player":"gone"}"#,
+    )
+    .unwrap();
+    let sock = rt.join("nfua-sound.sock");
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_nfua-sound-rs"))
+        .args(["--tab", "mixer"])
+        .env("DISPLAY", &disp)
+        .env("HOME", tmp.join("home"))
+        .env("XDG_CONFIG_HOME", &cfg_dir)
+        .env("XDG_CACHE_HOME", tmp.join("home/.cache"))
+        .env("XDG_RUNTIME_DIR", &rt)
+        .env("QT_SCREEN_SCALE_FACTORS", "2")
+        .env("NFUA_SCALE_FACTOR", "2")
+        .env("W", &tmp)
+        .env("NFUA_SOUND_SANDBOX", &tmp)
+        .env("NFUA_SOUND_PACTL", mock_bin.join("pactl"))
+        .env("PULSE_SERVER", "/nonexistent-test-pulse")
+        .env("NFUA_SOUND_SERVER", &sock)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn nfua-sound-rs");
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let wait_for = |what: &str, ok: &dyn Fn() -> bool| {
+            let dl = Instant::now() + Duration::from_secs(8);
+            while !ok() {
+                assert!(Instant::now() < dl, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        };
+        let calls = || fs::read_to_string(tmp.join("sound.calls")).unwrap();
+        let saved = || -> serde_json::Value {
+            serde_json::from_str(&fs::read_to_string(&routes).unwrap()).unwrap()
+        };
+        // Opening the app puts the playing stream on its remembered output.
+        wait_for("reapply at start", &|| {
+            calls().contains("pactl move-sink-input 77 alsa_output.hdmi.stereo")
+        });
+        std::thread::sleep(Duration::from_millis(400));
+
+        let (conn, scr) = RustConnection::connect(Some(&disp)).unwrap();
+        let root = conn.setup().roots[scr].root;
+        let win = find_windows_by_title(&conn, root, "Sound")[0];
+        let g = conn.get_geometry(win).unwrap().reply().unwrap();
+        if let Some(dir) = env::var_os("NFUA_TEST_SHOTS") {
+            let out = Path::new(&dir).join("sound-mixer.png");
+            let _ = Command::new("ffmpeg")
+                .args(["-loglevel", "error", "-y", "-f", "x11grab", "-video_size", "3840x2160"])
+                .args(["-i", &disp, "-frames:v", "1"])
+                .arg(out)
+                .status();
+        }
+
+        // Cards in order: the playing app, then the idle routes by key (game.exe, old-player).
+        let (right, first) = (g.x + g.width as i16 - 80, g.y + 202);
+        let card = |i: i16| first + i * 188 + 96;
+        let combo_x = right - 150;
+        let forget_x = right - 480;
+
+        // Forget the output of old-player.
+        xtest_click(&conn, root, forget_x, card(2), 1);
+        wait_for("forget", &|| saved().get("old-player").is_none());
+        assert_eq!(saved()["game.exe"], "alsa_output.usb.speakers");
+        std::thread::sleep(Duration::from_millis(300));
+
+        // First menu row of the playing app = default output: route forgotten, stream moved back.
+        xtest_click(&conn, root, combo_x, card(0), 1);
+        std::thread::sleep(Duration::from_millis(250));
+        xtest_click(&conn, root, combo_x, card(0) + 60, 1);
+        wait_for("default output", &|| {
+            calls().contains("pactl move-sink-input 77 @DEFAULT_SINK@")
+        });
+        assert_eq!(saved(), serde_json::json!({"game.exe": "alsa_output.usb.speakers"}));
+        assert_eq!(ask_sock(&sock, "QUIT"), "OK");
+        wait_for("exit", &|| !sock.exists());
+    }));
+    let _ = proc.kill();
+    let _ = proc.wait();
+    // SAFETY: our own Xvfb child, not yet reaped.
     unsafe {
         libc::kill(xvfb.id() as libc::pid_t, libc::SIGTERM);
     }

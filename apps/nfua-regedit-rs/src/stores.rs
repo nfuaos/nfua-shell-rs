@@ -168,9 +168,31 @@ fn which_in_path(cmd: &str) -> Option<PathBuf> {
 
 // ====================================================================== XfconfStore
 
+/// Reading starts the settings daemon when it does not run. The window must not do that by itself
+/// (no other part of an NFUA session needs it), so there the store stays asleep until the user opens it.
 pub struct XfconfStore {
     pub error: Option<String>,
     tree: Option<TreeNode>,
+    may_start: bool,
+    asleep: bool,
+    running: fn() -> bool,
+}
+
+/// Whether somebody owns the daemon's name. Asking does not start it.
+fn xfconfd_running() -> bool {
+    let Ok(bus) = session_bus() else {
+        return false;
+    };
+    bus.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "NameHasOwner",
+        &(XF_NAME,),
+    )
+    .ok()
+    .and_then(|r| r.body().deserialize::<bool>().ok())
+    .unwrap_or(false)
 }
 
 impl XfconfStore {
@@ -178,12 +200,41 @@ impl XfconfStore {
         Self {
             error: None,
             tree: None,
+            may_start: true,
+            asleep: false,
+            running: xfconfd_running,
         }
     }
 
     pub fn refresh(&mut self) {
         self.tree = None;
         self.error = None;
+        self.asleep = false;
+    }
+
+    /// Do not start the daemon until [`Self::allow_start`].
+    pub fn wait_for_user(&mut self) {
+        self.may_start = false;
+    }
+
+    /// The user asked for these settings. `true` when they were left out until now.
+    pub fn allow_start(&mut self) -> bool {
+        self.may_start = true;
+        let woke = self.asleep;
+        if woke {
+            self.refresh();
+        }
+        woke
+    }
+
+    /// Whether the tree shows an expander: without the daemon nobody knows, so there is one.
+    pub fn may_have_keys(&mut self) -> bool {
+        (self.tree.is_none() || self.asleep) && !(self.running)() || !self.keys(&[]).is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn set_running(&mut self, running: fn() -> bool) {
+        self.running = running;
     }
 
     fn ensure_loaded(&mut self) -> &TreeNode {
@@ -195,6 +246,11 @@ impl XfconfStore {
 
     fn load(&mut self) -> TreeNode {
         let mut t = TreeNode::default();
+        if !self.may_start && !(self.running)() {
+            self.asleep = true;
+            self.error = Some("The Xfce settings service is not running; open this key to start it".into());
+            return t;
+        }
         let bus = match session_bus() {
             Ok(b) => b,
             Err(e) => {

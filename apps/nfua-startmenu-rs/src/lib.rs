@@ -24,7 +24,7 @@ use std::env;
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -38,6 +38,7 @@ use nfua_common_rs::lockwatch;
 use nfua_common_rs::modern_ui::ModernTokens;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::scrollbar::VScrollbar;
+use nfua_common_rs::session;
 use nfua_common_rs::shm_surface::{
     self, create_popup_window, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN,
     XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_TAB, XK_UP,
@@ -66,7 +67,7 @@ use crate::catalog::{
 use crate::flyout::{
     build_app_jump_list_flyout, build_control_panel_flyout, build_folder_flyout,
     build_power_flyout, build_recent_items_flyout, layout_flyout, paint_flyout, FlyoutAction,
-    FlyoutKind, HoverController, HoverTrigger, OpenFlyout, PendingHoverOp, POWER_DEFS,
+    FlyoutKind, HoverController, HoverTrigger, OpenFlyout, PendingHoverOp, PowerRun, POWER_DEFS,
 };
 use crate::gfx::{apply_rounded_shape_mask, search_char_index_at_x, SearchTextMetrics};
 use crate::render_classic::{paint_classic, HitAction, HitBox, HitCursor, PageMode};
@@ -868,13 +869,15 @@ impl StartMenuDaemon {
     }
 
     fn compute_rect(&self) -> [i32; 4] {
+        // The live size: the one from the connection setup is stale after a resolution change.
         let screen = &self.conn.setup().roots[self.screen_num];
-        compute_window_rect(
-            &self.cfg,
-            screen.width_in_pixels as i32,
-            screen.height_in_pixels as i32,
-            self.scale,
-        )
+        let (w, h) = self
+            .conn
+            .get_geometry(screen.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map_or((screen.width_in_pixels, screen.height_in_pixels), |g| (g.width, g.height));
+        compute_window_rect(&self.cfg, i32::from(w), i32::from(h), self.scale)
     }
 
     fn check_session_locked(&mut self) -> bool {
@@ -994,6 +997,8 @@ impl StartMenuDaemon {
                         if let Some(ref xd) = self.xdnd {
                             let _ = xd.advertise(&self.conn, w);
                         }
+                        // Brings the taskbar back over a fullscreen window while the menu is open.
+                        nfua_common_rs::x11::mark_shell_popup(&self.conn, w);
                         self.gc = Some(gc);
                         self.win = Some(w);
                         w
@@ -1829,18 +1834,45 @@ impl StartMenuDaemon {
             self.paint();
         } else if chosen == "pin_taskbar" {
             self.last_action = format!("pin_taskbar:{app_id}");
-            if let Some(app) = self.apps.iter().find(|a| a.id == app_id).cloned() {
+            if let Some(app) = self
+                .apps
+                .iter()
+                .find(|a| a.id == app_id)
+                .or_else(|| self.pins.get(app_id))
+                .cloned()
+            {
                 self.hide();
-                if !is_dryrun() {
+                if !is_dryrun() && !paths::in_automation() {
                     let _ = paths::spawn_reaped(
                         Command::new("nfua-taskbar")
                             .args(["--pin", &app.path.to_string_lossy()]),
                     );
                 }
             }
+        } else if chosen == "desktop_shortcut" {
+            self.last_action = format!("desktop_shortcut:{app_id}");
+            let app_opt = self
+                .apps
+                .iter()
+                .find(|a| a.id == app_id)
+                .or_else(|| self.pins.get(app_id))
+                .cloned();
+            self.hide();
+            if !is_dryrun() && !paths::in_automation() {
+                if let Some(app) = app_opt {
+                    let desktop_dir = home_dir().join("Desktop");
+                    let _ = create_desktop_shortcut_in_dir(&desktop_dir, &app);
+                }
+            }
         } else if chosen == "open_loc" {
             self.last_action = format!("open_loc:{app_id}");
-            if let Some(app) = self.apps.iter().find(|a| a.id == app_id).cloned() {
+            if let Some(app) = self
+                .apps
+                .iter()
+                .find(|a| a.id == app_id)
+                .or_else(|| self.pins.get(app_id))
+                .cloned()
+            {
                 self.hide();
                 if !is_dryrun() {
                     let target_file = if app.path.is_file() {
@@ -1874,6 +1906,21 @@ impl StartMenuDaemon {
                         let _ = paths::spawn_reaped(Command::new("nfua-explorer").arg(parent));
                     }
                 }
+            }
+        } else if chosen == "uninstall" {
+            self.last_action = format!("uninstall:{app_id}");
+            let app_name = self
+                .apps
+                .iter()
+                .find(|a| a.id == app_id)
+                .or_else(|| self.pins.get(app_id))
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| app_id.strip_suffix(".desktop").unwrap_or(app_id).to_string());
+            self.hide();
+            if !is_dryrun() && !paths::in_automation() {
+                let _ = paths::spawn_reaped(
+                    Command::new("nfua-programs").args(["--select", &app_name]),
+                );
             }
         }
     }
@@ -2220,6 +2267,7 @@ impl StartMenuDaemon {
         if !is_dryrun() {
             record_usage(id);
             if let Some(a) = app_opt {
+                nfua_common_rs::x11::notify_app_starting(nfua_common_rs::x11::app_starting_timeout_ms(&a.exec));
                 spawn_desktop_exec(&a.exec, &a.workdir, a.terminal);
             }
         }
@@ -2229,6 +2277,7 @@ impl StartMenuDaemon {
         self.last_action = format!("open_path:{path}");
         self.hide();
         if !is_dryrun() {
+            nfua_common_rs::x11::notify_app_starting(6_000);
             let _ = paths::spawn_reaped(Command::new("xdg-open").arg(path));
         }
     }
@@ -2237,6 +2286,7 @@ impl StartMenuDaemon {
         self.last_action = format!("open_dir:{}", dir.display());
         self.hide();
         if !is_dryrun() {
+            nfua_common_rs::x11::notify_app_starting(6_000);
             if paths::spawn_reaped(Command::new("nfua-explorer").arg(&dir)).is_err() {
                 let _ = paths::spawn_reaped(Command::new("xdg-open").arg(&dir));
             }
@@ -2250,8 +2300,15 @@ impl StartMenuDaemon {
             return;
         }
         if let Some(def) = POWER_DEFS.iter().find(|d| d.key == key) {
-            if let Some((cmd, args)) = def.cmd.split_first() {
-                let _ = paths::spawn_reaped(Command::new(cmd).args(args));
+            match def.run {
+                PowerRun::Leave(how) => {
+                    let _ = session::leave_session(how);
+                }
+                PowerRun::Command(argv) => {
+                    if let Some((cmd, args)) = argv.split_first() {
+                        let _ = paths::spawn_reaped(Command::new(cmd).args(args));
+                    }
+                }
             }
         }
     }
@@ -3887,9 +3944,75 @@ fn build_app_context_menu_items(
         },
     ));
     items.push(MenuItem::action("pin_taskbar", "Pin to taskbar"));
+    items.push(MenuItem::action("desktop_shortcut", "Create Desktop Shortcut"));
     items.push(MenuItem::Separator);
-    items.push(MenuItem::action("open_loc", "Open file location").with_icon("nfua-explorer"));
+    items.push(MenuItem::action("open_loc", "Open File Location").with_icon("nfua-explorer"));
+    items.push(MenuItem::action("uninstall", "Uninstall"));
     items
+}
+
+fn sanitize_desktop_shortcut_stem(name: &str, fallback_id: &str) -> String {
+    let raw = if name.trim().is_empty() {
+        fallback_id
+    } else {
+        name.trim()
+    };
+    let stem = raw.strip_suffix(".desktop").unwrap_or(raw);
+    let cleaned: String = stem
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '\0' | '\r' | '\n' => '-',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "Application".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Copy an app's `.desktop` launcher (or generate a valid `[Desktop Entry]` if no source file exists)
+/// into `desktop_dir/<AppName>.desktop` with executable mode `0o755`.
+pub(crate) fn create_desktop_shortcut_in_dir(
+    desktop_dir: &Path,
+    app: &DesktopApp,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(desktop_dir).map_err(|e| format!("create desktop dir: {e}"))?;
+    let stem = sanitize_desktop_shortcut_stem(&app.name, &app.id);
+    let target = desktop_dir.join(format!("{stem}.desktop"));
+    if app.path.is_file() {
+        fs::copy(&app.path, &target).map_err(|e| format!("copy desktop file: {e}"))?;
+    } else {
+        let exec = app.exec.trim();
+        if exec.is_empty() {
+            return Err("application has no Exec command".to_string());
+        }
+        let display_name = if app.name.trim().is_empty() {
+            stem.as_str()
+        } else {
+            app.name.trim()
+        };
+        let mut body = format!("[Desktop Entry]\nType=Application\nName={display_name}\nExec={exec}\n");
+        if !app.icon.trim().is_empty() {
+            body.push_str(&format!("Icon={}\n", app.icon.trim()));
+        }
+        if !app.comment.trim().is_empty() {
+            body.push_str(&format!("Comment={}\n", app.comment.trim()));
+        }
+        if app.terminal {
+            body.push_str("Terminal=true\n");
+        }
+        fs::write(&target, body).map_err(|e| format!("write desktop file: {e}"))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod 0755: {e}"))?;
+    }
+    Ok(target)
 }
 
 /// Pin a list of dropped filesystem paths (files, folders, or `.desktop` launchers) into `pinned`
@@ -5188,6 +5311,95 @@ mod tests {
             Some(v) => env::set_var("XDG_CONFIG_HOME", v),
             None => env::remove_var("XDG_CONFIG_HOME"),
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_uniform_app_context_menu_and_desktop_shortcut_helper() {
+        let menu = build_app_context_menu_items(false, false, None, &[], &[]);
+        let has_item = |want_id: &str, want_label: &str| {
+            menu.iter().any(|it| {
+                matches!(
+                    it,
+                    MenuItem::Action { id, label, .. } if id == want_id && label == want_label
+                )
+            })
+        };
+        assert!(has_item("pin_taskbar", "Pin to taskbar"));
+        assert!(has_item("desktop_shortcut", "Create Desktop Shortcut"));
+        assert!(has_item("open_loc", "Open File Location"));
+        assert!(has_item("uninstall", "Uninstall"));
+
+        let base = env::temp_dir().join(format!(
+            "nfua-startmenu-shortcut-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let desktop_dir = base.join("Desktop");
+        let src_desktop = base.join("src.desktop");
+        fs::create_dir_all(&base).unwrap();
+        let src_content =
+            "[Desktop Entry]\nType=Application\nName=Demo Editor\nExec=/usr/bin/demo-editor %F\nIcon=demo\n";
+        fs::write(&src_desktop, src_content).unwrap();
+
+        // 1. Copy existing .desktop file into Desktop/<AppName>.desktop with mode 0o755
+        let app_copy = DesktopApp {
+            id: "demo-editor.desktop".into(),
+            name: "Demo Editor".into(),
+            generic: String::new(),
+            exec: "/usr/bin/demo-editor %F".into(),
+            icon: "demo".into(),
+            category: "Office".into(),
+            categories: vec!["Office".into()],
+            comment: "Edit text".into(),
+            keywords: String::new(),
+            path: src_desktop.clone(),
+            workdir: String::new(),
+            terminal: false,
+            actions: Vec::new(),
+        };
+        let created_copy = create_desktop_shortcut_in_dir(&desktop_dir, &app_copy).unwrap();
+        assert_eq!(created_copy, desktop_dir.join("Demo Editor.desktop"));
+        assert_eq!(fs::read_to_string(&created_copy).unwrap(), src_content);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&created_copy).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        // 2. Generate clean valid .desktop entry when source path does not exist
+        let app_gen = DesktopApp {
+            id: "cli-tool.desktop".into(),
+            name: "CLI/Tool".into(),
+            generic: String::new(),
+            exec: "/usr/bin/cli-tool".into(),
+            icon: "utilities-terminal".into(),
+            category: "System".into(),
+            categories: vec!["System".into()],
+            comment: "Run CLI tool".into(),
+            keywords: String::new(),
+            path: base.join("does-not-exist.desktop"),
+            workdir: String::new(),
+            terminal: true,
+            actions: Vec::new(),
+        };
+        let created_gen = create_desktop_shortcut_in_dir(&desktop_dir, &app_gen).unwrap();
+        assert_eq!(created_gen, desktop_dir.join("CLI-Tool.desktop"));
+        let body = fs::read_to_string(&created_gen).unwrap();
+        assert!(body.contains("[Desktop Entry]"));
+        assert!(body.contains("Type=Application"));
+        assert!(body.contains("Name=CLI/Tool"));
+        assert!(body.contains("Exec=/usr/bin/cli-tool"));
+        assert!(body.contains("Icon=utilities-terminal"));
+        assert!(body.contains("Terminal=true"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&created_gen).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

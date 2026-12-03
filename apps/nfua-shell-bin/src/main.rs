@@ -177,7 +177,7 @@ fn lookup_applet(name: &str) -> Option<AppletFn> {
         "nfua-voice" | "nfua-voice-rs" => Some(nfua_voice_rs::__nfua_applet_main),
         "nfua-welcome" | "nfua-welcome-rs" => Some(nfua_welcome_rs::__nfua_applet_main),
         "nfua-window-memory" | "nfua-window-memory-rs" => Some(nfua_window_memory_rs::__nfua_applet_main),
-        "nfua-devicesd" | "nfua-devicesd-rs" => Some(nfua_watchers_rs::applets::devicesd::__nfua_applet_main),
+        "nfua-devicesd" | "nfua-devicesd-rs" => Some(|| nfua_devices_rs::devicesd_main(nfua_watchers_rs::applets::devicesd::__nfua_applet_main)),
         "nfua-evtwatch" | "nfua-evtwatch-rs" => Some(nfua_watchers_rs::applets::evtwatch::__nfua_applet_main),
         "nfua-fmproxy" | "nfua-fmproxy-rs" => Some(nfua_watchers_rs::applets::fmproxy::__nfua_applet_main),
         "nfua-lockscreend" | "nfua-lockscreend-rs" => Some(nfua_watchers_rs::applets::lockscreend::__nfua_applet_main),

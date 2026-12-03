@@ -20,8 +20,9 @@ use serde_json::{json, Value};
 
 pub const INDEX_VERSION: i64 = 1;
 pub const TEXT_CAP: usize = 16 << 20;
-pub const IMAGE_CAP: usize = 32 << 20;
-pub const ITEM_CAP: usize = 64 << 20;
+/// All picture formats of one item together (a lossless 4K screenshot fits easily).
+pub const IMAGE_CAP: usize = 64 << 20;
+pub const ITEM_CAP: usize = 96 << 20;
 pub const PREVIEW_CHARS: usize = 4000;
 pub const THUMB_MAX_W: u32 = 640;
 pub const THUMB_MAX_H: u32 = 240;
@@ -234,6 +235,52 @@ pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
+/// Picture size from the header of a PNG, BMP, JPEG or WebP file. `None` = not such a picture.
+pub fn image_dimensions(b: &[u8]) -> Option<(u32, u32)> {
+    let le16 = |o: usize| Some(u32::from(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?)));
+    let be16 = |o: usize| Some(u32::from(u16::from_be_bytes(b.get(o..o + 2)?.try_into().ok()?)));
+    let le32 = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
+    let dims = if b.starts_with(b"\x89PNG") {
+        png_dimensions(b)?
+    } else if b.starts_with(b"BM") {
+        if le32(14)? == 12 {
+            (le16(18)?, le16(20)?)
+        } else {
+            // A negative height means top-down rows.
+            (le32(18)?, (le32(22)? as i32).unsigned_abs())
+        }
+    } else if b.starts_with(b"\xff\xd8") {
+        let mut o = 2usize;
+        loop {
+            if *b.get(o)? != 0xff {
+                return None;
+            }
+            let marker = *b.get(o + 1)?;
+            match marker {
+                0xff => o += 1,
+                0x01 | 0xd0..=0xd8 => o += 2,
+                0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => {
+                    break (be16(o + 7)?, be16(o + 5)?);
+                }
+                _ => o += 2 + be16(o + 2)?.max(2) as usize,
+            }
+        }
+    } else if b.starts_with(b"RIFF") && b.get(8..12)? == b"WEBP" {
+        match b.get(12..16)? {
+            b"VP8 " => (le16(26)? & 0x3fff, le16(28)? & 0x3fff),
+            b"VP8L" => {
+                let v = le32(21)?;
+                ((v & 0x3fff) + 1, ((v >> 14) & 0x3fff) + 1)
+            }
+            b"VP8X" => ((le32(24)? & 0xff_ffff) + 1, (le32(26)? >> 8) + 1),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    (dims.0 > 0 && dims.1 > 0).then_some(dims)
+}
+
 /// Decode a PNG buffer into `(width, height, rgba8_bytes)`.
 pub fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut dec = png::Decoder::new(Cursor::new(bytes));
@@ -313,6 +360,8 @@ pub fn decode_png_thumb(bytes: &[u8]) -> Option<DecodedThumb> {
 /// bounded to `THUMB_MAX_W x THUMB_MAX_H` device pixels (matching `capture.py::_thumb`).
 fn build_thumbnail_png(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>, String)> {
     let (sw, sh, rgba) = decode_png_rgba(png_bytes)?;
+    // The identity is every pixel: two large screenshots can shrink to the same thumbnail.
+    let pix_hash = content_hash(format!("image{sw}x{sh}").as_bytes(), &rgba);
     let (tw, th, scaled) = if sw > THUMB_MAX_W || sh > THUMB_MAX_H {
         let sx = THUMB_MAX_W as f64 / sw as f64;
         let sy = THUMB_MAX_H as f64 / sh as f64;
@@ -324,7 +373,6 @@ fn build_thumbnail_png(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>, String)> 
     } else {
         (sw, sh, rgba)
     };
-    let pix_hash = content_hash(b"image", &scaled);
     let mut out_png = Vec::new();
     {
         let mut enc = png::Encoder::new(BufWriter::new(&mut out_png), tw, th);
@@ -402,6 +450,17 @@ pub fn strip_html_plain(raw: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
+}
+
+/// Append secondary formats within the per-format and per-item limits.
+fn push_extras(payload: &mut Vec<(String, Vec<u8>)>, extras: Vec<(String, Vec<u8>)>) {
+    let mut total: usize = payload.iter().map(|(_, d)| d.len()).sum();
+    for (mime, data) in extras {
+        if !data.is_empty() && data.len() <= TEXT_CAP && total + data.len() <= ITEM_CAP {
+            total += data.len();
+            payload.push((mime, data));
+        }
+    }
 }
 
 impl ClipStore {
@@ -722,21 +781,96 @@ impl ClipStore {
         out
     }
 
+    /// One stored format, without reading the others (pictures are large).
+    fn read_format(&self, item: &ClipItem, mime: &str) -> Option<Vec<u8>> {
+        let (_, name, _) = item.formats.iter().find(|(m, _, _)| m == mime)?;
+        if !valid_data_name(name) {
+            return None;
+        }
+        fs::read(self.item_dir(&item.id)?.join(name)).ok()
+    }
+
     pub fn read_plain_text(&self, item: &ClipItem) -> Option<String> {
-        let fmts = self.read_formats(item);
-        if let Some((_, bytes)) = fmts.iter().find(|(m, _)| m == "text/plain") {
-            return Some(String::from_utf8_lossy(bytes).into_owned());
+        if let Some(bytes) = self.read_format(item, "text/plain") {
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
         }
         if item.kind == ItemKind::Files && !item.files.is_empty() {
             return Some(item.files.join("\n"));
         }
-        if let Some((_, bytes)) = fmts.iter().find(|(m, _)| m == "text/html") {
-            let txt = strip_html_plain(&String::from_utf8_lossy(bytes));
+        if item.kind == ItemKind::Image {
+            return None;
+        }
+        if let Some(bytes) = self.read_format(item, "text/html") {
+            let txt = strip_html_plain(&String::from_utf8_lossy(&bytes));
             if !txt.is_empty() {
                 return Some(txt);
             }
         }
         None
+    }
+
+    /// The same content was copied again: keep the formats of the newest copy (the same text may
+    /// now come with HTML, the same picture from another encoder). New files are written next to
+    /// the old ones; the returned old files may go once the index is saved.
+    fn renew_payload(&mut self, pos: usize, payload: Vec<(String, Vec<u8>)>) -> Vec<PathBuf> {
+        let old = self.items[pos].formats.clone();
+        let Some(dir) = self.item_dir(&self.items[pos].id) else {
+            return Vec::new();
+        };
+        let same = old.len() == payload.len()
+            && old.iter().zip(&payload).all(|((m, n, sz), (pm, data))| {
+                m == pm && *sz == data.len() && fs::read(dir.join(n)).is_ok_and(|b| b == *data)
+            });
+        if same {
+            return Vec::new();
+        }
+        let mut free = (0..10_000)
+            .map(|n| format!("f{n}"))
+            .filter(|n| !old.iter().any(|(_, o, _)| o == n));
+        let mut fresh: Vec<(String, String, usize)> = Vec::new();
+        for (mime, data) in payload {
+            let name = free.next().unwrap_or_default();
+            if name.is_empty() || fs::write(dir.join(&name), &data).is_err() {
+                let _ = fs::remove_file(dir.join(&name));
+                for (_, n, _) in &fresh {
+                    let _ = fs::remove_file(dir.join(n));
+                }
+                return Vec::new();
+            }
+            fresh.push((mime, name, data.len()));
+        }
+        let it = &mut self.items[pos];
+        it.size = fresh.iter().map(|(_, _, sz)| sz).sum();
+        it.formats = fresh;
+        old.into_iter()
+            .filter(|(_, n, _)| valid_data_name(n))
+            .map(|(_, n, _)| dir.join(n))
+            .collect()
+    }
+
+    /// Only the newest item keeps a picture in several formats; older ones keep the first, so an
+    /// uncompressed twin does not eat the history's disk budget.
+    fn drop_spare_pictures(&mut self) {
+        let data = self.data_path();
+        for it in self.items.iter_mut().skip(1) {
+            let mut seen = false;
+            let mut freed = 0;
+            it.formats.retain(|(m, n, sz)| {
+                if !m.starts_with("image/") {
+                    return true;
+                }
+                if !seen {
+                    seen = true;
+                    return true;
+                }
+                if valid_data_name(n) {
+                    let _ = fs::remove_file(data.join(&it.id).join(n));
+                }
+                freed += sz;
+                false
+            });
+            it.size = it.size.saturating_sub(freed);
+        }
     }
 
     fn write_item(
@@ -750,11 +884,16 @@ impl ClipStore {
             .iter()
             .position(|existing| !item.key.is_empty() && existing.key == item.key)
         {
+            let stale = self.renew_payload(pos, payload);
             let next_t = now_secs_f64().max(self.newest_time() + 1e-6);
             self.items[pos].time = next_t;
             self.sort_items();
+            self.drop_spare_pictures();
             self.dirty = true;
             self.save();
+            for f in stale {
+                let _ = fs::remove_file(f);
+            }
             return true;
         }
         let Some(final_dir) = self.item_dir(&item.id) else {
@@ -790,6 +929,7 @@ impl ClipStore {
         item.time = now_secs_f64().max(self.newest_time() + 1e-6);
         self.items.insert(0, item);
         self.sort_items();
+        self.drop_spare_pictures();
         self.trim();
         self.dirty = true;
         self.save();
@@ -797,21 +937,18 @@ impl ClipStore {
     }
 
     pub fn add_text(&mut self, text: &str) -> bool {
-        self.add_text_with_html(text, None)
+        self.add_text_with(text, Vec::new())
     }
 
-    pub fn add_text_with_html(&mut self, text: &str, html: Option<&[u8]>) -> bool {
+    /// Text plus whatever else the source offered for it (`text/html`, a small picture …).
+    pub fn add_text_with(&mut self, text: &str, extras: Vec<(String, Vec<u8>)>) -> bool {
         if text.trim().is_empty() || text.len() > TEXT_CAP {
             return false;
         }
         let raw = text.as_bytes().to_vec();
         let key = content_hash(b"text", &raw);
         let mut payload = vec![("text/plain".to_string(), raw)];
-        if let Some(h) = html {
-            if !h.is_empty() && h.len() <= TEXT_CAP && payload[0].1.len() + h.len() <= ITEM_CAP {
-                payload.push(("text/html".to_string(), h.to_vec()));
-            }
-        }
+        push_extras(&mut payload, extras);
         let preview: String = text.chars().take(PREVIEW_CHARS).collect();
         let id = self.next_id();
         let item = ClipItem {
@@ -834,13 +971,42 @@ impl ClipStore {
     }
 
     pub fn add_image_png(&mut self, png_bytes: &[u8]) -> bool {
-        if png_bytes.len() < 16 || png_bytes.len() > IMAGE_CAP {
-            return false;
+        self.add_image(
+            vec![("image/png".to_string(), png_bytes.to_vec())],
+            Vec::new(),
+        )
+    }
+
+    /// A picture in one or more formats, best first, plus other data of the same copy.
+    pub fn add_image(
+        &mut self,
+        mut images: Vec<(String, Vec<u8>)>,
+        extras: Vec<(String, Vec<u8>)>,
+    ) -> bool {
+        images.retain(|(_, d)| image_dimensions(d).is_some());
+        if images.iter().map(|(_, d)| d.len()).sum::<usize>() > IMAGE_CAP {
+            images.truncate(1);
         }
-        let (w, h, thumb_png, key) = match build_thumbnail_png(png_bytes) {
-            Some(v) => v,
-            None => return false,
+        let Some((mime, first)) = images.first().filter(|(_, d)| d.len() <= IMAGE_CAP) else {
+            return false;
         };
+        // Formats without a decoder here, and pictures too big to decode, go without a preview.
+        let decoded = if mime == "image/png" {
+            build_thumbnail_png(first)
+        } else {
+            None
+        };
+        let (w, h, thumb_png, key) = match decoded {
+            Some((w, h, thumb, key)) => (w, h, Some(thumb), key),
+            None => {
+                let Some((w, h)) = image_dimensions(first) else {
+                    return false;
+                };
+                (w, h, None, content_hash(mime.as_bytes(), first))
+            }
+        };
+        let mut payload = images;
+        push_extras(&mut payload, extras);
         let id = self.next_id();
         let item = ClipItem {
             id,
@@ -858,11 +1024,7 @@ impl ClipStore {
             thumb: String::new(),
             file: String::new(),
         };
-        self.write_item(
-            item,
-            vec![("image/png".to_string(), png_bytes.to_vec())],
-            Some(&thumb_png),
-        )
+        self.write_item(item, payload, thumb_png.as_deref())
     }
 
     pub fn add_files(
@@ -896,13 +1058,7 @@ impl ClipStore {
             .collect::<Vec<_>>()
             .join("\n");
         let mut payload = vec![("text/uri-list".to_string(), uri_list.to_vec())];
-        let mut total = uri_list.len();
-        for (m, data) in extra_formats {
-            if !data.is_empty() && data.len() <= TEXT_CAP && total + data.len() <= ITEM_CAP {
-                total += data.len();
-                payload.push((m, data));
-            }
-        }
+        push_extras(&mut payload, extra_formats);
         let id = self.next_id();
         let item = ClipItem {
             id,
@@ -1368,6 +1524,108 @@ mod tests {
         let st2 = ClipStore::open(dir.clone(), 5, 10, 16);
         assert_eq!(st2.recovered, "backup");
         assert!(!st2.items.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_same_content_again_keeps_the_newest_formats() {
+        let dir = env::temp_dir().join(format!("nfua-rust-lab-store-renew-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = ClipStore::open(dir.clone(), 5, 10, 64);
+        assert!(st.add_text("abc"));
+        assert!(st.add_text_with("abc", vec![("text/html".into(), b"<b>abc</b>".to_vec())]));
+        assert_eq!(st.items.len(), 1);
+        let st2 = ClipStore::open(dir.clone(), 5, 10, 64);
+        let fmts = st2.read_formats(&st2.items[0]);
+        assert_eq!(
+            fmts,
+            vec![
+                ("text/plain".to_string(), b"abc".to_vec()),
+                ("text/html".to_string(), b"<b>abc</b>".to_vec()),
+            ]
+        );
+        // The replaced file is gone.
+        let left = fs::read_dir(st2.item_dir(&st2.items[0].id).expect("dir")).expect("read").count();
+        assert_eq!(left, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pictures_differing_in_one_pixel_are_two_items() {
+        let dir = env::temp_dir().join(format!("nfua-rust-lab-store-pix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = ClipStore::open(dir.clone(), 5, 10, 64);
+        let (w, h) = (2000u32, 1000u32);
+        let shot = |v: u8| {
+            let mut px = vec![200u8; (w * h * 4) as usize];
+            px[4 * 777] = v;
+            let mut buf = Vec::new();
+            let mut enc = png::Encoder::new(&mut buf, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut wr = enc.write_header().expect("header");
+            wr.write_image_data(&px).expect("data");
+            drop(wr);
+            buf
+        };
+        assert!(st.add_image_png(&shot(200)));
+        assert!(st.add_image_png(&shot(201)));
+        assert_eq!(st.items.len(), 2);
+        assert_eq!(st.read_formats(&st.items[0])[0].1, shot(201));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_spare_picture_formats_live_only_on_the_newest_item() {
+        let dir = env::temp_dir().join(format!("nfua-rust-lab-store-spare-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = ClipStore::open(dir.clone(), 5, 10, 64);
+        let png = make_png(40, 30, 1, 2, 3);
+        let mut bmp = b"BM".to_vec();
+        bmp.extend([0u8; 12]);
+        for v in [40u32, 40, (-30i32) as u32] {
+            bmp.extend(v.to_le_bytes());
+        }
+        assert!(st.add_image(
+            vec![("image/png".into(), png.clone()), ("image/bmp".into(), bmp.clone())],
+            vec![("text/html".into(), b"<img>".to_vec())],
+        ));
+        assert_eq!(st.items[0].formats.len(), 3);
+        assert!(st.add_text("next"));
+        let pic = &st.items[1];
+        let mimes: Vec<&str> = pic.formats.iter().map(|(m, _, _)| m.as_str()).collect();
+        assert_eq!(mimes, ["image/png", "text/html"]);
+        assert_eq!(pic.size, png.len() + 5);
+        assert_eq!(st.read_formats(pic)[0].1, png);
+        // Still complete after a reload.
+        assert_eq!(ClipStore::open(dir.clone(), 5, 10, 64).items.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_image_dimensions_and_caps() {
+        assert_eq!(image_dimensions(&make_png(12, 34, 0, 0, 0)), Some((12, 34)));
+        assert_eq!(
+            image_dimensions(b"\xff\xd8\xff\xe0\x00\x04ab\xff\xc2\x00\x11\x08\x00\x05\x00\x09"),
+            Some((9, 5))
+        );
+        assert_eq!(
+            image_dimensions(b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f\x8f\xc1\x4a\x00"),
+            Some((400, 300))
+        );
+        for bad in [&b""[..], b"BM", b"\xff\xd8", b"\xff\xd8\xff", b"RIFF", b"hello world, no picture"] {
+            assert_eq!(image_dimensions(bad), None, "{bad:?}");
+        }
+
+        let dir = env::temp_dir().join(format!("nfua-rust-lab-store-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = ClipStore::open(dir.clone(), 5, 10, 256);
+        let mut huge = make_png(4, 4, 9, 9, 9);
+        huge.resize(IMAGE_CAP, 0);
+        assert!(st.add_image_png(&huge), "64 MB is accepted");
+        huge.push(0);
+        assert!(!st.add_image_png(&huge), "more is not");
+        assert!(!st.add_image_png(b"not a picture at all, just text"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

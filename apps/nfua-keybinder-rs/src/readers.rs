@@ -6,7 +6,7 @@ use crate::catalog::{self, DesktopProgram};
 use crate::combo::{self, Mods};
 use crate::keyboard;
 use crate::model::{Binding, Conflict, SourceRef, APP, VERSION};
-use crate::{names, store, xkb};
+use crate::{names, session_keys, store, xkb};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
@@ -279,6 +279,12 @@ pub fn file_channel(channel: &str) -> (BTreeMap<String, String>, Vec<String>) {
 }
 
 pub fn read_channel() -> (BTreeMap<String, String>, String, Vec<String>) {
+    if session_keys::active() {
+        return match session_keys::all() {
+            Ok(v) => (v, "nfua-sessiond".into(), vec![session_keys::origin()]),
+            Err(e) => (BTreeMap::new(), e, vec![session_keys::origin()]),
+        };
+    }
     let mode = env::var(ENV_XFCONF)
         .unwrap_or_else(|_| "auto".into())
         .to_ascii_lowercase();
@@ -1048,7 +1054,13 @@ pub fn collect() -> CollectResult {
 
     let programs = catalog::scan_programs();
     let (values, how, files) = read_channel();
-    let xb = xfconf_bindings(&values, &programs);
+    let mut xb = xfconf_bindings(&values, &programs);
+    if session_keys::active() {
+        let origin = session_keys::origin();
+        for b in &mut xb {
+            b.where_from = b.where_from.replacen(CHANNEL, &origin, 1);
+        }
+    }
     let mut sources = Vec::new();
     sources.push(json!({
         "id": "xfconf-commands",

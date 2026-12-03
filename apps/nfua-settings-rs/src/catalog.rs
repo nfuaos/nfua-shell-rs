@@ -88,9 +88,11 @@ pub enum CustomKind {
     LanguageLive,
     KeyboardLayoutsLive,
     DefaultAppsLive,
+    DefaultAppsLock,
     NetworkStatusLive,
     SteamShaderPrecache,
     GameModeStatus,
+    SmoothGaming,
     PresetsStatus,
     TouchpadLive,
     BluetoothLive,
@@ -1712,6 +1714,8 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
         ],
         "defaultapps" | "defaultapps-filetype" | "defaultapps-protocol" => vec![
             PageItem::base("def.hdr", "Choose default apps", ItemKind::Header { desc: "Live XDG MIME defaults (gio mime / xdg-mime default). Paint is Open-with only." }),
+            PageItem::base("def.lock", "Lock Default Apps", ItemKind::Custom { kind: CustomKind::DefaultAppsLock })
+                .kw("lock default apps protect associations installer update hijack mimeapps"),
             PageItem::base("def.live", "Default applications", ItemKind::Custom { kind: CustomKind::DefaultAppsLive })
                 .kw("default apps browser text editor photo viewer file manager video player music player pdf xdg-mime"),
             PageItem::base("def.xfce", "Open Default Applications", ItemKind::Link { action: ItemAction::Spawn("xfce4-mime-settings", &[]) }),
@@ -1941,6 +1945,8 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
         ],
         "gaming-latency" => vec![
             PageItem::base("lat.hdr", "Display & Frame Pacing", ItemKind::Header { desc: "Key knobs affecting render queue depth and input latency." }),
+            PageItem::base("lat.smooth", "Smooth Gaming (Refresh - 3 FPS + VSync)", ItemKind::Custom { kind: CustomKind::SmoothGaming })
+                .kw("smooth gaming fps cap frame limit vsync tearing latency framepace pacing mailbox refresh"),
             PageItem::base("gaming.advdisp", "Advanced display settings", ItemKind::Link { action: ItemAction::OpenPage("advanced-display") }),
             PageItem::base("gaming.perfpage", "Configure CPU mitigations & ZRAM in System → Performance", ItemKind::Link { action: ItemAction::OpenPage("performance") }),
         ],

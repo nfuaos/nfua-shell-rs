@@ -20,13 +20,14 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::context_menu::{
-    save_menu_png_themed, show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem,
-    MenuMark, MenuOutcome,
+    save_menu_png_themed, show_context_menu_with_expose, show_menubar_menu_with_tick,
+    show_popup_with_tick, MenuItem, MenuMark, MenuOutcome, PopupHostEvent,
 };
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::paths;
 use nfua_common_rs::protected;
+use nfua_common_rs::session;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_LEFT, XK_RETURN,
     XK_RIGHT, XK_UP,
@@ -727,83 +728,7 @@ impl XUi {
     }
 
     fn query_app_pids(&self) -> HashSet<u32> {
-        let mut set = HashSet::new();
-        let my_pid = std::process::id();
-        if let Ok(cookie) = self.conn.get_property(
-            false,
-            self.root,
-            self.atoms.net_client_list,
-            AtomEnum::WINDOW,
-            0,
-            256,
-        ) {
-            if let Ok(reply) = cookie.reply() {
-                if let Some(wins) = reply.value32() {
-                    for w in wins {
-                        // Match C++ `xwins.cpp`: skip DESKTOP / DOCK / SPLASH / SKIP_TASKBAR windows!
-                        let mut skip = false;
-                        if let Ok(tc) = self.conn.get_property(
-                            false,
-                            w,
-                            self.atoms.net_wm_window_type,
-                            AtomEnum::ATOM,
-                            0,
-                            8,
-                        ) {
-                            if let Ok(tr) = tc.reply() {
-                                if let Some(first_ty) = tr.value32().and_then(|mut it| it.next()) {
-                                    if first_ty != self.atoms.net_wm_window_type_normal
-                                        && first_ty != self.atoms.net_wm_window_type_dialog
-                                    {
-                                        skip = true;
-                                    }
-                                }
-                            }
-                        }
-                        if skip {
-                            continue;
-                        }
-                        if let Ok(sc) = self.conn.get_property(
-                            false,
-                            w,
-                            self.atoms.net_wm_state,
-                            AtomEnum::ATOM,
-                            0,
-                            16,
-                        ) {
-                            if let Ok(sr) = sc.reply() {
-                                if let Some(mut it) = sr.value32() {
-                                    if it.any(|a| a == self.atoms.net_wm_state_skip_taskbar) {
-                                        skip = true;
-                                    }
-                                }
-                            }
-                        }
-                        if skip {
-                            continue;
-                        }
-                        if let Ok(pc) = self.conn.get_property(
-                            false,
-                            w,
-                            self.atoms.net_wm_pid,
-                            AtomEnum::CARDINAL,
-                            0,
-                            1,
-                        ) {
-                            if let Ok(pr) = pc.reply() {
-                                if let Some(pid) = pr.value32().and_then(|mut it| it.next()) {
-                                    if pid > 1 {
-                                        set.insert(pid);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        include_self_if_mapped(&mut set, self.mapped, my_pid);
-        set
+        query_app_pids_raw(&self.conn, self.root, &self.atoms, self.mapped)
     }
 
     fn map_and_paint(&mut self, tel: &Telemetry, cfg: &TaskMgrConfig, ui: &mut UiState) {
@@ -1446,25 +1371,171 @@ fn build_options_menu(cfg: &TaskMgrConfig) -> Vec<MenuItem> {
     ]
 }
 
+fn query_app_pids_raw(
+    conn: &RustConnection,
+    root: Window,
+    atoms: &XAtoms,
+    mapped: bool,
+) -> HashSet<u32> {
+    let mut set = HashSet::new();
+    let my_pid = std::process::id();
+    if let Ok(cookie) = conn.get_property(false, root, atoms.net_client_list, AtomEnum::WINDOW, 0, 256)
+    {
+        if let Ok(reply) = cookie.reply() {
+            if let Some(wins) = reply.value32() {
+                for w in wins {
+                    let mut skip = false;
+                    if let Ok(tc) =
+                        conn.get_property(false, w, atoms.net_wm_window_type, AtomEnum::ATOM, 0, 8)
+                    {
+                        if let Ok(tr) = tc.reply() {
+                            if let Some(first_ty) = tr.value32().and_then(|mut it| it.next()) {
+                                if first_ty != atoms.net_wm_window_type_normal
+                                    && first_ty != atoms.net_wm_window_type_dialog
+                                {
+                                    skip = true;
+                                }
+                            }
+                        }
+                    }
+                    if skip {
+                        continue;
+                    }
+                    if let Ok(sc) =
+                        conn.get_property(false, w, atoms.net_wm_state, AtomEnum::ATOM, 0, 16)
+                    {
+                        if let Ok(sr) = sc.reply() {
+                            if let Some(mut it) = sr.value32() {
+                                if it.any(|a| a == atoms.net_wm_state_skip_taskbar) {
+                                    skip = true;
+                                }
+                            }
+                        }
+                    }
+                    if skip {
+                        continue;
+                    }
+                    if let Ok(pc) =
+                        conn.get_property(false, w, atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1)
+                    {
+                        if let Ok(pr) = pc.reply() {
+                            if let Some(pid) = pr.value32().and_then(|mut it| it.next()) {
+                                if pid > 1 {
+                                    set.insert(pid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    include_self_if_mapped(&mut set, mapped, my_pid);
+    set
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tick_live_host_during_popup(
+    conn: &RustConnection,
+    root: Window,
+    win: Window,
+    gc: u32,
+    depth: u8,
+    scale: f32,
+    width: u32,
+    height: u32,
+    atoms: &XAtoms,
+    mapped: bool,
+    surf: &mut ShmSurface,
+    hits: &mut Vec<HitRect>,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    tel: &mut Telemetry,
+    cfg: &TaskMgrConfig,
+    ui: &mut UiState,
+    last_tick: &mut Instant,
+    tray_handle: &mut Option<TrayHandle>,
+) {
+    if cfg.speed == 3 {
+        return;
+    }
+    let tick_iv = Duration::from_millis(cfg.interval_ms());
+    if last_tick.elapsed() < tick_iv {
+        return;
+    }
+    *last_tick = Instant::now();
+    let ap = query_app_pids_raw(conn, root, atoms, mapped);
+    tel.sample_sys(true, Some(&ap));
+    let w = width.max(160);
+    let h = height.max(110);
+    surf.ensure_size(conn, w, h);
+    *hits = render_frame(surf, text, icons, tel, cfg, ui, scale);
+    let _ = surf.present(conn, win, gc, depth);
+    let _ = conn.flush();
+    if let Some(ref mut tr) = tray_handle {
+        let samples = tel.cpu_hist.slice_last(32);
+        tr.update(tel.cpu_pct, &samples, &tray_tooltip(tel));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_menu_on_xui(
     xui: &mut XUi,
     items: &[MenuItem],
     root_x: i32,
     root_y: i32,
-    light: bool,
+    tel: &mut Telemetry,
+    cfg: &TaskMgrConfig,
+    ui: &mut UiState,
+    last_tick: &mut Instant,
+    tray_handle: &mut Option<TrayHandle>,
 ) -> Option<String> {
+    let light = cfg.effective_light();
     let conn = &xui.conn;
     let screen_num = xui.screen_num;
     let win = xui.win;
+    let root = xui.root;
     let gc = xui.gc;
     let depth = xui.depth;
     let scale = xui.scale;
-    let surf = &xui.surf;
-    let mut on_expose = || {
-        let _ = surf.present(conn, win, gc, depth);
-        let _ = conn.flush();
+    let width = xui.width;
+    let height = xui.height;
+    let atoms = &xui.atoms;
+    let mapped = xui.mapped;
+    let surf = &mut xui.surf;
+    let hits = &mut xui.hits;
+    let mut on_host_event = |ev: PopupHostEvent, text: &mut TextEngine, icons: &mut IconLoader| {
+        match ev {
+            PopupHostEvent::Expose => {
+                let _ = surf.present(conn, win, gc, depth);
+                let _ = conn.flush();
+            }
+            PopupHostEvent::Tick => {
+                tick_live_host_during_popup(
+                    conn,
+                    root,
+                    win,
+                    gc,
+                    depth,
+                    scale,
+                    width,
+                    height,
+                    atoms,
+                    mapped,
+                    surf,
+                    hits,
+                    text,
+                    icons,
+                    tel,
+                    cfg,
+                    ui,
+                    last_tick,
+                    tray_handle,
+                );
+            }
+        }
     };
-    show_context_menu_with_expose(
+    show_popup_with_tick(
         conn,
         screen_num,
         &mut xui.text,
@@ -1475,7 +1546,7 @@ fn show_menu_on_xui(
         scale,
         Some(Duration::from_secs(30)),
         Some(light),
-        Some(&mut on_expose),
+        Some(&mut on_host_event),
     )
 }
 
@@ -1805,17 +1876,22 @@ fn build_gpu_slot_items(cfg: &TaskMgrConfig, slot_idx: usize, video_unsplit: boo
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_gpu_slot_menu(
     xui: &mut XUi,
     slot_idx: usize,
     anchor_x: i32,
     anchor_y: i32,
+    tel: &mut Telemetry,
     cfg: &mut TaskMgrConfig,
+    ui: &mut UiState,
     video_unsplit: bool,
+    last_tick: &mut Instant,
+    tray_handle: &mut Option<TrayHandle>,
 ) {
     let items = build_gpu_slot_items(cfg, slot_idx, video_unsplit);
     let (rx, ry) = xui.translate_to_root(anchor_x as i16, anchor_y as i16);
-    if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, cfg.effective_light()) {
+    if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
         if let Some(mid) = act.strip_prefix("gmetric_") {
             if cfg.set_gpu_slot(slot_idx, mid) {
                 cfg.save();
@@ -1855,7 +1931,7 @@ fn build_top_menu_items(menu_idx: usize, cfg: &TaskMgrConfig, ui: &UiState) -> V
 }
 
 /// Seamless menubar dropdown loop: flying over `File` / `Options` / `View` immediately switches
-/// menus with zero extra clicks via `show_menubar_menu_with_expose`!
+/// menus with zero extra clicks via `show_menubar_menu_with_tick` while live graphs keep updating!
 #[allow(clippy::too_many_arguments)]
 fn show_top_menu(
     xui: &mut XUi,
@@ -1867,6 +1943,8 @@ fn show_top_menu(
     tel: &mut Telemetry,
     saved_geom: &mut Option<(i32, i32, u32, u32)>,
     quit_flag: &mut bool,
+    last_tick: &mut Instant,
+    tray_handle: &mut Option<TrayHandle>,
 ) -> bool {
     // Collect root-space rects of `HitTarget::Menu(0..3)` (`File`, `Options`, `View`)
     let mut menubar_rects = vec![(0i32, 0i32, 0i32, 0i32); 3];
@@ -1900,15 +1978,48 @@ fn show_top_menu(
             let conn = &xui.conn;
             let screen_num = xui.screen_num;
             let win = xui.win;
+            let root = xui.root;
             let gc = xui.gc;
             let depth = xui.depth;
             let scale = xui.scale;
-            let surf = &xui.surf;
-            let mut on_expose = || {
-                let _ = surf.present(conn, win, gc, depth);
-                let _ = conn.flush();
+            let width = xui.width;
+            let height = xui.height;
+            let atoms = &xui.atoms;
+            let mapped = xui.mapped;
+            let surf = &mut xui.surf;
+            let hits = &mut xui.hits;
+            let mut on_host_event = |ev: PopupHostEvent, text: &mut TextEngine, icons: &mut IconLoader| {
+                match ev {
+                    PopupHostEvent::Expose => {
+                        let _ = surf.present(conn, win, gc, depth);
+                        let _ = conn.flush();
+                    }
+                    PopupHostEvent::Tick => {
+                        tick_live_host_during_popup(
+                            conn,
+                            root,
+                            win,
+                            gc,
+                            depth,
+                            scale,
+                            width,
+                            height,
+                            atoms,
+                            mapped,
+                            surf,
+                            hits,
+                            text,
+                            icons,
+                            tel,
+                            cfg,
+                            ui,
+                            last_tick,
+                            tray_handle,
+                        );
+                    }
+                }
             };
-            show_menubar_menu_with_expose(
+            show_menubar_menu_with_tick(
                 conn,
                 screen_num,
                 &mut xui.text,
@@ -1919,7 +2030,7 @@ fn show_top_menu(
                 scale,
                 Some(Duration::from_secs(30)),
                 Some(light),
-                Some(&mut on_expose),
+                Some(&mut on_host_event),
                 &menubar_rects,
                 cur_idx,
             )
@@ -2046,10 +2157,20 @@ fn show_top_menu(
     true
 }
 
-fn show_span_menu(xui: &mut XUi, ax: i32, ay: i32, cfg: &mut TaskMgrConfig) {
+#[allow(clippy::too_many_arguments)]
+fn show_span_menu(
+    xui: &mut XUi,
+    ax: i32,
+    ay: i32,
+    tel: &mut Telemetry,
+    cfg: &mut TaskMgrConfig,
+    ui: &mut UiState,
+    last_tick: &mut Instant,
+    tray_handle: &mut Option<TrayHandle>,
+) {
     let items = build_span_items(cfg.span, "");
     let (rx, ry) = xui.translate_to_root(ax as i16, (ay - 120).max(0) as i16);
-    if let Some(v) = show_menu_on_xui(xui, &items, rx, ry, cfg.effective_light()) {
+    if let Some(v) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
         if let Ok(n) = v.parse::<usize>() {
             cfg.span = normalize_span(n);
             cfg.save();
@@ -2057,7 +2178,17 @@ fn show_span_menu(xui: &mut XUi, ax: i32, ay: i32, cfg: &mut TaskMgrConfig) {
     }
 }
 
-fn show_speed_menu(xui: &mut XUi, ax: i32, ay: i32, cfg: &mut TaskMgrConfig) {
+#[allow(clippy::too_many_arguments)]
+fn show_speed_menu(
+    xui: &mut XUi,
+    ax: i32,
+    ay: i32,
+    tel: &mut Telemetry,
+    cfg: &mut TaskMgrConfig,
+    ui: &mut UiState,
+    last_tick: &mut Instant,
+    tray_handle: &mut Option<TrayHandle>,
+) {
     let items = vec![
         MenuItem::action("4", "Ultra High (10x / 0.1s)").with_mark(if cfg.speed == 4 { MenuMark::Radio } else { MenuMark::None }),
         MenuItem::action("0", "High (2x / 0.5s)").with_mark(if cfg.speed == 0 { MenuMark::Radio } else { MenuMark::None }),
@@ -2066,7 +2197,7 @@ fn show_speed_menu(xui: &mut XUi, ax: i32, ay: i32, cfg: &mut TaskMgrConfig) {
         MenuItem::action("3", "Paused").with_mark(if cfg.speed == 3 { MenuMark::Radio } else { MenuMark::None }),
     ];
     let (rx, ry) = xui.translate_to_root(ax as i16, (ay - 125).max(0) as i16);
-    if let Some(v) = show_menu_on_xui(xui, &items, rx, ry, cfg.effective_light()) {
+    if let Some(v) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
         if let Ok(n) = v.parse::<usize>() {
             cfg.speed = n.min(4);
             cfg.save();
@@ -2082,6 +2213,8 @@ fn show_tab_context_menu(
     cfg: &mut TaskMgrConfig,
     ui: &mut UiState,
     saved_geom: &mut Option<(i32, i32, u32, u32)>,
+    last_tick: &mut Instant,
+    tray_handle: &mut Option<TrayHandle>,
 ) {
     let light = cfg.effective_light();
     match ctx {
@@ -2142,7 +2275,7 @@ fn show_tab_context_menu(
             items.push(MenuItem::action("search_online", "Search online"));
             items.push(MenuItem::action("copy_cmd", "Copy path/command"));
             items.push(MenuItem::action("properties", "Properties"));
-            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, light) {
+            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
                     "toggle_expand" => {
                         if let Some(k) = group_key {
@@ -2269,7 +2402,7 @@ fn show_tab_context_menu(
                 MenuItem::Separator,
                 MenuItem::action("toggle_kthreads", "Show kernel threads").with_mark(chk(ui.show_kernel_threads)),
             ];
-            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, light) {
+            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
                     "end_task" => { confirm_and_end_pid(xui, tel, cfg, pid, false, false); }
                     "end_tree" => { confirm_and_end_pid(xui, tel, cfg, pid, false, true); }
@@ -2369,7 +2502,7 @@ fn show_tab_context_menu(
                 MenuItem::action("search_online", "Search online"),
                 MenuItem::action("copy_name", "Copy name"),
             ];
-            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, light) {
+            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
                     "svc_start" | "svc_stop" | "svc_restart" => {
                         let verb = match act.as_str() {
@@ -2448,7 +2581,7 @@ fn show_tab_context_menu(
                 MenuItem::action("delete_hist", "Delete usage history"),
                 MenuItem::action("copy_name", "Copy"),
             ];
-            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, light) {
+            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
                     "switch_to" => {
                         if let Some(pid) = running_pid {
@@ -2486,7 +2619,7 @@ fn show_tab_context_menu(
                 MenuItem::action("search_online", "Search online"),
                 MenuItem::action("props", "Properties"),
             ];
-            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, light) {
+            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
                     "toggle" => { tel.toggle_startup(idx); }
                     "open_loc" => open_file_location(&st.path.to_string_lossy()),
@@ -2552,7 +2685,7 @@ fn show_tab_context_menu(
                         .with_enabled(uid == my_uid),
                 );
             }
-            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, light) {
+            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
                     "toggle_user" => {
                         if !ui.expanded_users.remove(&uid) {
@@ -2606,12 +2739,7 @@ fn show_tab_context_menu(
                                     },
                                 );
                                 if confirmed {
-                                    let _ = Command::new("xfce4-session-logout")
-                                        .arg("--logout")
-                                        .stdin(std::process::Stdio::null())
-                                        .stdout(std::process::Stdio::null())
-                                        .stderr(std::process::Stdio::null())
-                                        .spawn();
+                                    let _ = session::leave_session(session::Leave::Logout);
                                 }
                             }
                         }
@@ -2659,7 +2787,7 @@ fn show_tab_context_menu(
                 MenuItem::Separator,
                 MenuItem::action("reset_order", "Reset order").with_enabled(!cfg.perf_order.is_empty()),
             ];
-            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, light) {
+            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
                     "summary" => toggle_summary_view(xui, ui, tel, saved_geom),
                     "toggle_graphs" => {
@@ -2738,7 +2866,7 @@ fn show_tab_context_menu(
             }
             items.push(MenuItem::submenu("View", view_sub));
 
-            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, light) {
+            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
                     "cpu_overall" => {
                         cfg.cpu_per_core = false;
@@ -2809,7 +2937,7 @@ fn show_tab_context_menu(
                     .with_mark(if ui.summary_mode == 2 { MenuMark::Check } else { MenuMark::None }),
                 MenuItem::submenu("Graph time span", build_span_items(cfg.span, "span_")),
             ];
-            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, light) {
+            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 if let Some(mid) = act.strip_prefix("gmetric_") {
                     if cfg.set_gpu_slot(slot, mid) {
                         cfg.save();
@@ -2866,7 +2994,7 @@ fn show_tab_context_menu(
             }
             items.push(MenuItem::Separator);
             items.push(MenuItem::action("reset_cols", "Reset column widths"));
-            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, light) {
+            if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
                     "autofit_col" => {
                         if let Some(c) = col {
@@ -2977,12 +3105,17 @@ fn sync_tray(tray: &mut Option<TrayHandle>, want: bool, tel: &Telemetry) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_tray_context_menu(
     xui: &mut Option<XUi>,
     visible: bool,
     tx: i32,
     ty: i32,
+    tel: &mut Telemetry,
     cfg: &mut TaskMgrConfig,
+    ui: &mut UiState,
+    last_tick: &mut Instant,
+    tray_handle: &mut Option<TrayHandle>,
 ) -> Option<String> {
     let items = vec![
         MenuItem::action(
@@ -2996,7 +3129,7 @@ fn show_tray_context_menu(
     ];
     let light = cfg.effective_light();
     if let Some(ref mut x) = xui {
-        return show_menu_on_xui(x, &items, tx, ty, light);
+        return show_menu_on_xui(x, &items, tx, ty, tel, cfg, ui, last_tick, tray_handle);
     }
     // Hidden daemon: open a transient X11 connection for the tray context menu, then drop & trim.
     let Ok((conn, screen_num)) = x11rb::connect(None) else {
@@ -3230,37 +3363,49 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
         let mut need_aff_shot: Option<(u32, PathBuf)> = None;
         let mut need_props_shot: Option<(u32, PathBuf)> = None;
 
-        if let Some(ref tr) = tray_handle {
-            for ev in tr.poll_events() {
-                match ev {
-                    TrayEvent::Activate => {
-                        if visible && cfg.keep_running {
-                            need_hide = true;
-                        } else {
-                            need_show = true;
-                        }
+        let tray_events: Vec<TrayEvent> = tray_handle
+            .as_ref()
+            .map(|tr| tr.poll_events())
+            .unwrap_or_default();
+        for ev in tray_events {
+            match ev {
+                TrayEvent::Activate => {
+                    if visible && cfg.keep_running {
+                        need_hide = true;
+                    } else {
+                        need_show = true;
                     }
-                    TrayEvent::ContextMenu(tx, ty) => {
-                        if let Some(act) = show_tray_context_menu(&mut xui, visible, tx, ty, &mut cfg) {
-                            match act.as_str() {
-                                "toggle_show" => {
-                                    if visible {
-                                        need_hide = true;
-                                    } else {
-                                        need_show = true;
-                                    }
+                }
+                TrayEvent::ContextMenu(tx, ty) => {
+                    if let Some(act) = show_tray_context_menu(
+                        &mut xui,
+                        visible,
+                        tx,
+                        ty,
+                        &mut tel,
+                        &mut cfg,
+                        &mut ui,
+                        &mut last_tick,
+                        &mut tray_handle,
+                    ) {
+                        match act.as_str() {
+                            "toggle_show" => {
+                                if visible {
+                                    need_hide = true;
+                                } else {
+                                    need_show = true;
                                 }
-                                "always_on_top" => {
-                                    cfg.always_on_top = !cfg.always_on_top;
-                                    if let Some(ref x) = xui {
-                                        x.apply_always_on_top(cfg.always_on_top);
-                                    }
-                                    cfg.save();
-                                    dirty = true;
-                                }
-                                "quit" => quit = true,
-                                _ => {}
                             }
+                            "always_on_top" => {
+                                cfg.always_on_top = !cfg.always_on_top;
+                                if let Some(ref x) = xui {
+                                    x.apply_always_on_top(cfg.always_on_top);
+                                }
+                                cfg.save();
+                                dirty = true;
+                            }
+                            "quit" => quit = true,
+                            _ => {}
                         }
                     }
                 }
@@ -4251,20 +4396,32 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
 
             if let Some((idx, ax, ay)) = deferred_menu {
                 if let Some(ref mut x) = xui {
-                    show_top_menu(x, idx, ax, ay, &mut cfg, &mut ui, &mut tel, &mut saved_summary_geom, &mut quit);
+                    show_top_menu(
+                        x,
+                        idx,
+                        ax,
+                        ay,
+                        &mut cfg,
+                        &mut ui,
+                        &mut tel,
+                        &mut saved_summary_geom,
+                        &mut quit,
+                        &mut last_tick,
+                        &mut tray_handle,
+                    );
                     sync_tray(&mut tray_handle, tray_allowed && cfg.tray_icon, &tel);
                     dirty = true;
                 }
             }
             if let Some((ax, ay)) = deferred_span {
                 if let Some(ref mut x) = xui {
-                    show_span_menu(x, ax, ay, &mut cfg);
+                    show_span_menu(x, ax, ay, &mut tel, &mut cfg, &mut ui, &mut last_tick, &mut tray_handle);
                     dirty = true;
                 }
             }
             if let Some((ax, ay)) = deferred_speed {
                 if let Some(ref mut x) = xui {
-                    show_speed_menu(x, ax, ay, &mut cfg);
+                    show_speed_menu(x, ax, ay, &mut tel, &mut cfg, &mut ui, &mut last_tick, &mut tray_handle);
                     dirty = true;
                 }
             }
@@ -4274,13 +4431,33 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                         PerfItem::Gpu(gi) => tel.gpus.get(gi).is_some_and(|g| g.sample.video_unsplit),
                         _ => false,
                     };
-                    show_gpu_slot_menu(x, slot, ax, ay, &mut cfg, video_unsplit);
+                    show_gpu_slot_menu(
+                        x,
+                        slot,
+                        ax,
+                        ay,
+                        &mut tel,
+                        &mut cfg,
+                        &mut ui,
+                        video_unsplit,
+                        &mut last_tick,
+                        &mut tray_handle,
+                    );
                     dirty = true;
                 }
             }
             if let Some(ctx) = deferred_ctx {
                 if let Some(ref mut x) = xui {
-                    show_tab_context_menu(x, ctx, &mut tel, &mut cfg, &mut ui, &mut saved_summary_geom);
+                    show_tab_context_menu(
+                        x,
+                        ctx,
+                        &mut tel,
+                        &mut cfg,
+                        &mut ui,
+                        &mut saved_summary_geom,
+                        &mut last_tick,
+                        &mut tray_handle,
+                    );
                     dirty = true;
                 }
             }

@@ -1224,18 +1224,7 @@ pub fn doctor_checks(ctx: &ShellContext, installed: bool) -> Vec<DoctorCheck> {
     }
 
     // Live Xfce hotkeys
-    let (rc_hk, out_hk, _) = run_cmd(
-        &[
-            "xfconf-query".into(),
-            "-c".into(),
-            "xfce4-keyboard-shortcuts".into(),
-            "-l".into(),
-            "-v".into(),
-        ],
-        10.0,
-        None,
-        None,
-    );
+    let (rc_hk, out_hk) = live_shortcuts();
     let parse_xfconf_keys = |prefix: &str| -> Vec<(String, String)> {
         out_hk
             .lines()
@@ -2598,6 +2587,7 @@ fn hotkeys_overlay_check(ctx: &ShellContext) -> (Vec<String>, String) {
         .map(|a| a.as_slice())
         .unwrap_or(&[]);
     let mut bad = Vec::new();
+    let (_, shortcuts) = live_shortcuts();
     for c in cmds {
         let Some(co) = c.as_object() else { continue };
         let path = co.get("path").and_then(JsonValue::as_str).unwrap_or("");
@@ -2607,29 +2597,18 @@ fn hotkeys_overlay_check(ctx: &ShellContext) -> (Vec<String>, String) {
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or(path);
-        let (rc, live_out, _) = run_cmd(
-            &[
-                "xfconf-query".into(),
-                "-c".into(),
-                "xfce4-keyboard-shortcuts".into(),
-                "-p".into(),
-                path.into(),
-            ],
-            5.0,
-            None,
-            None,
-        );
-        if rc != Some(0) {
+        let live_out = shortcut_at(&shortcuts, path);
+        if live_out.is_none() {
             bad.push(format!(
                 "{} ({}): not in the live channel",
                 keys,
                 cmd_s.chars().take(60).collect::<String>()
             ));
-        } else if live_out.trim() != cmd_s {
+        } else if live_out != Some(cmd_s) {
             bad.push(format!(
                 "{}: live '{}', overlay '{}'",
                 keys,
-                live_out.trim().chars().take(50).collect::<String>(),
+                live_out.unwrap_or("").chars().take(50).collect::<String>(),
                 cmd_s.chars().take(50).collect::<String>()
             ));
         }
@@ -3351,9 +3330,51 @@ fn filedialog_checks(ctx: &ShellContext) -> Vec<(String, Vec<String>, String, St
     res
 }
 
+/// The shortcuts in force, as `path value` lines: from the hotkey list of the own session, else from the
+/// settings service of the other desktop (which must not be started while the own session runs).
+fn live_shortcuts() -> (Option<i32>, String) {
+    if nfua_common_rs::session::sessiond_running() {
+        let file = nfua_common_rs::paths::xdg_base(nfua_common_rs::paths::XdgKind::Config)
+            .join("nfua/session/hotkeys.json");
+        if let Ok(text) = fs::read_to_string(file) {
+            return match hotkey_lines(&text) {
+                Some(lines) => (Some(0), lines),
+                None => (Some(1), String::new()),
+            };
+        }
+    }
+    let argv = ["xfconf-query", "-c", "xfce4-keyboard-shortcuts", "-l", "-v"].map(String::from);
+    let (rc, out, _) = run_cmd(&argv, 10.0, None, None);
+    (rc, out)
+}
+
+/// `hotkeys.json` as the lines [`live_shortcuts`] promises.
+pub fn hotkey_lines(json_text: &str) -> Option<String> {
+    let list: Vec<JsonValue> = serde_json::from_str(json_text).ok()?;
+    let mut out = String::from("/commands/custom/override true\n");
+    for h in &list {
+        let text = |k: &str| h.get(k).and_then(JsonValue::as_str);
+        if let (Some(accel), Some(command), true) =
+            (text("accel"), text("command"), h.get("enabled") != Some(&JsonValue::Bool(false)))
+        {
+            out.push_str(&format!("/commands/custom/{accel} {command}\n"));
+        }
+    }
+    Some(out)
+}
+
+/// Value of one path in those lines.
+pub fn shortcut_at<'a>(lines: &'a str, path: &str) -> Option<&'a str> {
+    lines.lines().find_map(|l| {
+        let (p, v) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
+        (p == path).then(|| v.trim())
+    })
+}
+
 fn real_agents(ctx: &ShellContext, real: &[String]) -> BTreeSet<i32> {
     let mut pids = BTreeSet::new();
     let mut panel_names: Vec<String> = vec![
+        "nfua-wm".into(),
         "xfwm4".into(),
         "xfsettingsd".into(),
         "xfce4-panel".into(),

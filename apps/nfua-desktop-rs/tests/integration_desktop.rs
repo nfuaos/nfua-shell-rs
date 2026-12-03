@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::ipc::{self, AskResult};
-use nfua_common_rs::shm_surface::{PhysicalKeys, XK_DELETE, XK_RETURN};
+use nfua_common_rs::shm_surface::{PhysicalKeys, XK_DELETE, XK_ESCAPE, XK_RETURN};
 use serde_json::{json, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -528,14 +528,38 @@ fn test_desktop_xtest_interactive_drag_marquee_rename_altc_copy_delete() {
         "Ctrl+C / Ctrl+V should paste Beta (2).txt on fenced temp Desktop"
     );
 
-    // 7. Press Delete on Beta.txt -> moves it to fenced temp Trash!
+    // 7. Press Delete on Beta.txt -> shows Recycle Bin confirmation dialog first!
+    // Cancelling with Escape leaves Beta.txt untouched; confirming with Return moves it to Trash.
     let kc_del = pkeys.code_for_keysym(XK_DELETE).unwrap();
+    let kc_esc = pkeys.code_for_keysym(XK_ESCAPE).unwrap();
+    let kc_ret = pkeys.code_for_keysym(XK_RETURN).unwrap();
     xtest_tap_key(&conn, root, kc_del);
     std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        desk_dir.join("Beta.txt").exists(),
+        "Delete key must ask for confirmation before moving Beta.txt to Trash"
+    );
+    xtest_tap_key(&conn, root, kc_esc);
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        desk_dir.join("Beta.txt").exists(),
+        "Cancelling Recycle Bin dialog with Escape must keep Beta.txt"
+    );
+
+    // Re-focus desktop window (bare Xvfb has no WM to restore focus after modal closes)
+    let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, desk_win, x11rb::CURRENT_TIME);
+    let _ = conn.sync();
+    xtest_tap_key(&conn, root, kc_del);
+    std::thread::sleep(Duration::from_millis(120));
+    xtest_tap_key(&conn, root, kc_ret);
+    let t_del = Instant::now();
+    while desk_dir.join("Beta.txt").exists() && t_del.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(30));
+    }
     assert!(!desk_dir.join("Beta.txt").exists());
     assert!(
         env.data.join("Trash").join("files").join("Beta.txt").is_file(),
-        "Delete key should move Beta.txt into fenced temp Trash/files"
+        "Confirming Delete dialog should move Beta.txt into fenced temp Trash/files"
     );
 
     assert_eq!(

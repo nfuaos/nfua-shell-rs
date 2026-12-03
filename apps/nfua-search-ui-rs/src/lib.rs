@@ -1140,6 +1140,12 @@ impl FlyoutApp {
                 };
                 self.rebuild_actions();
             }
+            "desktop_shortcut" => {
+                ok = self.launcher.create_desktop_shortcut(&it);
+            }
+            "uninstall" => {
+                ok = self.launcher.uninstall_app(&it);
+            }
             other if other.starts_with("jump:") => {
                 if let Ok(idx) = other[5..].parse::<usize>() {
                     if let Some(ja) = it.actions.get(idx) {

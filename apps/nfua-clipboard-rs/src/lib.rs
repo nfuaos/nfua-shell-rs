@@ -1,7 +1,8 @@
 //! `nfua-clipboard-rs`: 1:1 Drop-in Rust XFixes Clipboard History Manager & Searchable Flyout.
 //!
 //! - Zero-polling X11 `XFixesSelectSelectionInput` clipboard monitor + clipboard survival
-//!   (reclaims `CLIPBOARD` with newest non-secret item when the original owner exits).
+//!   (reclaims `CLIPBOARD` with the newest non-secret item when the original owner exits: text +
+//!   HTML, pictures up to 64 MB and file lists, byte for byte, with `INCR` in both directions).
 //! - 100% disk-format compatible with `nfua-clipboard/store.py` (`~/.local/share/nfua/clipboard/`
 //!   `index.json`, `.bak`, `data/<id>/f<n>`, `data/<id>/thumb.png`, restorable `cleared/`).
 //! - 1:1 `popup.py` Dark/Light geometry (`360x520` max logical px, dynamic height, rounded cards,
@@ -9,13 +10,15 @@
 //!   hints, thin/wide draggable scrollbar, live Latin + Ukrainian Cyrillic filter).
 //! - Zero-flicker MIT-SHM (`BackPixmap::NONE` + `ShmSurface::present`), immediate SHM & cache
 //!   release + `malloc_trim(0)` on hide (`< 6 MB` RSS when hidden).
-//! - Shared `nfua_common_rs` toolkit: `window_geom`, `xcursor`, `wheel`, `clipboard`, `dialogs`,
+//! - Shared `nfua_common_rs` toolkit: `window_geom`, `xcursor`, `wheel`, `dialogs`,
 //!   `context_menu`, `x11` RAII `KeyboardGrabGuard` + `PointerGrabGuard`, fail-closed `lockwatch`.
 
+mod capture;
 mod emoji;
 mod emoji_data;
 mod placement;
 mod render;
+mod selection;
 mod store;
 mod tray;
 
@@ -28,7 +31,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
-use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem};
 use nfua_common_rs::dialogs::{self, AboutInfo};
@@ -67,6 +69,7 @@ use crate::render::{
     render_popup, sc, FilterTab, HitTarget, PopupLayout, RenderState, ThumbCache, DRAG_START,
     HEAD_H, POPUP_W,
 };
+use crate::selection::Selection;
 use crate::store::{ClipStore, ItemKind};
 use crate::tray::{ClipboardBusSnapshot, ClipboardTray, TrayAction};
 
@@ -218,14 +221,10 @@ fn rss_kb() -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Extra X11 Atoms beyond ClipboardManager (secrets, cut, window type)
+// X11 atoms for window lookups
 // ---------------------------------------------------------------------------
 
 struct ExtraAtoms {
-    secret_hint: Atom,
-    secret_hint_app: Atom,
-    kde_cut: Atom,
-    gnome_copied: Atom,
     net_active_window: Atom,
     net_wm_window_type: Atom,
     net_wm_window_type_desktop: Atom,
@@ -241,10 +240,6 @@ impl ExtraAtoms {
                 .map_err(|e| format!("{e}"))
         };
         Ok(Self {
-            secret_hint: intern(b"x-kde-passwordManagerHint")?,
-            secret_hint_app: intern(b"application/x-kde-passwordManagerHint")?,
-            kde_cut: intern(b"application/x-kde-cutselection")?,
-            gnome_copied: intern(b"x-special/gnome-copied-files")?,
             net_active_window: intern(b"_NET_ACTIVE_WINDOW")?,
             net_wm_window_type: intern(b"_NET_WM_WINDOW_TYPE")?,
             net_wm_window_type_desktop: intern(b"_NET_WM_WINDOW_TYPE_DESKTOP")?,
@@ -278,21 +273,6 @@ fn focused_wm_classes(conn: &RustConnection, root: Window, active_atom: Atom) ->
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn read_clipboard_targets(
-    conn: &RustConnection,
-    win: Window,
-    clip: &ClipboardManager,
-) -> Vec<Atom> {
-    let Some(bytes) = clip.read_target(conn, win, false, clip.targets, Duration::from_millis(220))
-    else {
-        return Vec::new();
-    };
-    bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
 }
 
 fn any_release_key_held(conn: &RustConnection, phys: &PhysicalKeys) -> bool {
@@ -585,80 +565,6 @@ struct FlyoutState {
     layout: PopupLayout,
 }
 
-fn load_item_into_clipboard(
-    conn: &RustConnection,
-    owner_win: Window,
-    clip: &mut ClipboardManager,
-    store: &ClipStore,
-    idx: usize,
-    plain: bool,
-) -> bool {
-    let Some(it) = store.items.get(idx) else {
-        return false;
-    };
-    if plain {
-        if let Some(txt) = store.read_plain_text(it) {
-            clip.set_text(conn, owner_win, txt);
-            return true;
-        }
-    }
-    let fmts = store.read_formats(it);
-    if fmts.is_empty() {
-        return false;
-    }
-    match it.kind {
-        ItemKind::Image => {
-            if let Some((_, png)) = fmts.iter().find(|(m, _)| m == "image/png") {
-                clip.set_png(conn, owner_win, png.clone());
-                return true;
-            }
-            if let Some((_, bytes)) = fmts.iter().find(|(m, _)| m.starts_with("image/")) {
-                clip.set_png(conn, owner_win, bytes.clone());
-                return true;
-            }
-            false
-        }
-        ItemKind::Files => {
-            if let Some((_, uris)) = fmts.iter().find(|(m, _)| m == "text/uri-list") {
-                let s = String::from_utf8_lossy(uris).into_owned();
-                clip.set_uri_list(conn, owner_win, s);
-                return true;
-            }
-            if let Some(txt) = store.read_plain_text(it) {
-                clip.set_text(conn, owner_win, txt);
-                return true;
-            }
-            false
-        }
-        ItemKind::Text => {
-            let plain_txt = fmts
-                .iter()
-                .find(|(m, _)| m == "text/plain")
-                .map(|(_, b)| String::from_utf8_lossy(b).into_owned());
-            let html_txt = fmts
-                .iter()
-                .find(|(m, _)| m == "text/html")
-                .map(|(_, b)| String::from_utf8_lossy(b).into_owned());
-            match (plain_txt, html_txt) {
-                (Some(p), Some(h)) => {
-                    clip.set_rich(conn, owner_win, p, h);
-                    true
-                }
-                (Some(p), None) => {
-                    clip.set_text(conn, owner_win, p);
-                    true
-                }
-                (None, Some(h)) => {
-                    let stripped = store::strip_html_plain(&h);
-                    clip.set_rich(conn, owner_win, stripped, h);
-                    true
-                }
-                (None, None) => false,
-            }
-        }
-    }
-}
-
 fn send_xtest_paste(
     conn: &RustConnection,
     root: Window,
@@ -699,8 +605,7 @@ fn send_xtest_paste(
 fn capture_from_clipboard(
     conn: &RustConnection,
     root: Window,
-    owner_win: Window,
-    clip: &ClipboardManager,
+    clip: &mut Selection,
     extra: &ExtraAtoms,
     store: &mut ClipStore,
     settings: &Map<String, Value>,
@@ -722,95 +627,7 @@ fn capture_from_clipboard(
         }
     }
 
-    let targets = read_clipboard_targets(conn, owner_win, clip);
-    // Secret password-manager skip (cannot be turned off)
-    for hint_atom in [extra.secret_hint, extra.secret_hint_app] {
-        if targets.contains(&hint_atom) {
-            if let Some(val) = clip.read_target(conn, owner_win, false, hint_atom, Duration::from_millis(150)) {
-                let s = String::from_utf8_lossy(&val);
-                if s.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0')
-                    .eq_ignore_ascii_case("secret")
-                {
-                    return false;
-                }
-            }
-        }
-    }
-
-    // 1. Files (`text/uri-list` of `file://` URIs)
-    if targets.contains(&clip.text_uri_list) {
-        if let Some(uri_bytes) = clip.read_target(
-            conn,
-            owner_win,
-            false,
-            clip.text_uri_list,
-            Duration::from_millis(300),
-        ) {
-            let mut extra_fmts = Vec::new();
-            let mut cut = false;
-            if targets.contains(&extra.kde_cut) {
-                if let Some(v) =
-                    clip.read_target(conn, owner_win, false, extra.kde_cut, Duration::from_millis(120))
-                {
-                    if String::from_utf8_lossy(&v).trim() == "1" {
-                        cut = true;
-                    }
-                    extra_fmts.push(("application/x-kde-cutselection".into(), v));
-                }
-            }
-            if targets.contains(&extra.gnome_copied) {
-                if let Some(v) = clip.read_target(
-                    conn,
-                    owner_win,
-                    false,
-                    extra.gnome_copied,
-                    Duration::from_millis(120),
-                ) {
-                    if v.starts_with(b"cut") {
-                        cut = true;
-                    }
-                    extra_fmts.push(("x-special/gnome-copied-files".into(), v));
-                }
-            }
-            if store.add_files(&uri_bytes, cut, extra_fmts) {
-                return true;
-            }
-        }
-    }
-
-    // 2. Text (`UTF8_STRING` / `text/plain;charset=utf-8` / `text/plain` / `STRING`, optional `text/html`)
-    let has_text_target = targets.is_empty()
-        || targets.contains(&clip.utf8_string)
-        || targets.contains(&clip.text_plain_utf8)
-        || targets.contains(&clip.text_plain)
-        || targets.contains(&Atom::from(AtomEnum::STRING));
-    if has_text_target {
-        if let Some(txt) = clip.read_text(conn, owner_win, false, Duration::from_millis(450)) {
-            if !txt.trim().is_empty() {
-                let html = if targets.contains(&clip.text_html) {
-                    clip.read_target(conn, owner_win, false, clip.text_html, Duration::from_millis(250))
-                } else {
-                    None
-                };
-                return store.add_text_with_html(&txt, html.as_deref());
-            }
-        }
-    }
-
-    // 3. PNG image (`image/png`)
-    if targets.contains(&clip.image_png) {
-        if let Some(png_bytes) = clip.read_target(
-            conn,
-            owner_win,
-            false,
-            clip.image_png,
-            Duration::from_millis(1200),
-        ) {
-            return store.add_image_png(&png_bytes);
-        }
-    }
-
-    false
+    capture::capture(conn, clip, store)
 }
 
 fn show_about(
@@ -968,13 +785,6 @@ fn run_runtime(
     let root = screen.root;
     let depth = screen.root_depth;
 
-    let mut clip = match ClipboardManager::new(&conn) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("nfua-clipboard: clipboard atoms: {e}");
-            return 1;
-        }
-    };
     let extra = match ExtraAtoms::intern(&conn) {
         Ok(a) => a,
         Err(e) => {
@@ -982,21 +792,6 @@ fn run_runtime(
             return 1;
         }
     };
-
-    if !standalone {
-        let _ = xfixes::query_version(&conn, 5, 0)
-            .ok()
-            .and_then(|c| c.reply().ok());
-        let _ = xfixes::select_selection_input(
-            &conn,
-            root,
-            clip.clipboard,
-            SelectionEventMask::SET_SELECTION_OWNER
-                | SelectionEventMask::SELECTION_WINDOW_DESTROY
-                | SelectionEventMask::SELECTION_CLIENT_CLOSE,
-        );
-        let _ = conn.flush();
-    }
 
     let scale = detect_scale_strict(Some(&conn), screen_num);
     let phys_keys = PhysicalKeys::from_connection(&conn);
@@ -1061,6 +856,28 @@ fn run_runtime(
             return 1;
         }
     };
+
+    let mut clip = match Selection::new(&conn, owner_win) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("nfua-clipboard: clipboard atoms: {e}");
+            return 1;
+        }
+    };
+    if !standalone {
+        let _ = xfixes::query_version(&conn, 5, 0)
+            .ok()
+            .and_then(|c| c.reply().ok());
+        let _ = xfixes::select_selection_input(
+            &conn,
+            root,
+            clip.clipboard,
+            SelectionEventMask::SET_SELECTION_OWNER
+                | SelectionEventMask::SELECTION_WINDOW_DESTROY
+                | SelectionEventMask::SELECTION_CLIENT_CLOSE,
+        );
+        let _ = conn.flush();
+    }
 
     let mut server = if standalone {
         None
@@ -1633,7 +1450,7 @@ fn run_runtime(
 
     let activate_emoji_item = |idx: usize,
                                conn: &RustConnection,
-                               clip: &mut ClipboardManager,
+                               clip: &mut Selection,
                                emoji_st: &mut EmojiPickerState,
                                surface: &mut ShmSurface,
                                thumbs: &mut ThumbCache,
@@ -1646,7 +1463,7 @@ fn run_runtime(
         };
         emoji_st.remember(&chosen);
         let target = st.prev_window;
-        clip.set_text(conn, owner_win, chosen);
+        clip.own_text(conn, chosen);
         hide_popup(conn, surface, thumbs, icons, cursors, grabs, st);
         if send_xtest_paste(
             conn,
@@ -1669,7 +1486,7 @@ fn run_runtime(
     let activate_card = |card_idx: usize,
                          plain: bool,
                          conn: &RustConnection,
-                         clip: &mut ClipboardManager,
+                         clip: &mut Selection,
                          store: &mut ClipStore,
                          surface: &mut ShmSurface,
                          thumbs: &mut ThumbCache,
@@ -1681,7 +1498,15 @@ fn run_runtime(
             return;
         };
         let item_idx = card.item_idx;
-        let ok = load_item_into_clipboard(conn, owner_win, clip, store, item_idx, plain);
+        let ok = capture::offer_item(
+            conn,
+            clip,
+            store,
+            item_idx,
+            plain,
+            false,
+            x11rb::CURRENT_TIME,
+        );
         let target = st.prev_window;
         hide_popup(conn, surface, thumbs, icons, cursors, grabs, st);
         if !ok {
@@ -1709,32 +1534,31 @@ fn run_runtime(
         let mut keep_top_on_rebuild = false;
         let mut quit_after = false;
 
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = clip.next_event(&conn) {
             match ev {
                 Event::XfixesSelectionNotify(sn) if sn.selection == clip.clipboard => {
                     if sn.owner == owner_win {
+                        clip.note_owned_since(sn.selection_timestamp);
                         continue;
                     }
+                    // An explicit "clear clipboard" suppresses exactly one takeover.
+                    let no_restore =
+                        sn.owner == x11rb::NONE && std::mem::take(&mut st.no_restore);
+                    if clip.change_pending(&conn) {
+                        continue; // already history: only the current state counts
+                    }
                     if sn.owner == x11rb::NONE {
-                        // Original owner quit -> clipboard survival (reclaim newest item)
-                        if st.no_restore {
-                            st.no_restore = false;
-                        } else if !store.items.is_empty()
-                            && load_item_into_clipboard(&conn, owner_win, &mut clip, &store, 0, false)
+                        // The source is gone: keep its data alive.
+                        let emptied = sn.subtype == xfixes::SelectionEvent::SET_SELECTION_OWNER;
+                        if !no_restore
+                            && capture::take_over(&conn, &mut clip, &store, emptied, sn.timestamp)
                         {
                             st.restores += 1;
                         }
                         continue;
                     }
-                    if capture_from_clipboard(
-                        &conn,
-                        root,
-                        owner_win,
-                        &clip,
-                        &extra,
-                        &mut store,
-                        &settings,
-                    ) {
+                    if capture_from_clipboard(&conn, root, &mut clip, &extra, &mut store, &settings)
+                    {
                         st.captures += 1;
                         sync_dbus_snap(&store, &tray, String::new());
                         if st.shown && !st.emoji_mode {
@@ -1745,10 +1569,10 @@ fn run_runtime(
                     shm_surface::trim_heap();
                 }
                 Event::SelectionRequest(req) => {
-                    clip.handle_selection_request(&conn, &req);
+                    clip.handle_request(&conn, &req);
                 }
                 Event::SelectionClear(ev) => {
-                    clip.handle_selection_clear(&ev);
+                    clip.handle_clear(&conn, &ev);
                     if standalone_serving && ev.selection == clip.clipboard {
                         quit_after = true;
                     }
@@ -2033,7 +1857,7 @@ fn run_runtime(
                                 }
                                 Some("copy_path") => {
                                     if let Some(p) = store.find_screenshot_file(item_idx) {
-                                        clip.set_text(&conn, owner_win, p.clone());
+                                        clip.own_text(&conn, p.clone());
                                         store.add_text(&p);
                                         if standalone {
                                             standalone_serving = true;
@@ -2192,7 +2016,7 @@ fn run_runtime(
                                 }
                                 Some("copy_path") => {
                                     if let Some(p) = store.find_screenshot_file(item_idx) {
-                                        clip.set_text(&conn, owner_win, p.clone());
+                                        clip.own_text(&conn, p.clone());
                                         store.add_text(&p);
                                         if standalone {
                                             standalone_serving = true;
@@ -2685,7 +2509,7 @@ fn run_runtime(
                             }
                             Some("copy_path") => {
                                 if let Some(p) = store.find_screenshot_file(item_idx) {
-                                    clip.set_text(&conn, owner_win, p.clone());
+                                    clip.own_text(&conn, p.clone());
                                     store.add_text(&p);
                                     if standalone {
                                         standalone_serving = true;
@@ -3088,7 +2912,7 @@ fn run_runtime(
                     }
                     TrayAction::DbusSetText(txt, ack) => {
                         if !txt.is_empty() {
-                            clip.set_text(&conn, owner_win, txt.clone());
+                            clip.own_text(&conn, txt.clone());
                             store.add_text(&txt);
                             sync_dbus_snap(&store, &tray, txt);
                             if st.shown && !st.emoji_mode {
@@ -3259,7 +3083,13 @@ fn run_runtime(
             );
         }
 
-        // ZERO idle wakeups: wait indefinitely on X11 + Unix socket listener + active clients + inotify + tray wake pipe!
+        clip.expire(&conn);
+        let _ = conn.flush();
+        if clip.stash_pending(&conn) {
+            continue;
+        }
+
+        // ZERO idle wakeups (unless a large paste is being served): wait indefinitely on X11 + Unix socket listener + active clients + inotify + tray wake pipe!
         let mut pfds = Vec::with_capacity(9);
         pfds.push(libc::pollfd {
             fd: xfd,
@@ -3297,7 +3127,11 @@ fn run_runtime(
             });
         }
         unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1);
+            libc::poll(
+                pfds.as_mut_ptr(),
+                pfds.len() as libc::nfds_t,
+                clip.poll_timeout_ms(),
+            );
         }
     }
 

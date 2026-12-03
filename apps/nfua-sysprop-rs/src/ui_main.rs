@@ -23,6 +23,7 @@ use nfua_common_rs::context_menu::{self, MenuItem};
 use nfua_common_rs::dialogs::{self, AboutInfo};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::LineServer;
+use nfua_common_rs::session;
 use nfua_common_rs::shm_surface::{
     detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_LEFT, XK_RETURN, XK_RIGHT, XK_TAB,
 };
@@ -1759,9 +1760,7 @@ pub fn run_gui(
             &mut noop,
         ) {
             if ans == "now" && sysbus::gate().is_none() {
-                if let Some(p) = sysinfo::tool("xfce4-session-logout") {
-                    let _ = sysinfo::launch_detached(&p, &["--reboot".into()]);
-                }
+                let _ = session::leave_session(session::Leave::Reboot);
             }
         }
     }

@@ -1099,26 +1099,55 @@ pub fn notify_body(p: &FoundPrinter, printing_on: bool, has_queue: bool) -> Stri
 }
 
 pub fn send_notification(summary: &str, text: &str) -> u32 {
+    notify(summary, text, &["default", "Open"])
+}
+
+/// A notification without an action, for processes that exit right after sending it.
+pub fn send_notification_plain(summary: &str, text: &str) -> u32 {
+    notify_full(TITLE, APP, summary, text, &[])
+}
+
+/// A desktop notification with an explicit app name and icon name (e.g. hotplug toasts).
+pub fn send_notification_with_icon(
+    app_name: &str,
+    icon: &str,
+    summary: &str,
+    text: &str,
+) -> u32 {
+    notify_full(app_name, icon, summary, text, &[])
+}
+
+fn notify(summary: &str, text: &str, actions: &[&str]) -> u32 {
+    notify_full(TITLE, APP, summary, text, actions)
+}
+
+fn notify_full(
+    app_name: &str,
+    icon: &str,
+    summary: &str,
+    text: &str,
+    actions: &[&str],
+) -> u32 {
     if let Ok(log) = env::var(ENV_NOTIFY_LOG) {
         if !log.is_empty() {
             if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log) {
                 let line = json!({
                     "summary": summary,
                     "body": text,
-                    "app": TITLE,
+                    "app": app_name,
+                    "icon": icon,
                 });
                 let _ = writeln!(f, "{line}");
                 return 1;
             }
         }
     }
-    if gate::in_harness() {
+    if gate::in_harness() || paths::in_automation() || paths::in_test() {
         return 0;
     }
     let Ok(conn) = Connection::session() else {
         return 0;
     };
-    let actions: Vec<&str> = vec!["default", "Open"];
     let mut hints: HashMap<&str, ZValue<'_>> = HashMap::new();
     hints.insert("desktop-entry", ZValue::from(APP));
     conn.call_method(
@@ -1126,7 +1155,7 @@ pub fn send_notification(summary: &str, text: &str) -> u32 {
         "/org/freedesktop/Notifications",
         Some("org.freedesktop.Notifications"),
         "Notify",
-        &(TITLE, 0u32, APP, summary, text, actions, hints, -1i32),
+        &(app_name, 0u32, icon, summary, text, actions, hints, -1i32),
     )
     .ok()
     .and_then(|r| r.body().deserialize::<u32>().ok())

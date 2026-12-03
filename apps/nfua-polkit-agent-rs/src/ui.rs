@@ -5,9 +5,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use nfua_common_rs::modern_ui::ModernTokens;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme::{self, ThemeMode};
+use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget};
 use nfua_common_rs::xcursor::CursorKind;
 use serde_json::{json, Value};
 
@@ -16,6 +17,11 @@ use crate::icons;
 use crate::secret::SecretBuf;
 
 pub const DIALOG_LOGICAL_W: i32 = 420;
+
+/// Height of the password row and the footer buttons.
+const CONTROL_H: f32 = 32.0;
+/// Corner radius of every field and button.
+const CONTROL_R: f32 = 4.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rect {
@@ -51,6 +57,7 @@ pub struct Palette {
     pub accent_text: (u8, u8, u8),
     pub accent_hover: (u8, u8, u8),
     pub accent_pressed: (u8, u8, u8),
+    pub banner: (u8, u8, u8),
     pub banner_warn: (u8, u8, u8),
     pub banner_warn_border: (u8, u8, u8),
     pub banner_warn_sub: (u8, u8, u8),
@@ -118,12 +125,10 @@ impl Palette {
         };
         let accent_text_bg = theme::ensure_visible_on_bg(hex(&accent_text_bg_hex), window_bg, 3.0);
         let accent_text = theme::contrast_ink(accent_text_bg);
-        let banner_ink = theme::contrast_ink(accent_text_bg);
-        let banner_sub = if banner_ink == (16, 16, 16) {
-            (40, 40, 40)
-        } else {
-            hex("#e6f2ff")
-        };
+        // The header continues the window's title bar.
+        let banner = if light { hex("#ffffff") } else { hex("#000000") };
+        let banner_ink = theme::contrast_ink(banner);
+        let banner_sub = if light { hex("#575757") } else { hex("#a6a6a6") };
 
         if light {
             Self {
@@ -145,6 +150,7 @@ impl Palette {
                 accent_text,
                 accent_hover,
                 accent_pressed,
+                banner,
                 banner_warn: hex("#b45309"),
                 banner_warn_border: hex("#92400e"),
                 banner_warn_sub: hex("#fef3c7"),
@@ -194,6 +200,7 @@ impl Palette {
                 accent_text,
                 accent_hover,
                 accent_pressed,
+                banner,
                 banner_warn: hex("#b45309"),
                 banner_warn_border: hex("#d97706"),
                 banner_warn_sub: hex("#fef3c7"),
@@ -209,8 +216,8 @@ impl Palette {
                 pill_border: hex("#575757"),
                 button: hex("#333333"),
                 button_hover_dialog: hex("#454545"),
-                button_border: hex("#9b9b9b"),
-                button_border_hover: hex("#d6d6d6"),
+                button_border: hex("#575757"),
+                button_border_hover: hex("#9b9b9b"),
                 button_border_disabled: hex("#555555"),
                 pressed: hex("#666666"),
                 caps_bg: hex("#3f2e0e"),
@@ -224,6 +231,19 @@ impl Palette {
                 hover_list: hex("#4d4d4d"),
             }
         }
+    }
+}
+
+impl Palette {
+    /// With the modern window frames, take the header colours from the same tokens as the title bar.
+    pub fn match_frame(mut self, mode: ThemeMode) -> Self {
+        if theme::ui_style() == theme::UiStyle::Modern && theme::current_theme().apps_mode == mode {
+            let t = ModernTokens::current(ThemeTarget::Apps);
+            self.banner = t.sidebar;
+            self.banner_ink = t.text;
+            self.banner_sub = theme::ensure_visible_on_bg(t.muted, t.sidebar, 4.5);
+        }
+        self
     }
 }
 
@@ -387,7 +407,7 @@ impl DialogState {
         let app_badge = classify::friendly_app_name(&action_id, &details).to_uppercase();
         let (primary_msg, secondary_msg) =
             classify::primary_and_secondary_message(&raw_message, &details);
-        let requester_line = classify::requester_card_line(&requester);
+        let requester_line = classify::requester_card_line(&action_id, &requester);
         let command_line_label = if requester.command_line.is_empty() {
             None
         } else {
@@ -690,8 +710,9 @@ pub fn compute_layout(state: &mut DialogState, eng: &mut TextEngine, scale: f32)
     let card_w = body_w;
     let card_top = y;
     let card_pad_x = s(12.0);
-    let card_pad_y = s(10.0);
+    let card_pad_y = s(12.0);
     let card_gap = s(6.0);
+    let section_gap = s(10.0);
     let inner_w = card_w - card_pad_x * 2;
     let mut cy = card_top + card_pad_y;
 
@@ -730,12 +751,12 @@ pub fn compute_layout(state: &mut DialogState, eng: &mut TextEngine, scale: f32)
         cy += (lay.command_lines.len() as i32) * lh11_r + card_gap;
     }
 
-    // Card divider rule (1px)
+    // Card divider rule (1px), the same space above and below
+    cy += section_gap - card_gap;
     lay.rule_y = cy;
-    cy += s(1.0).max(1) + card_gap;
+    cy += s(1.0).max(1) + section_gap;
 
-    // Identity row (extra top margin 2px, avatar 24x24, caption + name/combo)
-    cy += s(2.0);
+    // Identity row (avatar 24x24, caption + name/combo)
     lay.identity_row_y = cy;
     let multi_user = state.identities.len() > 1;
     let combo_h = s(24.0);
@@ -770,7 +791,7 @@ pub fn compute_layout(state: &mut DialogState, eng: &mut TextEngine, scale: f32)
             })
             .collect();
     }
-    cy += row_h + card_gap;
+    cy += row_h + section_gap;
 
     // Details toggle button ("Details ▸" / "Details ▾")
     let det_text_w = eng.measure_width("Details", 11.0, scale, FontRole::UiBold);
@@ -836,10 +857,10 @@ pub fn compute_layout(state: &mut DialogState, eng: &mut TextEngine, scale: f32)
     lay.prompt_label_y = y;
     y += lh12_b + body_gap;
 
-    let pw_h = s(32.0);
+    let pw_h = s(CONTROL_H);
     let pill_gap = s(6.0);
-    let kbd_w = s(60.0);
-    let eye_w = s(21.0);
+    let kbd_w = s(46.0);
+    let eye_w = pw_h;
     let field_w = body_w - eye_w - kbd_w - pill_gap * 2;
 
     lay.password_field = Rect {
@@ -913,10 +934,10 @@ pub fn compute_layout(state: &mut DialogState, eng: &mut TextEngine, scale: f32)
         y += ih;
     }
 
-    // 8. Footer Buttons (Cancel + Approve, right-aligned, 118x30 logical px, gap 8)
+    // 8. Footer Buttons (Cancel + Approve, right-aligned, gap 8)
     y += body_gap + s(4.0);
-    let btn_h = s(30.0);
-    let btn_w = s(118.0);
+    let btn_h = s(CONTROL_H);
+    let btn_w = s(112.0);
     let btn_gap = s(8.0);
     let approve_x = body_x + body_w - btn_w;
     let cancel_x = approve_x - btn_gap - btn_w;
@@ -933,7 +954,7 @@ pub fn compute_layout(state: &mut DialogState, eng: &mut TextEngine, scale: f32)
         w: btn_w,
         h: btn_h,
     };
-    y += btn_h + s(14.0);
+    y += btn_h + s(16.0);
 
     // Ensure dropdown popup fits inside dialog height if open
     if state.dropdown_open {
@@ -960,8 +981,8 @@ pub fn render_dialog(
     let lay = &state.layout;
     let bw1 = sf(1.0).max(1.0);
     let bw2 = sf(2.0).max(2.0);
-    let r6 = sf(6.0);
-    let r8 = sf(8.0);
+    let r_ctl = sf(CONTROL_R);
+    let r_card = sf(6.0);
 
     // Background fill
     surf.clear(pal.window);
@@ -972,16 +993,16 @@ pub fn render_dialog(
     let (banner_bg, banner_border, banner_sub_col) = if state.destructive {
         (pal.banner_warn, pal.banner_warn_border, pal.banner_warn_sub)
     } else {
-        (pal.accent_text_bg, pal.accent_pressed, pal.banner_sub)
+        (pal.banner, pal.accent, pal.banner_sub)
     };
-    let border_h = s(1.0).max(1);
+    let border_h = s(if state.destructive { 1.0 } else { 2.0 }).max(1);
     surf.fill_rect(0, 0, lay.banner.w, lay.banner.h - border_h, banner_bg);
     surf.fill_rect(0, lay.banner.h - border_h, lay.banner.w, border_h, banner_border);
 
     let shield_sz = s(34.0);
     let shield_x = s(16.0);
     let shield_y = (lay.banner.h - border_h - shield_sz) / 2;
-    icons::draw_shield_banner_icon(surf, shield_x, shield_y, shield_sz, state.destructive);
+    icons::draw_shield_banner_icon(surf, shield_x, shield_y, shield_sz, state.destructive, pal.accent_text_bg);
 
     let btext_x = shield_x + shield_sz + s(12.0);
     let btext_max_x = lay.banner.w - s(16.0);
@@ -1036,7 +1057,7 @@ pub fn render_dialog(
         lay.card.y,
         lay.card.w,
         lay.card.h,
-        r8,
+        r_card,
         pal.card,
         Some((pal.card_line, bw1)),
     );
@@ -1177,7 +1198,7 @@ pub fn render_dialog(
             cb.y,
             cb.w,
             cb.h,
-            r6,
+            r_ctl,
             pal.field,
             Some((cb_border, bw1)),
         );
@@ -1256,7 +1277,7 @@ pub fn render_dialog(
             dp.y,
             dp.w,
             dp.h,
-            r6,
+            r_ctl,
             pal.details_bg,
             Some((pal.card_line, bw1)),
         );
@@ -1328,7 +1349,7 @@ pub fn render_dialog(
         pf.y,
         pf.w,
         pf.h,
-        r6,
+        r_ctl,
         pal.field,
         Some((pf_border_col, pf_border_w)),
     );
@@ -1344,9 +1365,10 @@ pub fn render_dialog(
         } else {
             "Enter password..."
         };
+        // Beside the caret, not under it.
         surf.draw_text(
             eng,
-            text_x,
+            text_x + s(4.0),
             text_y,
             text_max_x,
             ph,
@@ -1424,8 +1446,9 @@ pub fn render_dialog(
     } else {
         // Masked password dots (crisp circular bullets matching Qt QLineEdit::Password)
         let count = state.secret.char_count();
-        let dot_r = sf(2.6);
-        let step = sf(7.4);
+        // Whole pixels: every dot gets the same shape.
+        let dot_r = sf(2.6).round().max(2.0);
+        let step = sf(8.0).round();
         let max_visible = ((text_avail_w as f32) / step).floor().max(1.0) as usize;
         let vis_count = count.min(max_visible);
         let vis_cursor = state.cursor_pos.min(vis_count);
@@ -1479,7 +1502,7 @@ pub fn render_dialog(
     } else {
         pal.pill_border
     };
-    icons::draw_rounded_rect(surf, eb.x, eb.y, eb.w, eb.h, r6, eb_bg, Some((eb_border, bw1)));
+    icons::draw_rounded_rect(surf, eb.x, eb.y, eb.w, eb.h, r_ctl, eb_bg, Some((eb_border, bw1)));
     let eye_sz = s(16.0);
     let eye_col = if state.busy || state.echo_on {
         pal.text_disabled
@@ -1504,7 +1527,7 @@ pub fn render_dialog(
     } else {
         pal.pill_border
     };
-    icons::draw_rounded_rect(surf, kp.x, kp.y, kp.w, kp.h, r6, kp_bg, Some((kp_border, bw1)));
+    icons::draw_rounded_rect(surf, kp.x, kp.y, kp.w, kp.h, r_ctl, kp_bg, Some((kp_border, bw1)));
     let kw = eng.measure_width(&state.kbd_label, 11.0, scale, FontRole::UiBold);
     let (ak, _, lhk) = eng.line_metrics(11.0, scale, FontRole::UiBold);
     surf.draw_text(
@@ -1530,7 +1553,7 @@ pub fn render_dialog(
             cb.y,
             cb.w,
             cb.h,
-            r6,
+            r_ctl,
             pal.caps_bg,
             Some((pal.caps_border, bw1)),
         );
@@ -1556,7 +1579,7 @@ pub fn render_dialog(
             er.y,
             er.w,
             er.h,
-            r6,
+            r_ctl,
             pal.err_bg,
             Some((pal.err_border, bw1)),
         );
@@ -1611,7 +1634,7 @@ pub fn render_dialog(
     } else {
         pal.button_border
     };
-    icons::draw_rounded_rect(surf, cb.x, cb.y, cb.w, cb.h, r6, c_bg, Some((c_border, bw1)));
+    icons::draw_rounded_rect(surf, cb.x, cb.y, cb.w, cb.h, r_ctl, c_bg, Some((c_border, bw1)));
     let cw = eng.measure_width("Cancel", 12.0, scale, FontRole::UiRegular);
     surf.draw_text(
         eng,
@@ -1633,9 +1656,9 @@ pub fn render_dialog(
     } else if state.hover == HitTarget::ApproveBtn {
         (pal.accent_hover, pal.accent_hover, pal.accent_text)
     } else {
-        (pal.accent_text_bg, pal.accent, pal.accent_text)
+        (pal.accent_text_bg, pal.accent_text_bg, pal.accent_text)
     };
-    icons::draw_rounded_rect(surf, ab.x, ab.y, ab.w, ab.h, r6, a_bg, Some((a_border, bw1)));
+    icons::draw_rounded_rect(surf, ab.x, ab.y, ab.w, ab.h, r_ctl, a_bg, Some((a_border, bw1)));
     let aw = eng.measure_width("Approve", 12.0, scale, FontRole::UiBold);
     surf.draw_text(
         eng,
@@ -1717,6 +1740,27 @@ mod tests {
     }
 
     #[test]
+    fn test_dots_are_centred_and_shield_is_smooth() {
+        // The dots' rows mirror around the middle of the field.
+        let mut surf = ShmSurface::new_offscreen(80, 64);
+        surf.clear((0, 0, 0));
+        icons::draw_password_dots(&mut surf, 4, 32, 76, 3, 5.0, 16.0, (255, 255, 255));
+        let row = |surf: &mut ShmSurface, y: usize| surf.pixels_mut()[y * 80 * 4..(y + 1) * 80 * 4].to_vec();
+        for d in 0..8 {
+            let (up, down) = (row(&mut surf, 31 - d), row(&mut surf, 32 + d));
+            // The rasterizer may round an edge pixel by a few shades.
+            assert!(up.iter().zip(&down).all(|(a, b)| a.abs_diff(*b) <= 4), "row {d}");
+        }
+        assert!(row(&mut surf, 32).iter().any(|&v| v == 255));
+
+        let mut surf = ShmSurface::new_offscreen(68, 68);
+        surf.clear((0, 0, 0));
+        icons::draw_shield_banner_icon(&mut surf, 0, 0, 68, false, (0, 0x78, 0xd7));
+        let shades: std::collections::HashSet<u8> = surf.pixels_mut().chunks_exact(4).map(|p| p[2]).collect();
+        assert!(shades.len() > 40, "edges need many in-between shades, got {}", shades.len());
+    }
+
+    #[test]
     fn test_dialog_state_editing_and_zeroization() {
         let mut st = DialogState::new(
             "io.github.nfuaos.settings.apply".into(),
@@ -1763,6 +1807,23 @@ mod tests {
         assert_eq!(st.layout.hit_test(ax, ay, false), HitTarget::ApproveBtn);
         let (dx, dy) = st.layout.details_btn.center();
         assert_eq!(st.layout.hit_test(dx, dy, false), HitTarget::DetailsToggle);
+
+        // One row: same height, square eye button, compact layout pill, same height as the buttons.
+        for scale in [1.0f32, 1.5, 2.0] {
+            compute_layout(&mut st, &mut eng, scale);
+            let l = &st.layout;
+            let (pf, eye, kbd) = (l.password_field, l.eye_btn, l.kbd_pill);
+            assert!([eye, kbd].iter().all(|b| (b.y, b.h) == (pf.y, pf.h)));
+            assert_eq!(eye.w, eye.h);
+            assert!((44.0..=48.0).contains(&(kbd.w as f32 / scale)));
+            assert_eq!(kbd.x + kbd.w, l.card.x + l.card.w);
+            assert_eq!(l.approve_btn.h, pf.h);
+            // Nothing in the card touches its border or its neighbour.
+            let pad = (10.0 * scale) as i32;
+            assert!(l.card.y + l.card.h - (l.details_btn.y + l.details_btn.h) >= pad);
+            assert!(l.details_btn.y - (l.identity_row_y + l.identity_row_h) >= pad - 1);
+            assert!(l.identity_row_y - l.rule_y >= pad);
+        }
 
         let h_collapsed = st.layout.height_px;
         st.toggle_details();

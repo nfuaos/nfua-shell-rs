@@ -54,6 +54,8 @@ const CODECS: &[&str] = &["hevc", "h264", "av1"];
 const BACKENDS: &[&str] = &["auto", "gsr", "ffmpeg"];
 const CONTAINERS: &[&str] = &["mkv", "mp4"];
 const REPLAY_LENGTHS: &[i64] = &[30, 60, 120, 300, 600, 1200];
+const REPLAY_FPS: &[i64] = &[30, 60, 120];
+const REPLAY_QUALITIES: &[&str] = &["medium", "high", "very_high"];
 const REPLAY_MIC_MODES: &[&str] = &["game", "always", "never"];
 const REPLAY_MODES: &[&str] = &["game", "always"];
 const HUD_POSITIONS: &[&str] = &[
@@ -720,7 +722,7 @@ pub fn render_settings_window(
                 &st.hovered,
                 &mut cy,
                 "Frame Rate (FPS)",
-                "Video capture refresh rate for recordings & replays.",
+                "Video capture refresh rate for recordings.",
                 &format!("{} FPS", st.cfg.fps),
                 SetAction::CycleStr("fps", FPS_OPTS),
             );
@@ -785,7 +787,33 @@ pub fn render_settings_window(
                 "Instant Replay Buffer Length",
                 "Rolling in-memory replay clip duration.",
                 &rlen_lbl,
-                SetAction::CycleInt("replay_seconds", REPLAY_LENGTHS),
+                SetAction::CycleInt("replay.seconds", REPLAY_LENGTHS),
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Instant Replay Frame Rate",
+                "Frames per second of the replay buffer.",
+                &format!("{} FPS", st.cfg.replay.fps),
+                SetAction::CycleInt("replay.fps", REPLAY_FPS),
+            );
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "Instant Replay Quality",
+                "Picture quality of the replay buffer, encoded on the graphics card.",
+                match st.cfg.replay.quality.as_str() {
+                    "medium" => "Medium",
+                    "high" => "High",
+                    _ => "Very high",
+                },
+                SetAction::CycleStr("replay.quality", REPLAY_QUALITIES),
             );
             draw_cycle_row(
                 surf,
@@ -1219,8 +1247,8 @@ pub fn render_settings_window(
                 &mut cy,
                 "Start Instant Replay at Sign-In",
                 "Automatically enable instant replay when logging in.",
-                st.cfg.replay_at_signin,
-                "replay_at_signin",
+                st.cfg.replay.enabled,
+                "replay.enabled",
             );
         }
 

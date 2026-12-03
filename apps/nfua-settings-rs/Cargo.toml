@@ -12,4 +12,4 @@ libc.workspace = true
 png.workspace = true
 serde_json.workspace = true
 tiny-skia.workspace = true
-x11rb.workspace = true
+x11rb = { workspace = true, features = ["xkb"] }

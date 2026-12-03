@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use crate::draw;
 use crate::gpu::GpuStats;
 use crate::icons::OverlayIcons;
+use crate::replay::{self, Availability};
 use crate::settings::{self, BenchSettings, OverlaySettings};
 use crate::theme::{Palette, Rgb};
 
@@ -103,6 +104,9 @@ pub struct CaptureState {
     pub busy: bool,
     pub last_saved: Option<String>,
     pub last_error: Option<String>,
+    /// Length of the buffer that is running (0 = unknown, use the setting).
+    pub buffer_seconds: i64,
+    pub recorder_pid: Option<u32>,
 }
 
 /// High-level action returned when a button/key/slider is activated in the panel.
@@ -112,6 +116,8 @@ pub enum PanelAction {
     ClosePanel,
     ToggleReplay,
     SaveReplay(Option<i64>),
+    SetReplaySeconds(i64),
+    InstallRecorder,
     ToggleRecord,
     ToggleMic,
     Screenshot,
@@ -133,6 +139,10 @@ pub enum PanelAction {
 
 pub const READONLY_GATED: &[&str] = &[
     "replay_toggle",
+    "replay_install",
+    "len30",
+    "len60",
+    "len120",
     "s30",
     "s60",
     "s120",
@@ -164,6 +174,7 @@ pub const READONLY_GATED: &[&str] = &[
 ];
 
 pub const LEAVES: &[&str] = &[
+    "replay_install",
     "s30",
     "s60",
     "s120",
@@ -196,6 +207,7 @@ pub struct PanelState {
     pub grabbed: bool,
     pub mouse_grabbed: bool,
     pub last_clip: Option<String>,
+    pub recorder: Availability,
     pub hits: Vec<(String, HitRect)>,
     pub spin_up_rect: Option<HitRect>,
     pub spin_down_rect: Option<HitRect>,
@@ -237,6 +249,7 @@ impl PanelState {
             grabbed: false,
             mouse_grabbed: false,
             last_clip,
+            recorder: replay::availability(),
             hits: Vec::new(),
             spin_up_rect: None,
             spin_down_rect: None,
@@ -294,6 +307,11 @@ impl PanelState {
             };
             if self.cap.ring_seconds < 1 {
                 parts.push(format!("Replay ({what}): starting\u{2026}"));
+            } else if self.cap.ring_bytes == 0 {
+                parts.push(format!(
+                    "Replay ({what}): {}",
+                    settings::format_mmss(self.cap.ring_seconds)
+                ));
             } else {
                 parts.push(format!(
                     "Replay ({what}): {} ({})",
@@ -302,7 +320,11 @@ impl PanelState {
                 ));
             }
         } else {
-            parts.push("Replay off".to_string());
+            parts.push(if self.replay_unavailable() {
+                format!("Replay: {}", self.recorder.hint())
+            } else {
+                "Replay off".to_string()
+            });
         }
         if self.cap.recording {
             parts.push(format!("Rec {}", settings::format_mmss(self.cap.record_seconds)));
@@ -332,6 +354,29 @@ impl PanelState {
         }
         let _ = is_visible;
         notes.join("\n")
+    }
+
+    /// The recorder is missing and no replay runs (an external daemon may have its own).
+    pub fn replay_unavailable(&self) -> bool {
+        !self.cap.replay && !self.recorder.is_ready()
+    }
+
+    /// Live state on the Instant Replay card: `ON · 60s`, `OFF`, `Armed` or `Not installed`.
+    pub fn replay_card_text(&self) -> String {
+        if self.replay_unavailable() {
+            "Not installed".to_string()
+        } else if !self.cap.replay {
+            "OFF".to_string()
+        } else if self.cap.waiting {
+            "Armed".to_string()
+        } else {
+            let secs = if self.cap.buffer_seconds > 0 {
+                self.cap.buffer_seconds
+            } else {
+                self.cfg.replay_seconds
+            };
+            format!("ON \u{b7} {secs}s")
+        }
     }
 
     pub fn is_enabled(&self, key: &str) -> bool {
@@ -364,8 +409,10 @@ impl PanelState {
         ];
         if let Some(d) = self.open_drawer {
             match d {
+                Drawer::Replay if self.replay_unavailable() => rows.push(vec!["replay_install"]),
                 Drawer::Replay => {
-                    rows.push(vec!["replay_toggle", "s30", "s60", "s120", "s300", "sall"])
+                    rows.push(vec!["replay_toggle", "len30", "len60", "len120", "sall"]);
+                    rows.push(vec!["s30", "s60", "s120", "s300"]);
                 }
                 Drawer::Record => rows.push(vec!["record_toggle", "record_settings"]),
                 Drawer::FpsCap => rows.push(vec![
@@ -581,7 +628,11 @@ impl PanelState {
             self.toggle_drawer(d);
             return PanelAction::None;
         }
+        if let Some((_, secs)) = replay::PANEL_LENGTHS.iter().find(|(k, _)| *k == key) {
+            return PanelAction::SetReplaySeconds(*secs);
+        }
         match key {
+            "replay_install" => PanelAction::InstallRecorder,
             "settings" => PanelAction::OpenSettings(None),
             "record_settings" => PanelAction::OpenSettings(Some("recording".to_string())),
             "hud_customise" => PanelAction::OpenSettings(Some("perf".to_string())),
@@ -628,6 +679,10 @@ impl PanelState {
         None
     }
 
+    fn drawer_has_two_rows(&self, d: Drawer) -> bool {
+        d == Drawer::Hud || (d == Drawer::Replay && !self.replay_unavailable())
+    }
+
     /// Compute exact panel dimensions `(width, height)` in physical pixels at `scale`.
     pub fn compute_size(&self, scale: f32, is_visible: bool) -> (u32, u32) {
         let s = |v: f32| (v * scale).round() as i32;
@@ -638,7 +693,7 @@ impl PanelState {
         let main_h = s(106.0);
         let drawer_h = match self.open_drawer {
             None => 0,
-            Some(Drawer::Hud) => s(80.0),
+            Some(d) if self.drawer_has_two_rows(d) => s(80.0),
             Some(_) => s(46.0),
         };
         let has_note = !self.note_text(is_visible).is_empty();
@@ -934,13 +989,7 @@ impl PanelState {
         let tile_w = (inner_w - util_w - col_gap * 5) / 5;
         let r_card = ModernTokens::radius_px(tok.r_card, tile_w, tile_h, scale);
 
-        let replay_sub = if !self.cap.replay {
-            "Off".to_string()
-        } else if self.cap.waiting {
-            "Armed".to_string()
-        } else {
-            format!("On \u{00b7} {}", settings::format_short_len(self.cfg.replay_seconds))
-        };
+        let replay_sub = self.replay_card_text();
         let record_sub = if self.cap.recording {
             settings::format_mmss(self.cap.record_seconds)
         } else {
@@ -999,7 +1048,9 @@ impl PanelState {
             drawer_open: bool,
         }
 
-        let replay_pill = if !self.cap.replay {
+        let replay_pill = if self.replay_unavailable() {
+            ("GET", "armed")
+        } else if !self.cap.replay {
             ("OFF", "off")
         } else if self.cap.waiting {
             ("ARM", "armed")
@@ -1627,7 +1678,8 @@ impl PanelState {
         // 3. INLINE EXPANDABLE COMMAND DRAWER (`12 lpx` armor card)
         // =====================================================================
         if let Some(drawer) = self.open_drawer {
-            let dh = if drawer == Drawer::Hud {
+            let two_rows = self.drawer_has_two_rows(drawer);
+            let dh = if two_rows {
                 s(80.0)
             } else {
                 s(46.0)
@@ -1660,7 +1712,7 @@ impl PanelState {
             );
             let content_x = pad_x + s(16.0);
             let content_right = pad_x + inner_w - s(10.0);
-            let content_y = cy + if drawer == Drawer::Hud { s(8.0) } else { s(9.0) };
+            let content_y = cy + if two_rows { s(8.0) } else { s(9.0) };
             self.render_drawer(
                 surf,
                 text,
@@ -1804,6 +1856,11 @@ impl PanelState {
         let tok = &pal.tok;
 
         match drawer {
+            Drawer::Replay if self.replay_unavailable() => {
+                let hint = self.recorder.hint();
+                let x = self.draw_hint_label(surf, text, pal, scale, hint, start_x, start_y, btn_h) + s(12.0);
+                self.draw_drawer_btn(surf, text, pal, scale, "replay_install", "Open App Installer", x, start_y, btn_h, false, false, true);
+            }
             Drawer::Replay => {
                 let mut x = start_x;
                 x = self.draw_toggle_pill(
@@ -1824,20 +1881,34 @@ impl PanelState {
                 surf.fill_rect(x, start_y + s(5.0), bw, btn_h - s(10.0), tok.border);
                 x += bw + s(8.0);
 
-                x = self.draw_hint_label(surf, text, pal, scale, "Save:", x, start_y, btn_h);
+                x = self.draw_hint_label(surf, text, pal, scale, "Keep the last:", x, start_y, btn_h);
                 x += gap;
+                for (k, secs) in replay::PANEL_LENGTHS {
+                    let on = self.cfg.replay_seconds == secs;
+                    let lbl = format!("{secs}s");
+                    x = self.draw_drawer_btn(surf, text, pal, scale, k, &lbl, x, start_y, btn_h, on, false, false);
+                    x += gap;
+                }
+                x += s(8.0);
+                let hk = self.cfg.key_for("save_replay");
+                let save_lbl = if hk.is_empty() {
+                    "Save Clip".to_string()
+                } else {
+                    format!("Save Clip ({hk})")
+                };
+                self.draw_drawer_btn(surf, text, pal, scale, "sall", &save_lbl, x, start_y, btn_h, false, false, true);
+
+                let row2 = start_y + btn_h + s(8.0);
+                let mut x = self.draw_hint_label(surf, text, pal, scale, "Save only the last:", start_x, row2, btn_h) + gap;
                 for (k, lbl) in [
                     ("s30", "30 s"),
                     ("s60", "1 min"),
                     ("s120", "2 min"),
                     ("s300", "5 min"),
                 ] {
-                    x = self.draw_drawer_btn(surf, text, pal, scale, k, lbl, x, start_y, btn_h, false, false, false);
+                    x = self.draw_drawer_btn(surf, text, pal, scale, k, lbl, x, row2, btn_h, false, false, false);
                     x += gap;
                 }
-                let all_lbl = format!("All ({})", settings::format_short_len(self.cfg.replay_seconds));
-                x = self.draw_drawer_btn(surf, text, pal, scale, "sall", &all_lbl, x, start_y, btn_h, false, false, false);
-                let _ = self.draw_keycap(surf, text, pal, scale, &self.cfg.key_for("save_replay"), x + gap, start_y, btn_h);
             }
             Drawer::Record => {
                 let mut x = start_x;

@@ -19,6 +19,7 @@ pub mod modern_ui;
 pub mod paths;
 pub mod protected;
 pub mod scrollbar;
+pub mod session;
 pub mod shm_surface;
 pub mod text;
 pub mod theme;

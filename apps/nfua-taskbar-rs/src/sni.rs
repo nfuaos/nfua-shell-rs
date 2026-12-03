@@ -568,6 +568,21 @@ unsafe fn dbus_get_prop_u32(
     out
 }
 
+/// Sort key for the pixmap sizes an item offers: sizes that cover `target_px` first, then closest.
+fn pixmap_rank(w: u32, h: u32, target_px: u32) -> (bool, u32) {
+    (w < target_px || h < target_px, w.abs_diff(target_px))
+}
+
+/// Shrink oversized pixmaps once, but keep undersized ones at their native size so the painter
+/// can still tell they are low-res and prefer a sharp themed icon over upscaling.
+fn stored_pixmap(rgba: Vec<u8>, w: u32, h: u32, target_px: u32) -> IconRgba {
+    if w < target_px || h < target_px {
+        IconRgba { w, h, rgba }
+    } else {
+        scale_rgba(&rgba, w, h, target_px)
+    }
+}
+
 unsafe fn dbus_get_prop_pixmap(
     d: &LibDbus,
     conn: *mut c_void,
@@ -610,7 +625,7 @@ unsafe fn dbus_get_prop_pixmap(
     }
 
     let mut best: Option<(u32, u32, Vec<u8>)> = None;
-    let mut best_diff = u32::MAX;
+    let mut best_rank = (true, u32::MAX);
 
     let mut rit: DBusMessageIter = std::mem::zeroed();
     if (d.iter_init)(reply, &mut rit) != 0 && (d.iter_get_arg_type)(&mut rit) == DBUS_TYPE_VARIANT {
@@ -651,9 +666,9 @@ unsafe fn dbus_get_prop_pixmap(
                         let expected = (w as usize) * (h as usize) * 4;
                         if !ptr.is_null() && n as usize >= expected {
                             let slice = std::slice::from_raw_parts(ptr, expected);
-                            let diff = (w as u32).abs_diff(target_px);
-                            if diff < best_diff {
-                                best_diff = diff;
+                            let rank = pixmap_rank(w as u32, h as u32, target_px);
+                            if rank < best_rank {
+                                best_rank = rank;
                                 // Network-order ARGB -> straight RGBA
                                 let mut rgba = vec![0u8; expected];
                                 for i in (0..expected).step_by(4) {
@@ -672,7 +687,7 @@ unsafe fn dbus_get_prop_pixmap(
         }
     }
     (d.msg_unref)(reply);
-    best.map(|(w, h, rgba)| scale_rgba(&rgba, w, h, target_px))
+    best.map(|(w, h, rgba)| stored_pixmap(rgba, w, h, target_px))
 }
 
 unsafe fn dbus_get_name_owner(d: &LibDbus, conn: *mut c_void, bus: &str) -> String {
@@ -2078,5 +2093,21 @@ mod tests {
             ],
         );
         assert!(parse_dbusmenu_layout(&root).is_empty());
+    }
+
+    #[test]
+    fn test_pixmap_choice_and_native_low_res_storage() {
+        let pick = |sizes: &[u32], target: u32| {
+            sizes.iter().copied().min_by_key(|&z| pixmap_rank(z, z, target)).unwrap()
+        };
+        assert_eq!(pick(&[16, 32], 20), 32, "never upscale when a larger size is offered");
+        assert_eq!(pick(&[22, 64], 32), 64);
+        assert_eq!(pick(&[16, 32], 32), 32);
+        assert_eq!(pick(&[16, 22], 32), 22, "largest when all are too small");
+
+        let small = stored_pixmap(vec![9; 22 * 22 * 4], 22, 22, 32);
+        assert_eq!((small.w, small.h, small.rgba.len()), (22, 22, 22 * 22 * 4));
+        let large = stored_pixmap(vec![9; 64 * 64 * 4], 64, 64, 32);
+        assert_eq!((large.w, large.h), (32, 32));
     }
 }

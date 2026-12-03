@@ -842,6 +842,7 @@ dependencies = [
 name = "nfua-filedialog-rs"
 version = "0.1.0"
 dependencies = [
+ "image",
  "libc",
  "nfua-common-rs",
  "serde_json",
@@ -905,6 +906,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nfua-helperd-rs"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "zbus",
+]
+
+[[package]]
 name = "nfua-hwsetup-rs"
 version = "0.1.0"
 dependencies = [
@@ -943,6 +954,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "nfua-common-rs",
+ "nfua-session-rs",
  "serde",
  "serde_json",
  "x11rb",
@@ -1247,6 +1259,17 @@ dependencies = [
  "serde_json",
  "x11rb",
  "zbus",
+]
+
+[[package]]
+name = "nfua-session-rs"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nfua-common-rs",
+ "serde",
+ "serde_json",
+ "x11rb",
 ]
 
 [[package]]
@@ -1555,6 +1578,16 @@ dependencies = [
 
 [[package]]
 name = "nfua-window-memory-rs"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nfua-common-rs",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
+name = "nfua-wm-rs"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -2077,6 +2110,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom",
  "js-sys",
  "serde_core",
  "wasm-bindgen",

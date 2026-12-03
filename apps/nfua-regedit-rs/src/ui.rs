@@ -623,6 +623,11 @@ impl UiState {
     }
 
     pub fn select_key(&mut self, reg: &mut Registry, path: KeyPath, select_val: Option<&str>) {
+        reg.open_by_user(&path);
+        self.show_key(reg, path, select_val);
+    }
+
+    fn show_key(&mut self, reg: &mut Registry, path: KeyPath, select_val: Option<&str>) {
         // Expand all ancestors
         for i in 0..path.len() {
             self.expanded.insert(path[..i].to_vec());
@@ -632,9 +637,15 @@ impl UiState {
         self.fill_values(reg, select_val);
     }
 
+    /// `quiet`: restored by the program, not asked for by the user.
     pub fn go(&mut self, reg: &mut Registry, raw_path: &[String], quiet: bool, val: Option<&str>) -> bool {
+        if !quiet {
+            // Names are matched without case, so the typed path may not resolve by itself yet.
+            let (mount, _) = reg.find_path(&raw_path[..raw_path.len().min(3)]);
+            reg.open_by_user(&mount);
+        }
         let (found, missing) = reg.find_path(raw_path);
-        self.select_key(reg, found, val);
+        self.show_key(reg, found, val);
         if let Some(miss) = missing {
             if !quiet {
                 self.update_status(reg, Some(format!("Cannot find {miss}")));

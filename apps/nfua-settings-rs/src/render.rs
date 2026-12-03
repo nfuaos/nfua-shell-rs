@@ -24,6 +24,7 @@ use crate::catalog::{
     self, CustomKind, ItemKind, NoteTone, PageItem, SearchHit, ACCENT_SWATCHES, CATEGORIES,
     COMMUNITY_LINKS, PATCH_NOTES_URL,
 };
+use crate::display_layout::Monitor;
 use crate::sys_backends;
 use crate::sysdata::{self, BenchElo, HardwareInfo, StorageDrive, UpdateSnapshot};
 
@@ -217,6 +218,11 @@ pub struct RenderView<'a> {
     pub adv_sel_res: Option<(u32, u32)>,
     pub adv_sel_rate: Option<f64>,
     pub adv_mode_msg: &'a str,
+    pub adv_sel_scales: &'a std::collections::HashMap<String, f64>,
+    /// The active monitors when each can have a scale of its own, else empty.
+    pub monitors: &'a [Monitor],
+    /// Seconds left to answer "Keep these display settings?".
+    pub display_secs: Option<u64>,
     pub updates: Option<&'a UpdateSnapshot>,
     pub update_auto: Option<&'a sys_backends::UpdateAutoState>,
     pub apps_cache: Option<&'a (usize, Vec<(String, String)>)>,
@@ -237,6 +243,7 @@ pub struct RenderView<'a> {
     pub network_state: Option<&'a sys_backends::NetworkStatusState>,
     pub steam_shader: Option<&'a sys_backends::SteamShaderState>,
     pub gaming_status: Option<&'a sys_backends::GamingLiveStatus>,
+    pub framepace: Option<&'a crate::framepace::State>,
     pub touchpad_state: Option<&'a sys_backends::TouchpadState>,
     pub bluetooth_state: Option<&'a sys_backends::BluetoothState>,
     pub notif_senders: Option<&'a sys_backends::NotifSendersState>,
@@ -335,11 +342,45 @@ pub fn render_frame(
     view: &RenderView<'_>,
     scale: f32,
 ) -> FrameLayout {
-    match view.mode {
+    let mut layout = match view.mode {
         ViewMode::ClassicSystem => render_classic_system(surf, text, assets, view, scale),
         ViewMode::Home => render_home(surf, text, assets, view, scale),
         ViewMode::Page(pid) => render_category_page(surf, text, assets, view, pid, scale),
+    };
+    if let Some(secs) = view.display_secs {
+        draw_display_question(surf, text, &mut layout.hits, view, secs, scale);
     }
+    layout
+}
+
+/// "Keep these display settings?" over the whole window. It takes every click.
+fn draw_display_question(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    hits: &mut Vec<HitRect>,
+    view: &RenderView<'_>,
+    secs: u64,
+    scale: f32,
+) {
+    let s = |v: i32| sc(v, scale);
+    let pal = Palette::for_mode(view.apps_light, view.accent_hex);
+    let at = AdvTheme::from_view(&pal, view, scale);
+    let (pw, ph) = (surf.width() as i32, surf.height() as i32);
+    hits.clear();
+    hits.push(HitRect { id: "display:question".into(), x: 0, y: 0, w: pw, h: ph, cursor: CursorKind::Arrow });
+    let (w, h) = (s(430).min(pw - s(16)), s(150));
+    let (x, y) = ((pw - w) / 2, ((ph - h) / 2).max(0));
+    draw_styled_card(surf, &at, x, y, w, h, pal.popup, pal.accent);
+    let (ix, right) = (x + s(20), x + w - s(20));
+    let (a, _, lh) = text.line_metrics(18.0, scale, FontRole::UiRegular);
+    surf.draw_text(text, ix, y + s(18) + a, right, "Keep these display settings?", 18.0, scale, FontRole::UiRegular, pal.text);
+    let left = format!("Going back to the previous settings in {secs} second{}.", if secs == 1 { "" } else { "s" });
+    let (a2, _, _) = text.line_metrics(13.5, scale, FontRole::UiRegular);
+    surf.draw_text(text, ix, y + s(18) + lh + s(8) + a2, right, &left, 13.5, scale, FontRole::UiRegular, pal.dim);
+    let (bw, bh) = ((right - ix - s(10)) / 2, s(32));
+    let by = y + h - bh - s(18);
+    draw_styled_btn(surf, text, hits, &at, "display:keep", "Keep changes", ix, by, bw, bh, false, true, view.hover_id, scale);
+    draw_styled_btn(surf, text, hits, &at, "display:revert", "Revert", ix + bw + s(10), by, bw, bh, true, true, view.hover_id, scale);
 }
 
 // ===========================================================================
@@ -2676,6 +2717,7 @@ fn render_classic_system(
     let fg = if light { (0x00, 0x00, 0x00) } else { (0xf0, 0xf0, 0xf0) };
     let dim = if light { (0x5c, 0x5c, 0x5c) } else { (0xa0, 0xa0, 0xa0) };
     let disabled = if light { (0xa0, 0xa0, 0xa0) } else { (0x6d, 0x6d, 0x6d) };
+    let hover_bg = if light { (0xe5, 0xf1, 0xfb) } else { (0x33, 0x33, 0x33) };
     let link = if light { (0x00, 0x66, 0xcc) } else { (0x4c, 0xa6, 0xe8) };
     let accent = theme::hex_to_rgb(view.accent_hex).unwrap_or((0x00, 0x78, 0xd7));
 
@@ -2687,11 +2729,37 @@ fn render_classic_system(
     surf.fill_rect(0, 0, pw, bar_h, c_page);
     surf.fill_rect(0, bar_h, pw, 1, rule);
 
-    // Nav arrows (disabled)
-    draw_arrow_icon(surf, s(20), bar_h / 2, s(14), 0, disabled);
+    // Nav arrows: Back (←) and Up (↑) are active & clickable; Forward (→) & history chevron remain disabled
+    let back_rect = (s(8), s(7), s(24), s(24));
+    if view.hover_id == Some("nav:back") {
+        surf.fill_rect(back_rect.0, back_rect.1, back_rect.2, back_rect.3, hover_bg);
+    }
+    draw_arrow_icon(surf, s(20), bar_h / 2, s(14), 0, fg);
+    hits.push(HitRect {
+        id: "nav:back".into(),
+        x: back_rect.0,
+        y: back_rect.1,
+        w: back_rect.2,
+        h: back_rect.3,
+        cursor: CursorKind::Pointer,
+    });
+
     draw_arrow_icon(surf, s(46), bar_h / 2, s(14), 1, disabled);
     draw_chevron_down(surf, s(66), bar_h / 2, s(9), disabled);
-    draw_arrow_icon(surf, s(86), bar_h / 2, s(14), 2, disabled);
+
+    let up_rect = (s(74), s(7), s(24), s(24));
+    if view.hover_id == Some("classic:home") {
+        surf.fill_rect(up_rect.0, up_rect.1, up_rect.2, up_rect.3, hover_bg);
+    }
+    draw_arrow_icon(surf, s(86), bar_h / 2, s(14), 2, fg);
+    hits.push(HitRect {
+        id: "classic:home".into(),
+        x: up_rect.0,
+        y: up_rect.1,
+        w: up_rect.2,
+        h: up_rect.3,
+        cursor: CursorKind::Pointer,
+    });
 
     // Search Control Panel box (236x24 on right)
     let srch_w = s(236);
@@ -2716,18 +2784,58 @@ fn render_classic_system(
     draw_search_magnifier(surf, srch_x + srch_w - s(12), srch_y + srch_h / 2, s(11), dim);
     hits.push(HitRect { id: "search".into(), x: srch_x, y: srch_y, w: srch_w, h: srch_h, cursor: CursorKind::Text });
 
-    // Address bar with monitor icon + breadcrumb
+    // Address bar with monitor icon + clickable breadcrumbs
     let addr_x = s(104);
     let addr_w = (srch_x - addr_x - s(10)).max(s(200));
     surf.fill_rect(addr_x, srch_y, addr_w, srch_h, pane);
     surf.stroke_rect(addr_x, srch_y, addr_w, srch_h, 1, border);
     draw_monitor_icon(surf, addr_x + s(5), srch_y + s(4), s(16));
     let mut cx = addr_x + s(26);
-    for crumb in ["Control Panel", "System and Security", "System"] {
+    let addr_right_lim = addr_x + addr_w - s(44);
+    let crumb_ty = srch_y + (srch_h - slh) / 2 + sa;
+    for (crumb, hit_id) in [
+        ("Control Panel", Some("classic:home")),
+        ("System and Security", Some("cat:system")),
+        ("System", None),
+    ] {
         draw_chevron_right(surf, cx + s(5), srch_y + srch_h / 2, s(8), dim);
         cx += s(14);
         let cw = text.measure_width(crumb, 12.0, scale, FontRole::UiRegular);
-        surf.draw_text(text, cx, srch_y + (srch_h - slh) / 2 + sa, addr_x + addr_w - s(44), crumb, 12.0, scale, FontRole::UiRegular, fg);
+        let vis_w = cw.min((addr_right_lim - cx).max(0));
+        if let Some(hid) = hit_id {
+            let hov = view.hover_id == Some(hid);
+            let bx = cx - s(3);
+            let bw = vis_w + s(6);
+            if hov && vis_w > 0 {
+                surf.fill_rect(bx, srch_y + 1, bw, (srch_h - 2).max(1), hover_bg);
+            }
+            surf.draw_text(
+                text,
+                cx,
+                crumb_ty,
+                addr_right_lim,
+                crumb,
+                12.0,
+                scale,
+                FontRole::UiRegular,
+                if hov { link } else { fg },
+            );
+            if hov && vis_w > 0 {
+                surf.fill_rect(cx, crumb_ty + s(2), vis_w, 1, link);
+            }
+            if vis_w > 0 {
+                hits.push(HitRect {
+                    id: hid.into(),
+                    x: bx,
+                    y: srch_y + 1,
+                    w: bw,
+                    h: (srch_h - 2).max(1),
+                    cursor: CursorKind::Pointer,
+                });
+            }
+        } else {
+            surf.draw_text(text, cx, crumb_ty, addr_right_lim, crumb, 12.0, scale, FontRole::UiRegular, fg);
+        }
         cx += cw + s(4);
     }
     draw_chevron_down(surf, addr_x + addr_w - s(34), srch_y + srch_h / 2, s(8), disabled);
@@ -3707,13 +3815,14 @@ fn render_adv_display_mode(
         })
         .or_else(|| rate_list.first().copied());
 
+    let new_scale = |m: &Monitor| view.adv_sel_scales.get(&m.output).copied().unwrap_or(m.scale);
     let is_changed = match (cur_mode, sel_res, sel_rate) {
         (Some(c), Some((sw, sh)), Some(sr)) => {
             c.w != sw || c.h != sh || (c.rate - sr).abs() > 0.06
         }
         (None, Some(_), Some(_)) => true,
         _ => false,
-    };
+    } || view.monitors.iter().any(|m| new_scale(m) != m.scale);
 
     let (la, _, llh) = text.line_metrics(14.5, scale, FontRole::UiRegular);
     let combo_h = s(32);
@@ -3736,6 +3845,24 @@ fn render_adv_display_mode(
             hits.push(HitRect { id: hid.into(), x, y, w: cw, h: combo_h, cursor: CursorKind::Pointer });
         }
         y += combo_h + s(12);
+    }
+
+    // Scale of this one monitor
+    if let Some(m) = view.monitors.iter().find(|m| m.output == out.output) {
+        if vis(y, llh) {
+            surf.draw_text(text, x, y + la, x + w, "Scale of this display", 14.5, scale, FontRole::UiRegular, pal.text);
+        }
+        y += llh + s(6);
+        if vis(y, combo_h) {
+            let hid = "choice:advdisp_scale";
+            let lbl = format!("{:.0}%", new_scale(m) * 100.0);
+            let cw = s(170).min(w);
+            draw_styled_combo(surf, text, &at, x, y, cw, combo_h, &lbl, view.hover_id == Some(hid), scale);
+            hits.push(HitRect { id: hid.into(), x, y, w: cw, h: combo_h, cursor: CursorKind::Pointer });
+        }
+        y += combo_h + s(6);
+        let note = "The desktop is drawn at the largest scale; displays with a smaller one are scaled down by the graphics card.";
+        y = draw_wrapped_dim(surf, text, x, y, w, ph, note, 12.5, pal.dim, scale) + s(10);
     }
 
     // Resolution & Refresh Rate side-by-side when wide enough
@@ -3852,6 +3979,7 @@ fn render_adv_display_mode(
 
     if !view.adv_mode_msg.is_empty() {
         let msg_col = if view.adv_mode_msg.starts_with("Applied")
+            || view.adv_mode_msg.starts_with("The previous display settings are")
             || view.adv_mode_msg.starts_with("Link verified")
         {
             pal.ok

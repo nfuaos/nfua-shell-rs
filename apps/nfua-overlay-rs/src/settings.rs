@@ -10,6 +10,8 @@ use nfua_common_rs::config;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 
+use crate::replay::{self, ReplayConfig};
+
 pub const APP: &str = "nfua-overlay";
 pub const SHORT: &str = "overlay";
 pub const DISPLAY_NAME: &str = "NFUA Overlay";
@@ -139,12 +141,13 @@ pub fn key_table() -> KeyTable {
     t.insert(
         "replay_seconds",
         KeySpec::int(
-            120,
+            replay::DEFAULT_SECONDS,
             30,
             1200,
-            "length of the instant replay kept in memory (seconds, 30 s to 20 min)",
+            "older name of replay.seconds (both always hold the same value)",
         ),
     );
+    replay::insert_keys(&mut t);
     t.insert(
         "quality",
         KeySpec::word(
@@ -208,7 +211,7 @@ pub fn key_table() -> KeyTable {
     );
     t.insert(
         "replay_at_signin",
-        KeySpec::bool(false, "turn the instant replay on at sign-in"),
+        KeySpec::bool(false, "older switch without effect: use replay.enabled"),
     );
     t.insert(
         "replay_mode",
@@ -366,11 +369,28 @@ pub fn key_table() -> KeyTable {
     t
 }
 
+/// Make `--get` / `--status` report what the overlay really uses: where a `replay.*` value comes
+/// from an older stored setting, that value becomes the key's default in `keys`.
+pub fn show_carried_over_values(keys: &mut KeyTable) {
+    let now = OverlaySettings::load().replay;
+    for (name, value) in [("replay.seconds", now.seconds), ("replay_seconds", now.seconds), ("replay.fps", now.fps)] {
+        if let Some(KeySpec::Int { min, max, help, .. }) = keys.get(name).cloned() {
+            keys.insert(name, KeySpec::int(value, min, max, help));
+        }
+    }
+    for (name, value) in [("replay.audio", now.audio), ("replay.dir", now.dir)] {
+        if let Some(KeySpec::Text { max_len, allow_empty, help, .. }) = keys.get(name).cloned() {
+            keys.insert(name, KeySpec::text(value, max_len, allow_empty, help));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OverlaySettings {
     pub raw: Map<String, Value>,
     pub backend: String,
     pub replay_seconds: i64,
+    pub replay: ReplayConfig,
     pub quality: String,
     pub fps: i64,
     pub resolution: String,
@@ -388,7 +408,6 @@ pub struct OverlaySettings {
     pub min_free_gb: i64,
     pub max_disk_gb: i64,
     pub cleanup_days: i64,
-    pub replay_at_signin: bool,
     pub replay_mode: String,
     pub replay_mic: String,
     pub desktop_capture: bool,
@@ -423,7 +442,9 @@ impl OverlaySettings {
     pub fn from_path(path: &Path) -> Self {
         let keys = key_table();
         let stored = config::read(path);
-        let eff = keys.effective(&stored);
+        let mut eff = keys.effective(&stored);
+        let replay = ReplayConfig::resolve(&stored, &eff);
+        replay.write_into(&mut eff);
         let str_of = |k: &str, d: &str| {
             eff.get(k)
                 .and_then(Value::as_str)
@@ -436,7 +457,8 @@ impl OverlaySettings {
 
         Self {
             backend: str_of("backend", "auto"),
-            replay_seconds: int_of("replay_seconds", 120),
+            replay_seconds: replay.seconds,
+            replay,
             quality: str_of("quality", "balanced"),
             fps: fps_val,
             resolution: str_of("resolution", "native"),
@@ -454,7 +476,6 @@ impl OverlaySettings {
             min_free_gb: int_of("min_free_gb", 2),
             max_disk_gb: int_of("max_disk_gb", 0),
             cleanup_days: int_of("cleanup_days", 0),
-            replay_at_signin: bool_of("replay_at_signin", false),
             replay_mode: str_of("replay_mode", "game"),
             replay_mic: str_of("replay_mic", "game"),
             desktop_capture: bool_of("desktop_capture", true),
@@ -523,7 +544,10 @@ impl OverlaySettings {
 
 pub fn apply_settings(updates: Map<String, Value>) -> Result<(), String> {
     let keys = key_table();
-    let validated = keys.parse_many(&updates)?;
+    let mut validated = keys.parse_many(&updates)?;
+    if let Some((k, v)) = replay::mirrored_seconds(&validated) {
+        validated.insert(k.to_string(), v);
+    }
     config::merge_write(&settings_path(), &validated, &[], false).map_err(|e| e.to_string())?;
     let touches_hud = validated.keys().any(|k| {
         k.starts_with("hud_") || matches!(k.as_str(), "key_fps" | "key_hud_reset" | "key_bench")
@@ -833,17 +857,6 @@ pub fn format_mmss(sec: i64) -> String {
         format!("{}:{:02}", sec / 60, sec % 60)
     } else {
         format!("{}:{:02}:{:02}", sec / 3600, (sec / 60) % 60, sec % 60)
-    }
-}
-
-pub fn format_short_len(sec: i64) -> String {
-    let sec = sec.max(0);
-    if sec >= 60 && sec % 60 == 0 {
-        format!("{}m", sec / 60)
-    } else if sec >= 60 {
-        format!("{}m {}s", sec / 60, sec % 60)
-    } else {
-        format!("{sec}s")
     }
 }
 

@@ -1,0 +1,15 @@
+# Facts of the base distribution the package helper needs as data (program code never names them).
+#
+#   archive HOST     a server of the distribution's own archive (its subdomains count too)
+#   keyring NAME     part of the name of the archive's key file: entries signed with it are mirrors of it
+#   i386 NAME        a package that needs 32-bit packages; with a * at the end: every name that starts so
+#   lan-only NAME    an old firewall profile name that is only ever opened to the local network
+archive archive.ubuntu.com
+archive security.ubuntu.com
+archive ports.ubuntu.com
+keyring ubuntu-archive-keyring
+i386 steam
+i386 steam-installer
+i386 wine*
+lan-only Steam Remote Play
+lan-only Steam LAN Transfers

@@ -5,7 +5,7 @@ use crate::gpu_display::GpuDisplayScan;
 use crate::hw_audit::HwAuditScan;
 use crate::processes::{ActionResult, ProcessScan};
 use crate::storage_mem::StorageMemScan;
-use crate::{privacy, safety, sysroot};
+use crate::{eac, privacy, safety, sysroot};
 use nfua_common_rs::paths::{self, XdgKind};
 use serde::Serialize;
 use serde_json::Value;
@@ -417,6 +417,7 @@ pub fn scan() -> ShellScan {
 pub struct FullReportData {
     pub processes: Option<ProcessScan>,
     pub hw_audit: Option<HwAuditScan>,
+    pub eac: Option<eac::EacScan>,
     pub gpu_display: Option<GpuDisplayScan>,
     pub audio_net: Option<AudioNetScan>,
     pub storage_mem: Option<StorageMemScan>,
@@ -427,6 +428,7 @@ impl FullReportData {
     pub fn has_any(&self) -> bool {
         self.processes.is_some()
             || self.hw_audit.is_some()
+            || self.eac.is_some()
             || self.gpu_display.is_some()
             || self.audio_net.is_some()
             || self.storage_mem.is_some()
@@ -473,6 +475,10 @@ pub fn build_support_report(data: &FullReportData) -> String {
                 pcie.dev_type, pcie.driver, pcie.current, pcie.max, pcie.note
             ));
         }
+    }
+
+    if let Some(ref e) = data.eac {
+        lines.extend(eac::text_lines(e));
     }
 
     lines.push("\n[2. Graphics, Display & Video]".into());

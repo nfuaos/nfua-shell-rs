@@ -11,6 +11,7 @@
 //!   control socket, and D-Bus signal wakeup pipe (UPower & PowerProfiles) -> zero idle wakeups!
 
 use crate::cooling;
+use crate::idle_inhibit::{self, FullscreenAtoms, GamepadTracker};
 use crate::power::{self, UpowerState, APP, IDLE_WHY, KEYS_WHAT, TIMEOUT_KEYS, WHO, WHY};
 use crate::xinput::{PowerX11, PowerXEvent};
 use nfua_common_rs::cli;
@@ -259,6 +260,11 @@ struct Handler {
     bright_grab: HashMap<String, String>,
     bright_presses: u64,
     last_cooling_key: Option<(String, String, String)>,
+    fs_atoms: Option<FullscreenAtoms>,
+    gamepad: GamepadTracker,
+    idle_inhibited: bool,
+    dpms_active: bool,
+    base_presentation: bool,
     exit_code: i32,
 }
 
@@ -296,6 +302,11 @@ impl Handler {
             bright_grab: HashMap::new(),
             bright_presses: 0,
             last_cooling_key: None,
+            fs_atoms: None,
+            gamepad: GamepadTracker::new(),
+            idle_inhibited: false,
+            dpms_active: false,
+            base_presentation: false,
             exit_code: 0,
         }
     }
@@ -795,6 +806,7 @@ impl Handler {
             }
         }
 
+        self.dpms_active = dpms;
         self.limit_display = if dpms { 0.0 } else { (display_off as f64) * m };
         self.limit_sleep = if power::possible("sleep") {
             (sleep_after as f64) * m
@@ -813,7 +825,8 @@ impl Handler {
             }
         }
 
-        self.set_presentation(sleep_after == 0 || is_max);
+        self.base_presentation = sleep_after == 0 || is_max;
+        self.sync_presentation();
         self.check_saver(&st);
         self.check_auto_profile(&st);
 
@@ -932,7 +945,52 @@ impl Handler {
         }
     }
 
-    fn handle_idle(&mut self, which: &str) {
+    fn has_active_idle_timers(&self) -> bool {
+        self.dpms_active || self.limit_display > 0.0 || self.limit_sleep > 0.0
+    }
+
+    fn sync_presentation(&mut self) {
+        self.set_presentation(self.base_presentation || self.idle_inhibited);
+    }
+
+    fn check_idle_inhibit(&mut self) -> bool {
+        let fullscreen = self
+            .x
+            .as_ref()
+            .zip(self.fs_atoms.as_ref())
+            .is_some_and(|(x, atoms)| {
+                idle_inhibit::is_fullscreen_active_on(x.conn(), x.root(), atoms)
+            });
+        let gamepad = self.gamepad.poll(Instant::now());
+        let inhibited = fullscreen || gamepad;
+        self.idle_inhibited = inhibited;
+        inhibited
+    }
+
+    fn poll_idle_inhibit(&mut self) {
+        if !self.has_active_idle_timers() {
+            if self.idle_inhibited {
+                self.idle_inhibited = false;
+                self.sync_presentation();
+            }
+            return;
+        }
+        if self.check_idle_inhibit() {
+            if let Some(ref x) = self.x {
+                x.reset_screen_saver();
+            }
+        }
+        self.sync_presentation();
+    }
+
+    fn handle_idle(&mut self, which: &str) -> bool {
+        if self.check_idle_inhibit() {
+            if let Some(ref x) = self.x {
+                x.reset_screen_saver();
+            }
+            self.sync_presentation();
+            return true;
+        }
         if which == "display" {
             self.idle_fired_display += 1;
             let _ = self.do_action("display_off");
@@ -951,6 +1009,7 @@ impl Handler {
                 let _ = self.do_action("sleep");
             }
         }
+        false
     }
 
     fn state_map(&self) -> Map<String, Value> {
@@ -974,6 +1033,7 @@ impl Handler {
             json!({"display": self.limit_display, "sleep": self.limit_sleep}),
         );
         m.insert("presentation_mode".into(), json!(self.idle_fd.is_some()));
+        m.insert("idle_inhibited".into(), json!(self.idle_inhibited));
         m.insert("key_devices".into(), Value::Object(key_devices));
         m.insert(
             "idle_alarms".into(),
@@ -1202,7 +1262,10 @@ pub fn run_daemon() -> i32 {
 
     // Connect X11 for raw ACPI buttons + XSync IDLETIME + laptop brightness keys
     match PowerX11::connect() {
-        Ok(x) => handler.x = Some(x),
+        Ok(x) => {
+            handler.fs_atoms = FullscreenAtoms::intern(x.conn());
+            handler.x = Some(x);
+        }
         Err(e) => handler.log_error(e),
     }
     handler.sync_brightness_keys();
@@ -1345,8 +1408,15 @@ pub fn run_daemon() -> i32 {
             });
         }
 
-        // SAFETY: Valid `pollfd` array; blocks with zero idle wakeups until an event arrives.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        // Zero idle wakeups when no idle timers are configured; poll every 15s while idle
+        // timers/DPMS are active so fullscreen games and gamepad input keep idle inhibited.
+        let poll_timeout: libc::c_int = if handler.has_active_idle_timers() {
+            15_000
+        } else {
+            -1
+        };
+        // SAFETY: Valid `pollfd` array.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_timeout) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -1405,20 +1475,20 @@ pub fn run_daemon() -> i32 {
                         }
                         PowerXEvent::Alarm { id } => {
                             if handler.alarms_display != 0 && handler.alarms_display == id {
-                                handler.handle_idle("display");
+                                let inhibited = handler.handle_idle("display");
                                 if handler.alarms_display == id {
                                     if let Some(ref mut x) = handler.x {
                                         handler.alarms_display =
-                                            x.set_alarm(handler.limit_display, id, false);
+                                            x.set_alarm(handler.limit_display, id, inhibited);
                                     }
                                 }
                             }
                             if handler.alarms_sleep != 0 && handler.alarms_sleep == id {
-                                handler.handle_idle("sleep");
+                                let inhibited = handler.handle_idle("sleep");
                                 if handler.alarms_sleep == id {
                                     if let Some(ref mut x) = handler.x {
                                         handler.alarms_sleep =
-                                            x.set_alarm(handler.limit_sleep, id, false);
+                                            x.set_alarm(handler.limit_sleep, id, inhibited);
                                     }
                                 }
                             }
@@ -1455,6 +1525,8 @@ pub fn run_daemon() -> i32 {
         if pfds[sock_start..].iter().any(|p| p.revents != 0) {
             server.poll_once(|line, _pid| handler.handle_command(line, &mut quit));
         }
+
+        handler.poll_idle_inhibit();
     }
 
     SIG_WRITE_FD.store(-1, Ordering::Relaxed);

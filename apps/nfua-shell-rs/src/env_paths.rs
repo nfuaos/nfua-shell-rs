@@ -776,11 +776,19 @@ fn discover_here(home: &Path, packaged_root: &Path) -> Result<PathBuf, String> {
             cur = d.parent();
         }
     }
-    let pkg = packaged_root.join("nfua-shell");
-    if pkg.join("apps.toml").is_file() {
-        return Ok(pkg);
-    }
-    Err("cannot locate apps.toml (set NFUA_SHELL_HERE or NFUA_SHELL_ROOT)".into())
+    installed_here(home, packaged_root).ok_or_else(|| {
+        "cannot locate apps.toml (set NFUA_SHELL_HERE or NFUA_SHELL_ROOT)".into()
+    })
+}
+
+/// The `nfua-shell` folder for a program file that lies somewhere else, such as a multi-call binary in
+/// a libexec folder: the user's projects folder first, then the package.
+pub fn installed_here(home: &Path, packaged_root: &Path) -> Option<PathBuf> {
+    [home.join("Claude"), packaged_root.to_path_buf(), PathBuf::from("/usr/lib/nfua")]
+        .into_iter()
+        .map(|d| d.join("nfua-shell"))
+        .find(|d| d.join("apps.toml").is_file())
+        .map(|d| fs::canonicalize(&d).unwrap_or(d))
 }
 
 fn discover_root(

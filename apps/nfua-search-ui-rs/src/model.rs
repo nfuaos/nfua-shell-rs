@@ -81,6 +81,8 @@ pub enum GlyphKind {
     Folder,
     Play,
     App,
+    Shortcut,
+    Uninstall,
 }
 
 impl GlyphKind {
@@ -104,6 +106,8 @@ impl GlyphKind {
             Self::Folder => "symbol.folder",
             Self::Play => "symbol.play",
             Self::App => "symbol.app",
+            Self::Shortcut => "symbol.shortcut",
+            Self::Uninstall => "symbol.uninstall",
         }
     }
 }
@@ -916,7 +920,7 @@ pub fn build_actions(
                 if item_location(it).is_some() {
                     acts.push(ActionItem {
                         id: "location".into(),
-                        label: "Open file location".into(),
+                        label: "Open File Location".into(),
                         glyph: GlyphKind::FolderOpen,
                     });
                 }
@@ -948,6 +952,20 @@ pub fn build_actions(
                     }
                     .into(),
                     glyph: if pinned { GlyphKind::Unpin } else { GlyphKind::Pin },
+                });
+            }
+            if !it.install {
+                if !it.desktop.is_empty() || !it.argv.is_empty() {
+                    acts.push(ActionItem {
+                        id: "desktop_shortcut".into(),
+                        label: "Create Desktop Shortcut".into(),
+                        glyph: GlyphKind::Shortcut,
+                    });
+                }
+                acts.push(ActionItem {
+                    id: "uninstall".into(),
+                    label: "Uninstall".into(),
+                    glyph: GlyphKind::Uninstall,
                 });
             }
             for (i, a) in it.actions.iter().enumerate() {
@@ -1018,8 +1036,14 @@ pub fn build_actions(
 pub fn item_location(it: &SearchItem) -> Option<String> {
     match it.item_type.as_str() {
         "file" | "folder" if !it.path.is_empty() => Some(it.path.clone()),
-        "app" | "setting" if !it.desktop.is_empty() && Path::new(&it.desktop).exists() => {
-            Some(it.desktop.clone())
+        "app" | "setting" => {
+            if !it.desktop.is_empty() && Path::new(&it.desktop).exists() {
+                return Some(it.desktop.clone());
+            }
+            it.argv
+                .first()
+                .and_then(|bin| find_on_path(bin))
+                .map(|p| p.to_string_lossy().into_owned())
         }
         _ => None,
     }
@@ -1150,7 +1174,11 @@ impl Launcher {
         } else {
             cmd.current_dir(paths::home_dir());
         }
-        paths::spawn_reaped(&mut cmd).is_ok()
+        let ok = paths::spawn_reaped(&mut cmd).is_ok();
+        if ok {
+            nfua_common_rs::x11::notify_app_starting(nfua_common_rs::x11::app_starting_timeout_ms(&argv[0]));
+        }
+        ok
     }
 
     pub fn open_item(&mut self, it: &SearchItem) -> bool {
@@ -1191,6 +1219,12 @@ impl Launcher {
     }
 
     pub fn show_in_folder(&mut self, path: &str) -> bool {
+        if self.dryrun || find_on_path("nfua-explorer").is_some() {
+            return self.run(
+                &["nfua-explorer".into(), "--select".into(), path.to_string()],
+                None,
+            );
+        }
         let uri = format!("file://{}", percent_encode_path(path));
         if find_on_path("gdbus").is_some() {
             let escaped = uri.replace('\'', "\\'");
@@ -1216,6 +1250,35 @@ impl Launcher {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "/".into());
         self.run(&["xdg-open".into(), parent], None)
+    }
+
+    pub fn create_desktop_shortcut(&mut self, it: &SearchItem) -> bool {
+        if it.item_type != "app" || it.install {
+            return false;
+        }
+        if self.dryrun {
+            self.launched
+                .push(vec!["create-desktop-shortcut".into(), it.name.clone()]);
+            return true;
+        }
+        if paths::in_automation() {
+            return false;
+        }
+        let desktop_dir = paths::home_dir().join("Desktop");
+        create_desktop_shortcut_in_dir(&desktop_dir, it).is_ok()
+    }
+
+    pub fn uninstall_app(&mut self, it: &SearchItem) -> bool {
+        if it.item_type != "app" || it.install {
+            return false;
+        }
+        if !self.dryrun && paths::in_automation() {
+            return false;
+        }
+        self.run(
+            &["nfua-programs".into(), "--select".into(), it.name.clone()],
+            None,
+        )
     }
 
     pub fn start_pin(&mut self, it: &SearchItem, pin: bool) -> bool {
@@ -1336,6 +1399,82 @@ pub fn pin_fail_deadline() -> Instant {
     Instant::now() + Duration::from_secs(3)
 }
 
+fn sanitize_desktop_shortcut_stem(name: &str, fallback: &str) -> String {
+    let raw = if name.trim().is_empty() {
+        fallback
+    } else {
+        name.trim()
+    };
+    let stem = raw.strip_suffix(".desktop").unwrap_or(raw);
+    let cleaned: String = stem
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '\0' | '\r' | '\n' => '-',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "Application".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn format_exec_argv(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            if arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\') {
+                let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Copy an app's `.desktop` launcher (or generate a clean valid `[Desktop Entry]` when missing)
+/// into `desktop_dir/<AppName>.desktop` with executable mode `0o755`.
+pub fn create_desktop_shortcut_in_dir(
+    desktop_dir: &Path,
+    it: &SearchItem,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(desktop_dir).map_err(|e| format!("create desktop dir: {e}"))?;
+    let stem = sanitize_desktop_shortcut_stem(&it.name, &it.key);
+    let target = desktop_dir.join(format!("{stem}.desktop"));
+    if !it.desktop.is_empty() && Path::new(&it.desktop).is_file() {
+        fs::copy(&it.desktop, &target).map_err(|e| format!("copy desktop file: {e}"))?;
+    } else {
+        if it.argv.is_empty() {
+            return Err("application has no Exec command".to_string());
+        }
+        let exec = format_exec_argv(&it.argv);
+        let display_name = if it.name.trim().is_empty() {
+            stem.as_str()
+        } else {
+            it.name.trim()
+        };
+        let mut body =
+            format!("[Desktop Entry]\nType=Application\nName={display_name}\nExec={exec}\n");
+        if !it.icon.trim().is_empty() {
+            body.push_str(&format!("Icon={}\n", it.icon.trim()));
+        }
+        if it.terminal {
+            body.push_str("Terminal=true\n");
+        }
+        fs::write(&target, body).map_err(|e| format!("write desktop file: {e}"))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod 0755: {e}"))?;
+    }
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1384,5 +1523,111 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].kind, RowKind::Header);
         assert_eq!(rows[1].kind, RowKind::Tiles);
+    }
+
+    #[test]
+    fn test_app_actions_include_shortcut_location_uninstall_and_create_shortcut_in_temp_dir() {
+        let base = env::temp_dir().join(format!(
+            "nfua-search-ui-shortcut-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let desktop_dir = base.join("Desktop");
+        let src_desktop = base.join("demo-app.desktop");
+        fs::create_dir_all(&base).unwrap();
+        let src_body =
+            "[Desktop Entry]\nType=Application\nName=Demo App\nExec=/usr/bin/demo-app %u\nIcon=demo-app\n";
+        fs::write(&src_desktop, src_body).unwrap();
+
+        let item = SearchItem {
+            item_type: "app".into(),
+            key: "app:demo-app".into(),
+            name: "Demo App".into(),
+            sub: String::new(),
+            icon: "demo-app".into(),
+            path: String::new(),
+            dir: String::new(),
+            kind: String::new(),
+            cat: "apps".into(),
+            size: 0,
+            mtime: 0,
+            match_how: String::new(),
+            content: false,
+            network: false,
+            url: String::new(),
+            value: String::new(),
+            desktop: src_desktop.to_string_lossy().into_owned(),
+            terminal: false,
+            install: false,
+            argv: vec!["/usr/bin/demo-app".into()],
+            actions: Vec::new(),
+        };
+
+        let acts = build_actions(Some(&item), None);
+        assert!(acts
+            .iter()
+            .any(|a| a.id == "desktop_shortcut" && a.label == "Create Desktop Shortcut"));
+        assert!(acts
+            .iter()
+            .any(|a| a.id == "location" && a.label == "Open File Location"));
+        assert!(acts
+            .iter()
+            .any(|a| a.id == "uninstall" && a.label == "Uninstall"));
+
+        // Dry-run launcher records expected commands without spawning real processes
+        let mut launcher = Launcher::new(true);
+        assert!(launcher.show_in_folder(&item.desktop));
+        assert!(launcher.uninstall_app(&item));
+        assert!(launcher.create_desktop_shortcut(&item));
+        assert_eq!(
+            launcher.launched[0],
+            vec![
+                "nfua-explorer".to_string(),
+                "--select".to_string(),
+                item.desktop.clone(),
+            ]
+        );
+        assert_eq!(
+            launcher.launched[1],
+            vec![
+                "nfua-programs".to_string(),
+                "--select".to_string(),
+                "Demo App".to_string(),
+            ]
+        );
+
+        // 1. Copy existing .desktop file into Desktop/<AppName>.desktop with mode 0o755
+        let copied = create_desktop_shortcut_in_dir(&desktop_dir, &item).unwrap();
+        assert_eq!(copied, desktop_dir.join("Demo App.desktop"));
+        assert_eq!(fs::read_to_string(&copied).unwrap(), src_body);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&copied).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        // 2. Generate valid .desktop entry when item.desktop is missing
+        let mut gen_item = item.clone();
+        gen_item.name = "Generated App".into();
+        gen_item.desktop.clear();
+        gen_item.argv = vec!["/opt/my app/run".into(), "--flag".into()];
+        gen_item.terminal = true;
+        let generated = create_desktop_shortcut_in_dir(&desktop_dir, &gen_item).unwrap();
+        assert_eq!(generated, desktop_dir.join("Generated App.desktop"));
+        let gen_body = fs::read_to_string(&generated).unwrap();
+        assert!(gen_body.contains("[Desktop Entry]"));
+        assert!(gen_body.contains("Type=Application"));
+        assert!(gen_body.contains("Name=Generated App"));
+        assert!(gen_body.contains("Exec=\"/opt/my app/run\" --flag"));
+        assert!(gen_body.contains("Terminal=true"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&generated).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

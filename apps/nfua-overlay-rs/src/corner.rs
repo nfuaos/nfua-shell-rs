@@ -91,12 +91,22 @@ impl SplashSpec {
                 let sub = join_non_empty(&[dur, filename.to_string()]);
                 Self {
                     kind: kind.into(),
-                    title: "Instant Replay saved".into(),
+                    title: match secs {
+                        Some(s) => format!("Replay saved ({s}s)"),
+                        None => "Replay saved".into(),
+                    },
                     subtitle: sub,
                     tone: "good".into(),
                     icon: "replay".into(),
                 }
             }
+            "replay_saving" => Self {
+                kind: kind.into(),
+                title: "Saving replay\u{2026}".into(),
+                subtitle: game.to_string(),
+                tone: "good".into(),
+                icon: "replay".into(),
+            },
             "replay_on" => {
                 let sub = if waiting {
                     "Armed \u{00b7} starts when a game is in front".into()

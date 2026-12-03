@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::session;
 use serde_json::Value;
 use zbus::blocking::Connection as ZbusConnection;
 use zbus::zvariant::{OwnedValue, Value as ZValue};
@@ -298,6 +299,7 @@ pub fn tile_meta(id: &str) -> (&'static str, &'static str, &'static str, bool, b
 
 pub fn tile_settings_cmd(id: &str) -> Option<(&'static str, &'static [&'static str])> {
     match id {
+        "compositor" if session::nfua_wm_active() => None,
         "compositor" => Some(("xfwm4-tweaks-settings", &[])),
         "mic" => Some(("nfua-sound", &["--tab", "recording"])),
         "dnd" => Some(("nfua-settings", &["--page", "notifications"])),
@@ -449,6 +451,11 @@ pub fn read_tile(id: &str, dnd_active: bool, dnd_sub: Option<String>) -> TileSta
     }
 
     match id {
+        // Our own window manager has nothing to switch; asking the other one's settings starts a service.
+        "compositor" if session::nfua_wm_active() => {
+            st.available = false;
+            st.on = Some(false);
+        }
         "compositor" => {
             if let Some((rc, out)) =
                 run_cmd("xfconf-query", &["-c", "xfwm4", "-p", "/general/use_compositing"])
@@ -692,6 +699,7 @@ pub fn activate_tile(id: &str, current: Option<bool>) -> Option<TileState> {
             spawn_detached("nfua-search", &["--show"]);
             None
         }
+        "compositor" if session::nfua_wm_active() => Some(read_tile(id, false, None)),
         "compositor" => {
             let _ = run_cmd(
                 "xfconf-query",

@@ -1,0 +1,8 @@
+# Built-in copy of the automation marker list, compiled into nfua-helperd. It is used only when no
+# list is installed (/usr/share/nfua/automation.txt, or the common library's copy). This is the one
+# place that names the variables; code never spells them. Keep it equal to the library's file.
+#
+#   prefix PREFIX   environment variables whose name starts with PREFIX mark an automation session
+prefix CLAUDE
+prefix ANTIGRAVITY_
+prefix AGY_

@@ -653,79 +653,34 @@ pub fn draw_start_logo_with_rule(
     }
 }
 
-/// Draw a crisp USB / Safely Remove Hardware eject icon in the tray area.
+/// Draw the Safely Remove Hardware icon (USB plug + eject mark) on whole pixels, no smoothing.
 pub fn draw_usb_eject_icon(surf: &mut ShmSurface, cx: i32, cy: i32, size_px: i32, ink: Rgb) {
-    let s = size_px.max(12) as f32;
-    let Some(mut pm) = tiny_skia::Pixmap::new(s as u32, s as u32) else {
-        return;
+    let s = size_px.max(12);
+    let (x0, y0) = (cx - s / 2, cy - s / 2);
+    // 14 x 14 unit grid; neighbouring parts share their rounded edges at every scale.
+    let g = |u: i32| (u * s + 7) / 14;
+    let mut bar = |l: i32, t: i32, r: i32, b: i32| {
+        surf.fill_rect(x0 + g(l), y0 + g(t), g(r) - g(l), g(b) - g(t), ink);
     };
-    let lw = (s / 14.0).max(1.2);
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color_rgba8(ink.0, ink.1, ink.2, 255);
-    paint.anti_alias = true;
-    let stroke = tiny_skia::Stroke {
-        width: lw,
-        line_cap: tiny_skia::LineCap::Square,
-        line_join: tiny_skia::LineJoin::Miter,
-        ..Default::default()
-    };
-
-    // USB connector top plug rectangle + main vertical body + eject checkmark/bar
-    let mut pb = tiny_skia::PathBuilder::new();
-    // Upper plug housing
-    let pw = s * 0.36;
-    let ph = s * 0.24;
-    let px = (s - pw) * 0.5;
-    let py = s * 0.10;
-    pb.move_to(px, py);
-    pb.line_to(px + pw, py);
-    pb.line_to(px + pw, py + ph);
-    pb.line_to(px, py + ph);
-    pb.close();
-
-    // Lower connector body
-    let bw = s * 0.52;
-    let bh = s * 0.34;
-    let bx = (s - bw) * 0.5;
-    let by = py + ph;
-    pb.move_to(bx, by);
-    pb.line_to(bx + bw, by);
-    pb.line_to(bx + bw, by + bh);
-    pb.line_to(bx, by + bh);
-    pb.close();
-
-    // Stem down to base
-    let mid = s * 0.5;
-    pb.move_to(mid, by + bh);
-    pb.line_to(mid, s * 0.88);
-    if let Some(path) = pb.finish() {
-        pm.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
+    // Plug with its two contacts
+    bar(1, 0, 8, 1);
+    bar(1, 1, 2, 4);
+    bar(7, 1, 8, 4);
+    bar(3, 2, 4, 3);
+    bar(5, 2, 6, 3);
+    // Housing, open at the lower right where the eject mark sits
+    bar(0, 4, 9, 5);
+    bar(0, 5, 1, 12);
+    bar(8, 5, 9, 7);
+    bar(1, 11, 6, 12);
+    // Eject mark
+    bar(8, 12, 14, 13);
+    let (left, right, top, bottom) = (g(8), g(14), g(8), g(11));
+    let rows = (bottom - top).max(1);
+    for i in 0..rows {
+        let inset = (right - left) * (rows - 1 - i) / (2 * rows);
+        surf.fill_rect(x0 + left + inset, y0 + top + i, right - left - 2 * inset, 1, ink);
     }
-
-    // Small crisp eject triangle badge in lower-right corner
-    let mut tb = tiny_skia::PathBuilder::new();
-    let tx = s * 0.78;
-    let ty = s * 0.70;
-    let tr = s * 0.16;
-    tb.move_to(tx, ty - tr);
-    tb.line_to(tx + tr, ty + tr * 0.55);
-    tb.line_to(tx - tr, ty + tr * 0.55);
-    tb.close();
-    if let Some(tpath) = tb.finish() {
-        pm.fill_path(
-            &tpath,
-            &paint,
-            tiny_skia::FillRule::Winding,
-            tiny_skia::Transform::identity(),
-            None,
-        );
-    }
-    let bar_y = (ty + tr * 0.85).round();
-    if let Some(r) = tiny_skia::Rect::from_xywh(tx - tr, bar_y, tr * 2.0, (lw * 0.9).max(1.2)) {
-        pm.fill_rect(r, &paint, tiny_skia::Transform::identity(), None);
-    }
-
-    blit_premul_pixmap(surf, cx - (s as i32) / 2, cy - (s as i32) / 2, &pm);
 }
 
 // ---------------------------------------------------------------------------
@@ -1114,6 +1069,32 @@ pub fn draw_network_glyph(
     }
 
     blit_premul_pixmap(surf, cx - (sz as i32) / 2, cy - (sz as i32) / 2, &pm);
+}
+
+/// Red slash over a muted app's icon (top left to bottom right), with a rim in the background
+/// colour so it stays readable on any icon.
+pub fn draw_mute_slash(surf: &mut ShmSurface, x: i32, y: i32, size: i32, red: Rgb, rim: Rgb) {
+    let size = size.max(8);
+    let Some(mut pm) = tiny_skia::Pixmap::new(size as u32, size as u32) else {
+        return;
+    };
+    let s = size as f32;
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(s * 0.12, s * 0.12);
+    pb.line_to(s * 0.88, s * 0.88);
+    let Some(path) = pb.finish() else { return };
+    let w = (s / 10.0).max(1.5);
+    for (col, width) in [(rim, w * 2.2), (red, w)] {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(col.0, col.1, col.2, 255);
+        paint.anti_alias = true;
+        let stroke = tiny_skia::Stroke {
+            width,
+            ..Default::default()
+        };
+        pm.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
+    }
+    blit_premul_pixmap(surf, x, y, &pm);
 }
 
 // ---------------------------------------------------------------------------

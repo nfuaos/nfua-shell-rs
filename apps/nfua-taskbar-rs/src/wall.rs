@@ -30,6 +30,9 @@ const RESIDENT_NFUA_APPS: &[&str] = &[
     "nfua-actioncenter",
     "nfua-startmenu",
     "nfua-search",
+    "nfua-search-ui",
+    "nfua-snip",
+    "nfua-project",
     "nfua-clipboard",
     "nfua-alttab",
     "nfua_alttab",
@@ -62,6 +65,7 @@ const RESIDENT_FLAGS: &[&str] = &[
     "--steam-watch",
     "--in-unit",
     "--portal",
+    "--serve",
     "--service",
 ];
 
@@ -342,25 +346,22 @@ pub fn is_resident_shell_daemon(pid: u32, app_id: &str) -> bool {
     if pid <= 1 {
         return false;
     }
-    if let Some(st) = read_stat(pid) {
-        let c = st.comm.to_lowercase();
-        if RESIDENT_NFUA_APPS
-            .iter()
-            .any(|r| *r == c || r.chars().take(15).collect::<String>() == c)
-        {
-            return true;
-        }
-    }
-    let argv = read_cmdline(pid);
-    let has_nfua_arg = argv.iter().any(|a| {
-        let b = clean_basename(a);
-        let b_no_py = b.strip_suffix(".py").unwrap_or(&b);
-        RESIDENT_NFUA_APPS.contains(&b_no_py)
-    });
-    if has_nfua_arg && argv.iter().any(|a| RESIDENT_FLAGS.contains(&a.as_str())) {
-        return true;
-    }
-    false
+    let comm = read_stat(pid).map(|st| st.comm.to_lowercase()).unwrap_or_default();
+    RESIDENT_NFUA_APPS
+        .iter()
+        .any(|r| *r == comm || r.chars().take(15).collect::<String>() == comm)
+        || is_resident_cmdline(&comm, &read_cmdline(pid))
+}
+
+/// One of our programs (by process name or command line) started to stay in the background: closing
+/// its window is its normal state, not a hidden window.
+fn is_resident_cmdline(comm: &str, argv: &[String]) -> bool {
+    let ours = comm.starts_with("nfua-")
+        || argv.iter().any(|a| {
+            let b = clean_basename(a);
+            RESIDENT_NFUA_APPS.contains(&b.strip_suffix(".py").unwrap_or(&b))
+        });
+    ours && argv.iter().any(|a| RESIDENT_FLAGS.contains(&a.as_str()))
 }
 
 #[derive(Clone)]
@@ -535,4 +536,33 @@ pub fn check_escalation(entry: &mut WallEntry) -> bool {
         return rc == 0;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resident(comm: &str, line: &str) -> bool {
+        is_resident_cmdline(comm, &line.split(' ').map(str::to_string).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn resident_daemons_never_go_on_the_wall() {
+        for app in [
+            "nfua-snip", "nfua-clipboard", "nfua-taskmgr", "nfua-overlay", "nfua-search-ui", "nfua-filedialog",
+            "nfua-phonelink", "nfua-presets", "nfua-project", "nfua-startmenu", "nfua-actioncenter", "nfua-alttab",
+            "nfua-cad", "nfua-osd",
+        ] {
+            assert!(is_resident_shell_daemon(0, app), "{app} by window class");
+            // The kernel keeps 15 characters of a process name.
+            let comm = &app[..app.len().min(15)];
+            for flag in ["--daemon", "--hidden", "--resident", "--serve"] {
+                assert!(resident(comm, &format!("/usr/bin/{app} {flag}")), "{app} {flag}");
+            }
+        }
+        assert!(resident("nfua-shell-bin", "/usr/lib/nfua-os/nfua-shell-bin nfua-snip --daemon"));
+        assert!(resident("nfua-brand-new", "nfua-brand-new --daemon"), "later programs need no entry");
+        assert!(!resident("nfua-notepad", "/usr/bin/nfua-notepad notes.txt"), "an ordinary window");
+        assert!(!resident("game", "./game --daemon"), "not one of ours");
+    }
 }

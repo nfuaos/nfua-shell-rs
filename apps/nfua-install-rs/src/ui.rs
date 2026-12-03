@@ -52,16 +52,20 @@ use x11rb::rust_connection::RustConnection;
 use crate::appimage;
 use crate::aptplan::{self, AptPlan, PlanRequest};
 use crate::auto_updates::{self, AutoConfig, UserAutoPrefs};
+use crate::autofix;
 use crate::catalog::{self, AppItem, CatalogStore, DebRouteSpec, BROWSE_CATS, RESOLVE_DOWNLOAD_URL};
 use crate::deb::{self, DownloadedDeb, FileInspection, FileKind, HelperSignal};
 use crate::dpkg::{self, InstalledPkg};
 use crate::geproton;
+use crate::steam;
+use nfua_common_rs::paths;
 use crate::icons::{
     draw_check_icon, draw_checkbox, draw_cube_icon, draw_grid_icon, draw_list_icon,
     draw_procedural_app_icon, draw_search_icon, draw_shield_icon, draw_sidebar_icon,
-    fill_rounded_rect, fill_rounded_rect_clipped, stroke_rounded_rect, stroke_rounded_rect_clipped,
-    AppIcons, SidebarIconKind,
+    draw_spinner_icon, fill_rounded_rect, fill_rounded_rect_clipped, stroke_rounded_rect,
+    stroke_rounded_rect_clipped, AppIcons, SidebarIconKind,
 };
+use crate::launch;
 use crate::resolve_setup;
 use crate::rollback::{self, AptHistoryEntry, RollbackSet};
 
@@ -281,6 +285,7 @@ pub struct LaunchOpts {
     pub initial_category: Option<String>,
     pub initial_entry: Option<String>,
     pub initial_package: Option<String>,
+    pub initial_search: Option<String>,
     pub initial_select: Vec<String>,
     pub initial_file: Option<PathBuf>,
     pub install_ge_proton: bool,
@@ -737,7 +742,19 @@ pub(crate) enum PendingFollowup {
         flatpak_ids: Vec<String>,
         local_steps: Vec<(String, Vec<String>, PathBuf)>,
         is_remove: bool,
+        /// Run [`PendingFollowup::SteamSetup`] afterwards.
+        then_steam: bool,
     },
+    /// Steam's packages are in place: fetch the client, GE-Proton, and make it the default.
+    SteamSetup,
+    /// Stage 1 + GE-Proton finished cleanly: seamlessly launch Steam's Stage 2 client updater.
+    LaunchSteamStage2,
+    /// Epic Games Store `.deb` finished cleanly: configure GPU rendering and launch seamlessly.
+    ConfigureAndLaunchEpic,
+    /// Discord `.deb` finished cleanly: configure `SKIP_HOST_UPDATE: true` to prevent lockout walls.
+    ConfigureDiscord,
+    /// Replace the user's own default compatibility tool (asked for in a confirmation).
+    SetDefaultTool { tool: String },
 }
 
 /// Resolved removal route for an `AppItem` (testable pure routing).
@@ -1081,6 +1098,12 @@ pub(crate) enum BgEvent {
         heading: String,
         message: String,
     },
+    /// GE-Proton is installed but not the default yet: ask what to do.
+    OfferDefaultTool {
+        job_id: u64,
+        tool: String,
+        outcome: steam::DefaultOutcome,
+    },
     JobFinished {
         job_id: u64,
         ok: bool,
@@ -1166,15 +1189,15 @@ fn phase_status_text(phase: &str, text: &str) -> String {
 }
 
 pub(crate) struct AppState {
-    page: PageId,
+    pub(crate) page: PageId,
     view_mode: ViewMode,
     extras_view_mode: ViewMode,
     active_cat: String,
     source_filter: SourceFilter,
-    search_text: String,
+    pub(crate) search_text: String,
     search_focused: bool,
-    search_active: bool,
-    search_keys: Vec<String>,
+    pub(crate) search_active: bool,
+    pub(crate) search_keys: Vec<String>,
     search_apt_rows: Vec<(String, String, Option<String>)>,
     selected_key: Option<String>,
     selected_extra: usize,
@@ -1193,6 +1216,8 @@ pub(crate) struct AppState {
     scroll_drag: Option<ScrollDragState>,
     hover_scrollbar: Option<(ScrollTarget, bool)>,
     status_note: String,
+    /// Apps recently launched whose startup/unpacking indicator is active (prevents panic double-clicks).
+    launching_apps: HashMap<String, (Instant, Duration)>,
     inst: HashMap<String, InstalledPkg>,
     catalog: CatalogStore,
     updates_loaded: bool,
@@ -1285,7 +1310,7 @@ impl AppState {
         let (bg_tx, bg_rx) = mpsc::channel();
         let wake = Arc::new(WakePipe::new());
 
-        Self {
+        let mut st = Self {
             page,
             view_mode: default_view,
             extras_view_mode: ViewMode::Cards,
@@ -1313,6 +1338,7 @@ impl AppState {
             scroll_drag: None,
             hover_scrollbar: None,
             status_note: String::new(),
+            launching_apps: HashMap::new(),
             inst,
             catalog,
             updates_loaded: false,
@@ -1343,7 +1369,15 @@ impl AppState {
             wake,
             active_job_id: 0,
             next_job_id: 1,
+        };
+        if let Some(ref q) = opts.initial_search {
+            let keep_selected = st.selected_key.clone();
+            st.apply_search_query(q);
+            if keep_selected.is_some() {
+                st.selected_key = keep_selected;
+            }
         }
+        st
     }
 
     #[inline]
@@ -1444,13 +1478,76 @@ impl AppState {
     }
 
     pub(crate) fn is_progress_animating(&self) -> bool {
-        matches!(
-            self.modal,
-            Some(ModalState {
-                kind: ModalKind::Progress { finished: false, .. },
-                ..
-            })
-        )
+        !self.launching_apps.is_empty()
+            || matches!(
+                self.modal,
+                Some(ModalState {
+                    kind: ModalKind::Progress { finished: false, .. },
+                    ..
+                })
+            )
+    }
+
+    pub(crate) fn is_launching(&self, key: &str) -> bool {
+        self.launching_apps
+            .get(key)
+            .is_some_and(|(started, dur)| started.elapsed() < *dur)
+    }
+
+    pub(crate) fn prune_launching(&mut self) -> bool {
+        let before = self.launching_apps.len();
+        self.launching_apps
+            .retain(|_, (started, dur)| started.elapsed() < *dur);
+        self.launching_apps.len() != before
+    }
+
+    pub(crate) fn launch_button_label(&self, item: &AppItem) -> Option<String> {
+        let (started, dur) = self.launching_apps.get(&item.key)?;
+        if started.elapsed() >= *dur {
+            return None;
+        }
+        if item.pkg_id == steam::PACKAGES[0] {
+            Some("Unpacking Steam".to_string())
+        } else if item.pkg_id == "epic-games-launcher" {
+            Some("Starting Epic".to_string())
+        } else {
+            Some("Starting".to_string())
+        }
+    }
+
+    pub(crate) fn card_launch_label(&self, item: &AppItem) -> Option<String> {
+        let (started, dur) = self.launching_apps.get(&item.key)?;
+        if started.elapsed() >= *dur {
+            return None;
+        }
+        if item.pkg_id == steam::PACKAGES[0] {
+            Some("Unpacking".to_string())
+        } else {
+            Some("Starting".to_string())
+        }
+    }
+
+    fn launch_hold_duration(pkg_id: &str) -> Duration {
+        if pkg_id == steam::PACKAGES[0] {
+            Duration::from_secs(30)
+        } else if pkg_id == "epic-games-launcher" {
+            Duration::from_secs(12)
+        } else {
+            Duration::from_secs(4)
+        }
+    }
+
+    /// Switch to Browse, populate `search_text`, and immediately run `run_live_filter()`.
+    pub(crate) fn apply_search_query(&mut self, query: &str) {
+        self.page = PageId::Browse;
+        self.active_cat = "all".to_string();
+        self.source_filter = SourceFilter::All;
+        self.search_text = query.trim().to_string();
+        self.run_live_filter();
+        if let Some(first) = self.search_keys.first() {
+            self.selected_key = Some(first.clone());
+            self.detail_scroll_y = 0;
+        }
     }
 
     /// Instant in-memory filter as the user types (zero disk I/O); pressing Enter runs full APT search.
@@ -1523,7 +1620,7 @@ impl AppState {
 
     pub(crate) fn poll_bg_events(&mut self) -> bool {
         self.wake.drain();
-        let mut changed = false;
+        let mut changed = self.prune_launching();
         while let Ok(ev) = self.bg_rx.try_recv() {
             changed = true;
             match ev {
@@ -1696,6 +1793,11 @@ impl AppState {
                         }
                     }
                 }
+                BgEvent::OfferDefaultTool { job_id, tool, outcome } => {
+                    if job_id == self.active_job_id {
+                        self.offer_default_tool(tool, outcome);
+                    }
+                }
                 BgEvent::FilePicked {
                     kind,
                     path,
@@ -1857,6 +1959,11 @@ impl AppState {
                 "OK",
             ));
             return;
+        }
+        if item.pkg_id == "epic-games-launcher" {
+            self.pending_after_job = Some(PendingFollowup::ConfigureAndLaunchEpic);
+        } else if item.pkg_id == "discord" {
+            self.pending_after_job = Some(PendingFollowup::ConfigureDiscord);
         }
         let title_for_dl = item.title.clone();
         self.start_deb_program_install_with(
@@ -2126,6 +2233,7 @@ impl AppState {
         cleanup_dir: Option<PathBuf>,
     ) {
         if !plan.ok {
+            self.pending_after_job = None;
             cleanup_temp_dir(cleanup_dir.as_deref());
             let full_err = aptplan::format_full_error(&plan);
             let mut lines: Vec<ModalLine> = Vec::new();
@@ -2151,6 +2259,7 @@ impl AppState {
         let rm_names: Vec<&str> = plan.remove.iter().map(|e| e.name.as_str()).collect();
         let crit = aptplan::critical_packages(rm_names);
         if !crit.is_empty() {
+            self.pending_after_job = None;
             cleanup_temp_dir(cleanup_dir.as_deref());
             self.modal = Some(ModalState::info(
                 "App Installer",
@@ -2215,6 +2324,12 @@ impl AppState {
         }
         if lines.is_empty() {
             cleanup_temp_dir(cleanup_dir.as_deref());
+            // The packages are there already: go on with what was to follow them.
+            if let Some(next_step) = self.pending_after_job.take() {
+                self.modal = None;
+                self.run_pending_followup(next_step);
+                return;
+            }
             self.modal = Some(ModalState::info(
                 "App Installer",
                 "Up to date",
@@ -2359,8 +2474,107 @@ impl AppState {
                 flatpak_ids,
                 local_steps,
                 is_remove,
+                then_steam,
             } => {
+                if then_steam {
+                    self.pending_after_job = Some(PendingFollowup::SteamSetup);
+                }
                 self.start_extras_local_and_flatpak(flatpak_ids, local_steps, is_remove);
+            }
+            PendingFollowup::SteamSetup => {
+                self.pending_after_job = Some(PendingFollowup::LaunchSteamStage2);
+                self.start_geproton_job(true);
+            }
+            PendingFollowup::LaunchSteamStage2 => {
+                if let Some(steam_item) = self
+                    .catalog
+                    .items
+                    .iter()
+                    .find(|it| it.pkg_id == steam::PACKAGES[0] && it.installed)
+                    .cloned()
+                {
+                    self.selected_key = Some(steam_item.key.clone());
+                    self.detail_scroll_y = 0;
+                    if !steam::steam_running(&paths::home_dir()) {
+                        self.launch_app(&steam_item);
+                    } else {
+                        self.status_note = "Steam and GE-Proton are installed and ready.".to_string();
+                    }
+                }
+            }
+            PendingFollowup::ConfigureAndLaunchEpic => {
+                let gpu_note = if !aptplan::is_automation_session() {
+                    match autofix::configure_epic_gpu_rendering(
+                        &paths::home_dir(),
+                        autofix::has_hardware_gpu(),
+                    ) {
+                        Ok(true) => " (GPU rendering enabled)",
+                        _ => "",
+                    }
+                } else {
+                    ""
+                };
+                if let Some(epic_item) = self
+                    .catalog
+                    .items
+                    .iter()
+                    .find(|it| it.pkg_id == "epic-games-launcher" && it.installed)
+                    .cloned()
+                {
+                    self.selected_key = Some(epic_item.key.clone());
+                    self.detail_scroll_y = 0;
+                    if !aptplan::is_automation_session() {
+                        self.launch_app(&epic_item);
+                        if !gpu_note.is_empty() {
+                            self.status_note = format!(
+                                "Starting Epic Games Store in the background{gpu_note} \u{2014} window will appear shortly..."
+                            );
+                        }
+                    } else {
+                        self.status_note =
+                            format!("Epic Games Store is installed and ready{gpu_note}.");
+                    }
+                } else {
+                    self.status_note =
+                        format!("Epic Games Store is installed and ready{gpu_note}.");
+                }
+            }
+            PendingFollowup::ConfigureDiscord => {
+                let note = if !aptplan::is_automation_session() {
+                    match autofix::configure_discord_skip_host_update(&paths::home_dir()) {
+                        Ok(_) => "Discord is installed and ready (update lockout disabled \u{2014} apply updates anytime from the Updates tab).",
+                        Err(_) => "Discord is installed and ready.",
+                    }
+                } else {
+                    "Discord is installed and ready."
+                };
+                if let Some(discord_item) = self
+                    .catalog
+                    .items
+                    .iter()
+                    .find(|it| it.pkg_id == "discord")
+                    .cloned()
+                {
+                    self.selected_key = Some(discord_item.key.clone());
+                    self.detail_scroll_y = 0;
+                }
+                self.status_note = note.to_string();
+            }
+            PendingFollowup::SetDefaultTool { tool } => {
+                match steam::apply_default(&paths::home_dir(), &tool, true) {
+                    Ok(steam::DefaultOutcome::Set) => {
+                        self.status_note = format!("{tool} is Steam's default compatibility tool now.");
+                    }
+                    Ok(outcome) => self.offer_default_tool(tool, outcome),
+                    Err(e) => {
+                        self.modal = Some(ModalState::info(
+                            "GE-Proton",
+                            "The default could not be changed",
+                            vec![ModalLine::plain(e, true)],
+                            "Close",
+                        ));
+                    }
+                }
             }
         }
     }
@@ -2385,6 +2599,18 @@ impl AppState {
 
         let tx = self.bg_tx.clone();
         let wake = Arc::clone(&self.wake);
+        // Capture candidate binaries before removal so orphaned Desktop shortcuts can be cleaned up after success.
+        let removal_targets: Vec<(String, Vec<String>)> = if matches!(req.op.as_str(), "remove" | "purge")
+            && !aptplan::is_automation_session()
+        {
+            let places = launch::Places::system();
+            req.packages
+                .iter()
+                .map(|pkg| (pkg.clone(), launch::package_binaries(pkg, &places)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         std::thread::spawn(move || {
             let mut payload = json!({
                 "op": req.op,
@@ -2500,6 +2726,12 @@ impl AppState {
                 Err(err) => (false, err),
             };
             cleanup_temp_dir(cleanup_dir.as_deref());
+            if ok && !removal_targets.is_empty() && !aptplan::is_automation_session() {
+                let desktop_dir = paths::home_dir().join("Desktop");
+                for (pkg, bins) in &removal_targets {
+                    let _ = autofix::cleanup_removed_desktop_shortcuts(&desktop_dir, pkg, bins);
+                }
+            }
             let inst = dpkg::installed_packages();
             let catalog = CatalogStore::load(&inst);
             let history = dpkg::read_history();
@@ -2582,6 +2814,19 @@ impl AppState {
                         .and_then(|jh| jh.join().ok())
                         .unwrap_or_default();
                     let ok = status.map(|s| s.success()).unwrap_or(false);
+                    if ok
+                        && args.first().map(String::as_str) == Some("uninstall")
+                        && !aptplan::is_automation_session()
+                    {
+                        if let Some(app_id) = args.last() {
+                            let desktop_dir = paths::home_dir().join("Desktop");
+                            let _ = autofix::cleanup_removed_desktop_shortcuts(
+                                &desktop_dir,
+                                app_id,
+                                &[app_id.clone()],
+                            );
+                        }
+                    }
                     if ok {
                         (true, "Done!".to_string())
                     } else if !last_err.is_empty() {
@@ -2664,6 +2909,7 @@ impl AppState {
                             flag.store(true, Ordering::Relaxed);
                         }
                         let _ = self.alloc_job_id();
+                        self.pending_after_job = None;
                     }
                 } else {
                     self.modal = Some(ModalState {
@@ -2808,6 +3054,8 @@ impl AppState {
             self.start_resolve_setup();
         } else if it.prog_id.as_deref() == Some("winboat") {
             self.start_winboat_install(it);
+        } else if it.pkg_id == steam::PACKAGES[0] {
+            self.start_steam_install(it.title);
         } else if it.via == "deb" {
             self.start_deb_program_install(it);
         } else if !it.pkg_id.is_empty() {
@@ -2851,11 +3099,91 @@ impl AppState {
         }
     }
 
+    /// One-click Steam: its packages, then [`PendingFollowup::SteamSetup`].
+    pub(crate) fn start_steam_install(&mut self, title: String) {
+        if aptplan::automation_refusal().is_none() {
+            self.pending_after_job = Some(PendingFollowup::SteamSetup);
+        }
+        let packages: Vec<String> = steam::PACKAGES.iter().map(|p| p.to_string()).collect();
+        if aptplan::automation_refusal().is_some() || steam::i386_enabled() {
+            self.start_apt_change("install", packages, None, Some(title));
+            return;
+        }
+        // Without 32-bit packages apt cannot plan this yet; the helper switches them on first.
+        self.modal = Some(ModalState {
+            title: "Confirm changes".to_string(),
+            heading: "These changes will be made to this PC:".to_string(),
+            kind: ModalKind::Confirm {
+                lines: std::iter::once(ModalLine::plain("Switch on 32-bit (i386) packages, which Steam needs", false))
+                    .chain(std::iter::once(ModalLine::header("Will be installed, with what they need:", false)))
+                    .chain(packages.iter().map(|p| ModalLine::plain(p.as_str(), false)))
+                    .collect(),
+                needs_red_tick: false,
+                red_ticked: true,
+                is_error_only: false,
+                confirm_label: "Continue".to_string(),
+                pending_req: Some(PlanRequest { op: "install".to_string(), packages, ..Default::default() }),
+                app_label: title,
+                cleanup_dir: None,
+                followup: PendingFollowup::SteamSetup,
+                scroll: 0,
+                max_scroll: 0,
+            },
+        });
+    }
+
+    /// GE-Proton is installed but is not Steam's default: say why and offer it.
+    pub(crate) fn offer_default_tool(&mut self, tool: String, outcome: steam::DefaultOutcome) {
+        let (why, note) = match outcome {
+            steam::DefaultOutcome::Set => return,
+            steam::DefaultOutcome::NoSteam => {
+                self.status_note = "Steam is not set up for this account yet.".to_string();
+                return;
+            }
+            steam::DefaultOutcome::NeedsRuntime4 => {
+                self.status_note = format!("{tool}: {}.", steam::RUNTIME4_NOTE);
+                return;
+            }
+            steam::DefaultOutcome::KeptOther(cur) => (
+                format!("Your default compatibility tool is {cur}. It was not changed."),
+                "Games with their own choice keep it either way.",
+            ),
+            steam::DefaultOutcome::SteamRunning => (
+                "Steam is running and would undo the change when it closes.".to_string(),
+                "Close Steam completely, then press Make default.",
+            ),
+        };
+        self.modal = Some(ModalState {
+            title: "GE-Proton".to_string(),
+            heading: format!("{tool} is installed. Make it Steam's default?"),
+            kind: ModalKind::Confirm {
+                lines: vec![ModalLine::plain(why, false), ModalLine::plain(note, false)],
+                needs_red_tick: false,
+                red_ticked: true,
+                is_error_only: false,
+                confirm_label: "Make default".to_string(),
+                pending_req: None,
+                app_label: String::new(),
+                cleanup_dir: None,
+                followup: PendingFollowup::SetDefaultTool { tool },
+                scroll: 0,
+                max_scroll: 0,
+            },
+        });
+    }
+
     /// Download, verify SHA-512, and extract the latest GE-Proton release off-thread.
     pub(crate) fn start_geproton_install(&mut self) {
+        self.start_geproton_job(false);
+    }
+
+    /// GE-Proton job; with `with_steam` the Steam client is fetched first and a build that is
+    /// already here is not downloaded again.
+    fn start_geproton_job(&mut self, with_steam: bool) {
+        let title = if with_steam { "Steam" } else { "GE-Proton" };
         if let Some(why) = aptplan::automation_refusal() {
             self.modal = Some(ModalState::info(
-                "GE-Proton",
+                title,
                 "Read-only session",
                 vec![ModalLine::plain(why, false)],
                 "OK",
@@ -2865,9 +3193,9 @@ impl AppState {
         let job_id = self.alloc_job_id();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.modal = Some(ModalState::progress_with_flag(
-            "GE-Proton",
-            "Installing latest GE-Proton...",
-            "Checking GloriousEggroll/proton-ge-custom on GitHub...",
+            title,
+            if with_steam { "Setting up Steam and GE-Proton..." } else { "Installing latest GE-Proton..." },
+            "Connecting...",
             None,
             Some(Arc::clone(&cancel_flag)),
         ));
@@ -2876,7 +3204,7 @@ impl AppState {
         std::thread::spawn(move || {
             let tx_p = tx.clone();
             let wake_p = Arc::clone(&wake);
-            let res = geproton::install_latest(&cancel_flag, move |pct, status| {
+            let report = move |pct: Option<f32>, status: String| {
                 let _ = tx_p.send(BgEvent::Progress {
                     job_id,
                     phase: "download".to_string(),
@@ -2888,31 +3216,65 @@ impl AppState {
                     line: status,
                 });
                 wake_p.wake();
-            });
-            let (ok, message) = match res {
-                Ok(r) => {
+            };
+            // Without the client the wrapper still works (it asks its own question), so go on.
+            let mut steam_note = None;
+            if with_steam {
+                steam_note = steam::bootstrap(&cancel_flag, |line| report(None, line)).err();
+            }
+            let mut ge_path = None;
+            let res = if cancel_flag.load(Ordering::Relaxed) {
+                Err("Download cancelled.".to_string())
+            } else {
+                report(None, "Checking latest GE-Proton release on GitHub...".to_string());
+                geproton::latest_release().and_then(|rel| {
+                    let here = geproton::installed_path(&rel.tag).filter(|_| with_steam);
+                    if let Some(path) = here {
+                        ge_path = Some(path);
+                        return Ok(format!("{} is already installed", rel.tag));
+                    }
+                    let r = geproton::install_latest(rel, &cancel_flag, report.clone())?;
                     dpkg::append_history("ge-proton", &[r.tag.clone()], true, Some(0), false);
                     let kept_note = if r.kept_older.is_empty() {
                         String::new()
                     } else {
                         format!(" ({} older build(s) kept)", r.kept_older.len())
                     };
-                    (
-                        true,
-                        format!(
-                            "Installed {} into {}{}",
-                            r.name,
-                            r.compat_dirs[0].display(),
-                            kept_note
-                        ),
-                    )
-                }
+                    let text = format!("Installed {} into {}{}", r.name, r.compat_dirs[0].display(), kept_note);
+                    ge_path = Some(r.path);
+                    Ok(text)
+                })
+            };
+            let mut offer = None;
+            let (mut ok, mut message) = match res {
+                Ok(text) => (true, text),
                 Err(e) => {
                     let cancelled = cancel_flag.load(Ordering::Relaxed);
                     dpkg::append_history("ge-proton", &["GE-Proton".to_string()], false, Some(1), cancelled);
-                    (false, e)
+                    let lead = if with_steam { "Steam is installed, GE-Proton is not: " } else { "" };
+                    (false, format!("{lead}{e}"))
                 }
             };
+            if let Some(path) = ge_path {
+                let tool = steam::tool_name(&path);
+                match steam::apply_default(&paths::home_dir(), &tool, false) {
+                    Ok(steam::DefaultOutcome::Set) => message.push_str(". It is Steam's default compatibility tool."),
+                    Ok(steam::DefaultOutcome::NoSteam) => {}
+                    Ok(steam::DefaultOutcome::NeedsRuntime4) => {
+                        report(None, format!("{tool}: {}.", steam::RUNTIME4_NOTE));
+                        message = format!("{message}. {}.", steam::RUNTIME4_NOTE);
+                    }
+                    Ok(other) => offer = Some((tool, other)),
+                    Err(e) => {
+                        ok = false;
+                        message = format!("{message}, but it is not Steam's default: {e}");
+                    }
+                }
+            }
+            if let Some(e) = steam_note {
+                ok = false;
+                message = format!("{message}. Steam asks once more at its first start: {e}");
+            }
             let inst = dpkg::installed_packages();
             let catalog = CatalogStore::load(&inst);
             let history = dpkg::read_history();
@@ -2925,6 +3287,9 @@ impl AppState {
                 history,
                 refresh_updates: false,
             });
+            if let Some((tool, outcome)) = offer.filter(|_| ok) {
+                let _ = tx.send(BgEvent::OfferDefaultTool { job_id, tool, outcome });
+            }
             wake.wake();
         });
     }
@@ -3465,16 +3830,24 @@ impl AppState {
             return;
         }
         if !plan.apt_pkgs.is_empty() {
+            let mut apt_pkgs = plan.apt_pkgs;
+            let then_steam = apt_pkgs.iter().any(|p| p == steam::PACKAGES[0]);
+            if then_steam {
+                apt_pkgs.extend(steam::PACKAGES[1..].iter().map(|p| p.to_string()));
+            }
             if !plan.flatpak_ids.is_empty() || !plan.local_steps.is_empty() {
                 self.pending_after_job = Some(PendingFollowup::ExtrasFlatpakAndSteps {
                     flatpak_ids: plan.flatpak_ids,
                     local_steps: plan.local_steps,
                     is_remove: false,
+                    then_steam,
                 });
+            } else if then_steam {
+                self.pending_after_job = Some(PendingFollowup::SteamSetup);
             }
             self.start_apt_change(
                 "install",
-                plan.apt_pkgs,
+                apt_pkgs,
                 None,
                 Some("NFUA Extras".to_string()),
             );
@@ -3502,6 +3875,7 @@ impl AppState {
                     flatpak_ids: plan.flatpak_ids,
                     local_steps: plan.local_steps,
                     is_remove: true,
+                    then_steam: false,
                 });
             }
             self.start_apt_change(
@@ -3912,30 +4286,58 @@ impl AppState {
             self.status_note = format!("Launch {} skipped in read-only session.", item.title);
             return;
         }
-        if let Some(ref fid) = item.flatpak_id {
-            if item.installed_version.as_deref() == Some("Flathub") {
-                let _ = Command::new("flatpak")
-                    .args(["run", fid])
+        if self.is_launching(&item.key) {
+            self.status_note = if item.pkg_id == steam::PACKAGES[0] {
+                "Steam is already unpacking & starting in the background — please wait a few seconds.".to_string()
+            } else {
+                format!("{} is already starting in the background — please wait.", item.title)
+            };
+            return;
+        }
+        let flatpak = item
+            .flatpak_id
+            .as_ref()
+            .filter(|_| item.installed_version.as_deref() == Some("Flathub"));
+        let argv = match flatpak {
+            Some(id) => vec!["flatpak".to_string(), "run".to_string(), id.clone()],
+            None => launch::resolve(&item.pkg_id, &launch::Places::system()),
+        };
+        let res = launch::start(&argv);
+        if res.is_ok() {
+            let hold = Self::launch_hold_duration(&item.pkg_id);
+            self.launching_apps.insert(item.key.clone(), (Instant::now(), hold));
+            if item.pkg_id == steam::PACKAGES[0] {
+                self.status_note = "Steam is unpacking & starting in the background — first launch takes ~15–30 s, all good!".to_string();
+                let _ = Command::new("notify-send")
+                    .args([
+                        "-a", "App Installer",
+                        "-i", "steam",
+                        "Starting Steam",
+                        "Unpacking Steam runtime in the background (~15–30 s on first launch) — no need to click again!",
+                    ])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn();
-                self.status_note = format!("Started {}.", item.title);
-                return;
+            } else if item.pkg_id == "epic-games-launcher" {
+                self.status_note = "Starting Epic Games Store in the background — window will appear shortly...".to_string();
+                let _ = Command::new("notify-send")
+                    .args([
+                        "-a", "App Installer",
+                        "-i", "EpicGamesLauncher",
+                        "Starting Epic Games Store",
+                        "Loading in the background — window will appear shortly.",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            } else {
+                self.status_note = launch::note(&item.title, &res);
             }
+        } else {
+            self.status_note = launch::note(&item.title, &res);
         }
-        let bin = match item.pkg_id.as_str() {
-            "steam-installer" => "steam",
-            "google-chrome-stable" => "google-chrome",
-            "obs-studio" => "obs",
-            other => other,
-        };
-        let _ = Command::new(bin)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        self.status_note = format!("Started {}.", item.title);
     }
 
     fn status_map(&self) -> serde_json::Map<String, Value> {
@@ -4100,6 +4502,7 @@ enum PillKind {
     Primary,
     Secondary,
     Installed,
+    Working,
     Danger,
 }
 
@@ -4125,6 +4528,12 @@ fn draw_button(
         PillKind::Secondary
     };
     draw_pill_button(surf, text, pal, scale, x, y, w, h, label, kind, enabled, hovered, with_shield, false);
+}
+
+fn spinner_angle_deg() -> f32 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis() % 900;
+    (ms as f32) * (360.0 / 900.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4180,6 +4589,13 @@ fn draw_pill_button(
                 FontRole::UiBold,
                 true,
             ),
+            PillKind::Working => (
+                blend_rgb(pal.card, pal.accent, if pal.dark { 0.26 } else { 0.14 }),
+                Some(pal.accent),
+                if pal.dark { (0x93, 0xc5, 0xfd) } else { pal.accent },
+                FontRole::UiBold,
+                false,
+            ),
             PillKind::Danger => (
                 if hovered { pal.critical_bg } else { pal.button },
                 Some(if hovered { pal.critical } else { pal.button_border }),
@@ -4197,8 +4613,11 @@ fn draw_pill_button(
 
     let lpx = if full_pill { pt(8.5) } else { pt(9.0) };
     let (asc, desc, _) = text.line_metrics(lpx, scale, role);
+    let draw_spinner = enabled && kind == PillKind::Working;
     let icon_sz = if with_shield {
         s(14)
+    } else if draw_spinner {
+        s(13)
     } else if draw_check {
         s(12)
     } else {
@@ -4212,6 +4631,8 @@ fn draw_pill_button(
     let start_x = x + ((w - total_w) / 2).max(s(6));
     if with_shield {
         draw_shield_icon(surf, start_x, y + (h - icon_sz) / 2, icon_sz, fg);
+    } else if draw_spinner {
+        draw_spinner_icon(surf, start_x, y + (h - icon_sz) / 2, icon_sz, fg, spinner_angle_deg());
     } else if draw_check {
         draw_check_icon(surf, start_x, y + (h - icon_sz) / 2, icon_sz, fg);
     }
@@ -4257,6 +4678,48 @@ fn draw_badge_pill(
     surf.draw_text(
         text,
         x + s(7),
+        y + (h + a - d) / 2,
+        x + pw - s(4),
+        label,
+        lpx,
+        scale,
+        role,
+        fg,
+    );
+    pw
+}
+
+/// Compact rounded working pill badge with a live circling spinner before the label.
+#[allow(clippy::too_many_arguments)]
+fn draw_working_badge_pill(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    scale: f32,
+    x: i32,
+    y: i32,
+    h: i32,
+    label: &str,
+    bg: (u8, u8, u8),
+    bdr: Option<(u8, u8, u8)>,
+    fg: (u8, u8, u8),
+) -> i32 {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let lpx = pt(7.8);
+    let role = FontRole::UiBold;
+    let sp_sz = s(11);
+    let sp_gap = s(5);
+    let tw = text.measure_width(label, lpx, scale, role);
+    let pw = sp_sz + sp_gap + tw + s(14);
+    let r = h / 2;
+    fill_rounded_rect(surf, x, y, pw, h, r, bg);
+    if let Some(bc) = bdr {
+        stroke_rounded_rect(surf, x, y, pw, h, r, s(1).max(1), bc);
+    }
+    draw_spinner_icon(surf, x + s(6), y + (h - sp_sz) / 2, sp_sz, fg, spinner_angle_deg());
+    let (a, d, _) = text.line_metrics(lpx, scale, role);
+    surf.draw_text(
+        text,
+        x + s(6) + sp_sz + sp_gap,
         y + (h + a - d) / 2,
         x + pw - s(4),
         label,
@@ -6399,25 +6862,33 @@ fn render_browse_cards(
                         }
                     }
 
-                    // Right: sleek pill action button (Install / Installed / Set up)
-                    let (btn_lbl, btn_kind) = if it.installed {
-                        ("Installed", PillKind::Installed)
+                    // Right: sleek pill action button (Install / Installed / Unpacking... / Set up)
+                    let card_launching = st.card_launch_label(&it);
+                    let (btn_lbl, btn_kind): (String, PillKind) = if let Some(lbl) = card_launching {
+                        (lbl, PillKind::Working)
+                    } else if it.installed {
+                        ("Installed".to_string(), PillKind::Installed)
                     } else if it.via == "flathub" && !(st.catalog.flatpak_on && st.catalog.flathub_on) {
-                        ("Set up", PillKind::Secondary)
+                        ("Set up".to_string(), PillKind::Secondary)
                     } else {
-                        ("Install", PillKind::Primary)
+                        ("Install".to_string(), PillKind::Primary)
                     };
                     let btn_h = s(28);
-                    let check_extra = if btn_kind == PillKind::Installed { s(17) } else { 0 };
-                    let btn_tw = text.measure_width(btn_lbl, pt(8.5), scale, FontRole::UiBold);
+                    let check_extra = if matches!(btn_kind, PillKind::Installed | PillKind::Working) {
+                        s(18)
+                    } else {
+                        0
+                    };
+                    let btn_tw = text.measure_width(&btn_lbl, pt(8.5), scale, FontRole::UiBold);
+                    let max_btn_w = if btn_kind == PillKind::Working { s(128) } else { s(104) };
                     let btn_w = (btn_tw + check_extra + s(24))
-                        .clamp(s(74), s(104))
+                        .clamp(s(74), max_btn_w)
                         .min((cw / 3).max(s(66)));
                     let btn_x = cx + cw - s(12) - btn_w;
                     let btn_y = draw_y + (card_h - btn_h) / 2;
 
                     if btn_y >= vp_y && btn_y + btn_h <= vp_bot {
-                        let btn_hov = st.is_hovered(btn_x, btn_y, btn_w, btn_h);
+                        let btn_hov = btn_kind != PillKind::Working && st.is_hovered(btn_x, btn_y, btn_w, btn_h);
                         draw_pill_button(
                             surf,
                             text,
@@ -6427,21 +6898,23 @@ fn render_browse_cards(
                             btn_y,
                             btn_w,
                             btn_h,
-                            btn_lbl,
+                            &btn_lbl,
                             btn_kind,
                             true,
                             btn_hov,
                             false,
                             true,
                         );
-                        hits.push(HitRect {
-                            x: btn_x,
-                            y: btn_y,
-                            w: btn_w,
-                            h: btn_h,
-                            action: HitAction::ActionCard(k.clone()),
-                            cursor: CursorKind::Pointer,
-                        });
+                        if btn_kind != PillKind::Working {
+                            hits.push(HitRect {
+                                x: btn_x,
+                                y: btn_y,
+                                w: btn_w,
+                                h: btn_h,
+                                action: HitAction::ActionCard(k.clone()),
+                                cursor: CursorKind::Pointer,
+                            });
+                        }
                     }
 
                     // Center: Bold 1-line Title + Inline Source Badge Pill + Crisp 2-line Elided Description
@@ -6923,17 +7396,21 @@ fn render_browse_table(
             );
 
             // Inline Clickable Action Pill Button in rightmost column
-            let (btn_lbl, btn_kind) = if it.installed {
-                ("Installed", PillKind::Installed)
+            let row_launching = st.card_launch_label(&it);
+            let (btn_lbl, btn_kind): (String, PillKind) = if let Some(lbl) = row_launching {
+                (lbl, PillKind::Working)
+            } else if it.installed {
+                ("Installed".to_string(), PillKind::Installed)
             } else if it.via == "flathub" && !(st.catalog.flatpak_on && st.catalog.flathub_on) {
-                ("Set up", PillKind::Secondary)
+                ("Set up".to_string(), PillKind::Secondary)
             } else {
-                ("Install", PillKind::Primary)
+                ("Install".to_string(), PillKind::Primary)
             };
-            let btn_w = (c_act - s(14)).clamp(s(76), s(96));
+            let max_row_btn = if btn_kind == PillKind::Working { s(112) } else { s(96) };
+            let btn_w = (c_act - s(14)).clamp(s(76), max_row_btn);
             let btn_x = col_act_x + s(4);
             let btn_y = ry + (row_h - btn_h) / 2;
-            let btn_hov = st.is_hovered(btn_x, btn_y, btn_w, btn_h);
+            let btn_hov = btn_kind != PillKind::Working && st.is_hovered(btn_x, btn_y, btn_w, btn_h);
             draw_pill_button(
                 surf,
                 text,
@@ -6943,21 +7420,23 @@ fn render_browse_table(
                 btn_y,
                 btn_w,
                 btn_h,
-                btn_lbl,
+                &btn_lbl,
                 btn_kind,
                 true,
                 btn_hov,
                 false,
                 true,
             );
-            hits.push(HitRect {
-                x: btn_x,
-                y: btn_y,
-                w: btn_w,
-                h: btn_h,
-                action: HitAction::ActionCard(k.clone()),
-                cursor: CursorKind::Pointer,
-            });
+            if btn_kind != PillKind::Working {
+                hits.push(HitRect {
+                    x: btn_x,
+                    y: btn_y,
+                    w: btn_w,
+                    h: btn_h,
+                    action: HitAction::ActionCard(k.clone()),
+                    cursor: CursorKind::Pointer,
+                });
+            }
             hits.push(HitRect {
                 x: inner_x,
                 y: ry,
@@ -7137,7 +7616,24 @@ fn render_details_pane(
         );
         px += aw + s(5);
     }
-    if it.installed && px + s(62) < dx + dw - pad {
+    if let Some(lbl) = st.card_launch_label(&it) {
+        if px + s(62) < dx + dw - pad {
+            let work_bg = blend_rgb(pal.card, pal.accent, if pal.dark { 0.26 } else { 0.14 });
+            let work_fg = if pal.dark { (0x93, 0xc5, 0xfd) } else { pal.accent };
+            let _ = draw_working_badge_pill(
+                surf,
+                text,
+                scale,
+                px,
+                hy,
+                pill_h,
+                &lbl,
+                work_bg,
+                Some(pal.accent),
+                work_fg,
+            );
+        }
+    } else if it.installed && px + s(62) < dx + dw - pad {
         let _ = draw_badge_pill(
             surf,
             text,
@@ -7176,6 +7672,21 @@ fn render_details_pane(
         dlines.push(DetailLine::Summary(ln));
     }
     dlines.push(DetailLine::Gap(s(10)));
+
+    // Live launch / Stage-2 unpacking banner right in the Details pane so users never worry
+    if st.is_launching(&it.key) {
+        let live_msg = if it.pkg_id == steam::PACKAGES[0] {
+            "Finishing Steam setup (Stage 2): unpacking the Steam client & runtime in the background (~15\u{2013}30 s). Steam will open automatically \u{2014} all good, no need to click again!"
+        } else if it.pkg_id == "epic-games-launcher" {
+            "Starting Epic Games Store in the background \u{2014} window will appear shortly, no need to click again."
+        } else {
+            "Starting in the background \u{2014} window will appear shortly."
+        };
+        for wl in wrap_lines(text, live_msg, pt(8.8), scale, FontRole::UiRegular, content_w - s(16), 6) {
+            dlines.push(DetailLine::Note(wl));
+        }
+        dlines.push(DetailLine::Gap(s(10)));
+    }
 
     // Extra note strip (e.g. Discord, OBS, DaVinci Resolve) — moved cleanly out of card grid into Details!
     if let Some(ref n) = it.note {
@@ -7224,6 +7735,9 @@ fn render_details_pane(
     } else if it.prog_id.as_deref() == Some("winboat") {
         let wb = catalog::check_winboat_prereqs(&st.inst);
         facts.extend(wb.summary_lines);
+    } else if it.pkg_id == "obs-studio" || it.key == "obs-studio" {
+        let obs = catalog::check_obs_diagnostics(&st.inst);
+        facts.extend(obs.summary_lines);
     }
     if !it.checked_date.is_empty() {
         facts.push(format!("Route checked on {}", it.checked_date));
@@ -7344,10 +7858,16 @@ fn render_details_pane(
         draw_button(surf, text, pal, scale, bx, by, bw, bh, "Install", true, true, st.is_hovered(bx, by, bw, bh), with_sh);
         hits.push(HitRect { x: bx, y: by, w: bw, h: bh, action: HitAction::DetailInstall(key.to_string()), cursor: CursorKind::Pointer });
     } else {
-        let bw_open = calc_button_width(text, "Launch", scale, false, 96);
-        draw_button(surf, text, pal, scale, bx, by, bw_open, bh, "Launch", true, true, st.is_hovered(bx, by, bw_open, bh), false);
-        hits.push(HitRect { x: bx, y: by, w: bw_open, h: bh, action: HitAction::DetailOpen(key.to_string()), cursor: CursorKind::Pointer });
-        bx += bw_open + s(8);
+        if let Some(lbl) = st.launch_button_label(&it) {
+            let bw_open = calc_button_width(text, &lbl, scale, true, 156);
+            draw_pill_button(surf, text, pal, scale, bx, by, bw_open, bh, &lbl, PillKind::Working, true, false, false, false);
+            bx += bw_open + s(8);
+        } else {
+            let bw_open = calc_button_width(text, "Launch", scale, false, 96);
+            draw_button(surf, text, pal, scale, bx, by, bw_open, bh, "Launch", true, true, st.is_hovered(bx, by, bw_open, bh), false);
+            hits.push(HitRect { x: bx, y: by, w: bw_open, h: bh, action: HitAction::DetailOpen(key.to_string()), cursor: CursorKind::Pointer });
+            bx += bw_open + s(8);
+        }
         if (!it.pkg_id.is_empty() || it.flatpak_id.is_some())
             && it.via != "geproton"
             && aptplan::critical_packages([it.pkg_id.as_str()]).is_empty()
@@ -8863,6 +9383,12 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                         st.ensure_updates_loaded();
                     }
                     st.scroll_y = 0;
+                    window_geom::raise_and_activate(&conn, win.root, win.window);
+                    need_redraw = true;
+                    return Some("OK".to_string());
+                }
+                if let Some(q) = trimmed.strip_prefix("SEARCH\t") {
+                    st.apply_search_query(q);
                     window_geom::raise_and_activate(&conn, win.root, win.window);
                     need_redraw = true;
                     return Some("OK".to_string());

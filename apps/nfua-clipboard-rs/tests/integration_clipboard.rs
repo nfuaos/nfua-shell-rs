@@ -1,9 +1,9 @@
+mod common;
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use common::HiddenXvfb;
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::ipc::{self, AskResult};
 use nfua_common_rs::shm_surface::{
@@ -18,193 +18,6 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 const XK_BACKSPACE: u32 = 0xff08;
-
-struct HiddenXvfb {
-    display: String,
-    xvfb: Child,
-    root: PathBuf,
-    home: PathBuf,
-    cfg: PathBuf,
-    data: PathBuf,
-    runtime: PathBuf,
-    daemon: Option<Child>,
-}
-
-impl HiddenXvfb {
-    fn start(tag: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "nfua-rust-lab-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let home = root.join("home");
-        let cfg = root.join("config");
-        let data = root.join("data");
-        let runtime = root.join("runtime");
-        fs::create_dir_all(cfg.join("nfua/shell")).unwrap();
-        fs::create_dir_all(cfg.join("nfua/clipboard")).unwrap();
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&data).unwrap();
-        fs::create_dir_all(&runtime).unwrap();
-        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(
-            cfg.join("nfua/shell/theme.json"),
-            r##"{"shell":"dark","apps":"dark","accent":"#0078d7"}"##,
-        )
-        .unwrap();
-        fs::write(cfg.join("nfua/shell/fonts.json"), r#"{"smoothing":"off"}"#).unwrap();
-        fs::write(
-            cfg.join("nfua/clipboard/clipboard.json"),
-            r#"{"position":"screen"}"#,
-        )
-        .unwrap();
-
-        let mut picked = None;
-        // Strictly assigned display slice :250..:254
-        for n in 250u32..=254 {
-            let lock = format!("/tmp/.X{n}-lock");
-            let sock = format!("/tmp/.X11-unix/X{n}");
-            if Path::new(&lock).exists() || Path::new(&sock).exists() {
-                continue;
-            }
-            let disp = format!(":{n}");
-            let mut child = Command::new("prlimit")
-                .args([
-                    "--core=1:1",
-                    "Xvfb",
-                    &disp,
-                    "-noreset",
-                    "-screen",
-                    "0",
-                    "3840x2160x24",
-                    "-dpi",
-                    "96",
-                    "-nolisten",
-                    "tcp",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn Xvfb");
-            let dl = Instant::now() + Duration::from_secs(3);
-            let mut ready = false;
-            while Instant::now() < dl {
-                if Path::new(&sock).exists() {
-                    ready = true;
-                    break;
-                }
-                if child.try_wait().ok().flatten().is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if ready {
-                picked = Some((disp, child));
-                break;
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let (display, xvfb) = picked.expect("no free Xvfb display in :250..:254");
-        Self {
-            display,
-            xvfb,
-            root,
-            home,
-            cfg,
-            data,
-            runtime,
-            daemon: None,
-        }
-    }
-
-    fn sock(&self) -> PathBuf {
-        self.runtime.join("clip-test.sock")
-    }
-
-    fn cmd(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_nfua-clipboard-rs"));
-        c.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("DISPLAY", &self.display)
-            .env("HOME", &self.home)
-            .env("XDG_CONFIG_HOME", &self.cfg)
-            .env("XDG_DATA_HOME", &self.data)
-            .env("XDG_RUNTIME_DIR", &self.runtime)
-            .env("QT_SCALE_FACTOR", "2")
-            .env("NFUA_CLIPBOARD_SERVER", self.sock())
-            .env("NFUA_CLIPBOARD_TEST", "1")
-            .env("QT_NO_XDG_DESKTOP_PORTAL", "1");
-        c
-    }
-
-    fn spawn_daemon(&mut self) {
-        let child = self
-            .cmd()
-            .arg("--daemon")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn nfua-clipboard-rs");
-        self.daemon = Some(child);
-        let dl = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < dl {
-            if ipc::ask(&self.sock(), "PING", Duration::from_millis(300))
-                == AskResult::Reply("OK".into())
-            {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("daemon never answered PING");
-    }
-
-    fn stats(&self) -> Value {
-        let AskResult::Reply(s) = ipc::ask(&self.sock(), "STATS", Duration::from_secs(2)) else {
-            panic!("STATS failed");
-        };
-        serde_json::from_str(&s).expect("valid stats json")
-    }
-}
-
-impl Drop for HiddenXvfb {
-    fn drop(&mut self) {
-        if let Some(mut d) = self.daemon.take() {
-            let _ = ipc::ask(&self.sock(), "QUIT", Duration::from_secs(1));
-            let dl = Instant::now() + Duration::from_secs(1);
-            while Instant::now() < dl {
-                if d.try_wait().ok().flatten().is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            let _ = d.kill();
-            let _ = d.wait();
-        }
-        let xpid = self.xvfb.id() as libc::pid_t;
-        if xpid > 1 {
-            unsafe {
-                libc::kill(xpid, libc::SIGTERM);
-            }
-            let dl = Instant::now() + Duration::from_secs(1);
-            while Instant::now() < dl {
-                if self.xvfb.try_wait().ok().flatten().is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-        }
-        let _ = self.xvfb.kill();
-        let _ = self.xvfb.wait();
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
 
 fn send_key(conn: &RustConnection, root: u32, kc: u8) {
     let _ = xtest::fake_input(conn, x11rb::protocol::xproto::KEY_PRESS_EVENT, kc, 0, root, 0, 0, 0);
@@ -344,7 +157,7 @@ fn test_clipboard_full_x11_xtest_interactive_and_xfixes() {
     send_key(&conn, root, kc_up);
     assert_eq!(env.stats()["selected"].as_u64(), Some(1));
 
-    // 6. Live XTest WheelCoalescer 3x burst -> only 1 notch (144 phys px at 200% scale)!
+    // 6. Live XTest wheel: every event scrolls 72 logical (144 phys) px, up to the end of the list
     let mid_x = wx + ww / 2;
     let mid_y = wy + 300;
     let _ = xtest::fake_input(&conn, x11rb::protocol::xproto::MOTION_NOTIFY_EVENT, 0, 0, root, mid_x, mid_y, 0);
@@ -357,8 +170,8 @@ fn test_clipboard_full_x11_xtest_interactive_and_xfixes() {
     std::thread::sleep(Duration::from_millis(60));
     assert_eq!(
         env.stats()["scroll"].as_i64(),
-        Some(144),
-        "3x wheel burst must coalesce to exactly 1 notch (72 logical = 144 phys px)"
+        Some((3 * 144).min(st["max_scroll"].as_i64().unwrap())),
+        "3 wheel events must scroll 3 x 72 logical px"
     );
 
     // 7. Live XTest typing search filter "zeta" + BackSpace

@@ -3278,7 +3278,7 @@ fn render_page_look(
     );
     y += lh14 + px(6.0);
 
-    let card_h = px(166.0);
+    let card_h = px(172.0);
     let cur_style = st.current_style_id().to_string();
     let cur_cr = st.current_corner_radius();
     for (i, spec) in studio::STYLES.iter().enumerate() {

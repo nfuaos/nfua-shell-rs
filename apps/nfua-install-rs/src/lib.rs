@@ -9,15 +9,23 @@
 mod appimage;
 mod aptplan;
 mod auto_updates;
+mod autofix;
 mod catalog;
 mod deb;
 mod dpkg;
 mod geproton;
 mod icons;
 mod language;
+mod launch;
 mod resolve_setup;
 mod rollback;
+mod steam;
 mod ui;
+
+pub use autofix::{
+    cleanup_removed_desktop_shortcuts, configure_discord_skip_host_update,
+    configure_epic_gpu_rendering, has_hardware_gpu,
+};
 
 use std::collections::HashSet;
 use std::env;
@@ -1191,8 +1199,11 @@ fn __nfua_orig_main() {
         }
     }
 
-    // --search / --programs / --alternatives
-    if let Some(pos) = args.iter().position(|a| matches!(a.as_str(), "--search" | "--programs" | "--alternatives")) {
+    // --search --json (headless JSON lookup), --programs, --alternatives
+    if let Some(pos) = args.iter().position(|a| {
+        matches!(a.as_str(), "--programs" | "--alternatives")
+            || (want_json && a == "--search")
+    }) {
         let mode = args[pos].as_str();
         let query: Vec<&str> = args[pos + 1..]
             .iter()
@@ -1416,10 +1427,56 @@ fn __nfua_orig_main() {
     }
 
     // Parse UI launch options
+    let ui_args = parse_ui_launch_args(&args);
+
+    // Single-instance hand-over to existing running window (unless --standalone or --shot)
+    if !ui_args.standalone && ui_args.shot.is_none() {
+        let msg = build_ipc_handover_message(&ui_args);
+        if let AskResult::Reply(_) = ipc::ask(&sock, &msg, Duration::from_millis(800)) {
+            return;
+        }
+    }
+
+    let opts = LaunchOpts {
+        page: ui_args.page,
+        initial_category: ui_args.initial_category,
+        initial_entry: ui_args.initial_entry,
+        initial_package: ui_args.initial_package,
+        initial_search: ui_args.initial_search,
+        initial_select: ui_args.initial_select,
+        initial_file: ui_args.initial_file,
+        install_ge_proton: ui_args.install_ge_proton,
+        shot: ui_args.shot,
+        shot_demo: ui_args.shot_demo,
+        standalone: ui_args.standalone,
+        cfg_path: cfg,
+        sock_path: sock,
+        keys,
+    };
+    std::process::exit(ui::run_ui(opts));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UiLaunchArgs {
+    pub(crate) page: PageId,
+    pub(crate) initial_category: Option<String>,
+    pub(crate) initial_entry: Option<String>,
+    pub(crate) initial_package: Option<String>,
+    pub(crate) initial_search: Option<String>,
+    pub(crate) initial_select: Vec<String>,
+    pub(crate) initial_file: Option<PathBuf>,
+    pub(crate) install_ge_proton: bool,
+    pub(crate) shot: Option<PathBuf>,
+    pub(crate) shot_demo: Option<String>,
+    pub(crate) standalone: bool,
+}
+
+pub(crate) fn parse_ui_launch_args(args: &[String]) -> UiLaunchArgs {
     let mut page = PageId::Browse;
     let mut initial_category: Option<String> = None;
     let mut initial_entry: Option<String> = None;
     let mut initial_package: Option<String> = None;
+    let mut initial_search: Option<String> = None;
     let mut initial_select: Vec<String> = Vec::new();
     let mut initial_file: Option<PathBuf> = None;
     let mut install_ge_proton = false;
@@ -1465,6 +1522,25 @@ fn __nfua_orig_main() {
                     i += 1;
                 }
             }
+            "--search" => {
+                let mut parts = Vec::new();
+                while i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    i += 1;
+                    parts.push(args[i].as_str());
+                }
+                let q = parts.join(" ").trim().to_string();
+                if !q.is_empty() {
+                    initial_search = Some(q);
+                    page = PageId::Browse;
+                }
+            }
+            s if s.starts_with("--search=") => {
+                let q = s[9..].trim();
+                if !q.is_empty() {
+                    initial_search = Some(q.to_string());
+                    page = PageId::Browse;
+                }
+            }
             "--select" => {
                 page = PageId::Extras;
                 while i + 1 < args.len() && !args[i + 1].starts_with('-') {
@@ -1495,39 +1571,35 @@ fn __nfua_orig_main() {
         i += 1;
     }
 
-    // Single-instance hand-over to existing running window (unless --standalone or --shot)
-    if !standalone && shot.is_none() {
-        let msg = if let Some(ref f) = initial_file {
-            let abs = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
-            format!("OPEN\t{}", abs.display())
-        } else if let Some(ref e) = initial_entry {
-            format!("ENTRY\t{e}")
-        } else if page != PageId::Browse {
-            format!("PAGE {}", page.as_str())
-        } else {
-            "SHOW".to_string()
-        };
-        if let AskResult::Reply(_) = ipc::ask(&sock, &msg, Duration::from_millis(800)) {
-            return;
-        }
-    }
-
-    let opts = LaunchOpts {
+    UiLaunchArgs {
         page,
         initial_category,
         initial_entry,
         initial_package,
+        initial_search,
         initial_select,
         initial_file,
         install_ge_proton,
         shot,
         shot_demo,
         standalone,
-        cfg_path: cfg,
-        sock_path: sock,
-        keys,
-    };
-    std::process::exit(ui::run_ui(opts));
+    }
+}
+
+pub(crate) fn build_ipc_handover_message(ui_args: &UiLaunchArgs) -> String {
+    if let Some(ref f) = ui_args.initial_file {
+        let abs = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+        format!("OPEN\t{}", abs.display())
+    } else if let Some(ref q) = ui_args.initial_search {
+        let clean = q.replace(['\t', '\r', '\n'], " ");
+        format!("SEARCH\t{clean}")
+    } else if let Some(ref e) = ui_args.initial_entry {
+        format!("ENTRY\t{e}")
+    } else if ui_args.page != PageId::Browse {
+        format!("PAGE {}", ui_args.page.as_str())
+    } else {
+        "SHOW".to_string()
+    }
 }
 
 #[cfg(test)]
@@ -1708,6 +1780,9 @@ E: Unable to satisfy dependencies. Reached two conflicting assignments:
         let (secs, shown) = cat.sections_for_category("all");
         assert!(shown >= 10);
         assert_eq!(secs[0].header.as_deref(), Some("Essentials"));
+        // The built-in catalog has every entry of the fixed top five.
+        assert_eq!(secs[0].keys[..5], catalog::ESSENTIALS_TOP);
+        assert!(secs[0].keys[5..].contains(&"entry:classic-web-fonts".to_string()));
         assert!(!cat.extras.is_empty());
     }
 
@@ -1802,6 +1877,7 @@ E: Unable to satisfy dependencies. Reached two conflicting assignments:
             initial_category: None,
             initial_entry: None,
             initial_package: None,
+            initial_search: None,
             initial_select: Vec::new(),
             initial_file: None,
             install_ge_proton: false,
@@ -2014,6 +2090,7 @@ E: Unable to satisfy dependencies. Reached two conflicting assignments:
             initial_category: None,
             initial_entry: None,
             initial_package: None,
+            initial_search: None,
             initial_select: Vec::new(),
             initial_file: None,
             install_ge_proton: false,
@@ -2211,6 +2288,7 @@ E: Unable to satisfy dependencies. Reached two conflicting assignments:
             initial_category: None,
             initial_entry: None,
             initial_package: None,
+            initial_search: None,
             initial_select: Vec::new(),
             initial_file: None,
             install_ge_proton: false,
@@ -2423,6 +2501,7 @@ E: Unable to satisfy dependencies. Reached two conflicting assignments:
             initial_category: None,
             initial_entry: None,
             initial_package: None,
+            initial_search: None,
             initial_select: Vec::new(),
             initial_file: None,
             install_ge_proton: false,
@@ -2702,7 +2781,7 @@ End-Date: 2026-11-29  14:00:35
                 {"name": "GE-Proton10-4.sha512sum", "size": 160u64, "browser_download_url": "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton10-4/GE-Proton10-4.sha512sum"}
             ]
         });
-        let rel = geproton::pick_release(&rel_json).unwrap();
+        let rel = geproton::pick_release(&rel_json, false).unwrap();
         assert_eq!(rel.tag, "GE-Proton10-4");
         assert_eq!(rel.tarball_name, "GE-Proton10-4.tar.gz");
         assert_eq!(rel.sha512_name, "GE-Proton10-4.sha512sum");
@@ -2817,5 +2896,111 @@ End-Date: 2026-11-29  14:00:35
         assert!(language::valid_locale_syntax("de_DE"));
         assert!(!language::valid_locale_syntax("C.UTF-8"));
         assert!(!language::valid_locale_syntax("../etc/passwd"));
+    }
+
+    #[test]
+    fn test_search_cli_flag_parsing_ipc_and_live_filter() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // Multi-word --search query switches to Browse and does not spill into initial_file
+        let parsed = parse_ui_launch_args(&s(&["--page", "updates", "--search", "epic", "games"]));
+        assert_eq!(parsed.page, PageId::Browse);
+        assert_eq!(parsed.initial_search.as_deref(), Some("epic games"));
+        assert!(parsed.initial_file.is_none());
+        assert_eq!(build_ipc_handover_message(&parsed), "SEARCH\tepic games");
+
+        // Equals syntax --search=discord + --standalone
+        let parsed_eq = parse_ui_launch_args(&s(&["--search=discord", "--standalone"]));
+        assert_eq!(parsed_eq.page, PageId::Browse);
+        assert_eq!(parsed_eq.initial_search.as_deref(), Some("discord"));
+        assert!(parsed_eq.standalone);
+        assert_eq!(build_ipc_handover_message(&parsed_eq), "SEARCH\tdiscord");
+
+        // AppState initialized with initial_search switches to Browse, populates search_text,
+        // and runs run_live_filter() immediately.
+        let opts = LaunchOpts {
+            page: PageId::Updates,
+            initial_category: Some("gaming".to_string()),
+            initial_entry: None,
+            initial_package: None,
+            initial_search: Some("discord".to_string()),
+            initial_select: Vec::new(),
+            initial_file: None,
+            install_ge_proton: false,
+            shot: None,
+            shot_demo: None,
+            standalone: true,
+            cfg_path: env::temp_dir().join("nfua-rust-lab-search-cfg.json"),
+            sock_path: env::temp_dir().join("nfua-rust-lab-search.sock"),
+            keys: build_key_table(),
+        };
+        let mut st = ui::AppState::new(&opts, 2.0);
+        assert_eq!(st.page, PageId::Browse);
+        assert_eq!(st.search_text, "discord");
+        assert!(st.search_active);
+        assert!(st.search_keys.iter().any(|k| k == "prog:discord"));
+
+        // IPC-style live search update switches page back to Browse & filters immediately
+        st.page = PageId::Updates;
+        st.apply_search_query("obs");
+        assert_eq!(st.page, PageId::Browse);
+        assert_eq!(st.search_text, "obs");
+        assert!(st.search_active);
+        assert!(st.search_keys.iter().any(|k| k == "obs-studio" || k == "prog:obs"));
+    }
+
+    #[test]
+    fn test_obs_diagnostics_and_discord_catalog_note() {
+        let mut inst = HashMap::new();
+        let nv_no_v4l2 = catalog::check_obs_diagnostics_with(&inst, true, true, false);
+        assert_eq!(nv_no_v4l2.hw_encoder, "NVIDIA NVENC ready");
+        assert!(!nv_no_v4l2.v4l2_ready);
+        assert!(nv_no_v4l2
+            .summary_lines
+            .iter()
+            .any(|l| l == "Hardware encoder: NVIDIA NVENC ready"));
+        assert!(nv_no_v4l2
+            .summary_lines
+            .iter()
+            .any(|l| l == "Virtual Camera (v4l2loopback): install v4l2loopback-dkms to enable"));
+
+        let va_loaded = catalog::check_obs_diagnostics_with(&inst, false, true, true);
+        assert_eq!(va_loaded.hw_encoder, "VA-API ready");
+        assert!(va_loaded.v4l2_ready);
+        assert!(va_loaded
+            .summary_lines
+            .iter()
+            .any(|l| l == "Hardware encoder: VA-API ready"));
+        assert!(va_loaded
+            .summary_lines
+            .iter()
+            .any(|l| l == "Virtual Camera (v4l2loopback): ready"));
+
+        inst.insert(
+            "v4l2loopback-dkms".to_string(),
+            dpkg::InstalledPkg {
+                name: "v4l2loopback-dkms".to_string(),
+                version: "0.13.2-1".to_string(),
+                arch: "all".to_string(),
+                section: "kernel".to_string(),
+                summary: String::new(),
+                description: String::new(),
+                homepage: String::new(),
+                installed_size: 0,
+                held: false,
+                essential: false,
+            },
+        );
+        let dkms_inst = catalog::check_obs_diagnostics_with(&inst, false, true, false);
+        assert!(dkms_inst.v4l2_ready);
+
+        // Discord catalog detail note mentions Updates tab
+        let cat = CatalogStore::load(&HashMap::new());
+        let discord = cat.get("prog:discord").expect("discord in catalog");
+        let note = discord.note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("Updates tab"),
+            "Discord note should mention Updates tab: {note}"
+        );
     }
 }

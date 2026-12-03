@@ -6,6 +6,7 @@ mod countdown;
 mod daemon;
 mod guard;
 mod icons;
+mod idle_inhibit;
 mod power;
 mod theme;
 mod ui;
