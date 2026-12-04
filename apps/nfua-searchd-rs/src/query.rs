@@ -497,7 +497,7 @@ pub fn execute_search(
                 let q1 = last_chars.next();
                 let head = &vw[..vw.len() - 1];
                 let mut scanned = 0usize;
-                for (tok, ids) in &idx.name_postings {
+                for (tok, ids) in idx.name_postings.iter_from("") {
                     let is_infix = !tok.starts_with(last.as_str()) && tok.contains(last.as_str());
                     let fuzzy_dist = if !is_infix
                         && lim_ed > 0
@@ -526,7 +526,7 @@ pub fn execute_search(
                             let d = fuzzy_dist.unwrap_or(1);
                             (40.0 - 7.0 * (d as f64) - pen * 5.0, "fuzzy")
                         };
-                        for &eid in ids.iter().take(30) {
+                        for eid in ids.iter().take(30) {
                             let Some(e) = idx.get(eid) else { continue };
                             if e.parent == 0 || !kind_allowed(cat, e.kind) {
                                 continue;
@@ -1085,10 +1085,7 @@ pub fn execute_find(
     let mut seen = HashSet::new();
 
     while let Some(dir_eid) = stack.pop() {
-        let Some(kids) = idx.children.get(&dir_eid) else {
-            continue;
-        };
-        for &cid in kids {
+        for cid in idx.children_of(dir_eid) {
             let Some(e) = idx.get(cid) else { continue };
             let is_hid = e.flags & F_HIDDEN != 0;
             if is_hid && !hidden {

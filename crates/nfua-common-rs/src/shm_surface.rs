@@ -714,19 +714,8 @@ impl ShmSurface {
 
     pub fn clear(&mut self, rgb: (u8, u8, u8)) {
         let (r, g, b) = rgb;
-        let pat = [b, g, r, 255u8];
-        let buf = self.pixels_mut();
-        if buf.len() < 4 {
-            return;
-        }
-        // Exponential doubling memcpy fill (very fast on large 4K surfaces)
-        buf[0..4].copy_from_slice(&pat);
-        let mut filled = 4usize;
-        while filled < buf.len() {
-            let take = filled.min(buf.len() - filled);
-            buf.copy_within(0..take, filled);
-            filled += take;
-        }
+        // Runtime-dispatched AVX2 (32-byte stores) / scalar fill over the whole buffer.
+        crate::simd::fill_bgra(self.pixels_mut(), [b, g, r, 255u8]);
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: (u8, u8, u8)) {
@@ -744,18 +733,9 @@ impl ShmSurface {
         let stride = self.width as usize;
         let row_bytes = (x1 - x0) as usize * 4;
         let buf = self.pixels_mut();
-        // Fill first row via exponential doubling, then copy_within to subsequent rows
-        let first_off = ((y0 as usize) * stride + x0 as usize) * 4;
-        buf[first_off..first_off + 4].copy_from_slice(&pat);
-        let mut filled = 4usize;
-        while filled < row_bytes {
-            let take = filled.min(row_bytes - filled);
-            buf.copy_within(first_off..first_off + take, first_off + filled);
-            filled += take;
-        }
-        for py in (y0 + 1)..y1 {
-            let dst_off = ((py as usize) * stride + x0 as usize) * 4;
-            buf.copy_within(first_off..first_off + row_bytes, dst_off);
+        for py in y0..y1 {
+            let off = ((py as usize) * stride + x0 as usize) * 4;
+            crate::simd::fill_bgra(&mut buf[off..off + row_bytes], pat);
         }
     }
 
@@ -839,34 +819,18 @@ impl ShmSurface {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let au = alpha as u32;
-        let inv = 255 - au;
-        let sb = rgb.2 as u32 * au;
-        let sg = rgb.1 as u32 * au;
-        let sr = rgb.0 as u32 * au;
         let stride = self.width as usize;
+        let row_bytes = (x1 - x0) as usize * 4;
         let buf = self.pixels_mut();
         for py in y0..y1 {
-            let row_off = (py as usize) * stride;
-            for px in x0..x1 {
-                let off = (row_off + px as usize) * 4;
-                buf[off] = ((sb + buf[off] as u32 * inv + 127) / 255) as u8;
-                buf[off + 1] = ((sg + buf[off + 1] as u32 * inv + 127) / 255) as u8;
-                buf[off + 2] = ((sr + buf[off + 2] as u32 * inv + 127) / 255) as u8;
-                buf[off + 3] = 255;
-            }
+            let off = ((py as usize) * stride + x0 as usize) * 4;
+            crate::simd::blend_const_u8(&mut buf[off..off + row_bytes], rgb, alpha);
         }
     }
 
     /// Darken the entire surface by multiplying RGB by `keep_num / 255` (fast overlay dim).
     pub fn dim_all(&mut self, keep_num: u32) {
-        let buf = self.pixels_mut();
-        for px in buf.chunks_exact_mut(4) {
-            px[0] = ((px[0] as u32 * keep_num) / 255) as u8;
-            px[1] = ((px[1] as u32 * keep_num) / 255) as u8;
-            px[2] = ((px[2] as u32 * keep_num) / 255) as u8;
-            px[3] = 255;
-        }
+        crate::simd::dim_bgra(self.pixels_mut(), keep_num);
     }
 
     /// Draw a crisp diagonal X mark inside `(x, y, w, h)` (e.g. tile close button).

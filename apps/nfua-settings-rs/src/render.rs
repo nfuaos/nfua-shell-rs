@@ -593,10 +593,93 @@ pub fn responsive_nav_w(pw: i32, scale: f32) -> i32 {
     }
 }
 
-/// Height of the pinned status toast at the bottom of the content pane.
-pub fn status_toast_height(text: &mut TextEngine, scale: f32) -> i32 {
-    let (_, _, lh) = text.line_metrics(13.0, scale, FontRole::UiRegular);
-    lh + sc(20, scale)
+/// Most lines a status toast shows before it ends with "…".
+pub const TOAST_MAX_LINES: usize = 3;
+
+/// Wrap a status message at word boundaries into at most `max_lines` lines of at most `max_w`.
+///
+/// Words never break in the middle unless one alone is wider than the line (a long path). Only a
+/// message that still does not fit gets "…", after the last whole word that fits.
+pub fn wrap_toast_text(
+    measure: &mut dyn FnMut(&str) -> i32,
+    msg: &str,
+    max_w: i32,
+    max_lines: usize,
+) -> Vec<String> {
+    let max_lines = max_lines.max(1);
+    let max_w = max_w.max(1);
+    // Words, with any single word wider than a line split into line-sized pieces.
+    let mut words: Vec<String> = Vec::new();
+    for word in msg.split_whitespace() {
+        if measure(word) <= max_w {
+            words.push(word.to_string());
+            continue;
+        }
+        let mut piece = String::new();
+        for ch in word.chars() {
+            piece.push(ch);
+            if measure(&piece) > max_w && piece.chars().count() > 1 {
+                piece.pop();
+                words.push(std::mem::take(&mut piece));
+                piece.push(ch);
+            }
+        }
+        if !piece.is_empty() {
+            words.push(piece);
+        }
+    }
+    let mut lines: Vec<Vec<String>> = Vec::new();
+    for word in words {
+        match lines.last_mut() {
+            Some(line) if measure(&format!("{} {word}", line.join(" "))) <= max_w => line.push(word),
+            _ => lines.push(vec![word]),
+        }
+    }
+    let overflow = lines.len() > max_lines;
+    lines.truncate(max_lines);
+    let mut out: Vec<String> = lines.iter().map(|l| l.join(" ")).collect();
+    if overflow {
+        if let Some(last) = lines.last_mut() {
+            let mut cut = loop {
+                let cand = format!("{}…", last.join(" "));
+                if measure(&cand) <= max_w || last.len() <= 1 {
+                    break cand;
+                }
+                last.pop();
+            };
+            // A single piece that cannot take the "…" too: drop characters instead.
+            while measure(&cut) > max_w && cut.chars().count() > 1 {
+                cut.pop();
+                cut.pop();
+                cut.push('…');
+            }
+            *out.last_mut().unwrap() = cut;
+        }
+    }
+    out
+}
+
+/// Lines and height of the pinned status toast at the bottom of the content pane.
+pub struct ToastLayout {
+    pub lines: Vec<String>,
+    pub h: i32,
+}
+
+const TOAST_PX: f32 = 13.0;
+const TOAST_CLOSE_W: i32 = 28;
+
+/// Lay out a status toast `toast_w` wide inside a pane `pane_h` high: up to
+/// [`TOAST_MAX_LINES`] lines, never taller than about 40 % of the pane.
+pub fn status_toast_layout(text: &mut TextEngine, msg: &str, toast_w: i32, pane_h: i32, scale: f32) -> ToastLayout {
+    let s = |v: i32| sc(v, scale);
+    let (_, _, lh) = text.line_metrics(TOAST_PX, scale, FontRole::UiRegular);
+    let (pad, gap) = (s(10), s(3));
+    let fit = ((pane_h * 2 / 5 - 2 * pad + gap) / (lh + gap).max(1)).max(1) as usize;
+    let text_w = toast_w - s(14) - s(TOAST_CLOSE_W) - s(10);
+    let mut measure = |t: &str| text.measure_width(t, TOAST_PX, scale, FontRole::UiRegular);
+    let lines = wrap_toast_text(&mut measure, msg, text_w, fit.min(TOAST_MAX_LINES));
+    let n = lines.len().max(1) as i32;
+    ToastLayout { lines, h: 2 * pad + n * lh + (n - 1) * gap }
 }
 
 /// Whether a status message reports a failure (drawn with the error stripe).
@@ -618,6 +701,7 @@ fn draw_status_toast(
     w: i32,
     h: i32,
     msg: &str,
+    lines: &[String],
     scale: f32,
 ) {
     let s = |v: i32| sc(v, scale);
@@ -625,12 +709,17 @@ fn draw_status_toast(
     surf.fill_rect(x, y, w, h, pal.popup);
     surf.stroke_rect(x, y, w, h, s(1).max(1), pal.popup_border);
     surf.fill_rect(x, y, s(4).max(3), h, stripe);
-    let (a, _, lh) = text.line_metrics(13.0, scale, FontRole::UiRegular);
-    let close_w = s(28);
-    surf.draw_text(text, x + s(14), y + (h - lh) / 2 + a, x + w - close_w - s(4), msg, 13.0, scale, FontRole::UiRegular, pal.text);
-    // Small "x" to dismiss.
+    let (a, _, lh) = text.line_metrics(TOAST_PX, scale, FontRole::UiRegular);
+    let close_w = s(TOAST_CLOSE_W);
+    let (pad, gap) = (s(10), s(3));
+    let right = x + w - close_w - s(4);
+    for (i, line) in lines.iter().enumerate() {
+        let ly = y + pad + i as i32 * (lh + gap);
+        surf.draw_text(text, x + s(14), ly + a, right, line, TOAST_PX, scale, FontRole::UiRegular, pal.text);
+    }
+    // Small "x" to dismiss, level with the first line (the middle of a one-line toast).
     let cx = x + w - close_w / 2 - s(4);
-    let cy = y + h / 2;
+    let cy = y + pad + lh / 2;
     let r = s(4);
     for i in -r..=r {
         surf.fill_rect(cx + i, cy + i, s(1).max(2), s(1).max(2), pal.dim);
@@ -812,7 +901,12 @@ fn render_category_page(
     // Status message: a toast pinned to the bottom of the visible pane (drawn after the
     // scrollbar below), so it is seen on long pages too. Reserve room so the last row can
     // still scroll clear of it.
-    let toast_h = if view.status_banner.is_empty() { 0 } else { status_toast_height(text, scale) };
+    // Lines are wrapped for the narrower width (with a scrollbar), so the reserved height holds.
+    let toast_x = nav_w + s(12);
+    let toast_w = |sb_w: i32| (content_w + s(24)).min(pw - toast_x - sb_w - s(12)).max(s(120));
+    let toast = (!view.status_banner.is_empty())
+        .then(|| status_toast_layout(text, view.status_banner, toast_w(s(12)), ph, scale));
+    let toast_h = toast.as_ref().map_or(0, |t| t.h);
     if toast_h > 0 {
         y += toast_h + s(12);
     }
@@ -855,12 +949,10 @@ fn render_category_page(
         None
     };
 
-    if toast_h > 0 {
-        let sb_w = if scrollbar.is_some() { s(12) } else { 0 };
-        let tx = nav_w + s(12);
-        let tw = (content_w + s(24)).min(pw - tx - sb_w - s(12)).max(s(120));
-        let ty = ph - toast_h - s(12);
-        draw_status_toast(surf, text, &mut hits, &pal, tx, ty, tw, toast_h, view.status_banner, scale);
+    if let Some(t) = &toast {
+        let tw = toast_w(if scrollbar.is_some() { s(12) } else { 0 });
+        let ty = (ph - t.h - s(12)).max(0);
+        draw_status_toast(surf, text, &mut hits, &pal, toast_x, ty, tw, t.h, view.status_banner, &t.lines, scale);
     }
 
     // ---- Left Navigation Pane (320px logical, scrollable sub-page list) ----
@@ -4433,4 +4525,82 @@ fn render_proton_frame_cap(
         );
     }
     y + s(8)
+}
+
+#[cfg(test)]
+pub(crate) mod toast_tests {
+    use super::*;
+
+    pub(crate) const PROBE: &str = "Link probe: EDID verified on /dev/i2c-5; live HDMI SCDC register probe unavailable on this GPU I2C bridge (using EDID-declared TMDS character rate and FRL capability only)";
+
+    /// Fixed 7 px per character: wrapping is checked without fonts.
+    fn mono(t: &str) -> i32 {
+        t.chars().count() as i32 * 7
+    }
+
+    fn words(lines: &[String]) -> Vec<String> {
+        lines.iter().flat_map(|l| l.split_whitespace().map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn long_diagnostic_wraps_on_word_boundaries_without_truncation() {
+        assert!(PROBE.chars().count() >= 160, "a 160+ character diagnostic");
+        let max_w = 70 * 7;
+        let lines = wrap_toast_text(&mut mono, PROBE, max_w, TOAST_MAX_LINES);
+        assert!((2..=3).contains(&lines.len()), "{lines:?}");
+        assert!(lines.iter().all(|l| mono(l) <= max_w), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains('…')), "nothing cut: {lines:?}");
+        // Every word comes back whole and in order: no break in the middle of a word.
+        let orig: Vec<String> = PROBE.split_whitespace().map(str::to_string).collect();
+        assert_eq!(words(&lines), orig);
+        assert!(lines.concat().contains("(using"), "the tail the old one-line toast lost");
+    }
+
+    #[test]
+    fn short_message_stays_on_one_line() {
+        let lines = wrap_toast_text(&mut mono, "Display settings saved", 400, TOAST_MAX_LINES);
+        assert_eq!(lines, vec!["Display settings saved".to_string()]);
+    }
+
+    #[test]
+    fn overflow_ends_with_an_ellipsis_after_a_whole_word() {
+        let max_w = 30 * 7;
+        let lines = wrap_toast_text(&mut mono, PROBE, max_w, 2);
+        assert_eq!(lines.len(), 2);
+        let last = lines.last().unwrap();
+        assert!(last.ends_with('…') && mono(last) <= max_w, "{lines:?}");
+        let stem = last.trim_end_matches('…');
+        let orig: Vec<&str> = PROBE.split_whitespace().collect();
+        let got: Vec<&str> = lines[0].split_whitespace().chain(stem.split_whitespace()).collect();
+        assert_eq!(got, orig[..got.len()].to_vec(), "only whole words before the …");
+    }
+
+    #[test]
+    fn overlong_single_words_are_split_to_fit() {
+        let path = "/sys/devices/pci0000:00/0000:00:03.1/0000:0b:00.0/drm/card1/card1-HDMI-A-1/i2c-5";
+        let lines = wrap_toast_text(&mut mono, path, 20 * 7, TOAST_MAX_LINES);
+        assert!(lines.iter().all(|l| mono(l) <= 20 * 7), "{lines:?}");
+        assert_eq!(lines.len(), 3);
+        assert!(lines[2].ends_with('…'));
+        assert!(wrap_toast_text(&mut mono, "", 100, 3).is_empty());
+        assert_eq!(wrap_toast_text(&mut mono, "word", 0, 0).len(), 1, "never panics on zero sizes");
+    }
+
+    #[test]
+    fn toast_height_grows_with_lines_and_stays_in_the_pane() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        for scale in [1.0_f32, 2.0] {
+            let s = |v: i32| sc(v, scale);
+            let one = status_toast_layout(&mut text, "Saved", s(700), s(800), scale);
+            assert_eq!(one.lines.len(), 1);
+            let long = status_toast_layout(&mut text, PROBE, s(560), s(800), scale);
+            assert!((2..=3).contains(&long.lines.len()), "{:?}", long.lines);
+            assert!(long.h > one.h);
+            assert!(long.lines.iter().all(|l| !l.contains('…')), "{:?}", long.lines);
+            // A very short pane keeps the toast to a strip and ends it with "…".
+            let short = status_toast_layout(&mut text, PROBE, s(560), s(90), scale);
+            assert_eq!(short.lines.len(), 1);
+            assert!(short.h <= s(90));
+        }
+    }
 }

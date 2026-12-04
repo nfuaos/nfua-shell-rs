@@ -11,7 +11,7 @@
 
 use crate::catalog::{self, Catalog};
 use crate::config::{startup_config_file, Excluder, SearchConfig, SearchPaths};
-use crate::index::{trim_heap, SearchIndex, SysThrottle};
+use crate::index::{trim_heap, tune_allocator, SearchIndex, SysThrottle};
 use crate::query;
 use crate::usage::{now_secs, UsageStore};
 use nfua_common_rs::config;
@@ -21,6 +21,7 @@ use nfua_common_rs::paths;
 use nfua_common_rs::theme::{self, ThemeTarget};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::ffi::CString;
 use std::fs;
 use std::io::{Read, Write};
@@ -261,6 +262,7 @@ impl SharedState {
                 "roots": idx.roots.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
                 "index_bytes": idx.approx_bytes(),
                 "content_bytes": idx.approx_content_bytes(),
+                "heap_bytes": idx.heap_bytes(),
             },
             "version": VERSION,
             "pid": std::process::id(),
@@ -351,8 +353,9 @@ enum WatchKind {
 
 struct WatchTable {
     fd: OwnedFd,
-    wd_to_info: HashMap<i32, (PathBuf, WatchKind)>,
-    path_to_wd: HashMap<PathBuf, i32>,
+    /// Both maps share one `Rc<Path>` per watched directory (the path is stored once).
+    wd_to_info: HashMap<i32, (Rc<Path>, WatchKind)>,
+    path_to_wd: HashMap<Rc<Path>, i32>,
     budget: usize,
     unwatched: usize,
 }
@@ -375,7 +378,7 @@ impl WatchTable {
     }
 
     fn clear_indexed(&mut self) {
-        let to_rm: Vec<(i32, PathBuf)> = self
+        let to_rm: Vec<(i32, Rc<Path>)> = self
             .wd_to_info
             .iter()
             .filter(|(_, (_, k))| *k == WatchKind::IndexedDir)
@@ -390,6 +393,8 @@ impl WatchTable {
             self.path_to_wd.remove(&p);
         }
         self.unwatched = 0;
+        self.wd_to_info.shrink_to_fit();
+        self.path_to_wd.shrink_to_fit();
     }
 
     fn add(&mut self, dir: &Path, kind: WatchKind) {
@@ -406,8 +411,9 @@ impl WatchTable {
         // SAFETY: Valid inotify fd and NUL-terminated path.
         let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), c_path.as_ptr(), WATCH_MASK) };
         if wd >= 0 {
-            self.wd_to_info.insert(wd, (dir.to_path_buf(), kind));
-            self.path_to_wd.insert(dir.to_path_buf(), wd);
+            let shared: Rc<Path> = Rc::from(dir);
+            self.wd_to_info.insert(wd, (Rc::clone(&shared), kind));
+            self.path_to_wd.insert(shared, wd);
         } else if kind == WatchKind::IndexedDir {
             self.unwatched += 1;
         }
@@ -570,6 +576,9 @@ fn run_indexer_loop(shared: Arc<SharedState>, cmd_r: OwnedFd) {
                 if idx_r.save_to_disk(&shared.spaths.index_db).is_ok() {
                     index_dirty = false;
                 }
+                drop(idx_r);
+                // Hand the save's and the event burst's freed scratch pages back to the OS.
+                trim_heap();
             }
             last_save = Instant::now();
             continue;
@@ -1127,6 +1136,7 @@ fn handle_client(shared: Arc<SharedState>, mut stream: UnixStream) {
 
 /// Run a single full indexing pass + write `status.json` and exit (`--once` mode).
 pub fn run_once() -> i32 {
+    tune_allocator();
     let spaths = SearchPaths::resolve();
     let _ = fs::create_dir_all(&spaths.cache_dir);
     let _ = fs::create_dir_all(&spaths.data_dir);
@@ -1169,6 +1179,7 @@ pub fn run_once() -> i32 {
 
 /// Run the unified search daemon until `quit` or termination signal.
 pub fn run_daemon() -> i32 {
+    tune_allocator();
     STOP_FLAG.store(false, Ordering::SeqCst);
     let spaths = SearchPaths::resolve();
     let _ = fs::create_dir_all(&spaths.cache_dir);

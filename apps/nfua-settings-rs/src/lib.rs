@@ -5373,6 +5373,30 @@ mod audit_tests {
     }
 
     #[test]
+    fn test_long_status_toast_wraps_inside_the_viewport_at_200_percent() {
+        // Regression: a 160-character link-probe message was cut to "... (using E..." on one line.
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("about", &HardwareInfo::default()).into_boxed_slice());
+        let (w, h, scale) = (2180u32, 1200u32, 2.0);
+        let mut surf = ShmSurface::new_offscreen(w, h);
+        let short = RenderView { status_banner: "Saved", ..test_view(ViewMode::Page("about"), items) };
+        let one = render::render_frame(&mut surf, &mut text, &mut assets, &short, scale);
+        let one_t = one.hits.iter().find(|h| h.id == "toast:dismiss").expect("toast hit").clone();
+        let msg = render::toast_tests::PROBE;
+        let view = RenderView { status_banner: msg, ..test_view(ViewMode::Page("about"), items) };
+        let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
+        let t = lay.hits.iter().find(|h| h.id == "toast:dismiss").expect("toast hit");
+        assert!(t.h > one_t.h, "the long message gets more lines: {t:?} vs {one_t:?}");
+        assert!(t.y >= 0 && t.y + t.h <= h as i32, "toast off-screen: {t:?}");
+        assert!(t.x >= lay.sidebar_nav_w && t.x + t.w <= w as i32, "toast outside the content pane: {t:?}");
+        assert!(lay.max_scroll > one.max_scroll, "taller toast, more room reserved");
+    }
+
+    #[test]
     fn test_dropdown_grows_to_fit_its_longest_option() {
         // Regression: "Automatic (Compact on a small screen, else Full)" was cut to "...small s…".
         let Some(mut text) = TextEngine::new(None) else {

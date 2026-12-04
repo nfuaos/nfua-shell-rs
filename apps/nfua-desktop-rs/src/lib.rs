@@ -14,6 +14,7 @@
 
 mod drag_ghost;
 mod icons;
+mod idle_park;
 mod item_dialogs;
 mod item_ops;
 use item_ops::unique_path;
@@ -25,6 +26,7 @@ mod live_engine;
 mod menu_order;
 mod personalize;
 mod snapshots;
+mod tile_store;
 mod wallpaper;
 
 use std::collections::{HashMap, HashSet};
@@ -86,6 +88,7 @@ use crate::live_engine::{
     is_game_mode_active, is_on_battery_power, is_session_locked_full, AuroraEngine, LiveScene,
     MpvWallpaperGuard, StarfieldEngine,
 };
+use crate::tile_store::CleanTile;
 use crate::wallpaper::{
     hue_interval_and_step, is_picture_path, render_wallpaper_into_surface, HueBboxCache,
     SlideshowState,
@@ -4924,6 +4927,9 @@ fn save_surface_png(surface: &ShmSurface, path: &Path) -> Result<(), String> {
 
 const TILE_SZ: u32 = 128;
 
+/// Freed heap bytes after which the next idle moment calls `malloc_trim(0)`.
+const TRIM_AFTER_FREED: usize = 1 << 20;
+
 /// Compact premultiplied-alpha cache of the desktop icons/labels/selection overlay, extracted via
 /// exact 2-pass black/white difference matting. Rebuilt ONLY when icons/hover/selection/marquee
 /// change, allowing 4K procedural live wallpapers (`aurora-silk` / `starfield`) to composite 200+
@@ -5116,8 +5122,24 @@ fn tiles_of(r: PxRect) -> impl Iterator<Item = (u32, u32)> {
     span(r.y0, r.y1).flat_map(move |ty| xs.clone().map(move |tx| (tx, ty)))
 }
 
+/// Events a parked desktop can sleep through: the X server repaints exposures from the parked
+/// pixmap itself, and other windows moving only matter to live wallpapers, which never park.
+fn parked_noop_event(ev: &Event, win: Window, root: Window, workarea: u32, ghost: Option<Window>) -> bool {
+    match ev {
+        Event::Expose(e) => e.window == win,
+        Event::ConfigureNotify(c) => c.window != win && Some(c.window) != ghost,
+        Event::MapNotify(m) => m.window != win && Some(m.window) != ghost,
+        Event::UnmapNotify(u) => u.window != win && Some(u.window) != ghost,
+        Event::DestroyNotify(d) => d.window != win && Some(d.window) != ghost,
+        Event::PropertyNotify(p) => p.window == root && p.atom != workarea,
+        // Root substructure noise the loop never handles.
+        Event::CreateNotify(_) | Event::ReparentNotify(_) | Event::GravityNotify(_) | Event::CirculateNotify(_) => true,
+        _ => false,
+    }
+}
+
 struct CleanTileCache {
-    tiles: HashMap<(u32, u32), (u32, u32, Vec<u8>)>,
+    tiles: HashMap<(u32, u32), CleanTile>,
     dirty: HashSet<(u32, u32)>,
 }
 
@@ -5130,8 +5152,26 @@ impl CleanTileCache {
     }
 
     fn clear(&mut self) {
-        self.tiles.clear();
-        self.dirty.clear();
+        self.tiles = HashMap::new();
+        self.dirty = HashSet::new();
+    }
+
+    /// Pixel bytes the cached tiles keep on the heap.
+    fn heap_bytes(&self) -> usize {
+        self.tiles.values().map(CleanTile::heap_bytes).sum()
+    }
+
+    /// Drop every tile that is not dirty: right after [`Self::mark_overlay_regions`] on a clean
+    /// surface those are the tiles nothing covers any more (an old rubber band, a moved icon).
+    /// Returns the pixel bytes freed.
+    fn retain_dirty(&mut self) -> usize {
+        let before = self.heap_bytes();
+        let dirty = &self.dirty;
+        self.tiles.retain(|k, _| dirty.contains(k));
+        if self.tiles.capacity() > self.tiles.len() * 2 + 16 {
+            self.tiles.shrink_to_fit();
+        }
+        before - self.heap_bytes()
     }
 
     fn restore_dirty(&mut self, surface: &mut ShmSurface) {
@@ -5141,18 +5181,16 @@ impl CleanTileCache {
         let sw = surface.width() as usize;
         let dst = surface.pixels_mut();
         for (tx, ty) in self.dirty.drain() {
-            let Some((tw, th, buf)) = self.tiles.get(&(tx, ty)) else {
+            let Some(tile) = self.tiles.get(&(tx, ty)) else {
                 continue;
             };
             let x0 = (tx * TILE_SZ) as usize;
             let y0 = (ty * TILE_SZ) as usize;
-            let row_bytes = (*tw as usize) * 4;
-            for r in 0..(*th as usize) {
+            let row_bytes = (tile.width() as usize) * 4;
+            for r in 0..(tile.height() as usize) {
                 let d_off = ((y0 + r) * sw + x0) * 4;
-                let s_off = r * row_bytes;
-                if d_off + row_bytes <= dst.len() && s_off + row_bytes <= buf.len() {
-                    dst[d_off..d_off + row_bytes]
-                        .copy_from_slice(&buf[s_off..s_off + row_bytes]);
+                if d_off + row_bytes <= dst.len() {
+                    tile.read_span(r, 0, &mut dst[d_off..d_off + row_bytes]);
                 }
             }
         }
@@ -5164,16 +5202,15 @@ impl CleanTileCache {
         let r = r.clip(surface.width() as i32, surface.height() as i32);
         let dst = surface.pixels_mut();
         for key @ (tx, ty) in tiles_of(r) {
-            let Some((tw, th, buf)) = self.tiles.get(&key) else {
+            let Some(tile) = self.tiles.get(&key) else {
                 continue;
             };
             let (tx0, ty0) = ((tx * TILE_SZ) as i32, (ty * TILE_SZ) as i32);
             let x0 = r.x0.max(tx0);
-            let len = (r.x1.min(tx0 + *tw as i32) - x0) as usize * 4;
-            for y in r.y0.max(ty0)..r.y1.min(ty0 + *th as i32) {
+            let len = (r.x1.min(tx0 + tile.width() as i32) - x0) as usize * 4;
+            for y in r.y0.max(ty0)..r.y1.min(ty0 + tile.height() as i32) {
                 let d = (y as usize * sw + x0 as usize) * 4;
-                let s = ((y - ty0) as usize * *tw as usize + (x0 - tx0) as usize) * 4;
-                dst[d..d + len].copy_from_slice(&buf[s..s + len]);
+                tile.read_span((y - ty0) as usize, (x0 - tx0) as usize, &mut dst[d..d + len]);
             }
         }
     }
@@ -5184,16 +5221,15 @@ impl CleanTileCache {
         let r = r.clip(surface.width() as i32, surface.height() as i32);
         let src = surface.pixels();
         for key @ (tx, ty) in tiles_of(r) {
-            let Some((tw, th, buf)) = self.tiles.get_mut(&key) else {
+            let Some(tile) = self.tiles.get_mut(&key) else {
                 continue;
             };
             let (tx0, ty0) = ((tx * TILE_SZ) as i32, (ty * TILE_SZ) as i32);
             let x0 = r.x0.max(tx0);
-            let len = (r.x1.min(tx0 + *tw as i32) - x0) as usize * 4;
-            for y in r.y0.max(ty0)..r.y1.min(ty0 + *th as i32) {
+            let len = (r.x1.min(tx0 + tile.width() as i32) - x0) as usize * 4;
+            for y in r.y0.max(ty0)..r.y1.min(ty0 + tile.height() as i32) {
                 let s = (y as usize * sw + x0 as usize) * 4;
-                let d = ((y - ty0) as usize * *tw as usize + (x0 - tx0) as usize) * 4;
-                buf[d..d + len].copy_from_slice(&src[s..s + len]);
+                tile.write_span((y - ty0) as usize, (x0 - tx0) as usize, &src[s..s + len]);
             }
         }
     }
@@ -5225,15 +5261,8 @@ impl CleanTileCache {
                     let py0 = ty * TILE_SZ;
                     let tw = TILE_SZ.min(surface.width() - px0);
                     let th = TILE_SZ.min(surface.height() - py0);
-                    let row_bytes = (tw as usize) * 4;
-                    let mut buf = vec![0u8; row_bytes * (th as usize)];
-                    for r in 0..(th as usize) {
-                        let s_off = ((py0 as usize + r) * stride + px0 as usize) * 4;
-                        let d_off = r * row_bytes;
-                        buf[d_off..d_off + row_bytes]
-                            .copy_from_slice(&src[s_off..s_off + row_bytes]);
-                    }
-                    self.tiles.insert((tx, ty), (tw, th, buf));
+                    let tile = CleanTile::capture(src, stride, px0 as usize, py0 as usize, tw, th);
+                    self.tiles.insert((tx, ty), tile);
                 }
                 self.dirty.insert((tx, ty));
             }
@@ -5728,6 +5757,12 @@ fn run_daemon(standalone: bool) -> i32 {
 
     let mut icon_loader = IconLoader::new();
     let mut clean_tiles = CleanTileCache::new();
+    let mut idle_park = idle_park::IdlePark::new();
+    let park_after = idle_park::park_after();
+    // The parked frame could not be read back: paint everything again.
+    let mut repaint_after_unpark = false;
+    // Big buffers were freed: give the heap pages back at the next idle moment.
+    let mut trim_pending = false;
     let mut sparse_overlay = SparseOverlayCache::new();
     let mut lasso_layer = lasso::LassoLayer::new();
     if matches!(live_scene, LiveScene::Off | LiveScene::Video(_)) {
@@ -5762,6 +5797,9 @@ fn run_daemon(standalone: bool) -> i32 {
         let mut need_wp_reload = false;
         let mut need_rescan = false;
         let mut cfg_changed = false;
+        if std::mem::take(&mut repaint_after_unpark) {
+            need_wp_reload = true;
+        }
 
         // Drain completed background copy/move/duplicate/template jobs without blocking X11!
         for done in bg_wake.drain() {
@@ -5794,6 +5832,10 @@ fn run_daemon(standalone: bool) -> i32 {
         if cur_thumb_gen != last_seen_thumb_gen {
             last_seen_thumb_gen = cur_thumb_gen;
             need_full_redraw = true;
+            // A thumbnail batch finished: its decode buffers are free now.
+            if !crate::icons::has_pending_thumb_work() {
+                trim_pending = true;
+            }
         }
 
         // Fire pending slow second-click rename timer
@@ -7975,6 +8017,17 @@ fn run_daemon(standalone: bool) -> i32 {
                         m.insert("hue_paused".into(), json!(live_paused));
                         m.insert("hue_frames".into(), json!(hue_frames));
                         m.insert("last_hue_ms".into(), json!(last_hue_ms));
+                        m.insert(
+                            "memory".into(),
+                            json!({
+                                "surface_bytes": surface.pixels().len(),
+                                "tile_cache_bytes": clean_tiles.heap_bytes(),
+                                "hue_cache_bytes": hue_cache.as_ref().map_or(0, HueBboxCache::heap_bytes),
+                                "parked": idle_park.is_parked(),
+                                "parks": idle_park.parks(),
+                                "park_after_ms": park_after.map(|d| d.as_millis() as u64),
+                            }),
+                        );
                         m.insert("socket".into(), json!(sock.to_string_lossy()));
                         m.insert("window".into(), json!(win));
                         m
@@ -8422,6 +8475,7 @@ fn run_daemon(standalone: bool) -> i32 {
             } else {
                 None
             };
+            trim_pending = true;
             need_full_redraw = true;
         }
 
@@ -8614,6 +8668,10 @@ fn run_daemon(standalone: bool) -> i32 {
             }
             if matches!(live_scene, LiveScene::Off | LiveScene::Video(_)) {
                 clean_tiles.mark_overlay_regions(&surface, &mut st, &mut text_engine);
+                // Tiles an old rubber band or a moved icon left behind: give them back.
+                if st.lasso.is_none() && clean_tiles.retain_dirty() >= TRIM_AFTER_FREED {
+                    trim_pending = true;
+                }
             }
             // The band goes on last, over a desktop the following frames can restore.
             let band = st.lasso.take();
@@ -8727,8 +8785,61 @@ fn run_daemon(standalone: bool) -> i32 {
                 revents: 0,
             },
         ];
-        unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+        if std::mem::take(&mut trim_pending) {
+            shm_surface::trim_heap();
+        }
+        // A still desktop waits `park_after` first: if nothing comes, its frame moves into an X
+        // pixmap and the 4K backbuffer goes back to the OS until something needs drawing.
+        let park_wait = match park_after {
+            Some(d) if timeout_ms < 0 && matches!(live_scene, LiveScene::Off) && surface.is_allocated() => {
+                Some(d.as_millis().min(i32::MAX as u128) as i32)
+            }
+            _ => None,
+        };
+        let ready = unsafe {
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, park_wait.unwrap_or(timeout_ms))
+        };
+        if park_wait.is_some() && ready == 0 && idle_park.park(&conn, win, gc, depth, &mut surface) {
+            loop {
+                for p in pfds.iter_mut() {
+                    p.revents = 0;
+                }
+                let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+                if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    break;
+                }
+                if STOP_REQUESTED.load(Ordering::Relaxed) || pfds[1..].iter().any(|p| p.revents != 0) {
+                    break;
+                }
+                if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    break;
+                }
+                let mut dropped = false;
+                loop {
+                    match conn.poll_for_event() {
+                        Ok(Some(ev)) => {
+                            if parked_noop_event(&ev, win, root, atoms.net_workarea, drag_ghost.window()) {
+                                dropped = true;
+                            } else {
+                                deferred_events.push(ev);
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            STOP_REQUESTED.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                // Window stacking changed under a parked desktop: re-check the pause state later.
+                need_pause_recheck |= dropped;
+                if !deferred_events.is_empty() || STOP_REQUESTED.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            if !idle_park.unpark(&conn, win, &mut surface) {
+                repaint_after_unpark = true;
+            }
         }
     }
 

@@ -1,0 +1,11 @@
+# NFUA OS restore points: a Scheduled point (daily / weekly), only when the user chose a schedule in
+# Configure (io.github.nfuaos.Restore1 enables the timer).
+[Unit]
+Description=Scheduled restore point (NFUA OS)
+ConditionPathExists=/etc/nfua-restore/restore.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/nfua/nfua-helperd --restore-scheduled
+Nice=19
+IOSchedulingClass=idle

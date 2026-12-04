@@ -3,6 +3,7 @@
 //! One thread, one `poll(2)` loop over the X11 connection, the IPC socket, `inotify` and a
 //! signal pipe. It sleeps until something happens.
 
+pub mod accessx;
 pub mod config;
 pub mod hotkeys;
 pub mod inputprefs;
@@ -18,7 +19,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,7 @@ use nfua_common_rs::ipc::{self, AskResult, LineServer};
 use nfua_common_rs::{cli, config as store, lockwatch, paths};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, Mapping};
+use x11rb::protocol::xproto::{AtomEnum, ChangeWindowAttributesAux, ConnectionExt, EventMask, Mapping};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
@@ -176,6 +177,10 @@ struct Daemon {
     watching_devices: bool,
     mime_lock: MimeLock,
     wm_check: u32,
+    /// Root PropertyNotify is selected so `_NET_SUPPORTING_WM_CHECK` wakes the loop at once.
+    watching_root: bool,
+    /// `dbus-update-activation-environment`, running beside the window manager's start.
+    activation: ActivationSync,
     ending: Option<Ending>,
     x_gone: bool,
 }
@@ -418,6 +423,18 @@ impl Daemon {
         }
     }
 
+    /// Wake on root property changes while the window manager is awaited, and stop afterwards.
+    fn watch_root(&mut self, on: bool) {
+        if self.x_gone || self.watching_root == on {
+            return;
+        }
+        let mask = if on { EventMask::PROPERTY_CHANGE } else { EventMask::NO_EVENT };
+        let aux = ChangeWindowAttributesAux::new().event_mask(mask);
+        if self.conn.change_window_attributes(self.root, &aux).is_ok() {
+            self.watching_root = on;
+        }
+    }
+
     fn wm_ready(&self) -> bool {
         self.conn
             .get_property(false, self.root, self.wm_check, AtomEnum::WINDOW, 0, 1)
@@ -550,8 +567,14 @@ impl Daemon {
             self.files_changed(&changed);
             self.tick_mime_lock(now);
 
-            let wm_ready = self.sup.waiting_for_wm() && !self.x_gone && self.wm_ready();
+            self.sup.set_env_pending(self.activation.pending(now));
+            let waiting = self.sup.waiting_for_wm();
+            self.watch_root(waiting);
+            let wm_ready = waiting && !self.x_gone && self.wm_ready();
             self.sup.tick(now, wm_ready);
+            if waiting && !self.sup.waiting_for_wm() {
+                self.watch_root(false);
+            }
 
             // Last, because everything above may have queued events.
             if !self.x_gone && !self.drain_x() {
@@ -590,7 +613,10 @@ impl Daemon {
             .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
             .collect();
         let now = Instant::now();
-        let due = [self.sup.next_deadline(now), self.mime_lock.deadline()].into_iter().flatten().min();
+        let due = [self.sup.next_deadline(now), self.mime_lock.deadline(), self.activation.deadline()]
+            .into_iter()
+            .flatten()
+            .min();
         let timeout = due.map_or(-1, |at| {
             let left = at.saturating_duration_since(now);
             // Rounded up, or the last millisecond would be spent spinning.
@@ -675,31 +701,64 @@ fn apply_environment(cfg: &SessionConfig) -> Vec<String> {
         .collect()
 }
 
-/// Tell D-Bus and the user's service manager about this display, so services they start on
-/// demand find it. Never done by tests or automation: the bus could be the real one.
-fn sync_activation_environment() {
-    if paths::in_test() || paths::in_automation() || env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
-        return;
-    }
-    let names = ["DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "XDG_SESSION_ID", "PATH"]
-        .into_iter()
-        .filter(|n| env::var_os(n).is_some());
-    let child = Command::new("dbus-update-activation-environment")
-        .arg("--systemd")
-        .args(names)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn();
-    let Ok(mut child) = child else { return };
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if !matches!(child.try_wait(), Ok(None)) {
-            return;
+/// Longest wait for `dbus-update-activation-environment` before the shell goes on without it.
+const ACTIVATION_WAIT: Duration = Duration::from_secs(3);
+
+/// `dbus-update-activation-environment`, run beside the window manager instead of before it.
+///
+/// It used to block the start of the session for up to three seconds before the window manager
+/// was even spawned; now only the shell services (which may start D-Bus services on demand and
+/// need the display in that environment) wait for it.
+#[derive(Default)]
+struct ActivationSync {
+    child: Option<Child>,
+    deadline: Option<Instant>,
+}
+
+impl ActivationSync {
+    /// Tell D-Bus and the user's service manager about this display, so services they start on
+    /// demand find it. Never done by tests or automation: the bus could be the real one.
+    fn start() -> Self {
+        if paths::in_test() || paths::in_automation() || env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+            return Self::default();
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let names = ["DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "XDG_SESSION_ID", "PATH"]
+            .into_iter()
+            .filter(|n| env::var_os(n).is_some());
+        let mut cmd = Command::new("dbus-update-activation-environment");
+        cmd.arg("--systemd").args(names);
+        Self::spawn(cmd, Instant::now() + ACTIVATION_WAIT)
     }
-    let _ = child.kill();
-    let _ = child.wait();
+
+    fn spawn(mut cmd: Command, deadline: Instant) -> Self {
+        let child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).spawn().ok();
+        Self { deadline: child.as_ref().map(|_| deadline), child }
+    }
+
+    /// Still running (never blocks). Past the deadline the helper is killed.
+    ///
+    /// The main loop's `waitpid(-1)` may reap it first; `try_wait` then fails with ECHILD,
+    /// which also means it is over.
+    fn pending(&mut self, now: Instant) -> bool {
+        let Some(child) = &mut self.child else { return false };
+        let running = matches!(child.try_wait(), Ok(None));
+        if running && self.deadline.is_some_and(|d| now < d) {
+            return true;
+        }
+        if running {
+            log("dbus-update-activation-environment took too long; going on without it");
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.child = None;
+        self.deadline = None;
+        false
+    }
+
+    /// When the loop must look again at the latest.
+    fn deadline(&self) -> Option<Instant> {
+        self.child.as_ref().and(self.deadline)
+    }
 }
 
 /// Restart or turn off the PC. A test or automation session only leaves a note.
@@ -751,12 +810,11 @@ fn run_daemon(mode: Mode, replace: bool) -> Result<i32, AnyError> {
         }
     }
     let signals = install_signals()?;
-    let desktops = if mode == Mode::Session {
+    let (desktops, activation) = if mode == Mode::Session {
         let list = apply_environment(&cfg);
-        sync_activation_environment();
-        list
+        (list, ActivationSync::start())
     } else {
-        Vec::new()
+        (Vec::new(), ActivationSync::default())
     };
 
     let (conn, screen) = x11rb::connect(None)?;
@@ -799,6 +857,8 @@ fn run_daemon(mode: Mode, replace: bool) -> Result<i32, AnyError> {
         watching_devices: false,
         mime_lock: MimeLock::default(),
         wm_check,
+        watching_root: false,
+        activation,
         ending: None,
         x_gone: false,
     };
@@ -813,6 +873,8 @@ fn run_daemon(mode: Mode, replace: bool) -> Result<i32, AnyError> {
         if let Err(e) = daemon.reload_hotkeys() {
             log(&e);
         }
+        // Before the explicit switches of apply_input, which may turn some of these on again.
+        log(&accessx::sign_in(&daemon.cfg));
         daemon.apply_key_repeat();
         daemon.apply_input();
         daemon.sup.start(&daemon.cfg, &desktops, Instant::now());
@@ -924,6 +986,38 @@ pub fn __nfua_applet_main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_sync_never_blocks_and_ends_by_itself_or_at_its_deadline() {
+        let now = Instant::now();
+        assert!(!ActivationSync::default().pending(now), "nothing started: nothing to wait for");
+        assert_eq!(ActivationSync::default().deadline(), None);
+
+        // A quick helper: pending only until it has finished.
+        let mut quick = ActivationSync::spawn(Command::new("true"), now + Duration::from_secs(30));
+        let end = Instant::now() + Duration::from_secs(10);
+        while quick.pending(Instant::now()) {
+            assert!(Instant::now() < end, "`true` never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(quick.deadline(), None);
+
+        // A hung helper: polling returns at once, and the deadline ends the wait.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let at = Instant::now() + Duration::from_millis(200);
+        let mut hung = ActivationSync::spawn(cmd, at);
+        let t = Instant::now();
+        assert!(hung.pending(Instant::now()));
+        assert!(t.elapsed() < Duration::from_millis(100), "pending() blocked");
+        assert_eq!(hung.deadline(), Some(at));
+        assert!(!hung.pending(at), "killed at the deadline");
+        assert!(!hung.pending(at));
+
+        // A missing helper never holds the session.
+        let mut gone = ActivationSync::spawn(Command::new("/nonexistent/nfua-helper"), at);
+        assert!(!gone.pending(now));
+    }
 
     #[test]
     fn watch_survives_replaced_folders_without_spinning() {

@@ -2,6 +2,7 @@
 //! CLI matching `nfua_common.brand`, `nfua_common.assets`, and `nfua_shell.py` 1:1.
 
 use crate::env_paths::{expand_tilde, fnmatch, installed_library_dir, run_cmd, AppSpec, ShellContext};
+use crate::brand_rust;
 use crate::licences::{self, RootLicenceFile};
 use crate::regex_lite::{self, Regex};
 use crate::sha256::sha256_hex;
@@ -1280,6 +1281,81 @@ pub fn release_trees(
     Ok(out)
 }
 
+/// One repo's row: brand words, personal details, licence file and slots over `files`.
+pub(crate) fn brand_row(
+    name: &str,
+    folder: &Path,
+    files: &[String],
+    rules: &BrandRules,
+    shipped_only: bool,
+    extra: &[String],
+    expected_root: Option<String>,
+) -> BrandRow {
+    let exported = !licences::worktree_top(folder);
+    let mut rep = scan_paths(folder, files, rules);
+    let ship_set: BTreeSet<String> = licences::shipped(files, extra).into_iter().collect();
+    let ship_hits: Vec<BrandHit> = rep
+        .hits
+        .iter()
+        .filter(|h| ship_set.contains(&h.file))
+        .cloned()
+        .collect();
+    let ship_counts = count_terms(&ship_hits);
+    let ship_files = ship_set
+        .iter()
+        .filter(|r| {
+            folder
+                .join(r)
+                .symlink_metadata()
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+        })
+        .count();
+
+    let all_scope = ScopeCounts {
+        files: rep.files,
+        brand: rep.hits.len(),
+        counts: rep.counts.clone(),
+    };
+    let ship_scope = ScopeCounts {
+        files: ship_files,
+        brand: ship_hits.len(),
+        counts: ship_counts.clone(),
+    };
+    let lf = licences::root_licence_file(folder, Some(files));
+
+    if shipped_only {
+        rep.hits = ship_hits;
+        rep.counts = ship_counts;
+        rep.clean = rep.hits.is_empty();
+        rep.files = ship_files;
+    }
+    let man = folder.join("assets/slots.json");
+    let slots = if man.is_file() {
+        Some(check_slots_manifest(&man, &rules.sha256))
+    } else {
+        None
+    };
+    BrandRow {
+        repo: name.to_string(),
+        path: folder.to_string_lossy().into_owned(),
+        exported,
+        all: all_scope,
+        shipped: ship_scope,
+        licence_file: lf,
+        expected_root,
+        scope: if shipped_only { "shipped" } else { "tracked" }.into(),
+        files: rep.files,
+        brand: rep.hits.len(),
+        counts: rep.counts.clone(),
+        personal: rep.personal.len(),
+        personal_counts: rep.personal_counts.clone(),
+        report: rep,
+        slots,
+        release: None,
+    }
+}
+
 pub fn brand_scan(
     targets: &[(String, PathBuf)],
     rules: &BrandRules,
@@ -1288,75 +1364,9 @@ pub fn brand_scan(
     expected_roots: &BTreeMap<String, String>,
 ) -> Vec<BrandRow> {
     let scan_one = |(name, folder): &(String, PathBuf)| -> BrandRow {
-        let exported = !licences::worktree_top(folder);
+        let extra = not_shipped.get(name).map(Vec::as_slice).unwrap_or(&[]);
         let files = licences::repo_files(folder);
-        let mut rep = scan_paths(folder, &files, rules);
-        let extra = not_shipped
-            .get(name)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let ship_set: BTreeSet<String> = licences::shipped(&files, extra).into_iter().collect();
-        let ship_hits: Vec<BrandHit> = rep
-            .hits
-            .iter()
-            .filter(|h| ship_set.contains(&h.file))
-            .cloned()
-            .collect();
-        let ship_counts = count_terms(&ship_hits);
-        let ship_files = ship_set
-            .iter()
-            .filter(|r| {
-                folder
-                    .join(r)
-                    .symlink_metadata()
-                    .map(|m| m.is_file() && !m.file_type().is_symlink())
-                    .unwrap_or(false)
-            })
-            .count();
-
-        let all_scope = ScopeCounts {
-            files: rep.files,
-            brand: rep.hits.len(),
-            counts: rep.counts.clone(),
-        };
-        let ship_scope = ScopeCounts {
-            files: ship_files,
-            brand: ship_hits.len(),
-            counts: ship_counts.clone(),
-        };
-        let lf = licences::root_licence_file(folder, Some(&files));
-        let expected_root = expected_roots.get(name).cloned();
-
-        if shipped_only {
-            rep.hits = ship_hits;
-            rep.counts = ship_counts;
-            rep.clean = rep.hits.is_empty();
-            rep.files = ship_files;
-        }
-        let man = folder.join("assets/slots.json");
-        let slots = if man.is_file() {
-            Some(check_slots_manifest(&man, &rules.sha256))
-        } else {
-            None
-        };
-        BrandRow {
-            repo: name.clone(),
-            path: folder.to_string_lossy().into_owned(),
-            exported,
-            all: all_scope,
-            shipped: ship_scope,
-            licence_file: lf,
-            expected_root,
-            scope: if shipped_only { "shipped" } else { "tracked" }.into(),
-            files: rep.files,
-            brand: rep.hits.len(),
-            counts: rep.counts.clone(),
-            personal: rep.personal.len(),
-            personal_counts: rep.personal_counts.clone(),
-            report: rep,
-            slots,
-            release: None,
-        }
+        brand_row(name, folder, &files, rules, shipped_only, extra, expected_roots.get(name).cloned())
     };
 
     if targets.len() <= 1 {
@@ -1584,13 +1594,18 @@ pub fn cmd_brand(
     } else {
         ctx.pick(eff_names, "--brand-check")?
     };
-    let tree_map = if !trees.is_empty() {
-        release_trees(ctx, trees, &chosen, eff_names.is_empty())?
+    let (rust_trees, app_trees) = brand_rust::split_rust_trees(ctx, trees);
+    if rust_trees.len() > 1 {
+        let shown: Vec<String> = rust_trees.iter().map(|p| p.display().to_string()).collect();
+        return Err(format!("--tree: two Rust workspaces ({}): give one", shown.join(", ")));
+    }
+    let tree_map = if !app_trees.is_empty() {
+        release_trees(ctx, &app_trees, &chosen, eff_names.is_empty())?
     } else {
         BTreeMap::new()
     };
 
-    let only_trees = !tree_map.is_empty() && eff_names.is_empty() && !all_flag;
+    let only_trees = (!tree_map.is_empty() || !rust_trees.is_empty()) && eff_names.is_empty() && !all_flag;
     let mut targets = Vec::new();
     let mut seen = BTreeSet::new();
     for a in &chosen {
@@ -1620,6 +1635,9 @@ pub fn cmd_brand(
     }
 
     let mut found = brand_scan(&targets, &rules, shipped_only, &not_shipped, &expected_map);
+    for root in &rust_trees {
+        found.push(brand_rust::rust_workspace_row(root, &rules, shipped_only));
+    }
     if release {
         let roots = asset_source_roots(ctx);
         for r in &mut found {

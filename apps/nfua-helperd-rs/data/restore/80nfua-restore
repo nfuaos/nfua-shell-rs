@@ -1,0 +1,5 @@
+// NFUA OS restore points: a restore point before dpkg changes packages (only while system protection and
+// "before installs and updates" are on; at most one per rate_minutes). It never stops apt: on any problem it
+// says why and apt goes on (the helper always exits 0; the `|| true` covers a missing binary).
+DPkg::Pre-Install-Pkgs { "/usr/libexec/nfua/nfua-helperd --restore-apt-hook || true"; };
+DPkg::Tools::Options::/usr/libexec/nfua/nfua-helperd::Version "3";

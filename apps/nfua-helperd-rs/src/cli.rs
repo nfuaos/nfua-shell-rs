@@ -12,12 +12,21 @@ nfua-helperd: root helper of the NFUA OS system tools (started by the system bus
   --status           what is installed here, as JSON (reads files only)
   --list-services    the services in this binary
   --version          the version
+
+  restore point jobs (root only; started by systemd units and the package manager):
+  --restore-boot       carry out a scheduled restore (nfua-restore-boot.service); nothing pending = exit 0
+  --restore-scheduled  a Scheduled restore point (nfua-restore-scheduled.timer), when a schedule is chosen
+  --restore-apt-hook   a restore point before package changes (DPkg::Pre-Install-Pkgs, list on stdin);
+                       always exits 0 so package changes are never stopped
+  --root DIR           with a restore job: a test system tree instead of / (never / itself)
 ";
 
 pub fn run(args: Vec<String>) -> i32 {
     let mut cfg = Config::default();
     let mut service = None;
     let mut mode = None;
+    let mut root = None;
+    let mut state = None;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -26,10 +35,20 @@ pub fn run(args: Vec<String>) -> i32 {
                 None => return usage("--service needs a name"),
             },
             "--state-dir" => match it.next().filter(|d| d.starts_with('/')) {
-                Some(d) => cfg.state_base = d.into(),
+                Some(d) => state = Some(d),
                 None => return usage("--state-dir needs a full path"),
             },
-            "--status" | "--list-services" | "--version" => mode = Some(a),
+            "--root" => match it.next().filter(|d| d.starts_with('/')) {
+                Some(d) => root = Some(d),
+                None => return usage("--root needs a full path"),
+            },
+            "--status" | "--list-services" | "--version" | "--restore-boot" | "--restore-scheduled"
+            | "--restore-apt-hook" => {
+                if mode.is_some() {
+                    return usage("only one of the modes at a time");
+                }
+                mode = Some(a)
+            }
             "--help" | "-h" => {
                 print!("{USAGE}");
                 return 0;
@@ -37,7 +56,21 @@ pub fn run(args: Vec<String>) -> i32 {
             _ => return usage(&format!("unknown option {a}")),
         }
     }
+    let job = mode.as_deref().is_some_and(|m| m.starts_with("--restore-"));
+    if let Some(r) = root {
+        if !job {
+            return usage("--root only goes with a restore job");
+        }
+        if std::fs::canonicalize(&r).map(|p| p == std::path::Path::new("/")).unwrap_or(true) {
+            return usage("--root must be an existing test folder, never /");
+        }
+        cfg = Config::with_root(r);
+    }
+    if let Some(d) = state {
+        cfg.state_base = d.into();
+    }
     match (mode.as_deref(), service) {
+        (Some(m), None) if job => return restore_job(m, cfg),
         (Some("--version"), None) => println!("nfua-helperd {}", env!("CARGO_PKG_VERSION")),
         (Some("--list-services"), None) => print!("{}", list_services()),
         (Some("--status"), None) => println!("{}", status(&cfg)),
@@ -46,6 +79,55 @@ pub fn run(args: Vec<String>) -> i32 {
         _ => return usage("--service cannot be combined with that option"),
     }
     0
+}
+
+/// The restore point jobs, with the real programs.
+fn restore_job(mode: &str, cfg: Config) -> i32 {
+    use crate::restore_modes::{Job, HOOK_INPUT_MAX};
+    use std::sync::Arc;
+    // Files and folders these jobs make are readable by the restore window.
+    unsafe { libc::umask(0o022) };
+    let apt = mode == "--restore-apt-hook";
+    let say: crate::restore_modes::Log = if apt {
+        Arc::new(|t: &str| eprintln!("{t}"))
+    } else {
+        Arc::new(|t: &str| println!("{t}"))
+    };
+    let job = Job {
+        disk: crate::points::real_disk(&cfg),
+        cfg,
+        runner: Arc::new(crate::runner::SystemRunner),
+        env: std::env::vars().collect(),
+        euid: unsafe { libc::geteuid() },
+        log: say,
+    };
+    match mode {
+        "--restore-boot" => job.boot(),
+        "--restore-scheduled" => match job.scheduled() {
+            Ok(m) => {
+                println!("scheduled restore point {}", m["id"].as_str().unwrap_or(""));
+                0
+            }
+            Err(why) => {
+                println!("no scheduled point: {why}");
+                // Only a refused job is an error; "nothing to do" is not.
+                if why.starts_with("refused") { 3 } else { 0 }
+            }
+        },
+        _ => {
+            // The package manager must never fail because of a restore point.
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                let _ = std::io::stdin().lock().take(HOOK_INPUT_MAX as u64).read_to_end(&mut buf);
+                let _ = job.apt_hook(&String::from_utf8_lossy(&buf));
+            }));
+            if run.is_err() {
+                eprintln!("NFUA OS: no restore point made (internal error)");
+            }
+            0
+        }
+    }
 }
 
 fn usage(problem: &str) -> i32 {
@@ -115,6 +197,23 @@ mod tests {
         assert_eq!(run(&["--state-dir", "relative"]), 2);
         assert_eq!(run(&["--root", "/x"]), 2);
         assert_eq!(run(&["--version"]), 0);
+        assert_eq!(run(&["--restore-boot", "--restore-scheduled"]), 2);
+        assert_eq!(run(&["--restore-boot", "--service", "all"]), 2);
+        assert_eq!(run(&["--status", "--root", "/tmp"]), 2);
+        assert_eq!(run(&["--restore-boot", "--root", "/"]), 2);
+        assert_eq!(run(&["--restore-boot", "--root", "relative"]), 2);
+    }
+
+    #[test]
+    fn restore_jobs_with_nothing_to_do_exit_at_once() {
+        let r = temp_root("cli-jobs");
+        let root = r.path("/").to_string_lossy().into_owned();
+        let state = r.path("/state").to_string_lossy().into_owned();
+        let run = |a: &[&str]| run(a.iter().map(|s| s.to_string()).collect());
+        // Nothing pending; no settings file = protection off: nothing is read from or written to /.
+        assert_eq!(run(&["--restore-boot", "--root", &root, "--state-dir", &state]), 0);
+        assert_eq!(run(&["--restore-scheduled", "--root", &root, "--state-dir", &state]), 0);
+        assert!(!r.path("/state/nfua-restore/job.lock").exists());
     }
 
     #[test]

@@ -1,0 +1,12 @@
+# NFUA OS restore points: shipped DISABLED; Configure (schedule daily / weekly) writes the drop-in
+# nfua-restore-scheduled.timer.d/10-schedule.conf and enables it.
+[Unit]
+Description=Scheduled restore point (NFUA OS)
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

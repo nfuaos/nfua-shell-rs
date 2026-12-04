@@ -65,7 +65,10 @@ pub struct HueBboxCache {
     pub y0: u32,
     pub w: u32,
     pub h: u32,
+    /// The bbox's pixels as R, G, B; empty when `solid` says they are all one colour.
     rgb24: Vec<u8>,
+    /// Every bbox pixel is this R, G, B: nothing to keep but the colour.
+    solid: Option<[u8; 3]>,
 }
 
 impl HueBboxCache {
@@ -101,6 +104,22 @@ impl HueBboxCache {
         }
         let bw = max_x - min_x + 1;
         let bh = max_y - min_y + 1;
+        let first = (min_y as usize) * stride + (min_x as usize) * 4;
+        let first_px = [bgra[first], bgra[first + 1], bgra[first + 2]];
+        let is_solid = (min_y..=max_y).all(|y| {
+            let row = &bgra[(y as usize) * stride + (min_x as usize) * 4..(y as usize) * stride + (max_x as usize + 1) * 4];
+            row.chunks_exact(4).all(|p| p[..3] == first_px)
+        });
+        if is_solid {
+            return Some(Self {
+                x0: min_x,
+                y0: min_y,
+                w: bw,
+                h: bh,
+                rgb24: Vec::new(),
+                solid: Some([first_px[2], first_px[1], first_px[0]]),
+            });
+        }
         let mut rgb24 = Vec::with_capacity((bw as usize) * (bh as usize) * 3);
         for y in min_y..=max_y {
             let row_off = (y as usize) * stride;
@@ -117,7 +136,13 @@ impl HueBboxCache {
             w: bw,
             h: bh,
             rgb24,
+            solid: None,
         })
+    }
+
+    /// Bytes of source pixels this cache keeps on the heap.
+    pub fn heap_bytes(&self) -> usize {
+        self.rgb24.capacity()
     }
 
     /// Apply Rodrigues hue rotation ONLY inside `bbox` directly onto `dst_bgra`.
@@ -127,6 +152,19 @@ impl HueBboxCache {
         let (m10, m11, m12) = (mat.m[1][0], mat.m[1][1], mat.m[1][2]);
         let (m20, m21, m22) = (mat.m[2][0], mat.m[2][1], mat.m[2][2]);
         let dst_stride = (full_w as usize) * 4;
+        if let Some([r, g, b]) = self.solid {
+            let (r, g, b) = (r as i32, g as i32, b as i32);
+            let ch = |a: i32, bb: i32, c: i32| ((a * r + bb * g + c * b + 8192) >> 14).clamp(0, 255) as u8;
+            let px = [ch(m20, m21, m22), ch(m10, m11, m12), ch(m00, m01, m02), 255u8];
+            let x0 = (self.x0 as usize) * 4;
+            let x1 = x0 + (self.w as usize) * 4;
+            for y in self.y0 as usize..(self.y0 + self.h) as usize {
+                for d in dst_bgra[y * dst_stride + x0..y * dst_stride + x1].chunks_exact_mut(4) {
+                    d.copy_from_slice(&px);
+                }
+            }
+            return;
+        }
         let src_stride = (self.w as usize) * 3;
         let x0_bytes = (self.x0 as usize) * 4;
         let row_dst_bytes = (self.w as usize) * 4;
@@ -803,6 +841,59 @@ mod tests {
         assert!((sum_in - sum_out).abs() <= 2);
         let rot73 = HueMatrixQ14::from_degrees(73.0);
         assert_eq!(rot73.rotate_rgb(128, 128, 128), (128, 128, 128));
+    }
+
+    /// A `w × h` BGRA buffer with `f(x, y) -> (r, g, b)`.
+    fn bgra(w: u32, h: u32, f: impl Fn(u32, u32) -> (u8, u8, u8)) -> Vec<u8> {
+        let mut v = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, b) = f(x, y);
+                v.extend_from_slice(&[b, g, r, 255]);
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn solid_colour_hue_cache_keeps_no_frame_copy_and_matches_the_full_path() {
+        let (w, h) = (64u32, 40u32);
+        let src = bgra(w, h, |_, _| (200, 60, 30));
+        let solid = HueBboxCache::extract_from_bgra(&src, w, h).unwrap();
+        assert_eq!(solid.heap_bytes(), 0, "a 4K solid colour used to keep 24.9 MB of RGB24");
+        // The same pixels through the general RGB24 path must give identical bytes.
+        let full = HueBboxCache {
+            x0: 0,
+            y0: 0,
+            w,
+            h,
+            rgb24: src.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect(),
+            solid: None,
+        };
+        for deg in [0.0, 2.0, 73.0, 180.0, 359.0] {
+            let mut a = vec![0u8; src.len()];
+            let mut b = vec![0u8; src.len()];
+            solid.apply_hue_to_bgra(&mut a, w, deg);
+            full.apply_hue_to_bgra(&mut b, w, deg);
+            assert_eq!(a, b, "{deg}°");
+        }
+    }
+
+    #[test]
+    fn picture_hue_cache_is_rgb24_of_the_bbox_only_and_identity_at_zero() {
+        let (w, h) = (300u32, 270u32); // >= 256 rows: the banded 4-thread path runs too
+        let src = bgra(w, h, |x, y| {
+            if x < 10 || y < 5 { (0, 0, 0) } else { ((x * 3) as u8, (y * 5) as u8, (x ^ y) as u8 | 9) }
+        });
+        let hc = HueBboxCache::extract_from_bgra(&src, w, h).unwrap();
+        assert_eq!((hc.x0, hc.y0, hc.w, hc.h), (10, 5, 290, 265));
+        assert_eq!(hc.heap_bytes(), 290 * 265 * 3, "3 bytes per bbox pixel, not 4 per screen pixel");
+        let mut out = vec![0u8; src.len()];
+        for p in out.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        hc.apply_hue_to_bgra(&mut out, w, 0.0);
+        assert_eq!(out, src, "0° gives the wallpaper back bit for bit");
     }
 
     #[test]

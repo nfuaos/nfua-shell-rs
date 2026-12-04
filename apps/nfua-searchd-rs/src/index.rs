@@ -1,10 +1,12 @@
 //! Compact in-memory search index + fast resilient directory walker + incremental updates.
 //!
 //! Design goals:
-//! - Tiny memory footprint (`< 15 MB` RSS for 50k files including content index) via a flat
-//!   `Vec<Entry>` + single contiguous `names_arena: String` (no duplicated full path strings!)
-//!   plus post-build `shrink_to_fit()` and `malloc_trim(0)`.
-//! - Sub-millisecond prefix & multi-word queries via `BTreeMap<String, Vec<u32>>` range scans
+//! - Tiny memory footprint: one flat 40-byte `Entry` per file/folder (parent + intrusive
+//!   first-child / next-sibling links, no per-directory `Vec`s), every name stored once in a
+//!   contiguous `names_arena` (full paths rebuilt on demand from the parent chain), and compact
+//!   [`TokenIndex`] inverted indexes (sorted token arena + varint-gap postings, no per-token heap
+//!   allocation), plus post-build `shrink_to_fit()` and `malloc_trim(0)`.
+//! - Sub-millisecond prefix & multi-word queries via binary-searched sorted-token range scans
 //!   seeded from the rarest query word.
 //! - Mount-boundary (`st_dev`), symlink-loop, bind-mount-loop (`(dev, ino)`), `EACCES`,
 //!   non-UTF-8 filename, and FIFO (`O_NONBLOCK | O_NOFOLLOW | O_NOATIME`) safety with zero panics.
@@ -15,8 +17,9 @@ use crate::config::{
     F_PRIVATE, F_SECRET, F_SKIPPED, K_ARCHIVE, K_FOLDER, K_MUSIC, K_PICTURE, K_VIDEO,
 };
 use crate::textutil::{fold, name_tokens};
+use crate::tokidx::TokenIndex;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -67,6 +70,19 @@ fn is_indexable_content_token(w: &str) -> bool {
         return false;
     }
     true
+}
+
+/// Tune glibc malloc for a long-lived daemon: at most 2 arenas (no per-thread 64 MB arenas that
+/// keep freed scan memory resident) and a fixed 128 KiB mmap threshold so big index arrays live
+/// in their own mappings and go straight back to the OS when a rebuilt index replaces them.
+pub fn tune_allocator() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: `mallopt` only adjusts allocator parameters; called at daemon start-up.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 256 * 1024);
+    }
 }
 
 /// Release unused glibc arena pages back to the OS (mirrors Python searchd's `_trim()`).
@@ -574,10 +590,14 @@ impl RootRecord {
     }
 }
 
+/// One indexed file or folder (40 bytes). Children of a directory form an intrusive singly
+/// linked list (`first_child` -> `next_sibling` ...), newest child first.
 #[derive(Debug, Clone, Copy)]
 pub struct Entry {
     pub parent: u32, // 0 for root
     pub name_off: u32,
+    pub first_child: u32,
+    pub next_sibling: u32,
     pub name_len: u16,
     pub root_idx: u16,
     pub flags: u8,
@@ -590,17 +610,15 @@ pub struct Entry {
 
 /// Complete live index state protected by an `RwLock` (concurrent lock-free readers,
 /// microsecond incremental writes).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SearchIndex {
     pub roots: Vec<RootRecord>,
     pub entries: Vec<Entry>,
     pub names_arena: String,
-    /// Directory `eid` -> list of child `eid`s.
-    pub children: HashMap<u32, Vec<u32>>,
-    /// Folded name token -> entry IDs (`BTreeMap` allows fast O(log N) prefix range scans).
-    pub name_postings: BTreeMap<String, Vec<u32>>,
-    /// Folded document content token -> entry IDs.
-    pub content_postings: BTreeMap<String, Vec<u32>>,
+    /// Folded name token -> entry IDs (sorted, binary-searched prefix range scans).
+    pub name_postings: TokenIndex,
+    /// Folded document content token -> entry IDs (capped vocabulary / list length).
+    pub content_postings: TokenIndex,
     pub live_entries: usize,
     pub content_docs: usize,
     pub secret_files: usize,
@@ -655,37 +673,159 @@ fn dir_is_marked(names: &HashSet<&str>, cfg: &SearchConfig) -> bool {
     false
 }
 
+impl Default for SearchIndex {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            entries: Vec::new(),
+            names_arena: String::new(),
+            name_postings: TokenIndex::with_caps(usize::MAX, usize::MAX),
+            content_postings: TokenIndex::with_caps(MAX_CONTENT_VOCAB, MAX_POSTING_IDS_PER_TOKEN),
+            live_entries: 0,
+            content_docs: 0,
+            secret_files: 0,
+            reused_content_files: 0,
+        }
+    }
+}
+
+/// Raw child-list walk (newest child first, includes nothing but linked entries).
+pub struct ChildIter<'a> {
+    entries: &'a [Entry],
+    cur: u32,
+}
+
+impl Iterator for ChildIter<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        let cur = self.cur;
+        let e = self.entries.get((cur as usize).checked_sub(1)?)?;
+        self.cur = e.next_sibling;
+        Some(cur)
+    }
+}
+
 impl SearchIndex {
     pub fn new() -> Self {
         Self::default()
     }
 
     pub fn clear(&mut self) {
-        self.roots.clear();
-        self.entries.clear();
-        self.names_arena.clear();
-        self.children.clear();
-        self.name_postings.clear();
-        self.content_postings.clear();
-        self.live_entries = 0;
-        self.content_docs = 0;
-        self.secret_files = 0;
-        self.reused_content_files = 0;
+        *self = Self::default();
     }
 
     /// Reclaim over-allocated vector capacity after a bulk build.
     pub fn shrink_to_fit(&mut self) {
         self.entries.shrink_to_fit();
         self.names_arena.shrink_to_fit();
-        self.children.shrink_to_fit();
-        for v in self.children.values_mut() {
-            v.shrink_to_fit();
+        self.name_postings.shrink_to_fit();
+        self.content_postings.shrink_to_fit();
+    }
+
+    /// Switch both token indexes to bulk mode (full crawl / snapshot load / subtree rescan).
+    fn begin_bulk(&mut self) {
+        self.name_postings.begin_bulk();
+        self.content_postings.begin_bulk();
+    }
+
+    /// Freeze bulk-collected tokens into the compact indexes, dropping tombstoned IDs.
+    fn finish_bulk(&mut self) {
+        let entries = &self.entries;
+        let alive = |eid: u32| {
+            (eid as usize)
+                .checked_sub(1)
+                .and_then(|i| entries.get(i))
+                .map(|e| e.alive)
+                .unwrap_or(false)
+        };
+        self.name_postings.finish_bulk(alive);
+        self.content_postings.finish_bulk(alive);
+    }
+
+    /// Merge the live token deltas into the compact base once they have grown.
+    fn maybe_compact(&mut self) {
+        let entries = &self.entries;
+        let alive = |eid: u32| {
+            (eid as usize)
+                .checked_sub(1)
+                .and_then(|i| entries.get(i))
+                .map(|e| e.alive)
+                .unwrap_or(false)
+        };
+        self.name_postings.maybe_compact(alive);
+        self.content_postings.maybe_compact(alive);
+    }
+
+    /// Raw child IDs of directory `eid` (newest first; callers filter with [`get`](Self::get)).
+    #[inline]
+    pub fn child_iter(&self, eid: u32) -> ChildIter<'_> {
+        let first = (eid as usize)
+            .checked_sub(1)
+            .and_then(|i| self.entries.get(i))
+            .map(|e| e.first_child)
+            .unwrap_or(0);
+        ChildIter {
+            entries: &self.entries,
+            cur: first,
         }
-        for v in self.name_postings.values_mut() {
-            v.shrink_to_fit();
+    }
+
+    /// Child IDs of directory `eid` in insertion (crawl) order.
+    pub fn children_of(&self, eid: u32) -> Vec<u32> {
+        let mut v: Vec<u32> = self.child_iter(eid).collect();
+        v.reverse();
+        v
+    }
+
+    /// Unlink `eid` from its parent's child list.
+    fn unlink_child(&mut self, parent: u32, eid: u32) {
+        let Some(pslot) = (parent as usize).checked_sub(1) else {
+            return;
+        };
+        let Some(next) = (eid as usize)
+            .checked_sub(1)
+            .and_then(|i| self.entries.get(i))
+            .map(|e| e.next_sibling)
+        else {
+            return;
+        };
+        let Some(first) = self.entries.get(pslot).map(|p| p.first_child) else {
+            return;
+        };
+        if first == eid {
+            self.entries[pslot].first_child = next;
+            return;
         }
-        for v in self.content_postings.values_mut() {
-            v.shrink_to_fit();
+        let mut cur = first;
+        let mut hops = 0usize;
+        while cur != 0 && hops <= self.entries.len() {
+            let slot = (cur - 1) as usize;
+            let Some(sib) = self.entries.get(slot).map(|e| e.next_sibling) else {
+                return;
+            };
+            if sib == eid {
+                self.entries[slot].next_sibling = next;
+                return;
+            }
+            cur = sib;
+            hops += 1;
+        }
+    }
+
+    /// Tombstone `eid` and its whole subtree, clearing their child lists.
+    fn kill_subtree(&mut self, eid: u32) {
+        let mut stack = vec![eid];
+        while let Some(cur) = stack.pop() {
+            self.mark_dead(cur);
+            stack.extend(self.child_iter(cur));
+            if let Some(e) = (cur as usize)
+                .checked_sub(1)
+                .and_then(|i| self.entries.get_mut(i))
+            {
+                e.first_child = 0;
+            }
         }
     }
 
@@ -775,8 +915,7 @@ impl SearchIndex {
         }
         let mut cur = root.eid;
         for seg in rel.split('/') {
-            let kids = self.children.get(&cur)?;
-            let found = kids.iter().copied().find(|&cid| {
+            let found = self.child_iter(cur).find(|&cid| {
                 self.get(cid)
                     .map(|e| self.entry_name(e) == seg)
                     .unwrap_or(false)
@@ -804,17 +943,23 @@ impl SearchIndex {
         entry.name_off = off;
         entry.name_len = len;
         let eid = (self.entries.len() + 1) as u32;
+        entry.first_child = 0;
+        entry.next_sibling = 0;
+        if let Some(p) = (entry.parent as usize)
+            .checked_sub(1)
+            .and_then(|i| self.entries.get_mut(i))
+        {
+            entry.next_sibling = p.first_child;
+            p.first_child = eid;
+        }
         self.entries.push(entry);
         self.live_entries += 1;
-        if entry.parent != 0 {
-            self.children.entry(entry.parent).or_default().push(eid);
-        }
         if index_name && !name.is_empty() {
-            let mut seen = HashSet::new();
-            for tok in name_tokens(name) {
-                if seen.insert(tok.clone()) {
-                    self.name_postings.entry(tok).or_default().push(eid);
-                }
+            let mut toks = name_tokens(name);
+            toks.sort_unstable();
+            toks.dedup();
+            for tok in &toks {
+                self.name_postings.push(tok, eid);
             }
         }
         eid
@@ -961,7 +1106,7 @@ impl SearchIndex {
             } else if !cur.is_empty() {
                 let fword = fold(&cur);
                 if is_indexable_content_token(&fword) && seen.insert(fword.clone()) {
-                    self.push_content_posting(fword, eid);
+                    self.push_content_posting(&fword, eid);
                 }
                 cur.clear();
                 if seen.len() >= MAX_CONTENT_TOKENS_PER_FILE {
@@ -972,7 +1117,7 @@ impl SearchIndex {
         if !cur.is_empty() && seen.len() < MAX_CONTENT_TOKENS_PER_FILE {
             let fword = fold(&cur);
             if is_indexable_content_token(&fword) && seen.insert(fword.clone()) {
-                self.push_content_posting(fword, eid);
+                self.push_content_posting(&fword, eid);
             }
         }
         if !seen.is_empty() {
@@ -983,16 +1128,8 @@ impl SearchIndex {
         }
     }
 
-    fn push_content_posting(&mut self, word: String, eid: u32) {
-        if let Some(list) = self.content_postings.get_mut(&word) {
-            if list.len() < MAX_POSTING_IDS_PER_TOKEN && list.last().copied() != Some(eid) {
-                list.push(eid);
-            }
-            return;
-        }
-        if self.content_postings.len() < MAX_CONTENT_VOCAB {
-            self.content_postings.insert(word, vec![eid]);
-        }
+    fn push_content_posting(&mut self, word: &str, eid: u32) {
+        self.content_postings.push(word, eid);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1008,18 +1145,23 @@ impl SearchIndex {
         cfg: &SearchConfig,
         excluder: &Excluder,
         watched_dirs: &mut Vec<PathBuf>,
-        reuse: Option<&ReuseCache>,
+        reuse: Option<(&ReuseCache<'_>, u32)>,
         mut throttle: Option<&mut SysThrottle>,
     ) {
+        let (reuse, start_old) = match reuse {
+            Some((rc, old)) => (Some(rc), old),
+            None => (None, 0),
+        };
         let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
         if let Ok(m) = fs::symlink_metadata(&start_path) {
             visited_dirs.insert((m.dev(), m.ino()));
         }
-        let mut queue: Vec<(u32, PathBuf, bool, usize)> =
-            vec![(start_eid, start_path, start_private, 0)];
+        // (new dir eid, path, private, depth, matching dir eid in the previous snapshot or 0)
+        let mut queue: Vec<(u32, PathBuf, bool, usize, u32)> =
+            vec![(start_eid, start_path, start_private, 0, start_old)];
         let mut processed_files = 0usize;
 
-        while let Some((parent_eid, dir_path, parent_private, depth)) = queue.pop() {
+        while let Some((parent_eid, dir_path, parent_private, depth, old_dir)) = queue.pop() {
             if depth >= MAX_WALK_DEPTH {
                 continue;
             }
@@ -1046,6 +1188,16 @@ impl SearchIndex {
                     continue;
                 }
             }
+
+            // Previous-snapshot children of this directory by name (transient, per directory).
+            let old_kids: HashMap<&str, u32> = match reuse {
+                Some(rc) if old_dir != 0 => rc
+                    .prev
+                    .child_iter(old_dir)
+                    .filter_map(|cid| rc.prev.get(cid).map(|e| (rc.prev.entry_name(e), cid)))
+                    .collect(),
+                _ => HashMap::new(),
+            };
 
             for (name, full_path) in raw_entries {
                 let is_hidden = name.starts_with('.');
@@ -1107,6 +1259,8 @@ impl SearchIndex {
                         kind,
                         cstate: C_NONE,
                         alive: true,
+                        first_child: 0,
+                        next_sibling: 0,
                         size,
                         mtime,
                     },
@@ -1114,9 +1268,15 @@ impl SearchIndex {
                     true,
                 );
 
+                let old_eid = old_kids.get(name.as_str()).copied().unwrap_or(0);
                 if is_dir {
                     watched_dirs.push(full_path.clone());
-                    queue.push((eid, full_path, is_private, depth + 1));
+                    let old_sub = reuse
+                        .and_then(|rc| rc.prev.get(old_eid))
+                        .filter(|e| e.flags & F_DIR != 0 && e.flags & F_LINK == 0)
+                        .map(|_| old_eid)
+                        .unwrap_or(0);
+                    queue.push((eid, full_path, is_private, depth + 1, old_sub));
                 } else if !is_link {
                     processed_files += 1;
                     if processed_files % 64 == 0 {
@@ -1130,29 +1290,25 @@ impl SearchIndex {
 
                     // Incremental `(mtime, size)` reuse from persisted snapshot when unchanged!
                     let reused_state = reuse.and_then(|rc| {
-                        let meta_hit = rc.by_path.get(full_str.as_ref())?;
-                        if meta_hit.mtime == mtime && meta_hit.size == size {
-                            Some(meta_hit)
-                        } else {
-                            None
-                        }
+                        let old = rc.prev.get(old_eid)?;
+                        (old.flags & F_DIR == 0 && old.mtime == mtime && old.size == size)
+                            .then_some((rc, old.cstate))
                     });
-                    let cstate = if let Some(hit) = reused_state {
+                    let cstate = if let Some((rc, old_cstate)) = reused_state {
                         self.reused_content_files += 1;
-                        match hit.cstate {
+                        match old_cstate {
                             C_DONE => {
-                                if let Some((rc, tok_ids)) = reuse.and_then(|rc| {
-                                    rc.tokens_by_eid.get(&hit.old_eid).map(|t| (rc, t))
-                                }) {
-                                    for &tid in tok_ids {
+                                let toks = rc.tokens_of(old_eid);
+                                if toks.is_empty() {
+                                    C_NONE
+                                } else {
+                                    for &tid in toks {
                                         if let Some(tok) = rc.vocab.get(tid as usize) {
-                                            self.push_content_posting(tok.clone(), eid);
+                                            self.push_content_posting(tok, eid);
                                         }
                                     }
                                     self.content_docs += 1;
                                     C_DONE
-                                } else {
-                                    C_NONE
                                 }
                             }
                             C_SECRET => {
@@ -1219,10 +1375,11 @@ impl SearchIndex {
         &mut self,
         cfg: &SearchConfig,
         excluder: &Excluder,
-        reuse: Option<&ReuseCache>,
+        reuse: Option<&ReuseCache<'_>>,
         mut throttle: Option<&mut SysThrottle>,
     ) -> Vec<PathBuf> {
         self.clear();
+        self.begin_bulk();
         let root_paths = cfg.resolve_roots();
         let mut watched_dirs = Vec::new();
 
@@ -1272,6 +1429,8 @@ impl SearchIndex {
                     kind: K_FOLDER,
                     cstate: C_NONE,
                     alive: true,
+                        first_child: 0,
+                        next_sibling: 0,
                     size: 0,
                     mtime: meta.mtime(),
                 },
@@ -1285,6 +1444,16 @@ impl SearchIndex {
             if !network {
                 watched_dirs.push(rp.clone());
             }
+            let reuse_root = reuse.map(|rc| {
+                let old_root = rc
+                    .prev
+                    .roots
+                    .iter()
+                    .find(|r| r.path == root_str)
+                    .map(|r| r.eid)
+                    .unwrap_or(0);
+                (rc, old_root)
+            });
             self.walk_subtree(
                 root_idx,
                 &root_str,
@@ -1296,7 +1465,7 @@ impl SearchIndex {
                 cfg,
                 excluder,
                 &mut watched_dirs,
-                reuse,
+                reuse_root,
                 throttle.as_deref_mut(),
             );
 
@@ -1310,6 +1479,7 @@ impl SearchIndex {
             }
         }
 
+        self.finish_bulk();
         self.shrink_to_fit();
         trim_heap();
         watched_dirs
@@ -1320,18 +1490,17 @@ impl SearchIndex {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        // Compact live entries (re-numbering old eid -> new 1-based eid) so tombstones aren't stored.
-        let mut old_to_new: HashMap<u32, u32> = HashMap::with_capacity(self.live_entries);
-        let mut live_entries: Vec<(Entry, &str)> = Vec::with_capacity(self.live_entries);
+        // Compact live entries (re-numbering old eid -> new 1-based eid) so tombstones aren't
+        // stored. `old_to_new[old_eid]` (0 = dead) is one flat `u32` per entry, no hash map.
+        let mut old_to_new: Vec<u32> = vec![0; self.entries.len() + 1];
+        let mut n_live = 0u32;
         for (i, e) in self.entries.iter().enumerate() {
-            if !e.alive {
-                continue;
+            if e.alive {
+                n_live += 1;
+                old_to_new[i + 1] = n_live;
             }
-            let old_eid = (i + 1) as u32;
-            let new_eid = (live_entries.len() + 1) as u32;
-            old_to_new.insert(old_eid, new_eid);
-            live_entries.push((*e, self.entry_name(e)));
         }
+        let remap = |old: u32| old_to_new.get(old as usize).copied().unwrap_or(0);
 
         let tmp = path.with_extension(format!("db.tmp.{}", std::process::id()));
         {
@@ -1344,7 +1513,7 @@ impl SearchIndex {
             w.write_all(&(self.roots.len() as u32).to_le_bytes())?;
             for r in &self.roots {
                 write_str(&mut w, &r.path)?;
-                let new_eid = old_to_new.get(&r.eid).copied().unwrap_or(0);
+                let new_eid = remap(r.eid);
                 w.write_all(&new_eid.to_le_bytes())?;
                 w.write_all(&r.dev.to_le_bytes())?;
                 write_str(&mut w, &r.fstype)?;
@@ -1356,13 +1525,10 @@ impl SearchIndex {
             }
 
             // Compacted live entries
-            w.write_all(&(live_entries.len() as u32).to_le_bytes())?;
-            for (e, name) in &live_entries {
-                let new_parent = if e.parent == 0 {
-                    0
-                } else {
-                    old_to_new.get(&e.parent).copied().unwrap_or(0)
-                };
+            w.write_all(&n_live.to_le_bytes())?;
+            for e in self.entries.iter().filter(|e| e.alive) {
+                let name = self.entry_name(e);
+                let new_parent = remap(e.parent);
                 w.write_all(&new_parent.to_le_bytes())?;
                 w.write_all(&e.root_idx.to_le_bytes())?;
                 w.write_all(&[e.flags, e.kind, e.cstate])?;
@@ -1374,18 +1540,14 @@ impl SearchIndex {
             // Content postings (streamed directly with one reusable buffer — 0 extra RAM peak!)
             let active_count = self
                 .content_postings
-                .values()
-                .filter(|ids| ids.iter().any(|old| old_to_new.contains_key(old)))
+                .iter_from("")
+                .filter(|(_, ids)| ids.iter().any(|old| remap(old) != 0))
                 .count() as u32;
             w.write_all(&active_count.to_le_bytes())?;
-            let mut remapped: Vec<u32> = Vec::with_capacity(64);
-            for (tok, ids) in &self.content_postings {
+            let mut remapped: Vec<u32> = Vec::with_capacity(256);
+            for (tok, ids) in self.content_postings.iter_from("") {
                 remapped.clear();
-                for old in ids {
-                    if let Some(&new_id) = old_to_new.get(old) {
-                        remapped.push(new_id);
-                    }
-                }
+                remapped.extend(ids.iter().map(&remap).filter(|&n| n != 0));
                 if !remapped.is_empty() {
                     write_str(&mut w, tok)?;
                     w.write_all(&(remapped.len() as u32).to_le_bytes())?;
@@ -1451,7 +1613,9 @@ impl SearchIndex {
         if n_entries > 10_000_000 {
             return None;
         }
-        idx.entries.reserve(n_entries);
+        idx.entries.reserve_exact(n_entries);
+        idx.begin_bulk();
+        let mut name_buf: Vec<u8> = Vec::with_capacity(256);
         for _ in 0..n_entries {
             let parent = read_u32(&mut r)?;
             let root_idx = read_u16(&mut r)?;
@@ -1459,8 +1623,14 @@ impl SearchIndex {
             r.read_exact(&mut b3).ok()?;
             let size = read_u64(&mut r)?;
             let mtime = read_i64(&mut r)?;
-            let name = read_str(&mut r)?;
+            let name = read_str_into(&mut r, &mut name_buf)?;
             let index_name = parent != 0;
+            // A parent must precede its children (snapshots are written in eid order).
+            let parent = if parent as usize > idx.entries.len() {
+                0
+            } else {
+                parent
+            };
             let cstate = b3[2];
             if cstate == C_DONE {
                 idx.content_docs += 1;
@@ -1477,10 +1647,12 @@ impl SearchIndex {
                     kind: b3[1],
                     cstate,
                     alive: true,
+                    first_child: 0,
+                    next_sibling: 0,
                     size,
                     mtime,
                 },
-                &name,
+                name,
                 index_name,
             );
         }
@@ -1491,22 +1663,19 @@ impl SearchIndex {
         }
         let max_eid = idx.entries.len() as u32;
         for _ in 0..n_postings {
-            let tok = read_str(&mut r)?;
+            let tok = read_str_into(&mut r, &mut name_buf)?;
             let cnt = read_u32(&mut r)? as usize;
             if cnt > 2_000_000 {
                 return None;
             }
-            let mut ids = Vec::with_capacity(cnt.min(4096));
             for _ in 0..cnt {
                 let id = read_u32(&mut r)?;
                 if id >= 1 && id <= max_eid {
-                    ids.push(id);
+                    idx.content_postings.push(tok, id);
                 }
             }
-            if !ids.is_empty() {
-                idx.content_postings.insert(tok, ids);
-            }
         }
+        idx.finish_bulk();
         idx.shrink_to_fit();
         Some(idx)
     }
@@ -1545,24 +1714,21 @@ impl SearchIndex {
         }
 
         // Remove stale previous entry with same name if present.
-        if let Some(kids) = self.children.get(&parent_eid) {
-            let existing = kids.iter().copied().find(|&cid| {
-                self.get(cid)
-                    .map(|e| self.entry_name(e) == name)
-                    .unwrap_or(false)
-            });
-            if let Some(old_eid) = existing {
-                self.mark_dead(old_eid);
-                if let Some(k) = self.children.get_mut(&parent_eid) {
-                    k.retain(|&id| id != old_eid);
-                }
-            }
+        let existing = self.child_iter(parent_eid).find(|&cid| {
+            self.get(cid)
+                .map(|e| self.entry_name(e) == name)
+                .unwrap_or(false)
+        });
+        if let Some(old_eid) = existing {
+            self.mark_dead(old_eid);
+            self.unlink_child(parent_eid, old_eid);
         }
 
         let parent_private = self
             .get(parent_eid)
             .map(|p| p.flags & F_PRIVATE != 0)
             .unwrap_or(false);
+        self.maybe_compact();
         let mut flags = 0u8;
         if is_dir {
             flags |= F_DIR;
@@ -1593,6 +1759,8 @@ impl SearchIndex {
                 kind,
                 cstate: C_NONE,
                 alive: true,
+                        first_child: 0,
+                        next_sibling: 0,
                 size,
                 mtime,
             },
@@ -1616,6 +1784,7 @@ impl SearchIndex {
                     ent.cstate = cstate;
                 }
             }
+            self.maybe_compact();
             None
         } else if is_dir {
             Some(full_path.to_path_buf())
@@ -1632,17 +1801,9 @@ impl SearchIndex {
         };
         let parent = self.get(eid).map(|e| e.parent).unwrap_or(0);
         if parent != 0 {
-            if let Some(kids) = self.children.get_mut(&parent) {
-                kids.retain(|&id| id != eid);
-            }
+            self.unlink_child(parent, eid);
         }
-        let mut stack = vec![eid];
-        while let Some(cur) = stack.pop() {
-            self.mark_dead(cur);
-            if let Some(kids) = self.children.remove(&cur) {
-                stack.extend(kids);
-            }
-        }
+        self.kill_subtree(eid);
     }
 
     /// Re-scan a specific directory subtree inside an existing root (for targeted `rescan <path>`).
@@ -1682,16 +1843,15 @@ impl SearchIndex {
             (r.path.clone(), r.dev, r.content, priv_flag)
         };
         // Tombstone existing children of `dir_eid`
-        if let Some(old_kids) = self.children.remove(&dir_eid) {
-            let mut stack = old_kids;
-            while let Some(cur) = stack.pop() {
-                self.mark_dead(cur);
-                if let Some(sub) = self.children.remove(&cur) {
-                    stack.extend(sub);
-                }
-            }
+        let old_kids: Vec<u32> = self.child_iter(dir_eid).collect();
+        for kid in old_kids {
+            self.kill_subtree(kid);
+        }
+        if let Some(e) = self.entries.get_mut((dir_eid - 1) as usize) {
+            e.first_child = 0;
         }
         let mut watched_dirs = vec![dir_target.clone()];
+        self.begin_bulk();
         self.walk_subtree(
             root_idx as u16,
             &root_str,
@@ -1706,6 +1866,7 @@ impl SearchIndex {
             None,
             None,
         );
+        self.finish_bulk();
         if let Some(rec) = self.roots.get_mut(root_idx) {
             rec.last_quick = now_epoch_f64();
         }
@@ -1714,44 +1875,22 @@ impl SearchIndex {
 
     /// Fast O(log V) frequency estimate for a name token prefix (for rarest-word query seeding).
     pub fn name_prefix_freq_hint(&self, prefix: &str) -> usize {
-        if prefix.is_empty() {
-            return usize::MAX;
-        }
-        let mut total = 0usize;
-        let mut seen_toks = 0usize;
-        for (tok, ids) in self
-            .name_postings
-            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
-        {
-            if !tok.starts_with(prefix) {
-                break;
-            }
-            total = total.saturating_add(ids.len());
-            seen_toks += 1;
-            if seen_toks >= 8 || total >= 2000 {
-                break;
-            }
-        }
-        total
+        Self::prefix_freq_hint(&self.name_postings, prefix)
     }
 
     /// Fast O(log V) frequency estimate for a content token prefix.
     pub fn content_prefix_freq_hint(&self, prefix: &str) -> usize {
+        Self::prefix_freq_hint(&self.content_postings, prefix)
+    }
+
+    fn prefix_freq_hint(ti: &TokenIndex, prefix: &str) -> usize {
         if prefix.is_empty() {
             return usize::MAX;
         }
         let mut total = 0usize;
-        let mut seen_toks = 0usize;
-        for (tok, ids) in self
-            .content_postings
-            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
-        {
-            if !tok.starts_with(prefix) {
-                break;
-            }
+        for (seen_toks, (_, ids)) in ti.prefix(prefix).enumerate() {
             total = total.saturating_add(ids.len());
-            seen_toks += 1;
-            if seen_toks >= 8 || total >= 2000 {
+            if seen_toks + 1 >= 8 || total >= 2000 {
                 break;
             }
         }
@@ -1760,43 +1899,21 @@ impl SearchIndex {
 
     /// Collect candidate entry IDs whose name token starts with `prefix` (capped at `limit`).
     pub fn prefix_name_candidates(&self, prefix: &str, limit: usize) -> Vec<u32> {
-        let mut out = Vec::new();
-        if prefix.is_empty() || limit == 0 {
-            return out;
-        }
-        for (tok, ids) in self
-            .name_postings
-            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
-        {
-            if !tok.starts_with(prefix) {
-                break;
-            }
-            for &eid in ids {
-                if self.get(eid).is_some() {
-                    out.push(eid);
-                    if out.len() >= limit {
-                        return out;
-                    }
-                }
-            }
-        }
-        out
+        self.prefix_candidates(&self.name_postings, prefix, limit)
     }
 
     /// Collect candidate entry IDs whose content token starts with `prefix` (capped at `limit`).
     pub fn prefix_content_candidates(&self, prefix: &str, limit: usize) -> Vec<u32> {
+        self.prefix_candidates(&self.content_postings, prefix, limit)
+    }
+
+    fn prefix_candidates(&self, ti: &TokenIndex, prefix: &str, limit: usize) -> Vec<u32> {
         let mut out = Vec::new();
         if prefix.is_empty() || limit == 0 {
             return out;
         }
-        for (tok, ids) in self
-            .content_postings
-            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
-        {
-            if !tok.starts_with(prefix) {
-                break;
-            }
-            for &eid in ids {
+        for (_, ids) in ti.prefix(prefix) {
+            for eid in ids.iter() {
                 if self.get(eid).is_some() {
                     out.push(eid);
                     if out.len() >= limit {
@@ -1808,66 +1925,80 @@ impl SearchIndex {
         out
     }
 
-    /// Approximate in-memory index footprint in bytes (for `status.stats`).
+    /// In-memory index footprint in bytes (for `status.stats`): entries + names + name tokens.
     pub fn approx_bytes(&self) -> usize {
-        self.entries.len() * std::mem::size_of::<Entry>()
-            + self.names_arena.len()
-            + self.name_postings.len() * 48
+        self.entries.capacity() * std::mem::size_of::<Entry>()
+            + self.names_arena.capacity()
+            + self.name_postings.heap_bytes()
     }
 
     pub fn approx_content_bytes(&self) -> usize {
-        self.content_postings.len() * 48
+        self.content_postings.heap_bytes()
+    }
+
+    /// Total heap bytes held by the index structures.
+    pub fn heap_bytes(&self) -> usize {
+        self.approx_bytes()
+            + self.approx_content_bytes()
+            + self
+                .roots
+                .iter()
+                .map(|r| std::mem::size_of::<RootRecord>() + r.path.capacity() + r.fstype.capacity())
+                .sum::<usize>()
     }
 }
 
-struct ReuseMeta {
-    old_eid: u32,
-    mtime: i64,
-    size: u64,
-    cstate: u8,
+/// Read-only view of the previous snapshot used to skip re-extracting unchanged files.
+/// Files are matched structurally (same root, same parent chain, same name) instead of through a
+/// full-path `HashMap<String, _>`, so the only extra memory is a CSR doc -> content-token table.
+struct ReuseCache<'a> {
+    prev: &'a SearchIndex,
+    vocab: Vec<&'a str>,
+    /// `doc_tok[doc_off[eid]..doc_off[eid + 1]]` = content token IDs of previous entry `eid`.
+    doc_off: Vec<u32>,
+    doc_tok: Vec<u32>,
 }
 
-struct ReuseCache {
-    by_path: HashMap<String, ReuseMeta>,
-    vocab: Vec<String>,
-    tokens_by_eid: HashMap<u32, Vec<u32>>,
-}
-
-impl ReuseCache {
-    fn from_index(idx: &SearchIndex) -> Self {
-        let mut by_path = HashMap::with_capacity(idx.live_entries);
-        for (i, e) in idx.entries.iter().enumerate() {
-            if !e.alive || (e.flags & F_DIR) != 0 {
-                continue;
-            }
-            let eid = (i + 1) as u32;
-            if let Some(p) = idx.entry_path(eid) {
-                by_path.insert(
-                    p,
-                    ReuseMeta {
-                        old_eid: eid,
-                        mtime: e.mtime,
-                        size: e.size,
-                        cstate: e.cstate,
-                    },
-                );
+impl<'a> ReuseCache<'a> {
+    fn from_index(idx: &'a SearchIndex) -> Self {
+        let n = idx.entries.len() + 2;
+        let mut vocab: Vec<&'a str> = Vec::with_capacity(idx.content_postings.len());
+        let mut doc_off = vec![0u32; n];
+        for (tok, ids) in idx.content_postings.iter_from("") {
+            vocab.push(tok);
+            for eid in ids.iter() {
+                if idx.get(eid).is_some() {
+                    doc_off[eid as usize + 1] += 1;
+                }
             }
         }
-        let mut vocab: Vec<String> = Vec::with_capacity(idx.content_postings.len());
-        let mut tokens_by_eid: HashMap<u32, Vec<u32>> = HashMap::new();
-        for (tok, ids) in &idx.content_postings {
-            let tid = vocab.len() as u32;
-            vocab.push(tok.clone());
-            for &eid in ids {
+        for i in 1..n {
+            doc_off[i] += doc_off[i - 1];
+        }
+        let mut cursor = doc_off.clone();
+        let mut doc_tok = vec![0u32; doc_off[n - 1] as usize];
+        for (tid, (_, ids)) in idx.content_postings.iter_from("").enumerate() {
+            for eid in ids.iter() {
                 if idx.get(eid).is_some() {
-                    tokens_by_eid.entry(eid).or_default().push(tid);
+                    let c = &mut cursor[eid as usize];
+                    doc_tok[*c as usize] = tid as u32;
+                    *c += 1;
                 }
             }
         }
         Self {
-            by_path,
+            prev: idx,
             vocab,
-            tokens_by_eid,
+            doc_off,
+            doc_tok,
+        }
+    }
+
+    fn tokens_of(&self, eid: u32) -> &[u32] {
+        let i = eid as usize;
+        match (self.doc_off.get(i), self.doc_off.get(i + 1)) {
+            (Some(&a), Some(&b)) => self.doc_tok.get(a as usize..b as usize).unwrap_or(&[]),
+            _ => &[],
         }
     }
 }
@@ -1906,6 +2037,18 @@ fn read_f64<R: Read>(r: &mut R) -> Option<f64> {
     let mut b = [0u8; 8];
     r.read_exact(&mut b).ok()?;
     Some(f64::from_le_bytes(b))
+}
+
+/// Read a length-prefixed UTF-8 string into a reusable buffer (no per-record allocation).
+fn read_str_into<'b, R: Read>(r: &mut R, buf: &'b mut Vec<u8>) -> Option<&'b str> {
+    let len = read_u32(r)? as usize;
+    if len > 16 * 1024 * 1024 {
+        return None;
+    }
+    buf.clear();
+    buf.resize(len, 0);
+    r.read_exact(buf).ok()?;
+    std::str::from_utf8(buf).ok()
 }
 
 fn read_str<R: Read>(r: &mut R) -> Option<String> {
@@ -2298,4 +2441,201 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+    /// Heap bytes currently in use by this process (glibc), for the diagnostic print only.
+    fn malloc_in_use() -> usize {
+        #[cfg(target_env = "gnu")]
+        // SAFETY: `mallinfo2` has no preconditions.
+        unsafe {
+            let mi = libc::mallinfo2();
+            mi.uordblks + mi.hblkhd
+        }
+        #[cfg(not(target_env = "gnu"))]
+        0
+    }
+
+    /// Build a crawl-shaped synthetic index (~10 % folders, camera / document / hash-like /
+    /// versioned names, plus content tokens for every 4th file) entirely in memory.
+    fn synthetic_index(n: u32) -> SearchIndex {
+        let mut idx = SearchIndex::new();
+        idx.roots.push(RootRecord {
+            path: "/home/user".into(),
+            eid: 0,
+            dev: 1,
+            fstype: "ext4".into(),
+            network: false,
+            state: "complete",
+            online: true,
+            content: true,
+            last_full: 0.0,
+            last_quick: 0.0,
+            scan_s: 0.0,
+        });
+        let mk = |parent: u32, flags: u8| Entry {
+            parent,
+            name_off: 0,
+            name_len: 0,
+            first_child: 0,
+            next_sibling: 0,
+            root_idx: 0,
+            flags,
+            kind: 0,
+            cstate: C_NONE,
+            alive: true,
+            size: 1234,
+            mtime: 1_700_000_000,
+        };
+        idx.begin_bulk();
+        let root = idx.add_entry(mk(0, F_DIR), "user", false);
+        idx.roots[0].eid = root;
+        let mut dirs = vec![root];
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let words = [
+            "report", "holiday", "invoice", "photo", "backup", "notes", "project", "draft",
+            "final", "music", "video", "readme", "config", "module", "index", "test", "data",
+            "shader", "texture", "level",
+        ];
+        let exts = ["jpg", "png", "txt", "md", "rs", "pdf", "docx", "mp3", "mkv", "json", "py", "js"];
+        for i in 1..n {
+            let r = rnd();
+            let parent = dirs[(r as usize >> 8) % dirs.len()];
+            let is_dir = r % 10 == 0;
+            let name = match r % 4 {
+                0 => format!("IMG_{}_{:06}.jpg", 20_200_000 + (r >> 20) % 100_000, i),
+                1 => format!(
+                    "{}_{}{}.{}",
+                    words[(r >> 3) as usize % 20],
+                    words[(r >> 9) as usize % 20],
+                    i % 97,
+                    exts[(r >> 15) as usize % 12]
+                ),
+                2 => format!("{:016x}", rnd()),
+                _ => format!("{}-{}-v{}", words[(r >> 5) as usize % 20], i, r % 9),
+            };
+            let eid = idx.add_entry(mk(parent, if is_dir { F_DIR } else { 0 }), &name, true);
+            if is_dir {
+                dirs.push(eid);
+            } else if i % 4 == 0 {
+                for k in 0..12u64 {
+                    let w = format!("{}{}", words[((r >> k) as usize + k as usize) % 20], k % 5);
+                    idx.push_content_posting(&w, eid);
+                }
+                idx.entries[(eid - 1) as usize].cstate = C_DONE;
+                idx.content_docs += 1;
+            }
+        }
+        idx.finish_bulk();
+        idx.shrink_to_fit();
+        idx
+    }
+
+    #[test]
+    fn test_memory_footprint_and_query_speed_on_50k_synthetic_entries() {
+        const N: u32 = 50_000;
+        let heap_before = malloc_in_use();
+        let mut idx = synthetic_index(N);
+        trim_heap();
+        let heap_after = malloc_in_use();
+        let n = idx.entries.len();
+        assert_eq!(n, N as usize);
+        assert_eq!(std::mem::size_of::<Entry>(), 40);
+
+        let per_entry = idx.heap_bytes() as f64 / n as f64;
+        eprintln!(
+            "searchd memory: {} entries, {} name tokens, {} content tokens, {:.1} B/entry \
+             (structures), {:.1} B/entry (malloc delta, noisy under parallel tests)",
+            n,
+            idx.name_postings.len(),
+            idx.content_postings.len(),
+            per_entry,
+            heap_after.saturating_sub(heap_before) as f64 / n as f64
+        );
+        assert!(per_entry < 100.0, "index uses {per_entry:.1} bytes/entry (limit 100)");
+
+        // Accuracy: every candidate really carries the token; paths rebuild from the parent chain.
+        let probe = |idx: &SearchIndex, tok: &str| -> Vec<u32> {
+            let c = idx.prefix_name_candidates(tok, 100_000);
+            for &eid in &c {
+                let e = idx.get(eid).unwrap();
+                let toks = name_tokens(idx.entry_name(e));
+                assert!(toks.iter().any(|t| t.starts_with(tok)), "{tok} -> {}", idx.entry_name(e));
+            }
+            c
+        };
+        let holiday = probe(&idx, "holiday");
+        assert!(holiday.len() > 1000);
+        let brute = (1..=n as u32)
+            .filter(|&eid| {
+                let e = idx.get(eid).unwrap();
+                e.parent != 0
+                    && name_tokens(idx.entry_name(e)).iter().any(|t| t.starts_with("holiday"))
+            })
+            .count();
+        assert_eq!(holiday.len(), brute, "prefix index must find every match");
+        let (path, dir) = idx.entry_path_and_dir(holiday[0]).unwrap();
+        assert!(path.starts_with("/home/user/") && path.starts_with(&dir));
+        assert_eq!(idx.lookup_path(&path).map(|(e, _)| e), Some(holiday[0]));
+        assert!(!idx.prefix_content_candidates("report", 50).is_empty());
+
+        // Latency: rarest-word seeding + capped candidate pulls stay in the low-ms range.
+        let queries = ["holiday", "img", "inv", "readme", "shad", "fin", "2020", "zzz", "dat", "tex"];
+        let t0 = Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..20 {
+            for q in &queries {
+                let _ = idx.name_prefix_freq_hint(q);
+                hits += idx.prefix_name_candidates(q, 400).len();
+                hits += idx.prefix_content_candidates(q, 200).len();
+            }
+        }
+        let per_query_ms = t0.elapsed().as_secs_f64() * 1000.0 / (20 * queries.len()) as f64;
+        eprintln!("searchd query: {per_query_ms:.3} ms/query ({hits} candidates)");
+        assert!(per_query_ms < 20.0, "query took {per_query_ms:.3} ms");
+
+        // Live updates land in the delta, are immediately searchable, and compact cleanly.
+        let parent = idx.roots[0].eid;
+        let mut entry = idx.entries[(holiday[0] - 1) as usize];
+        entry.parent = parent;
+        entry.cstate = C_NONE;
+        let fresh = idx.add_entry(entry, "Zebracorn_Holiday.txt", true);
+        assert!(idx.prefix_name_candidates("zebracorn", 10).contains(&fresh));
+        assert_eq!(idx.children_of(parent).last().copied(), Some(fresh));
+        idx.mark_dead(holiday[1]);
+        let before = idx.prefix_name_candidates("holiday", 100_000).len();
+        idx.name_postings.compact(|eid| idx.entries[(eid - 1) as usize].alive);
+        assert_eq!(idx.prefix_name_candidates("holiday", 100_000).len(), before);
+        assert!(idx.prefix_name_candidates("zebracorn", 10).contains(&fresh));
+    }
+
+    #[test]
+    fn test_snapshot_roundtrip_keeps_compact_index_identical() {
+        let idx = synthetic_index(20_000);
+        let dir = std::env::temp_dir().join(format!("nfua-rust-lab-idx-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let db = dir.join("index.db");
+        idx.save_to_disk(&db).unwrap();
+        let back = SearchIndex::load_from_disk(&db).unwrap();
+        assert_eq!(back.live_entries, idx.live_entries);
+        assert_eq!(back.content_docs, idx.content_docs);
+        assert_eq!(back.name_postings.len(), idx.name_postings.len());
+        assert_eq!(back.content_postings.len(), idx.content_postings.len());
+        for q in ["holiday", "img", "report", "fin"] {
+            assert_eq!(back.prefix_name_candidates(q, 5000), idx.prefix_name_candidates(q, 5000));
+            assert_eq!(
+                back.prefix_content_candidates(q, 5000),
+                idx.prefix_content_candidates(q, 5000)
+            );
+        }
+        for eid in [2u32, 777, 19_999] {
+            assert_eq!(back.entry_path(eid), idx.entry_path(eid));
+            assert_eq!(back.children_of(eid), idx.children_of(eid));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

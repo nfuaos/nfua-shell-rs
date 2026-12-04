@@ -359,17 +359,11 @@ fn fill_span(buf: &mut [u8], row_off: usize, xa: i32, xb: i32, col: (u8, u8, u8)
     }
     let start = row_off + (xa as usize) * 4;
     let end = row_off + (xb as usize) * 4;
+    // Runtime-dispatched AVX2 / scalar span kernels (bit-identical to `blend_px`).
     if alpha >= 0.999 {
-        let px = [col.2, col.1, col.0, 255];
-        for chunk in buf[start..end].chunks_exact_mut(4) {
-            chunk.copy_from_slice(&px);
-        }
+        crate::simd::fill_bgra(&mut buf[start..end], [col.2, col.1, col.0, 255]);
     } else {
-        let mut i = start;
-        while i < end {
-            blend_px(buf, i, col, alpha);
-            i += 4;
-        }
+        crate::simd::blend_const_f32(&mut buf[start..end], col, alpha);
     }
 }
 
@@ -519,14 +513,7 @@ pub fn stroke_rounded_rect(
             }
             let sd = qy - rf;
             let cov = (0.5 - sd).clamp(0.0, 1.0).min((sd + t + 0.5).clamp(0.0, 1.0));
-            if cov > 0.001 {
-                let mut i = row_off + (corner_a as usize) * 4;
-                let end = row_off + (corner_b as usize) * 4;
-                while i < end {
-                    blend_px(buf, i, col, cov);
-                    i += 4;
-                }
-            }
+            fill_span(buf, row_off, corner_a, corner_b, col, cov);
             for px in corner_b..x1 {
                 sdf_px(buf, px);
             }

@@ -1046,36 +1046,20 @@ pub fn blit_rgba_to_bgra(
         }
         let srow = (sy as usize) * (icon.w as usize) * 4;
         let drow = (py as usize) * (dst_w as usize) * 4;
-        for sx in 0..icon.w as i32 {
-            let px = dx + sx;
-            if px < 0 || px >= dw {
-                continue;
-            }
-            let si = srow + (sx as usize) * 4;
-            let a = icon.rgba[si + 3] as u32;
-            if a == 0 {
-                continue;
-            }
-            let di = drow + (px as usize) * 4;
-            if di + 3 >= dst.len() {
-                continue;
-            }
-            let r = icon.rgba[si] as u32;
-            let g = icon.rgba[si + 1] as u32;
-            let b = icon.rgba[si + 2] as u32;
-            if a == 255 {
-                dst[di] = b as u8;
-                dst[di + 1] = g as u8;
-                dst[di + 2] = r as u8;
-                dst[di + 3] = 255;
-            } else {
-                let inv = 255 - a;
-                dst[di] = ((b * a + dst[di] as u32 * inv + 127) / 255) as u8;
-                dst[di + 1] = ((g * a + dst[di + 1] as u32 * inv + 127) / 255) as u8;
-                dst[di + 2] = ((r * a + dst[di + 2] as u32 * inv + 127) / 255) as u8;
-                dst[di + 3] = 255;
-            }
+        // Clip the row to `0 <= px < dst_w` and to whole pixels that fit inside `dst`.
+        let sx0 = (-dx).max(0);
+        let mut sx1 = (icon.w as i32).min(dw - dx);
+        let fit = (dst.len().saturating_sub(drow) / 4) as i64 - dx as i64;
+        sx1 = sx1.min(fit.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        if sx0 >= sx1 {
+            continue;
         }
+        let d0 = drow + ((dx + sx0) as usize) * 4;
+        let d1 = drow + ((dx + sx1) as usize) * 4;
+        let s0 = srow + (sx0 as usize) * 4;
+        let s1 = srow + (sx1 as usize) * 4;
+        // Runtime-dispatched AVX2 / scalar straight-alpha composite (bit-identical).
+        crate::simd::blit_rgba_over_bgra(&mut dst[d0..d1], &icon.rgba[s0..s1]);
     }
 }
 

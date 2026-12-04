@@ -7,6 +7,7 @@ mod index;
 mod query;
 mod server;
 mod textutil;
+mod tokidx;
 mod usage;
 
 use crate::config::{SearchConfig, SearchPaths};

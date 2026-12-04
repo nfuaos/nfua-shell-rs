@@ -21,6 +21,7 @@ pub mod protected;
 pub mod scrollbar;
 pub mod session;
 pub mod shm_surface;
+pub mod simd;
 pub mod text;
 pub mod theme;
 pub mod wheel;

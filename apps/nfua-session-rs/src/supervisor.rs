@@ -580,6 +580,18 @@ pub struct Supervisor {
     wm_wait: Duration,
     autostart_delay: Duration,
     stop_wait: Duration,
+    /// The D-Bus / systemd activation environment is still being updated: the shell services
+    /// (which may start D-Bus services on demand) wait for it, the window manager does not.
+    env_pending: bool,
+}
+
+/// How often the window manager's readiness is looked up when no X event wakes the loop first.
+pub const WM_POLL_STEP: Duration = Duration::from_millis(50);
+
+/// The shell services start once the window manager is ready (or its wait is over) and the
+/// activation environment is in place, whichever comes last.
+pub fn services_due(now: Instant, wm_deadline: Instant, wm_ready: bool, env_pending: bool) -> bool {
+    !env_pending && (wm_ready || now >= wm_deadline)
 }
 
 impl Supervisor {
@@ -598,6 +610,7 @@ impl Supervisor {
             wm_wait: cfg.millis("wm_wait_ms"),
             autostart_delay: cfg.millis("autostart_delay_ms"),
             stop_wait: cfg.millis("shutdown_timeout_ms"),
+            env_pending: false,
         }
     }
 
@@ -690,6 +703,11 @@ impl Supervisor {
         self.crashed(i, now);
     }
 
+    /// Hold (or release) the shell services until the activation environment is updated.
+    pub fn set_env_pending(&mut self, pending: bool) {
+        self.env_pending = pending;
+    }
+
     pub fn waiting_for_wm(&self) -> bool {
         matches!(self.phase, Phase::WaitWm(_))
     }
@@ -703,7 +721,9 @@ impl Supervisor {
             }
         }
         match self.phase {
-            Phase::WaitWm(deadline) if now >= deadline || wm_ready => {
+            Phase::WaitWm(deadline) if services_due(now, deadline, wm_ready, self.env_pending) => {
+                // Independent daemons: all are spawned back to back in start order, none waits
+                // for another (each finds its own peers over D-Bus / X11 when it needs them).
                 for i in 1..self.services.len() {
                     self.launch(i, now);
                 }
@@ -744,7 +764,8 @@ impl Supervisor {
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
         let phase = match self.phase {
             // The readiness of the window manager is looked up in short steps.
-            Phase::WaitWm(at) => Some(at.min(now + Duration::from_millis(50))),
+            // An X PropertyNotify on the root window usually wakes the loop much earlier.
+            Phase::WaitWm(at) => Some(at.max(now).min(now + WM_POLL_STEP)),
             Phase::WaitAutostart(at) => Some(at),
             // After SIGKILL only SIGCHLD is left (it comes through the signal pipe); the slow step
             // only repeats the SIGKILL for a child stuck in the kernel, without spinning.
@@ -1048,5 +1069,74 @@ mod tests {
         arm(&mut sup, now);
         sup.on_exit(4_000_000, Exit::Code(0), now);
         assert!(matches!(sup.services[0].state, State::Backoff(_)));
+    }
+
+    fn missing(name: &str) -> Service {
+        let mut s = Service::new(name, vec![name.into()], Restart::OnFailure);
+        s.state = State::Missing;
+        s
+    }
+
+    #[test]
+    fn services_gate_waits_for_the_wm_or_its_deadline_and_the_environment() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(2);
+        assert!(!services_due(now, later, false, false), "nothing ready yet");
+        assert!(services_due(now, later, true, false), "the wm is ready: no blind wait");
+        assert!(services_due(later, later, false, false), "deadline reached without a wm");
+        assert!(!services_due(later, later, true, true), "environment still being updated");
+    }
+
+    #[test]
+    fn startup_order_keeps_the_wm_first_and_the_core_order() {
+        let tmp = Tmp::new("order");
+        tmp.program("nfua-wm");
+        let list = build_services(&cfg(json!({})), &[tmp.0.join("bin")]);
+        assert_eq!(list[0].name, WM);
+        assert_eq!(list[0].argv, vec!["nfua-wm".to_string()]);
+        assert_eq!(list[0].state, State::Waiting);
+        let names: Vec<&str> = list[1..].iter().map(|s| s.name.as_str()).collect();
+        let core: Vec<&str> = CORE.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, core);
+        assert!(list[1..].iter().all(|s| s.state == State::Missing));
+    }
+
+    #[test]
+    fn wm_readiness_releases_the_services_at_once() {
+        let mut sup = Supervisor::new(&cfg(json!({"wm_wait_ms": 2000, "autostart_delay_ms": 500})));
+        sup.services = vec![missing(WM), missing("nfua-taskbar")];
+        let now = Instant::now();
+        sup.phase = Phase::WaitWm(now + Duration::from_secs(2));
+        // Short poll steps while waiting, never the whole blind wait.
+        assert_eq!(sup.next_deadline(now), Some(now + WM_POLL_STEP));
+        sup.tick(now, false);
+        assert!(sup.waiting_for_wm());
+        sup.tick(now + Duration::from_millis(5), true);
+        assert_eq!(sup.phase, Phase::WaitAutostart(now + Duration::from_millis(505)));
+    }
+
+    #[test]
+    fn pending_environment_holds_the_services_until_it_is_done() {
+        let mut sup = Supervisor::new(&cfg(json!({"autostart_delay_ms": 0})));
+        sup.services = vec![missing(WM), missing("nfua-desktop")];
+        let now = Instant::now();
+        sup.phase = Phase::WaitWm(now);
+        sup.set_env_pending(true);
+        sup.tick(now + Duration::from_secs(1), true);
+        assert!(sup.waiting_for_wm(), "the wm is up, but the environment is not");
+        sup.set_env_pending(false);
+        let t = now + Duration::from_secs(1);
+        sup.tick(t, true);
+        assert_eq!(sup.phase, Phase::WaitAutostart(t));
+        sup.tick(t, false);
+        assert_eq!(sup.phase, Phase::Up, "zero autostart delay: straight on");
+    }
+
+    #[test]
+    fn wm_wait_deadline_in_the_past_never_spins() {
+        let mut sup = Supervisor::new(&cfg(json!({})));
+        let now = Instant::now();
+        sup.phase = Phase::WaitWm(now - Duration::from_secs(1));
+        assert_eq!(sup.next_deadline(now), Some(now));
     }
 }

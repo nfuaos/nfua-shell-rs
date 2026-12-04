@@ -846,3 +846,39 @@ fn locked_default_apps_survive_an_installer() {
     b.ok(&["--logout"]);
     assert_eq!(d.exit_code(), 0);
 }
+
+#[test]
+fn accessx_is_switched_off_at_sign_in_except_what_the_user_wants() {
+    use x11rb::protocol::xkb::{self, AXOption, BoolCtrl, ConnectionExt as _, Control, VMod};
+    use x11rb::protocol::xproto::ModMask;
+    let b = Box_::new("accessx");
+    let core = 0x100;
+    assert!(b.conn.xkb_use_extension(1, 0).unwrap().reply().unwrap().supported);
+    let enabled = || b.conn.xkb_get_controls(core).unwrap().reply().unwrap().enabled_controls;
+    // Someone tapped Shift five times before the session started.
+    let five = BoolCtrl::ACCESS_X_KEYS
+        | BoolCtrl::STICKY_KEYS
+        | BoolCtrl::SLOW_KEYS
+        | BoolCtrl::BOUNCE_KEYS
+        | BoolCtrl::ACCESS_X_TIMEOUT_MASK;
+    let now = b.conn.xkb_get_controls(core).unwrap().reply().unwrap();
+    let (mods, vmods, ax, none) = (ModMask::default(), VMod::default(), AXOption::default(), BoolCtrl::default());
+    xkb::set_controls(
+        &b.conn, core, mods, mods, mods, mods, vmods, vmods, vmods, vmods, now.mouse_keys_dflt_btn,
+        now.groups_wrap, ax, five, five, Control::default(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, none, none, ax, ax,
+        &now.per_key_repeat,
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    assert!(enabled().contains(five));
+    // The user wants bounce keys.
+    b.config("nfua/session/config.json", &json!({"a11y_bounce_keys": "on", "wm_wait_ms": 0, "autostart": false}));
+    let _d = b.daemon(&["--start"]);
+    wait_for("AccessX off", || (!enabled().contains(BoolCtrl::STICKY_KEYS)).then_some(()));
+    let e = enabled();
+    for c in [BoolCtrl::ACCESS_X_KEYS, BoolCtrl::STICKY_KEYS, BoolCtrl::SLOW_KEYS, BoolCtrl::ACCESS_X_TIMEOUT_MASK] {
+        assert!(!e.contains(c), "{c:?} still on");
+    }
+    assert!(e.contains(BoolCtrl::BOUNCE_KEYS), "the user's own choice stays");
+}

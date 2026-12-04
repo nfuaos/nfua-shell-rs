@@ -3,6 +3,7 @@
 //! `--units`, and `--list`.
 
 mod brand;
+mod brand_rust;
 mod doctor;
 mod env_paths;
 mod licences;
@@ -47,6 +48,10 @@ Both `nfua-shell` and its legacy compat link run the same code.
                                             (needs nfua_common 0.2.0+; every --test run ends with it,
                                             report only). --tree: a worktree OR an exported tree
                                             without git (build/src/<repo>); trees and no app = only them
+                                            or the native Rust workspace (Cargo.toml [workspace] +
+                                            crates/nfua-common-rs): its apps/ and crates/ files as one
+                                            repo "nfua-rust", automation-gate env names (CLAUDE*,
+                                            ANTIGRAVITY_*…) and test deny-lists allowed
                      [--shipped]            brand hits of the files the package carries only (no tests/,
                                             docs, packaging; apps.toml not_shipped): gate A's budget
                      [--release]            the release gate (phase 4b): also FAILS on slot origins

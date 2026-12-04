@@ -127,9 +127,11 @@ No live system uses this binary yet. One service at a time, each needs:
 7. **Device changes were only run against a fake `/sys`.** The udev rules pass `udevadm verify`;
    their effect at a real start has not been tried.
 
-8. **Restore1 is only the bus service.** The old helper's command modes are still needed: the boot
-   step that carries a restore out (`--boot`), the package manager hook, the timer, the console menu.
-   They work on the same files, formats and job lock. Keep the old package's helper installed.
+8. **Restore1's command modes are in this binary** (Beta 3.2): `--restore-boot` (the boot step that
+   carries a restore out), `--restore-scheduled` (the timer) and `--restore-apt-hook` (the package
+   manager hook) work on the same files, formats and job lock; units in `data/restore/`. Only the
+   old console menu (`--console`, `--list`, `--restore ID`) has no counterpart yet. The btrfs swap
+   and the copy restore were only run against a fake root with a scripted runner.
 9. **Accounts1, Sharing1, Cleanup1**: the old plain-text `changes.log` is continued with JSON lines.
 10. **The real programs were never run.** All tests use a fake root and a scripted runner, so
     `SystemRunner`'s standard input, inherited files, streamed output and cancelling, and the real
@@ -306,7 +308,7 @@ installed for them; they use the same files, formats and locks.
 
 | Service | Mode | Started by |
 |---|---|---|
-| Restore1 | `--boot` (carries a restore out), package manager hook, timer run, console menu | boot unit, package manager, `nfua-restore` timer |
+| Restore1 | console menu only (`--boot`, timer and package manager hook: `nfua-helperd --restore-boot / --restore-scheduled / --restore-apt-hook`) | recovery console |
 | Install1 | `--auto-run`, `--notify-check` | `nfua-update.timer` (switched by `SetAuto`) |
 | ChargeLimit1 | `--boot` (sets the kept limit again) | `nfua-settings-charge-limit.service` |
 | DevMgr1 | `--boot-apply` | udev rules of the old helper only; this binary's rules need no program |

@@ -155,8 +155,13 @@ impl HiddenXvfb {
     }
 
     fn spawn_daemon(&mut self) {
-        let child = self
-            .cmd()
+        self.spawn_daemon_env(&[]);
+    }
+
+    fn spawn_daemon_env(&mut self, vars: &[(&str, &str)]) {
+        let mut cmd = self.cmd();
+        cmd.envs(vars.iter().copied());
+        let child = cmd
             .arg("--daemon")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -826,4 +831,137 @@ fn test_desktop_xdnd_external_drop_and_context_menu_png() {
         ipc::ask(&env.sock(), "quit", Duration::from_secs(2)),
         AskResult::Reply("ok".into())
     );
+}
+
+/// The window's pixels as the X server shows them (BGR, the pad byte dropped).
+fn grab_window(conn: &RustConnection, win: Window, w: u16, h: u16) -> Vec<u8> {
+    use x11rb::protocol::xproto::ImageFormat;
+    let mut out = Vec::with_capacity(w as usize * h as usize * 3);
+    let mut y = 0u16;
+    while y < h {
+        let rows = 128.min(h - y);
+        let img = conn
+            .get_image(ImageFormat::Z_PIXMAP, win, 0, y as i16, w, rows, !0)
+            .unwrap()
+            .reply()
+            .unwrap();
+        for p in img.data.chunks_exact(4) {
+            out.extend_from_slice(&p[..3]);
+        }
+        y += rows;
+    }
+    out
+}
+
+/// Whether the daemon `pid` has a SysV shared-memory segment (its MIT-SHM 4K surface) mapped.
+fn has_shm_surface(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default().contains("/SYSV")
+}
+
+fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+    let dl = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < dl {
+        if f() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[test]
+fn test_desktop_idle_park_releases_the_4k_surface_and_restores_it_pixel_exact() {
+    let mut env = HiddenXvfb::start("desktop-park");
+    // A picture wallpaper with real detail, scaled up to 4K ("fill").
+    let wp = env.root.join("wp.png");
+    {
+        let (w, h) = (480u32, 270u32);
+        let mut data = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                data.extend_from_slice(&[(x / 2) as u8, (y * 255 / h) as u8, ((x ^ y) & 0xff) as u8]);
+            }
+        }
+        let f = fs::File::create(&wp).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&data).unwrap();
+    }
+    let desk_cfg = env.cfg.join("nfua").join("desktop");
+    fs::create_dir_all(&desk_cfg).unwrap();
+    fs::write(
+        desk_cfg.join("config.json"),
+        json!({
+            "wallpaper": {"mode": "picture", "image": wp.to_string_lossy(), "style": "fill", "live": "off"},
+            "wallpaper_hue_shift": "off",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for i in 0..12 {
+        fs::write(env.home.join("Desktop").join(format!("Файл {i}.txt")), b"x").unwrap();
+    }
+    env.spawn_daemon_env(&[("NFUA_DESKTOP_PARK_MS", "600")]);
+    let pid = env.daemon.as_ref().unwrap().id();
+
+    let (conn, screen_num) = x11rb::connect(Some(&env.display)).unwrap();
+    let root = conn.setup().roots[screen_num].root;
+    let st = env.status();
+    let win = st["window"].as_u64().unwrap() as Window;
+    assert_eq!(st["memory"]["park_after_ms"], json!(600));
+    assert_eq!(st["memory"]["surface_bytes"], json!(3840 * 2160 * 4));
+    // Every tile under the icons is an opaque picture tile: three bytes per pixel, never four.
+    let tiles = st["memory"]["tile_cache_bytes"].as_u64().unwrap();
+    assert!(tiles > 0 && tiles % 3 == 0, "RGB24 tiles, got {tiles} bytes");
+    let awake = grab_window(&conn, win, 3840, 2160);
+
+    // 1. Quiet for longer than the park delay: the SHM surface is gone, the screen is unchanged.
+    wait_for("the desktop to park", 6, || !has_shm_surface(pid));
+    assert!(grab_window(&conn, win, 3840, 2160) == awake, "parking changed the picture");
+
+    // 2. A window opened over the desktop and closed again: the X server repaints the exposed
+    //    area from the parked pixmap and the daemon stays parked.
+    let cover = conn.generate_id().unwrap();
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        cover,
+        root,
+        0,
+        0,
+        1600,
+        1200,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new().background_pixel(0x00ff00).override_redirect(1),
+    )
+    .unwrap();
+    conn.map_window(cover).unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    conn.destroy_window(cover).unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(!has_shm_surface(pid), "an Expose must not wake a parked desktop");
+    assert!(grab_window(&conn, win, 3840, 2160) == awake, "exposed area not repainted exactly");
+
+    // 3. Real work wakes it: the frame comes back byte for byte and the desktop paints on it.
+    let st2 = env.status();
+    assert!(st2["memory"]["parks"].as_u64().unwrap() >= 1);
+    assert_eq!(st2["memory"]["parked"], json!(false));
+    assert!(has_shm_surface(pid), "the surface is back after a wake");
+    assert_eq!(
+        ipc::ask(&env.sock(), "icons off", Duration::from_secs(2)),
+        AskResult::Reply("hidden".into())
+    );
+    assert_eq!(
+        ipc::ask(&env.sock(), "icons on", Duration::from_secs(2)),
+        AskResult::Reply("shown".into())
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(grab_window(&conn, win, 3840, 2160) == awake, "redraw after unpark differs");
+
+    // 4. And it parks again once things are quiet.
+    wait_for("the desktop to park again", 6, || !has_shm_surface(pid));
 }

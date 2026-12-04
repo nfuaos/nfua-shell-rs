@@ -22,9 +22,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod rollback;
+pub use rollback::{KEPT_ON_RESTORE, SKIP_PARAM};
+
 pub const STATE: &str = "nfua-restore";
-const SNAPSHOTS: &str = "/var/lib/nfua-restore/snapshots";
-const CONF: &str = "/etc/nfua-restore/restore.json";
+pub const SNAPSHOTS: &str = "/var/lib/nfua-restore/snapshots";
+pub const CONF: &str = "/etc/nfua-restore/restore.json";
 pub const TIMER: &str = "nfua-restore-scheduled.timer";
 const TIMER_DROPIN: &str = "/etc/systemd/system/nfua-restore-scheduled.timer.d/10-schedule.conf";
 const BOOT_UNIT: &str = "nfua-restore-boot.service";
@@ -198,7 +201,7 @@ pub fn save_settings(cfg: &Config, changes: &Map<String, Value>) -> Result<Map<S
     Ok(now)
 }
 
-fn write_json(path: &Path, v: &Value, mode: u32) -> Result<()> {
+pub(crate) fn write_json(path: &Path, v: &Value, mode: u32) -> Result<()> {
     let text = serde_json::to_string_pretty(v).unwrap_or_default() + "\n";
     let dir = path.parent().unwrap_or(Path::new("/"));
     store::ensure_dir(dir, 0o755)
@@ -206,7 +209,7 @@ fn write_json(path: &Path, v: &Value, mode: u32) -> Result<()> {
         .map_err(|e| HelperError::failed(format!("{} was not written: {e}", path.display())))
 }
 
-fn read_json(path: &Path) -> Option<Value> {
+pub(crate) fn read_json(path: &Path) -> Option<Value> {
     let v: Value = serde_json::from_str(&read_optional(path).ok()??).ok()?;
     v.is_object().then_some(v)
 }
@@ -378,7 +381,7 @@ impl Points {
         p
     }
 
-    fn state(&self, name: &str) -> PathBuf {
+    pub fn state(&self, name: &str) -> PathBuf {
         self.cfg.state_dir(STATE).join(name)
     }
 
@@ -589,9 +592,9 @@ impl Points {
             .filter_map(|m| Some((m["id"].as_str()?.to_string(), m["type"] != "Manual")))
             .collect();
         v.sort_by_key(|c| !c.1);
-        // A point that is scheduled to be restored stays.
-        let pending = self.pending();
-        v.retain(|c| pending.as_ref().is_none_or(|p| p["id"] != c.0.as_str()));
+        // A point that is scheduled to be restored, or being restored right now, stays.
+        let busy: Vec<Value> = [self.pending(), self.running()].into_iter().flatten().collect();
+        v.retain(|c| !busy.iter().any(|p| p["id"] == c.0.as_str()));
         v
     }
 
@@ -987,6 +990,11 @@ impl Points {
 
     pub fn pending(&self) -> Option<Value> {
         read_json(&self.state("pending.json"))
+    }
+
+    /// The restore the boot step is carrying out (or that was interrupted).
+    pub fn running(&self) -> Option<Value> {
+        read_json(&self.state("running.json"))
     }
 
     pub fn cancel_pending(&self) -> Result<bool> {

@@ -70,6 +70,7 @@ pub fn key_table() -> KeyTable {
     t.insert("key_repeat_delay", KeySpec::int(0, 0, 5000, "ms before a held key repeats, e.g. 250; 0 = leave as it is"));
     t.insert("key_repeat_rate", KeySpec::int(0, 0, 250, "repeats per second of a held key, e.g. 40; 0 = leave as it is"));
     inputprefs::add_keys(&mut t);
+    crate::accessx::add_keys(&mut t);
     t.insert("import_legacy_hotkeys", KeySpec::bool(true, "import old shortcuts once when hotkeys.json is missing"));
     t.insert("window_manager", KeySpec::text("", 400, true, "window manager command; empty = automatic (next sign-in)"));
     t.insert("desktop_name", KeySpec::text("NFUA", 60, false, "XDG_CURRENT_DESKTOP when the login did not set it"));
