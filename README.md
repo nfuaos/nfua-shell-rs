@@ -1,6 +1,30 @@
-# NFUA Rust Lab (`nfua-rust-lab`)
+<div align="center">
 
-Isolated Cargo workspace for building `nfua-common-rs` and parallel drop-in Rust rewrites of NFUA OS's always-on resident shell daemons, verified via strict A/B benchmarks (memory, cold start, wake-to-paint latency, subprocess count, and 200% HiDPI visual parity) against the Python reference implementations without touching the live desktop or main repos.
+# NFUA OS Pure-Rust Desktop Stack (`nfua-shell-rs`)
+
+**100% Xfce-free, zero-Qt, zero-GTK, zero-Electron X11 desktop environment written from scratch in Pure Rust.**  
+Native window manager (`nfua-wm`) · Session supervisor (`nfua-sessiond`) · Root Polkit daemon (`nfua-helperd`) · 86 built-in desktop &amp; system apps compiled into one **~45 MB** LTO multicall binary.
+
+[![NFUA OS](https://img.shields.io/badge/NFUA%20OS-26.04%20Beta%203.3-0ea5e9?style=flat-square)](https://nfuaos.org)
+[![Pure Rust](https://img.shields.io/badge/stack-100%25%20Pure%20Rust%20%28X11%29-f97316?style=flat-square)](https://nfuaos.org/inside)
+[![Idle RAM](https://img.shields.io/badge/idle%20RAM-0.69%20GB%20%2879.5%20MB%20shell%20PSS%29-22c55e?style=flat-square)](https://nfuaos.org/patches#beta-3.3)
+[![License](https://img.shields.io/badge/license-The%20Unlicense-64748b?style=flat-square)](LICENSE)
+
+**[Website &amp; Downloads](https://nfuaos.org)** · **[All 86 Apps](https://nfuaos.org/inside)** · **[Beta 3.3 Patch Notes](https://nfuaos.org/patches#beta-3.3)** · **[Main Distro Repo](https://github.com/nfuaos/nfua-os)** · **[Discord](https://nfuaos.org/discord)**
+
+</div>
+
+---
+
+## Engineering Highlights
+
+| Component | Architecture | Verified Result |
+| :--- | :--- | :--- |
+| **`nfua-shell-bin` (~45 MB)** | Single LTO-stripped Rust multicall binary (`tiny-skia` + AVX2 SIMD + FreeType + MIT-SHM + `x11rb`) | **79.5 MB True PSS** across all 23 shell daemons · **15–29 ms** cold app launches |
+| **`nfua-wm` (~1.9 MB)** | Pure-Rust uncomposited reparenting X11 WM with ICCCM/EWMH, magnetic snapping &amp; borderless fullscreen layer | **Real hardware fullscreen** (direct GPU scanout/page-flipping, zero compositor latency) |
+| **`nfua-sessiond` (~1.0 MB)** | Single `poll(2)` session supervisor, XSETTINGS manager &amp; raw XInput2 global hotkeys | **0.00 idle wakeups/s** · fullscreen-proof `Ctrl+Alt+Del` &amp; Laptop Fn keys |
+| **`nfua-helperd` (~2.6 MB)** | 11/11 Polkit-gated D-Bus root helpers (including `ChargeLimit1` Laptop Command Center) | Multi-vendor fan curves, RAPL PL1 unlock, charge limits, `i915.enable_psr=0`, Btrfs restore |
+| **Live Wallpapers** | Pipelined MIT-SHM 4K renderer + `AdaptiveFps` (CPU-time gated) | **144 Hz in 4K** (`~3.8 ms/frame`), auto-pauses in fullscreen games and on battery |
 
 ## Workspace Layout
 
