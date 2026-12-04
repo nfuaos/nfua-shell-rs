@@ -18,7 +18,8 @@ use nfua_common_rs::ipc::{self, AskResult, LineServer};
 use nfua_common_rs::paths;
 use crate::{
     clean_wire_field, connect_system_safe, ensure_parent, format_local_datetime, in_hidden_test,
-    local_path_from_uri, proc_argv_basename_is, push_server_fds, which_exe, SignalPipe,
+    local_path_from_uri, proc_argv_basename_is, push_server_fds, signal_rule, spawn_signal_fanin,
+    which_exe, SignalPipe,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -665,17 +666,25 @@ fn session_state_is_closing(bus: &Connection, session_path: &str) -> bool {
 fn spawn_session_bus_monitors(conn: Connection, metrics: Arc<ProxyMetrics>) {
     // 1. Forward org.xfce.Trash.TrashChanged from org.xfce.Thunar + detect NameLost to another fmproxy
     let sub_conn = conn.clone();
+    // Only these two signals: a bare `type='signal'` rule would wake the proxy for every
+    // broadcast on the session bus (media players, notifications, settings daemons, ...).
+    let rules = vec![
+        signal_rule(None, TRASH_IFACE, "TrashChanged", Some(XFCE_PATH), None),
+        signal_rule(
+            Some("org.freedesktop.DBus"),
+            "org.freedesktop.DBus",
+            "NameLost",
+            None,
+            None,
+        ),
+    ];
+    let Some(signals) = spawn_signal_fanin(&sub_conn, rules, "nfua-fmproxy") else {
+        log_line("session bus signal subscription failed");
+        return;
+    };
     thread::spawn(move || {
-        let rule = zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .build();
-        let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &sub_conn, None)
-        else {
-            return;
-        };
         let my_unique = sub_conn.unique_name().map(|u| u.to_string()).unwrap_or_default();
-        for item in iter {
-            let Ok(msg) = item else { break };
+        for msg in signals {
             let hdr = msg.header();
             let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
             let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
@@ -746,18 +755,28 @@ fn spawn_logind_session_watcher() {
             SignalPipe::trigger_quit();
             return;
         }
-        let Ok(rule) = zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender(LOGIN_NAME)
-            .map(|r| r.build())
-        else {
+        // Only our own session's property changes and SessionRemoved (logind broadcasts
+        // PropertiesChanged for every session, seat and user otherwise).
+        let rules = vec![
+            signal_rule(
+                Some(LOGIN_NAME),
+                "org.freedesktop.login1.Manager",
+                "SessionRemoved",
+                Some(LOGIN_PATH),
+                None,
+            ),
+            signal_rule(
+                Some(LOGIN_NAME),
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                Some(path_str.as_str()),
+                Some("org.freedesktop.login1.Session"),
+            ),
+        ];
+        let Some(signals) = spawn_signal_fanin(&lbus, rules, "nfua-fmproxy-login") else {
             return;
         };
-        let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &lbus, None) else {
-            return;
-        };
-        for item in iter {
-            let Ok(m) = item else { break };
+        for m in signals {
             let hdr = m.header();
             let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
             let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
@@ -824,6 +843,7 @@ fn run_daemon() -> i32 {
     let conn = match ConnBuilder::session()
         .and_then(|b| b.name(FM1_NAME))
         .and_then(|b| b.name(XFCE_NAME))
+        .map(|b| b.allow_name_replacements(false).replace_existing_names(false))
         .and_then(|b| {
             b.serve_at(
                 FM1_PATH,
@@ -983,4 +1003,25 @@ fn __nfua_orig_main() {
         }
     };
     std::process::exit(rc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_self_is_never_another_fmproxy() {
+        assert!(!is_other_fmproxy(std::process::id()));
+        assert!(!is_other_fmproxy(0));
+        assert!(!is_other_fmproxy(999_999_999));
+    }
+
+    #[test]
+    fn test_wire_paths_from_hostile_uris() {
+        // Tabs / newlines in a URI can never inject a second wire command
+        let p = local_path_from_uri("file:///tmp/a%0AOPEN%09/etc").unwrap();
+        assert_eq!(clean_wire_field(&p), "/tmp/a OPEN /etc");
+        assert_eq!(local_path_from_uri("trash:///"), None);
+        assert_eq!(local_path_from_uri("sftp://host/x"), None);
+    }
 }

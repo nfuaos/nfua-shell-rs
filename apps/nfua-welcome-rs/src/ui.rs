@@ -54,6 +54,10 @@ const XK_BACKSPACE: u32 = 0xff08;
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_PAGE_UP: u32 = 0xff55;
 const XK_PAGE_DOWN: u32 = 0xff56;
+const XK_ISO_LEFT_TAB: u32 = 0xfe20;
+const MOD_CONTROL: u16 = 1 << 2;
+const MOD_ALT: u16 = 1 << 3;
+const MOD_SUPER: u16 = 1 << 6;
 
 const STEPS: &[(&str, &str)] = &[
     ("network", "Internet"),
@@ -144,8 +148,8 @@ const FLAGSHIP_TOOLS: &[FlagshipTool] = &[
         bin: "nfua-settings",
         fallback_bin: None,
         args: &["--page", "time"],
-        badge: "Google Cal",
-        desc: "Click taskbar clock for Google Calendar agenda.",
+        badge: "Agenda",
+        desc: "Click the taskbar clock for your calendar agenda.",
     },
 ];
 
@@ -158,6 +162,57 @@ extern "C" fn handle_term_signal(_sig: libc::c_int) {
         unsafe {
             libc::write(fd, &b as *const u8 as *const libc::c_void, 1);
         }
+    }
+}
+
+/// Background-worker sender that also wakes the event loop through a pipe, so the loop can
+/// block in `poll()` with no timeout while idle (0 wakeups) and still see results at once.
+#[derive(Clone)]
+struct BgTx {
+    tx: Sender<BgMsg>,
+    /// Write end of the wake pipe; shared so it stays open (and its number is never reused)
+    /// while any worker thread still holds a sender.
+    wake: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
+}
+
+impl BgTx {
+    fn send(&self, msg: BgMsg) -> Result<(), mpsc::SendError<BgMsg>> {
+        let r = self.tx.send(msg);
+        if let Some(ref fd) = self.wake {
+            let b: u8 = 1;
+            // Non-blocking: a full pipe already guarantees a pending wakeup.
+            unsafe {
+                libc::write(fd.as_raw_fd(), &b as *const u8 as *const libc::c_void, 1);
+            }
+        }
+        r
+    }
+}
+
+/// Non-blocking, close-on-exec pipe; `None` when the system refuses one.
+fn wake_pipe() -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [-1i32; 2];
+    let ok = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0;
+    if !ok {
+        return None;
+    }
+    // SAFETY: both fds were just created by pipe2 and are owned by nobody else.
+    unsafe {
+        Some((
+            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+        ))
+    }
+}
+
+/// Event-loop poll timeout: block forever when idle, tick only while something animates
+/// (busy progress bar) or a `--shot` capture waits for its 4 s deadline.
+fn loop_timeout_ms(busy: bool, shot_pending: bool, have_wake_pipe: bool) -> i32 {
+    if busy || shot_pending || !have_wake_pipe {
+        20
+    } else {
+        -1
     }
 }
 
@@ -383,6 +438,12 @@ struct WizardState {
     last_click_time: Instant,
     last_click_action: Option<HitAction>,
     hits: Vec<HitRegion>,
+    /// Control under the left button since its press: it acts on the release over the same control.
+    pressed: Option<HitAction>,
+    /// Last known pointer position inside the window (hover is re-checked after every repaint).
+    pointer: Option<(i32, i32)>,
+    /// Scroll the body to its end at the next paint (shows a note added below the fold).
+    reveal_body_end: bool,
     modal: Option<ModalViewer>,
     should_quit: bool,
 }
@@ -499,6 +560,9 @@ impl WizardState {
             last_click_time: Instant::now(),
             last_click_action: None,
             hits: Vec::new(),
+            pressed: None,
+            pointer: None,
+            reveal_body_end: false,
             modal: None,
             should_quit: false,
         }
@@ -937,6 +1001,11 @@ impl WizardState {
             BgMsg::NetRefreshed(st) => {
                 self.net_busy = false;
                 self.net_note = None;
+                // The list (and its selection) starts over: drop a password typed for the old pick.
+                self.net_pass.clear();
+                if self.focus == FocusField::NetPass {
+                    self.focus = FocusField::None;
+                }
                 self.net_selected_idx = if st.networks.is_empty() { None } else { Some(0) };
                 self.net_state = Some(st);
             }
@@ -1085,7 +1154,7 @@ impl WizardState {
     }
 }
 
-fn spawn_initial_loads(tx: &Sender<BgMsg>, wp_list: &[WallpaperInfo], backdrop_path: Option<&str>, backdrop_side: u32) {
+fn spawn_initial_loads(tx: &BgTx, wp_list: &[WallpaperInfo], backdrop_path: Option<&str>, backdrop_side: u32) {
     if let Some(bp) = backdrop_path {
         let bp = bp.to_string();
         let tx = tx.clone();
@@ -1836,6 +1905,15 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
     let content_h = (content_end_y - content_start_y).max(0);
     let max_sc = (content_h - scroll_clip.h).max(0);
     st.body_max_scroll[st.step] = max_sc;
+    if st.reveal_body_end {
+        st.reveal_body_end = false;
+        if st.body_scroll[st.step] != max_sc {
+            // The page was painted at the old scroll offset: paint it again at its end.
+            st.body_scroll[st.step] = max_sc;
+            render_wizard(st, surf, text);
+            return;
+        }
+    }
     if st.body_scroll[st.step] > max_sc {
         st.body_scroll[st.step] = max_sc;
     }
@@ -3779,7 +3857,7 @@ fn render_page_extras(
 
     // Compact "Included in NFUA OS" flagship highlight card
     {
-        let inc_msg = "NFUA Studio, Backup & Restore, Audio Center, Overlay Panel (Alt+Z), High & Maximum Performance Power Options, Taskbar Google Calendar & NFUA Security are already built in.";
+        let inc_msg = "NFUA Studio, Backup & Restore, Audio Center, Overlay Panel (Alt+Z), High & Maximum Performance Power Options, Taskbar Calendar & NFUA Security are already built in.";
         let inc_lines = wrap_lines(text, inc_msg, 11.0, s, FontRole::UiRegular, w - px(28.0));
         let inc_h = px(32.0) + (inc_lines.len() as i32) * lh11 + px(10.0);
         let inc_r = Rect::new(x, y, w, inc_h);
@@ -5039,20 +5117,68 @@ fn apply_scrollbar_drag(st: &mut WizardState, my: i32) -> bool {
 }
 
 fn hit_test(st: &WizardState, mx: i32, my: i32) -> Option<(HitAction, CursorKind)> {
-    // Search in reverse so overlays (combo / modal) win over underlying controls
-    for h in st.hits.iter().rev() {
-        if h.rect.contains(mx, my) {
-            return Some((h.action.clone(), if h.enabled { h.cursor } else { CursorKind::Arrow }));
-        }
+    // Search in reverse so overlays (combo / modal) win over underlying controls.
+    // A disabled control answers nothing (no hover, no click) but still covers what lies under it.
+    let h = st.hits.iter().rev().find(|h| h.rect.contains(mx, my))?;
+    h.enabled.then(|| (h.action.clone(), h.cursor))
+}
+
+/// Re-check the hover after a repaint that moved controls under a still pointer (wheel scroll,
+/// page change, a chip removed...). Returns the new cursor when the hovered control changed.
+fn refresh_hover(st: &mut WizardState) -> Option<CursorKind> {
+    if st.dragging_sb.is_some() {
+        return None;
     }
-    None
+    let hit = st.pointer.and_then(|(x, y)| hit_test(st, x, y));
+    let new_hov = hit.as_ref().map(|(a, _)| a.clone());
+    if new_hov == st.hovered {
+        return None;
+    }
+    st.hovered = new_hov;
+    Some(hit.map(|(_, c)| c).unwrap_or(CursorKind::Arrow))
+}
+
+/// Left button released at (mx, my): the control pressed earlier acts only when the button
+/// comes up over that same control (moving off it before letting go cancels the click).
+fn release_target(st: &mut WizardState, mx: i32, my: i32) -> Option<HitAction> {
+    let pressed = st.pressed.take()?;
+    let (act, _) = hit_test(st, mx, my)?;
+    (act == pressed).then_some(act)
+}
+
+/// Where Tab (or Shift+Tab when `back`) moves the keyboard focus on the current page: through
+/// the page's text fields and then out of them (so Enter goes back to Next).
+fn next_focus(st: &WizardState, back: bool) -> FocusField {
+    let mut order: Vec<FocusField> = Vec::new();
+    match st.step {
+        0 => {
+            let secured = st
+                .net_selected_idx
+                .and_then(|i| st.net_state.as_ref().and_then(|n| n.networks.get(i)))
+                .map(|n| !n.in_use && network::is_secured_security(&n.security))
+                .unwrap_or(false);
+            if secured && !st.net_busy {
+                order.push(FocusField::NetPass);
+            }
+        }
+        1 => {
+            order.push(FocusField::KbSearch);
+            order.push(FocusField::KbTest);
+        }
+        _ => {}
+    }
+    order.push(FocusField::None);
+    let n = order.len();
+    let cur = order.iter().position(|f| *f == st.focus).unwrap_or(n - 1);
+    let idx = if back { (cur + n - 1) % n } else { (cur + 1) % n };
+    order[idx].clone()
 }
 
 fn handle_action(
     st: &mut WizardState,
     action: HitAction,
     double_click: bool,
-    tx: &Sender<BgMsg>,
+    tx: &BgTx,
     conn: &RustConnection,
     screen_num: usize,
     win: Window,
@@ -5141,7 +5267,7 @@ fn handle_action(
             });
         }
         HitAction::NetRow(idx) => {
-            st.net_selected_idx = Some(idx);
+            select_net_row(st, idx);
             if double_click {
                 trigger_net_connect(st, tx);
             }
@@ -5362,19 +5488,7 @@ fn handle_action(
         HitAction::DoneOpenTool(tid) => {
             if let Some(tool) = FLAGSHIP_TOOLS.iter().find(|t| t.id == tid) {
                 let r = extras::open_tool(tool.bin, tool.fallback_bin, tool.args, tool.title);
-                let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                st.done_tool_note = Some(if ok {
-                    (format!("{} is open.", tool.title), "good".into())
-                } else {
-                    (
-                        r.get("error")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Could not open application.")
-                            .to_string(),
-                        "warn".into(),
-                    )
-                });
-                st.done_tool_last = Some(r);
+                note_tool_result(st, tool.title, r);
             }
         }
         HitAction::DoneCreateRestore => {
@@ -5469,7 +5583,38 @@ fn add_selected_kb_layout(st: &mut WizardState) {
     st.kb_active.push(row);
 }
 
-fn trigger_net_connect(st: &mut WizardState, tx: &Sender<BgMsg>) {
+/// Show what an "Open" on the Done page did. The note sits under the tool grid, below the fold
+/// on a normal window, so the page scrolls to it at the next paint.
+fn note_tool_result(st: &mut WizardState, title: &str, r: Value) {
+    let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    st.done_tool_note = Some(if ok {
+        (format!("{title} is open."), "good".into())
+    } else {
+        (
+            r.get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Could not open application.")
+                .to_string(),
+            "warn".into(),
+        )
+    });
+    st.done_tool_last = Some(r);
+    st.reveal_body_end = true;
+}
+
+/// Pick another Wi-Fi network: the password typed for the previous one is forgotten, so it is
+/// never sent to a different network.
+fn select_net_row(st: &mut WizardState, idx: usize) {
+    if st.net_selected_idx != Some(idx) {
+        st.net_pass.clear();
+        if st.focus == FocusField::NetPass {
+            st.focus = FocusField::None;
+        }
+    }
+    st.net_selected_idx = Some(idx);
+}
+
+fn trigger_net_connect(st: &mut WizardState, tx: &BgTx) {
     if st.net_busy {
         return;
     }
@@ -5514,7 +5659,7 @@ fn trigger_net_connect(st: &mut WizardState, tx: &Sender<BgMsg>) {
     });
 }
 
-fn advance_step(st: &mut WizardState, tx: &Sender<BgMsg>) {
+fn advance_step(st: &mut WizardState, tx: &BgTx) {
     if st.step + 1 < STEPS.len() {
         st.step += 1;
         st.focus = FocusField::None;
@@ -5540,14 +5685,111 @@ fn advance_step(st: &mut WizardState, tx: &Sender<BgMsg>) {
     }
 }
 
+/// Legacy X11 Cyrillic keysyms 0x6c0..=0x6df (lower case; upper case is 0x6e0..=0x6ff) as the
+/// Ukrainian layout produces them. Letters the Ukrainian alphabet does not have stay unmapped.
+const CYRILLIC_LOWER: [Option<char>; 32] = [
+    Some('ю'), Some('а'), Some('б'), Some('ц'), Some('д'), Some('е'), Some('ф'), Some('г'),
+    Some('х'), Some('и'), Some('й'), Some('к'), Some('л'), Some('м'), Some('н'), Some('о'),
+    Some('п'), Some('я'), Some('р'), Some('с'), Some('т'), Some('у'), Some('ж'), Some('в'),
+    Some('ь'), None, Some('з'), Some('ш'), None, Some('щ'), Some('ч'), None,
+];
+
+/// Printable character of an X11 keysym: ASCII, Latin-1, Unicode keysyms, keypad digits and
+/// operators, and the Ukrainian letters of the legacy Cyrillic block.
 fn keysym_to_char(ks: u32) -> Option<char> {
-    if (0x20..=0x7e).contains(&ks) {
+    if (0x20..=0x7e).contains(&ks) || (0xa0..=0xff).contains(&ks) {
         return char::from_u32(ks);
     }
-    if (0x0100_0000..=0x0110_ffff).contains(&ks) {
-        return char::from_u32(ks - 0x0100_0000);
+    if (0x0100_00a0..=0x0110_ffff).contains(&ks) {
+        return char::from_u32(ks - 0x0100_0000).filter(|c| !c.is_control());
     }
-    None
+    match ks {
+        0xffb0..=0xffb9 => char::from_u32('0' as u32 + (ks - 0xffb0)),
+        0xffaa => Some('*'),
+        0xffab => Some('+'),
+        0xffad => Some('-'),
+        0xffae => Some('.'),
+        0xffaf => Some('/'),
+        0x06a4 => Some('є'),
+        0x06a6 => Some('і'),
+        0x06a7 => Some('ї'),
+        0x06ad => Some('ґ'),
+        0x06b0 => Some('№'),
+        0x06b4 => Some('Є'),
+        0x06b6 => Some('І'),
+        0x06b7 => Some('Ї'),
+        0x06bd => Some('Ґ'),
+        0x06c0..=0x06df => CYRILLIC_LOWER[(ks - 0x06c0) as usize],
+        0x06e0..=0x06ff => CYRILLIC_LOWER[(ks - 0x06e0) as usize]
+            .and_then(|c| c.to_uppercase().next()),
+        _ => None,
+    }
+}
+
+/// The X server's keyboard table with every layout group, so the text fields type what the
+/// ACTIVE layout gives (the group is in bits 13-14 of the key event state), not group 1 only.
+struct TypedKeys {
+    min_kc: u8,
+    per: usize,
+    syms: Vec<u32>,
+}
+
+impl TypedKeys {
+    fn from_connection(conn: &RustConnection) -> Self {
+        let min_kc = conn.setup().min_keycode;
+        let count = conn.setup().max_keycode.saturating_sub(min_kc).saturating_add(1);
+        let rep = conn
+            .get_keyboard_mapping(min_kc, count)
+            .ok()
+            .and_then(|c| c.reply().ok());
+        match rep {
+            Some(r) => Self {
+                min_kc,
+                per: usize::from(r.keysyms_per_keycode),
+                syms: r.keysyms,
+            },
+            None => Self {
+                min_kc,
+                per: 0,
+                syms: Vec::new(),
+            },
+        }
+    }
+
+    fn decode(&self, keycode: u8, state: u16) -> Option<char> {
+        if self.per == 0 || keycode < self.min_kc {
+            return None;
+        }
+        let base = usize::from(keycode - self.min_kc) * self.per;
+        let col = |c: usize| -> u32 {
+            if c < self.per {
+                self.syms.get(base + c).copied().unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        let group = usize::from((state >> 13) & 3);
+        let (mut lo, mut hi) = (col(group * 2), col(group * 2 + 1));
+        if lo == 0 && hi == 0 {
+            // A key the active layout leaves empty falls back to the first group (as X does).
+            lo = col(0);
+            hi = col(1);
+        }
+        let shift = state & 1 != 0;
+        let caps = state & 2 != 0;
+        let sym = if shift && hi != 0 { hi } else { lo };
+        let ch = keysym_to_char(sym)?;
+        if caps && ch.is_alphabetic() {
+            // Caps Lock flips the case of letters (Shift+Caps types lower case).
+            let flipped = if shift {
+                ch.to_lowercase().next()
+            } else {
+                ch.to_uppercase().next()
+            };
+            return flipped.or(Some(ch));
+        }
+        Some(ch)
+    }
 }
 
 pub fn run_gui(opts: UiOptions) -> i32 {
@@ -5669,10 +5911,43 @@ pub fn run_gui(opts: UiOptions) -> i32 {
     surf.ensure_size(&conn, ww as u32, wh as u32);
 
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
-    let phys_keys = PhysicalKeys::from_connection(&conn);
+    // XKB-aware connection: the server then reports the active layout group in bits 13-14 of
+    // every key event's state (a core-only client never sees it, and Ukrainian typed as Latin).
+    // An XKB client gets no core MappingNotify: ask for XKB's own keymap events instead, so a
+    // layout added during the session (e.g. "Use the layouts now") reaches the text fields.
+    {
+        use x11rb::protocol::xkb::{self as xkbp, ConnectionExt as _};
+        let xkb_on = conn
+            .xkb_use_extension(1, 0)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.supported)
+            .unwrap_or(false);
+        if xkb_on {
+            let keymap_events = xkbp::EventType::NEW_KEYBOARD_NOTIFY | xkbp::EventType::MAP_NOTIFY;
+            let _ = conn.xkb_select_events(
+                xkbp::ID::USE_CORE_KBD.into(),
+                xkbp::EventType::from(0u16),
+                keymap_events,
+                xkbp::MapPart::KEY_SYMS,
+                xkbp::MapPart::KEY_SYMS,
+                &xkbp::SelectEventsAux::new(),
+            );
+        }
+    }
+    let mut phys_keys = PhysicalKeys::from_connection(&conn);
+    let mut typed_keys = TypedKeys::from_connection(&conn);
 
     let mut st = WizardState::new(&opts, scale);
-    let (tx, rx): (Sender<BgMsg>, Receiver<BgMsg>) = mpsc::channel();
+    let (raw_tx, rx): (Sender<BgMsg>, Receiver<BgMsg>) = mpsc::channel();
+    let (wake_rd, wake_wr) = match wake_pipe() {
+        Some((r, w)) => (Some(r), Some(std::sync::Arc::new(w))),
+        None => (None, None),
+    };
+    let tx = BgTx {
+        tx: raw_tx,
+        wake: wake_wr,
+    };
     let backdrop_side = (ww.max(wh)).clamp(640, 1920);
     spawn_initial_loads(&tx, &st.wp_list, st.backdrop_path.as_deref(), backdrop_side);
 
@@ -5757,6 +6032,10 @@ pub fn run_gui(opts: UiOptions) -> i32 {
 
         if dirty {
             render_wizard(&mut st, &mut surf, &mut text);
+            if let Some(cur) = refresh_hover(&mut st) {
+                cursors.set(&conn, win, cur);
+                render_wizard(&mut st, &mut surf, &mut text);
+            }
             let _ = surf.present(&conn, win, gc, depth);
             let _ = conn.flush();
             dirty = false;
@@ -5787,8 +6066,19 @@ pub fn run_gui(opts: UiOptions) -> i32 {
             break;
         }
 
-        // Wait on X11 fd + signal pipe + IPC listener/client fds with 20ms tick for bg channel
-        let mut pfds = Vec::with_capacity(6);
+        // x11rb may already hold events read off the socket while it waited for a reply
+        // (the fd then stays quiet): take one first so an infinite poll never sleeps on it.
+        let mut first_ev = match conn.poll_for_event() {
+            Ok(ev) => ev,
+            Err(e) => {
+                // The X server went away: quit instead of spinning on a dead socket.
+                eprintln!("{APP}: X11 connection lost: {e}");
+                break;
+            }
+        };
+
+        // Wait on X11 fd + signal pipe + wake pipe + IPC listener/client fds. Idle = no timeout.
+        let mut pfds = Vec::with_capacity(7);
         pfds.push(libc::pollfd {
             fd: x_fd,
             events: libc::POLLIN,
@@ -5805,6 +6095,13 @@ pub fn run_gui(opts: UiOptions) -> i32 {
         } else {
             None
         };
+        if let Some(ref fd) = wake_rd {
+            pfds.push(libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         if let Some(ref srv) = server {
             pfds.push(libc::pollfd {
                 fd: srv.listener_fd(),
@@ -5819,8 +6116,29 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                 });
             }
         }
+        let timeout = if first_ev.is_some() {
+            0
+        } else {
+            loop_timeout_ms(
+                st.busy,
+                opts.shot_path.is_some() && !shot_saved,
+                wake_rd.is_some(),
+            )
+        };
         unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 20);
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
+        }
+        if first_ev.is_none() && (pfds[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+            eprintln!("{APP}: X11 connection closed");
+            break;
+        }
+        if let Some(ref fd) = wake_rd {
+            // Drain the wakeup bytes; the messages themselves are read from `rx` at the top.
+            let mut buf = [0u8; 64];
+            while unsafe {
+                libc::read(fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+            } > 0
+            {}
         }
         if let Some(idx) = sig_idx {
             if (pfds[idx].revents & libc::POLLIN) != 0 {
@@ -5836,7 +6154,10 @@ pub fn run_gui(opts: UiOptions) -> i32 {
 
         // Process X11 events (coalescing MotionNotify to eliminate uncomposited flicker)
         let mut last_motion: Option<(i32, i32)> = None;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = first_ev
+            .take()
+            .or_else(|| conn.poll_for_event().ok().flatten())
+        {
             match ev {
                 Event::Expose(e) => {
                     if e.count == 0 {
@@ -5854,8 +6175,17 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                 }
                 Event::MotionNotify(e) => {
                     last_motion = Some((e.event_x as i32, e.event_y as i32));
+                    st.pointer = last_motion;
+                }
+                Event::MappingNotify(_)
+                | Event::XkbNewKeyboardNotify(_)
+                | Event::XkbMapNotify(_) => {
+                    // Keyboard layouts changed (e.g. a layout added in the session): reload the tables.
+                    phys_keys = PhysicalKeys::from_connection(&conn);
+                    typed_keys = TypedKeys::from_connection(&conn);
                 }
                 Event::LeaveNotify(_) => {
+                    st.pointer = None;
                     if st.hovered.is_some() {
                         st.hovered = None;
                         cursors.set(&conn, win, CursorKind::Arrow);
@@ -5863,13 +6193,39 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                     }
                 }
                 Event::ButtonRelease(e) if e.detail == 1 => {
+                    let mx = e.event_x as i32;
+                    let my = e.event_y as i32;
+                    st.pointer = Some((mx, my));
                     if st.dragging_sb.take().is_some() {
+                        st.pressed = None;
+                        dirty = true;
+                    } else if let Some(act) = release_target(&mut st, mx, my) {
+                        let now = Instant::now();
+                        let dbl = st.last_click_action.as_ref() == Some(&act)
+                            && now.duration_since(st.last_click_time)
+                                < Duration::from_millis(400);
+                        st.last_click_action = Some(act.clone());
+                        st.last_click_time = now;
+                        handle_action(
+                            &mut st,
+                            act,
+                            dbl,
+                            &tx,
+                            &conn,
+                            screen_num,
+                            win,
+                            &mut text,
+                            &mut surf,
+                            gc,
+                            depth,
+                        );
                         dirty = true;
                     }
                 }
                 Event::ButtonPress(e) => {
                     let mx = e.event_x as i32;
                     let my = e.event_y as i32;
+                    st.pointer = Some((mx, my));
                     if let Some(dir) = WheelCoalescer::dir_from_button(e.detail) {
                         let step_px = ((48.0 * scale).round() as i32).max(24);
                         let delta = if dir > 0 { -step_px } else { step_px };
@@ -5901,27 +6257,10 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                             st.kb_combo_open = false;
                             dirty = true;
                         } else if let Some((act, _)) = hit_test(&st, mx, my) {
-                            let now = Instant::now();
-                            let dbl = st.last_click_action.as_ref() == Some(&act)
-                                && now.duration_since(st.last_click_time)
-                                    < Duration::from_millis(400);
-                            st.last_click_action = Some(act.clone());
-                            st.last_click_time = now;
-                            handle_action(
-                                &mut st,
-                                act,
-                                dbl,
-                                &tx,
-                                &conn,
-                                screen_num,
-                                win,
-                                &mut text,
-                                &mut surf,
-                                gc,
-                                depth,
-                            );
-                            dirty = true;
+                            // Acts on the release over the same control (see ButtonRelease).
+                            st.pressed = Some(act);
                         } else {
+                            st.pressed = None;
                             st.kb_combo_open = false;
                             st.focus = FocusField::None;
                             dirty = true;
@@ -5929,8 +6268,16 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                     }
                 }
                 Event::KeyPress(e) => {
-                    let shift = (u16::from(e.state) & 1) != 0;
+                    let state = u16::from(e.state);
+                    let shift = (state & 1) != 0;
                     let ks = phys_keys.shifted_keysym(e.detail, shift);
+                    // The character this key types in the active layout (US, Ukrainian, ...);
+                    // none while Ctrl / Alt / Super is held (shortcuts, layout switch keys).
+                    let typed = if state & (MOD_CONTROL | MOD_ALT | MOD_SUPER) == 0 {
+                        typed_keys.decode(e.detail, state)
+                    } else {
+                        None
+                    };
                     if st.modal.is_some() {
                         match ks {
                             XK_ESCAPE | XK_RETURN | XK_KP_ENTER | XK_SPACE => {
@@ -5956,10 +6303,23 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                         }
                         continue;
                     }
-                    // Esc NEVER closes Welcome (1:1 parity with Python keyPressEvent), only closes dropdown
+                    // Esc NEVER closes Welcome (1:1 parity with Python keyPressEvent): it closes the
+                    // dropdown, else leaves the text field (so Enter goes to Next again).
                     if ks == XK_ESCAPE {
                         if st.kb_combo_open {
                             st.kb_combo_open = false;
+                            dirty = true;
+                        } else if st.focus != FocusField::None {
+                            st.focus = FocusField::None;
+                            dirty = true;
+                        }
+                        continue;
+                    }
+                    // Tab / Shift+Tab move through the page's text fields and out of them.
+                    if ks == XK_TAB || ks == XK_ISO_LEFT_TAB {
+                        if !st.busy {
+                            st.kb_combo_open = false;
+                            st.focus = next_focus(&st, shift || ks == XK_ISO_LEFT_TAB);
                             dirty = true;
                         }
                         continue;
@@ -5975,7 +6335,7 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                                 dirty = true;
                             }
                             _ => {
-                                if let Some(ch) = keysym_to_char(ks) {
+                                if let Some(ch) = typed {
                                     st.net_pass.push(ch);
                                     dirty = true;
                                 }
@@ -6008,7 +6368,7 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                                 }
                             }
                             _ => {
-                                if let Some(ch) = keysym_to_char(ks) {
+                                if let Some(ch) = typed {
                                     st.kb_search.push(ch);
                                     st.rebuild_kb_filter();
                                     dirty = true;
@@ -6021,19 +6381,13 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                                 dirty = true;
                             }
                             _ => {
-                                if let Some(ch) = keysym_to_char(ks) {
+                                if let Some(ch) = typed {
                                     st.kb_test_text.push(ch);
                                     dirty = true;
                                 }
                             }
                         },
                         FocusField::None => match ks {
-                            XK_TAB => {
-                                if st.step == 1 {
-                                    st.focus = FocusField::KbSearch;
-                                    dirty = true;
-                                }
-                            }
                             XK_RETURN | XK_KP_ENTER => {
                                 handle_action(
                                     &mut st,
@@ -6100,6 +6454,8 @@ pub fn run_gui(opts: UiOptions) -> i32 {
     let _ = conn.destroy_window(win);
     let _ = conn.flush();
     if sig_fds[0] >= 0 {
+        // Unhook the handler's fd first so a late signal never writes into a reused fd number.
+        SIGNAL_PIPE_WR.store(-1, Ordering::Relaxed);
         unsafe {
             libc::close(sig_fds[0]);
             libc::close(sig_fds[1]);
@@ -6155,6 +6511,220 @@ mod tests {
         assert!(matches!(st.dragging_sb, Some(ScrollDrag::Body(_))));
     }
 
+    fn hit(x: i32, y: i32, w: i32, h: i32, action: HitAction, enabled: bool) -> HitRegion {
+        HitRegion {
+            rect: Rect::new(x, y, w, h),
+            action,
+            cursor: CursorKind::Pointer,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn test_disabled_controls_answer_nothing_but_cover_what_is_under_them() {
+        let mut st = dummy_wizard(0);
+        st.hits = vec![
+            hit(0, 0, 200, 100, HitAction::NetConnect, true),
+            // Greyed-out password field lying over the Connect area
+            hit(0, 0, 200, 40, HitAction::NetPassInput, false),
+        ];
+        assert_eq!(hit_test(&st, 10, 10), None, "a disabled field must not take focus");
+        assert_eq!(
+            hit_test(&st, 10, 60).map(|(a, _)| a),
+            Some(HitAction::NetConnect)
+        );
+    }
+
+    #[test]
+    fn test_hover_follows_controls_that_moved_under_a_still_pointer() {
+        let mut st = dummy_wizard(2);
+        st.hits = vec![hit(100, 100, 50, 50, HitAction::LookAccent("#b146c2".into()), true)];
+        st.pointer = Some((120, 120));
+        st.hovered = None;
+        assert_eq!(refresh_hover(&mut st), Some(CursorKind::Pointer));
+        assert_eq!(st.hovered, Some(HitAction::LookAccent("#b146c2".into())));
+
+        // Wheel scroll: the swatch moved away, the pointer did not -> hover is dropped
+        st.hits = vec![hit(100, 400, 50, 50, HitAction::LookAccent("#b146c2".into()), true)];
+        assert_eq!(refresh_hover(&mut st), Some(CursorKind::Arrow));
+        assert_eq!(st.hovered, None);
+        assert_eq!(refresh_hover(&mut st), None, "no change -> no extra repaint");
+
+        // Pointer left the window: nothing is hovered
+        st.hovered = Some(HitAction::Next);
+        st.pointer = None;
+        assert_eq!(refresh_hover(&mut st), Some(CursorKind::Arrow));
+        assert_eq!(st.hovered, None);
+
+        // While a scrollbar is dragged the hover is left alone
+        st.hovered = Some(HitAction::BodyScrollbar);
+        st.dragging_sb = Some(ScrollDrag::Body(3));
+        assert_eq!(refresh_hover(&mut st), None);
+        assert_eq!(st.hovered, Some(HitAction::BodyScrollbar));
+    }
+
+    #[test]
+    fn test_click_acts_on_release_over_the_same_control_only() {
+        let mut st = dummy_wizard(1);
+        st.hits = vec![
+            hit(0, 0, 100, 40, HitAction::Next, true),
+            hit(200, 0, 100, 40, HitAction::Back, true),
+        ];
+        st.pressed = Some(HitAction::Next);
+        assert_eq!(release_target(&mut st, 50, 20), Some(HitAction::Next));
+        assert_eq!(st.pressed, None, "the press is used up by its release");
+
+        // Pressed Next, dragged onto Back before letting go: nothing happens
+        st.pressed = Some(HitAction::Next);
+        assert_eq!(release_target(&mut st, 250, 20), None);
+        // ... or onto empty space
+        st.pressed = Some(HitAction::Next);
+        assert_eq!(release_target(&mut st, 150, 300), None);
+        // A release with no press (e.g. after a scrollbar drag) does nothing
+        assert_eq!(release_target(&mut st, 50, 20), None);
+    }
+
+    #[test]
+    fn test_tab_moves_through_text_fields_and_out_again() {
+        let mut st = dummy_wizard(1);
+        st.step = 1;
+        st.focus = FocusField::None;
+        st.focus = next_focus(&st, false);
+        assert_eq!(st.focus, FocusField::KbSearch);
+        st.focus = next_focus(&st, false);
+        assert_eq!(st.focus, FocusField::KbTest);
+        st.focus = next_focus(&st, false);
+        assert_eq!(st.focus, FocusField::None, "Tab leaves the test field (Enter = Next again)");
+        st.focus = next_focus(&st, true);
+        assert_eq!(st.focus, FocusField::KbTest, "Shift+Tab goes backwards");
+
+        // Internet page: only a secured, not connected network has a password field
+        st.step = 0;
+        st.focus = FocusField::None;
+        st.net_state = Some(NetworkState {
+            available: true,
+            online: Some(false),
+            state: "disconnected".into(),
+            connectivity: "none".into(),
+            wifi_available: true,
+            wifi_enabled: true,
+            networks: vec![
+                network::WifiNetwork {
+                    in_use: false,
+                    ssid: "Home".into(),
+                    signal: 90,
+                    security: "WPA2".into(),
+                },
+                network::WifiNetwork {
+                    in_use: false,
+                    ssid: "Cafe".into(),
+                    signal: 60,
+                    security: "".into(),
+                },
+            ],
+            network_app: false,
+            error: None,
+        });
+        st.net_selected_idx = Some(0);
+        assert_eq!(next_focus(&st, false), FocusField::NetPass);
+        st.net_selected_idx = Some(1);
+        assert_eq!(next_focus(&st, false), FocusField::None);
+
+        // Pages without text fields keep the focus out of them
+        st.step = 2;
+        st.focus = FocusField::None;
+        assert_eq!(next_focus(&st, false), FocusField::None);
+    }
+
+    #[test]
+    fn test_wifi_password_is_not_carried_to_another_network() {
+        let mut st = dummy_wizard(0);
+        st.net_selected_idx = Some(0);
+        st.net_pass = "home-secret".into();
+        st.focus = FocusField::NetPass;
+        select_net_row(&mut st, 0);
+        assert_eq!(st.net_pass, "home-secret", "same network keeps what was typed");
+        select_net_row(&mut st, 2);
+        assert_eq!(st.net_selected_idx, Some(2));
+        assert!(st.net_pass.is_empty(), "the password must never go to another network");
+        assert_eq!(st.focus, FocusField::None);
+    }
+
+    #[test]
+    fn test_keysyms_type_ukrainian_latin1_and_keypad() {
+        assert_eq!(keysym_to_char(0x61), Some('a'));
+        assert_eq!(keysym_to_char(0xe9), Some('é'));
+        assert_eq!(keysym_to_char(0x06c1), Some('а'));
+        assert_eq!(keysym_to_char(0x06e1), Some('А'));
+        assert_eq!(keysym_to_char(0x06d7), Some('в'));
+        assert_eq!(keysym_to_char(0x06a4), Some('є'));
+        assert_eq!(keysym_to_char(0x06b4), Some('Є'));
+        assert_eq!(keysym_to_char(0x06a6), Some('і'));
+        assert_eq!(keysym_to_char(0x06a7), Some('ї'));
+        assert_eq!(keysym_to_char(0x06ad), Some('ґ'));
+        assert_eq!(keysym_to_char(0x06b0), Some('№'));
+        assert_eq!(keysym_to_char(0x0100_02bc), Some('\u{2bc}'));
+        assert_eq!(keysym_to_char(0xffb5), Some('5'));
+        assert_eq!(keysym_to_char(0xff0d), None, "Return types nothing");
+        assert_eq!(keysym_to_char(0xff08), None, "BackSpace types nothing");
+        // Only the Ukrainian alphabet is mapped from the legacy Cyrillic block
+        for ks in 0x06c0u32..=0x06ff {
+            if let Some(c) = keysym_to_char(ks) {
+                let lower = c.to_lowercase().next().unwrap();
+                assert!(
+                    "абвгґдеєжзиіїйклмнопрстуфхцчшщьюя".contains(lower),
+                    "{ks:#x} -> {c} is not a Ukrainian letter"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_typed_keys_follow_the_active_layout_group() {
+        // keycode 40: d D Cyrillic_ve Cyrillic_VE ; keycode 41: f F (no second group)
+        let tk = TypedKeys {
+            min_kc: 40,
+            per: 4,
+            syms: vec![0x64, 0x44, 0x06d7, 0x06f7, 0x66, 0x46, 0, 0],
+        };
+        let g1: u16 = 1 << 13;
+        assert_eq!(tk.decode(40, 0), Some('d'));
+        assert_eq!(tk.decode(40, 1), Some('D'));
+        assert_eq!(tk.decode(40, g1), Some('в'), "second layout (Ukrainian) types Cyrillic");
+        assert_eq!(tk.decode(40, g1 | 1), Some('В'));
+        assert_eq!(tk.decode(40, g1 | 2), Some('В'), "Caps Lock");
+        assert_eq!(tk.decode(40, g1 | 2 | 1), Some('в'), "Shift + Caps Lock");
+        assert_eq!(tk.decode(41, g1), Some('f'), "empty group falls back to the first one");
+        assert_eq!(tk.decode(39, 0), None, "below the keymap");
+        assert_eq!(tk.decode(60, 0), None, "past the keymap");
+    }
+
+    #[test]
+    fn test_done_page_tool_note_is_scrolled_into_view() {
+        let mut st = dummy_wizard(IDX_DONE);
+        assert!(!st.reveal_body_end);
+        note_tool_result(&mut st, "Audio Center", json!({ "ok": false, "error": "not installed" }));
+        assert!(st.reveal_body_end);
+        assert_eq!(
+            st.done_tool_note,
+            Some(("not installed".to_string(), "warn".to_string()))
+        );
+        note_tool_result(&mut st, "Audio Center", json!({ "ok": true }));
+        assert_eq!(
+            st.done_tool_note,
+            Some(("Audio Center is open.".to_string(), "good".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_flagship_tool_texts_carry_no_third_party_brand() {
+        for t in FLAGSHIP_TOOLS {
+            for txt in [t.title, t.badge, t.desc] {
+                assert!(!txt.to_ascii_lowercase().contains("google"), "{txt}");
+            }
+        }
+    }
+
     #[test]
     fn test_kblist_and_modal_scrollbar_drag() {
         let mut st = dummy_wizard(1);
@@ -6181,5 +6751,48 @@ mod tests {
         assert!(try_press_scrollbar(&mut st, m_sb.hit_x + 1, 420));
         assert!(st.modal.as_ref().unwrap().scroll_y > 250);
         assert!(matches!(st.dragging_sb, Some(ScrollDrag::Modal(_))));
+    }
+
+    #[test]
+    fn test_idle_loop_blocks_without_timeout() {
+        // Idle: block forever (0 wakeups / 0.00 % CPU).
+        assert_eq!(loop_timeout_ms(false, false, true), -1);
+        // Progress animation, a pending --shot deadline, or no wake pipe: keep the tick.
+        assert_eq!(loop_timeout_ms(true, false, true), 20);
+        assert_eq!(loop_timeout_ms(false, true, true), 20);
+        assert_eq!(loop_timeout_ms(false, false, false), 20);
+    }
+
+    #[test]
+    fn test_background_send_wakes_a_blocked_poll() {
+        let (rd, wr) = wake_pipe().expect("pipe");
+        let (raw_tx, rx) = mpsc::channel();
+        let tx = BgTx {
+            tx: raw_tx,
+            wake: Some(std::sync::Arc::new(wr)),
+        };
+        let worker = tx.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = worker.send(BgMsg::WorkNote("done".into()));
+        });
+        let mut pfd = libc::pollfd {
+            fd: rd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Generous upper bound; the wake must arrive long before it.
+        let n = unsafe { libc::poll(&mut pfd, 1, 5000) };
+        assert_eq!(n, 1);
+        assert!(pfd.revents & libc::POLLIN != 0);
+        assert!(matches!(rx.try_recv(), Ok(BgMsg::WorkNote(ref s)) if s == "done"));
+        h.join().unwrap();
+
+        // Many sends with nobody draining: the non-blocking pipe fills up but send never blocks.
+        for _ in 0..100_000 {
+            let _ = tx.send(BgMsg::WorkNote(String::new()));
+        }
+        drop(rx);
+        assert!(tx.send(BgMsg::WorkNote(String::new())).is_err());
     }
 }

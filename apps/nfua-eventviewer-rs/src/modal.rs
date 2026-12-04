@@ -4,7 +4,6 @@
 //! - `show_log_properties` (Log path, disk size, file count, modified/oldest, event count, max use)
 //! - `show_filter_dialog` (Time range, Critical/Error/Warning/Info checkboxes, Event IDs, Keywords, Clear/OK/Cancel)
 
-use std::time::Duration;
 
 use nfua_common_rs::dialogs::{self, AboutInfo};
 use nfua_common_rs::modern_ui::{
@@ -29,6 +28,36 @@ use crate::ui::{AppState, DetailsTab, DetailsView, Rect, UI_LPX, MONO_LPX};
 const XK_BACKSPACE: u32 = 0xff08;
 
 #[inline]
+/// Character typed into a dialog field. Free-text fields (`layout_aware`) follow the active
+/// XKB layout (Ukrainian, Caps Lock, AltGr); Event ID / unit fields keep the layout-independent
+/// printable ASCII keysym so `1,3,5-99` types the same on every layout.
+fn field_char(conn: &RustConnection, k: &x11rb::protocol::xproto::KeyPressEvent, ks: u32, layout_aware: bool) -> Option<char> {
+    if u16::from(k.state) & u16::from(x11rb::protocol::xproto::KeyButMask::CONTROL) != 0 {
+        return None;
+    }
+    if layout_aware {
+        crate::typing::typed_char(conn, k.detail, k.state)
+    } else if (0x20..=0x7e).contains(&ks) {
+        char::from_u32(ks)
+    } else {
+        None
+    }
+}
+
+/// Block until the X connection is readable or `timeout_ms` passes (replaces a fixed sleep:
+/// input wakes the dialog at once, and an idle dialog wakes only a few times per second).
+fn wait_x(conn: &RustConnection, timeout_ms: i32) {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd { fd: conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd on the stack.
+    unsafe {
+        libc::poll(&mut pfd, 1, timeout_ms);
+    }
+}
+
+/// Upper bound of one idle dialog wait.
+const MODAL_IDLE_WAIT_MS: i32 = 250;
+
 fn spx(v: i32, scale: f32) -> i32 {
     ((v as f32) * scale).round() as i32
 }
@@ -412,7 +441,11 @@ pub fn show_log_properties(
             let _ = surf.present(conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
         }
-        std::thread::sleep(Duration::from_millis(10));
+        // A frame's `present()` syncs, which can pull new events into the client queue:
+        // drain again before blocking on the socket.
+        if !need_paint {
+            wait_x(conn, MODAL_IDLE_WAIT_MS);
+        }
     }
 
     surf.release(conn);
@@ -441,7 +474,7 @@ pub fn show_event_properties(
     let w = spx(660, sc) as u32;
     let h = spx(540, sc) as u32;
     let init_title = {
-        let idx = state.current_event_idx().unwrap();
+        let Some(idx) = state.current_event_idx() else { return };
         format!(
             "Event Properties - Event {}, {}",
             state.store.events[idx].eid,
@@ -598,7 +631,7 @@ pub fn show_event_properties(
                     ("Logged:", journal::format_time(ev.rt_usec)),
                     ("Task Category:", journal::category_name(ev.cat).to_string()),
                     ("Keywords:", state.store.keywords_str(idx, log_kind)),
-                    ("Computer:", journal::local_hostname()),
+                    ("Computer:", state.store.host_display(idx)),
                     ("Boot:", state.store.boot(idx).chars().take(12).collect()),
                     ("Message ID:", ev.message_id.clone()),
                 ];
@@ -748,7 +781,11 @@ pub fn show_event_properties(
             let _ = surf.present(conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
         }
-        std::thread::sleep(Duration::from_millis(10));
+        // A frame's `present()` syncs, which can pull new events into the client queue:
+        // drain again before blocking on the socket.
+        if !need_paint {
+            wait_x(conn, MODAL_IDLE_WAIT_MS);
+        }
     }
 
     surf.release(conn);
@@ -998,16 +1035,14 @@ pub fn show_filter_dialog(
                         }
                         err_msg = None;
                         need_paint = true;
-                    } else if (0x20..=0x7e).contains(&ks) {
-                        if let Some(ch) = char::from_u32(ks) {
-                            if focus_field == 0 {
-                                flt.ids_text.push(ch);
-                            } else {
-                                flt.search.push(ch);
-                            }
-                            err_msg = None;
-                            need_paint = true;
+                    } else if let Some(ch) = field_char(conn, &k, ks, focus_field != 0) {
+                        if focus_field == 0 {
+                            flt.ids_text.push(ch);
+                        } else {
+                            flt.search.push(ch);
                         }
+                        err_msg = None;
+                        need_paint = true;
                     }
                 }
                 _ => {}
@@ -1018,7 +1053,11 @@ pub fn show_filter_dialog(
             let _ = surf.present(conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
         }
-        std::thread::sleep(Duration::from_millis(10));
+        // A frame's `present()` syncs, which can pull new events into the client queue:
+        // drain again before blocking on the socket.
+        if !need_paint {
+            wait_x(conn, MODAL_IDLE_WAIT_MS);
+        }
     }
 
     surf.release(conn);
@@ -1358,17 +1397,17 @@ pub fn show_custom_view_dialog(
                         }
                         err_msg = None;
                         need_paint = true;
-                    } else if (0x20..=0x7e).contains(&ks) {
-                        if let Some(ch) = char::from_u32(ks) {
-                            match focus_field {
-                                0 => name.push(ch),
-                                1 => units_text.push(ch),
-                                2 => flt.ids_text.push(ch),
-                                _ => flt.search.push(ch),
-                            }
-                            err_msg = None;
-                            need_paint = true;
+                    } else if let Some(ch) =
+                        field_char(conn, &k, ks, focus_field == 0 || focus_field == 3)
+                    {
+                        match focus_field {
+                            0 => name.push(ch),
+                            1 => units_text.push(ch),
+                            2 => flt.ids_text.push(ch),
+                            _ => flt.search.push(ch),
                         }
+                        err_msg = None;
+                        need_paint = true;
                     }
                 }
                 _ => {}
@@ -1389,7 +1428,11 @@ pub fn show_custom_view_dialog(
             let _ = surf.present(conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
         }
-        std::thread::sleep(Duration::from_millis(10));
+        // A frame's `present()` syncs, which can pull new events into the client queue:
+        // drain again before blocking on the socket.
+        if !need_paint {
+            wait_x(conn, MODAL_IDLE_WAIT_MS);
+        }
     }
 
     surf.release(conn);
@@ -1535,11 +1578,9 @@ pub fn show_path_input_dialog(
                     } else if ks == XK_BACKSPACE {
                         path_text.pop();
                         need_paint = true;
-                    } else if (0x20..=0x7e).contains(&ks) {
-                        if let Some(ch) = char::from_u32(ks) {
-                            path_text.push(ch);
-                            need_paint = true;
-                        }
+                    } else if let Some(ch) = field_char(conn, &k, ks, true) {
+                        path_text.push(ch);
+                        need_paint = true;
                     }
                 }
                 _ => {}
@@ -1550,7 +1591,11 @@ pub fn show_path_input_dialog(
             let _ = surf.present(conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
         }
-        std::thread::sleep(Duration::from_millis(10));
+        // A frame's `present()` syncs, which can pull new events into the client queue:
+        // drain again before blocking on the socket.
+        if !need_paint {
+            wait_x(conn, MODAL_IDLE_WAIT_MS);
+        }
     }
 
     surf.release(conn);

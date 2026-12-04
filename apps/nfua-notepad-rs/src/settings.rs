@@ -384,10 +384,15 @@ impl NotepadSettings {
     }
 
     pub fn effective_dark(&self) -> bool {
+        self.dark_for(&theme::current_theme())
+    }
+
+    /// Dark mode for this settings' theme preference against an already-read shell theme.
+    pub fn dark_for(&self, th: &theme::ThemeSnapshot) -> bool {
         match self.theme.as_str() {
             "dark" => true,
             "light" => false,
-            _ => theme::current_theme().apps_mode != ThemeMode::Light,
+            _ => th.apps_mode != ThemeMode::Light,
         }
     }
 

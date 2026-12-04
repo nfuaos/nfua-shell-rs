@@ -273,16 +273,161 @@ pub fn wrap_text(
             } else {
                 format!("{cur} {word}")
             };
-            if !cur.is_empty() && text.measure_width(&cand, lpx, scale, role) > max_w {
-                out.push(cur);
-                cur = word.to_string();
-            } else {
+            if text.measure_width(&cand, lpx, scale, role) <= max_w {
                 cur = cand;
+                continue;
             }
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            // A single word wider than the line (a long unit / drop-in path) is split so it
+            // never runs past the right edge; prefer breaking right after a '/'.
+            let mut rest = word.to_string();
+            while max_w > 0 && text.measure_width(&rest, lpx, scale, role) > max_w {
+                let chars: Vec<(usize, char)> = rest.char_indices().collect();
+                let mut fit = 0usize; // byte index where the fitting prefix ends
+                for (i, (bi, ch)) in chars.iter().enumerate() {
+                    let end = bi + ch.len_utf8();
+                    if i > 0 && text.measure_width(&rest[..end], lpx, scale, role) > max_w {
+                        break;
+                    }
+                    fit = end;
+                }
+                let cut = rest[..fit]
+                    .rfind('/')
+                    .map(|p| p + 1)
+                    .filter(|&p| p >= fit / 2 && p < rest.len())
+                    .unwrap_or(fit);
+                if cut == 0 || cut >= rest.len() {
+                    break;
+                }
+                out.push(rest[..cut].to_string());
+                rest = rest[cut..].to_string();
+            }
+            cur = rest;
         }
         if !cur.is_empty() {
             out.push(cur);
         }
     }
     out
+}
+
+/// Keep at most `max` wrapped lines; anything past them is folded into the last kept line so
+/// an ellipsizing draw shows "…" instead of silently dropping the overflow.
+pub fn clamp_lines(mut lines: Vec<String>, max: usize) -> Vec<String> {
+    if max == 0 {
+        return Vec::new();
+    }
+    if lines.len() > max {
+        let rest: Vec<String> = lines.split_off(max);
+        let last = lines.last_mut().expect("max > 0");
+        for piece in rest {
+            if !(last.ends_with('/') || last.is_empty()) {
+                last.push(' ');
+            }
+            last.push_str(&piece);
+        }
+    }
+    lines
+}
+
+/// Pixel rows `[y, y + h)` × columns `[x, x + w)` saved from a surface, so content drawn
+/// past a viewport edge can be wiped by restoring them (the surface has no clip rect).
+pub struct PixelBand {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    data: Vec<u8>,
+}
+
+pub fn save_band(surf: &ShmSurface, x: i32, y: i32, w: i32, h: i32) -> Option<PixelBand> {
+    let (bw, bh) = (surf.width() as i32, surf.height() as i32);
+    let (x0, y0) = (x.clamp(0, bw), y.clamp(0, bh));
+    let (x1, y1) = ((x + w).clamp(0, bw), (y + h).clamp(0, bh));
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let (x, y, w, h) = (x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize);
+    let stride = bw as usize * 4;
+    let px = surf.pixels();
+    if px.len() < (y + h) * stride {
+        return None;
+    }
+    let mut data = Vec::with_capacity(w * h * 4);
+    for row in y..y + h {
+        let off = row * stride + x * 4;
+        data.extend_from_slice(&px[off..off + w * 4]);
+    }
+    Some(PixelBand { x, y, w, h, data })
+}
+
+pub fn restore_band(surf: &mut ShmSurface, band: &PixelBand) {
+    let stride = surf.width() as usize * 4;
+    let px = surf.pixels_mut();
+    if px.len() < (band.y + band.h) * stride {
+        return;
+    }
+    let rb = band.w * 4;
+    for i in 0..band.h {
+        let off = (band.y + i) * stride + band.x * 4;
+        px[off..off + rb].copy_from_slice(&band.data[i * rb..(i + 1) * rb]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_word_is_split_to_fit_and_prefers_slash_breaks() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let path = "/tmp/some/very/long/home/folder/.config/systemd/user/example-agent.service.d/90-nfua-services.conf";
+        let note = format!("Apply writes these settings to {path} (a drop-in).");
+        let max_w = 260;
+        let lines = wrap_text(&mut text, &note, max_w, 11.0, 1.0, FontRole::UiRegular);
+        assert!(lines.len() > 2);
+        for l in &lines {
+            assert!(
+                text.measure_width(l, 11.0, 1.0, FontRole::UiRegular) <= max_w,
+                "line wider than the box: {l:?}"
+            );
+        }
+        // Nothing is lost: joining the path pieces gives the path back.
+        let joined: String = lines.concat();
+        assert!(joined.replace(' ', "").contains(&path.replace(' ', "")));
+        // Path pieces break right after a '/' where possible.
+        assert!(lines.iter().filter(|l| l.contains('/')).any(|l| l.ends_with('/')));
+        // Folding the overflow keeps the full text on the last line (for "…").
+        let two = clamp_lines(lines.clone(), 2);
+        assert_eq!(two.len(), 2);
+        assert!(two[1].len() > lines[1].len());
+        assert!(two[1].ends_with("(a drop-in)."));
+        assert_eq!(clamp_lines(vec!["a".into()], 2), ["a"]);
+        assert!(clamp_lines(vec!["a".into()], 0).is_empty());
+        // Short text is unchanged.
+        assert_eq!(
+            wrap_text(&mut text, "two words", 400, 11.0, 1.0, FontRole::UiRegular),
+            ["two words"]
+        );
+    }
+
+    #[test]
+    fn band_save_restore_round_trips_and_clamps() {
+        let mut surf = ShmSurface::new_offscreen(40, 30);
+        surf.fill_rect(0, 0, 40, 30, (10, 20, 30));
+        let band = save_band(&surf, 5, -4, 20, 10).expect("band inside surface");
+        surf.fill_rect(0, 0, 40, 30, (200, 0, 0));
+        restore_band(&mut surf, &band);
+        let px = surf.pixels();
+        let at = |x: usize, y: usize| &px[(y * 40 + x) * 4..(y * 40 + x) * 4 + 3];
+        assert_eq!(at(5, 0), [30, 20, 10]); // BGR(A)
+        assert_eq!(at(24, 5), [30, 20, 10]);
+        assert_eq!(at(25, 5), [0, 0, 200]); // outside the band: untouched
+        assert_eq!(at(5, 6), [0, 0, 200]);
+        assert!(save_band(&surf, 50, 0, 10, 10).is_none());
+    }
 }

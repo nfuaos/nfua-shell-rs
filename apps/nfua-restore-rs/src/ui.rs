@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -25,21 +25,22 @@ use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::paths as common_paths;
-use nfua_common_rs::scrollbar::VScrollbar;
+use nfua_common_rs::scrollbar::{clamp_len, VScrollbar};
 use nfua_common_rs::session;
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT,
     XK_RETURN, XK_RIGHT, XK_SPACE, XK_TAB, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
-use nfua_common_rs::theme::ThemeCache;
+use nfua_common_rs::theme::{self, ThemeCache};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask};
+use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
@@ -269,6 +270,13 @@ pub struct AppState {
     // Scan state
     pub scan_report: Option<ScanReport>,
     pub scan_scroll: [usize; 3],
+    /// Body rectangles of the three scan tables from the last render (wheel targets).
+    pub scan_tables: Vec<(usize, Rect)>,
+    /// Rows the wizard list showed at the last render (keyboard scroll-into-view).
+    pub wizard_vis_rows: usize,
+    /// Physical height the current page needs to show everything without overlap
+    /// (0 = no requirement); the event loop grows the window to it.
+    pub content_min_h: i32,
 
     // Interaction state
     pub(crate) hits: Vec<HitRegion>,
@@ -283,6 +291,8 @@ pub struct AppState {
     pub(crate) overlay: OverlayModal,
     pub(crate) worker_rx: Option<Receiver<WorkerEvent>>,
     pub worker_busy: bool,
+    /// AltGr modifier mask of the live server (for `ґ` on AltGr+г).
+    pub level3_mask: u16,
     pub quit: bool,
     pub force_light: Option<bool>,
 }
@@ -333,6 +343,9 @@ impl AppState {
             cfg_focus_spin: None,
             scan_report: None,
             scan_scroll: [0, 0, 0],
+            scan_tables: Vec::new(),
+            wizard_vis_rows: 1,
+            content_min_h: 0,
             hits: Vec::new(),
             hovered: None,
             pressed: None,
@@ -345,6 +358,7 @@ impl AppState {
             overlay: OverlayModal::None,
             worker_rx: None,
             worker_busy: false,
+            level3_mask: nfua_common_rs::xkb::DEFAULT_LEVEL3_MASK,
             quit: false,
             force_light,
         };
@@ -565,6 +579,35 @@ impl AppState {
         }
     }
 
+    /// Scroll the wizard list so the selected row is inside the visible rows.
+    pub fn ensure_wizard_selection_visible(&mut self) {
+        let Some(sel) = self.wizard_selected else { return };
+        let vis = self.wizard_vis_rows.max(1);
+        if sel < self.wizard_scroll {
+            self.wizard_scroll = sel;
+        } else if sel >= self.wizard_scroll + vis {
+            self.wizard_scroll = sel + 1 - vis;
+        }
+    }
+
+    /// Wheel over one of the scan tables: scroll that table by one row, within its range.
+    pub fn scan_wheel(&mut self, px: i32, py: i32, dir: i32) -> bool {
+        let Some(&(si, _)) = self.scan_tables.iter().find(|(_, r)| r.contains(px, py)) else {
+            return false;
+        };
+        let max = self
+            .sbs
+            .iter()
+            .find(|(t, _)| *t == SbTarget::Scan(si))
+            .map(|(_, sb)| sb.max_scroll.max(0) as usize)
+            .unwrap_or(0);
+        let cur = self.scan_scroll[si].min(max);
+        let next = if dir > 0 { cur.saturating_sub(1) } else { (cur + 1).min(max) };
+        let changed = next != self.scan_scroll[si];
+        self.scan_scroll[si] = next;
+        changed
+    }
+
     pub fn is_overlay_active(&self) -> bool {
         !matches!(self.overlay, OverlayModal::None)
     }
@@ -640,6 +683,8 @@ pub fn render_app(
 ) {
     state.hits.clear();
     state.sbs.clear();
+    state.scan_tables.clear();
+    state.content_min_h = 0;
     surf.clear(pal.dialog);
 
     match state.view {
@@ -1311,6 +1356,7 @@ fn render_wizard_table(
         );
     }
 
+    state.wizard_vis_rows = vis_rows;
     // Clamp scroll
     let max_scroll = pts_len.saturating_sub(vis_rows);
     if state.wizard_scroll > max_scroll {
@@ -1525,8 +1571,9 @@ fn render_create(
         None
     });
 
+    let mut text_end = cy;
     if let Some(w_str) = why {
-        widgets::draw_wrapped(
+        text_end = widgets::draw_wrapped(
             surf,
             text,
             m,
@@ -1544,6 +1591,8 @@ fn render_create(
     let btn_w = widgets::spx(92, scale);
     let gap = widgets::spx(7, scale);
     let by = h - m - btn_h;
+    // The reason text must end above the button row (it ran under Create / Cancel).
+    state.content_min_h = text_end + widgets::spx(8, scale) + btn_h + m;
 
     if show_cfg {
         push_btn(
@@ -1600,6 +1649,17 @@ fn render_create(
         None,
         scale,
     );
+}
+
+/// The dim note above Configure's OK / Cancel / Apply row ("" when there is none).
+fn configure_note(state: &AppState) -> &'static str {
+    if let Some(w_str) = state.mutation_refusal() {
+        w_str
+    } else if !state.cfg_enabled && !state.points.is_empty() {
+        "Turning protection off keeps the existing points; delete them with Delete all."
+    } else {
+        ""
+    }
 }
 
 fn render_configure(
@@ -1899,10 +1959,19 @@ fn render_configure(
     // GroupBox 3: Restore points (4 columns)
     let btn_h = widgets::spx(24, scale);
     let bottom_strip_y = h - m - btn_h;
-    let note_h = widgets::spx(20, scale);
+    let note_txt = configure_note(state);
+    // Measured: the two-line automation / helper note ran under the OK button.
+    let note_h = if note_txt.is_empty() {
+        widgets::spx(20, scale)
+    } else {
+        widgets::measure_wrapped_height(text, content_w, note_txt, SMALL_LPX, scale, FontRole::UiRegular)
+            .max(widgets::spx(20, scale))
+    };
     let note_y = bottom_strip_y - widgets::spx(8, scale) - note_h;
     let g3_y = g2.y + g2.h + widgets::spx(8, scale);
-    let g3_h = (note_y - g3_y - widgets::spx(4, scale)).max(widgets::spx(160, scale));
+    let g3_min_h = widgets::spx(160, scale);
+    state.content_min_h = g3_y + g3_min_h + widgets::spx(4, scale) + (h - note_y);
+    let g3_h = (note_y - g3_y - widgets::spx(4, scale)).max(g3_min_h);
     let g3 = Rect::new(m, g3_y, content_w, g3_h);
     widgets::draw_groupbox(surf, text, pal, g3, "Restore points", scale);
 
@@ -1980,13 +2049,6 @@ fn render_configure(
     );
 
     // Dim note line
-    let note_txt = if let Some(w_str) = why {
-        w_str
-    } else if !state.cfg_enabled && !state.points.is_empty() {
-        "Turning protection off keeps the existing points; delete them with Delete all."
-    } else {
-        ""
-    };
     if !note_txt.is_empty() {
         widgets::draw_wrapped(
             surf,
@@ -2308,11 +2370,42 @@ fn render_scan(
     let btn_h = widgets::spx(24, scale);
     let btn_w = widgets::spx(86, scale);
     let close_y = h - m - btn_h;
-    let footer_h = widgets::spx(88, scale);
+
+    let k_list = if rep.kernels_then.is_empty() {
+        "none found".into()
+    } else {
+        rep.kernels_then.join(", ")
+    };
+    let k_line = format!("Kernels in the point: {k_list}.  {}", rep.boot_loader);
+    let notes = scan_display_notes(&rep.notes);
+    // Footer height from the measured text (a fixed height cut off the warnings).
+    let mut footer_h = widgets::measure_wrapped_height(
+        text,
+        content_w,
+        &k_line,
+        UI_LPX,
+        scale,
+        FontRole::UiRegular,
+    ) + widgets::spx(4, scale);
+    for note in &notes {
+        footer_h += widgets::measure_wrapped_height(
+            text,
+            content_w,
+            note,
+            UI_LPX,
+            scale,
+            FontRole::UiRegular,
+        ) + widgets::spx(2, scale);
+    }
     let footer_y = close_y - widgets::spx(6, scale) - footer_h;
 
-    let total_groups_h = (footer_y - cy - widgets::spx(8, scale)).max(widgets::spx(240, scale));
     let group_gap = widgets::spx(8, scale);
+    // Each table keeps at least Qt's 90 px minimum (header + a few rows); a shorter
+    // window is grown by the event loop instead of squashing every table to one row.
+    let min_group_h = widgets::spx(SCAN_TABLE_MIN_LPX + 30, scale);
+    let need_groups_h = min_group_h * 3 + group_gap * 2;
+    state.content_min_h = cy + widgets::spx(8, scale) + need_groups_h + (h - footer_y);
+    let total_groups_h = (footer_y - cy - widgets::spx(8, scale)).max(need_groups_h);
     let group_h = (total_groups_h - group_gap * 2) / 3;
 
     let empty = data::PkgDiff::default();
@@ -2355,6 +2448,10 @@ fn render_scan(
             g.w - pad * 2,
             g.h - widgets::spx(30, scale),
         );
+        let hdr_h = widgets::spx(20, scale);
+        state
+            .scan_tables
+            .push((si, Rect::new(tb.x, tb.y + hdr_h, tb.w, (tb.h - hdr_h).max(1))));
         let tgt = SbTarget::Scan(si);
         let is_drag = matches!(state.sb_drag, Some((t, _)) if t == tgt);
         let is_hov = state.sb_hover == Some(tgt);
@@ -2376,12 +2473,6 @@ fn render_scan(
         cy += group_h + group_gap;
     }
 
-    let k_list = if rep.kernels_then.is_empty() {
-        "none found".into()
-    } else {
-        rep.kernels_then.join(", ")
-    };
-    let k_line = format!("Kernels in the point: {k_list}.  {}", rep.boot_loader);
     let mut fy = footer_y;
     fy = widgets::draw_wrapped(
         surf,
@@ -2396,7 +2487,7 @@ fn render_scan(
         pal.text,
     );
     fy += widgets::spx(4, scale);
-    for note in rep.notes.iter().take(2) {
+    for note in notes {
         fy = widgets::draw_wrapped(
             surf,
             text,
@@ -2429,7 +2520,22 @@ fn render_scan(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Minimum logical height of one scan table (Qt's `setMinimumHeight(90)`).
+const SCAN_TABLE_MIN_LPX: i32 = 90;
+
+/// Notes shown under the scan tables: the two general ones, then every situational
+/// warning (kernel not in the point, unreadable package list, nested subvolumes). Notes
+/// 3 and 4 (restarts twice / undo point) are already said on the confirm page; the
+/// situational ones after them were never shown in the window before.
+pub(crate) fn scan_display_notes(notes: &[String]) -> Vec<&str> {
+    notes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i < 2 || *i >= 4)
+        .map(|(_, n)| n.as_str())
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_scan_table(
     surf: &mut ShmSurface,
@@ -2908,8 +3014,13 @@ fn render_overlay_modal(
                         FontRole::UiRegular,
                     )
             });
-            let mh = (pad * 3 + widgets::spx(48, scale) + body_h.max(ic_sz) + det_h)
-                .clamp(widgets::spx(130, scale), bh - widgets::spx(32, scale));
+            // clamp_len: a window shorter than the 130 px minimum (tiny WM resize) must
+            // never panic with `min > max`.
+            let mh = clamp_len(
+                pad * 3 + widgets::spx(48, scale) + body_h.max(ic_sz) + det_h,
+                widgets::spx(130, scale),
+                bh - widgets::spx(32, scale),
+            );
             let mx = (bw - mw) / 2;
             let my = (bh - mh) / 2;
 
@@ -3067,8 +3178,116 @@ fn wait_for_display(is_after_sign_in: bool) -> Result<(RustConnection, usize), i
 // Main GUI Entrypoint + X11 Event Loop
 // ---------------------------------------------------------------------------
 
+/// Timed theme re-check, used only when inotify is unavailable.
+const THEME_FALLBACK_POLL: Duration = Duration::from_millis(500);
+/// Text caret blink half-period (Qt's default flash time is 1060 ms).
+const CARET_BLINK: Duration = Duration::from_millis(530);
+/// Result / progress check while a helper job runs on the worker thread.
+const WORKER_POLL: Duration = Duration::from_millis(25);
+
+/// Milliseconds for poll(2), rounded up so a sub-millisecond remainder never spins at 0 ms.
+fn poll_timeout_ms(d: Duration) -> i32 {
+    let ms = d.as_micros().div_ceil(1000).max(1);
+    i32::try_from(ms).unwrap_or(i32::MAX)
+}
+
+/// poll(2) timeout for the event loop: `-1` (sleep until input) unless a worker job runs,
+/// the caret blinks, or the theme has to be re-checked by time.
+fn loop_timeout_ms(worker_busy: bool, caret_in: Option<Duration>, theme_in: Option<Duration>) -> i32 {
+    [worker_busy.then_some(WORKER_POLL), caret_in, theme_in]
+        .into_iter()
+        .flatten()
+        .min()
+        .map_or(-1, poll_timeout_ms)
+}
+
+/// Block until one of `fds` is readable (or hung up) or `timeout_ms` passes (-1 = no timeout).
+/// EINTR and errors just return: the caller re-checks everything on every pass.
+fn wait_readable(fds: &[RawFd], timeout_ms: i32) {
+    let mut pfds: Vec<libc::pollfd> = fds
+        .iter()
+        .filter(|&&fd| fd >= 0)
+        .map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+        .collect();
+    // SAFETY: `pfds` is a valid, initialised array of `pfds.len()` pollfd entries.
+    unsafe {
+        libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+    }
+}
+
+/// SIGTERM / SIGINT / SIGHUP delivered through a `signalfd`, so the main loop exits cleanly
+/// (geometry saved, cursors and the SHM segment released) instead of dying mid-frame.
+struct StopSignals {
+    fd: OwnedFd,
+}
+
+impl StopSignals {
+    fn mask() -> libc::sigset_t {
+        // SAFETY: sigset_t is plain data; sigemptyset/sigaddset initialise it.
+        unsafe {
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut mask);
+            libc::sigaddset(&mut mask, libc::SIGTERM);
+            libc::sigaddset(&mut mask, libc::SIGINT);
+            libc::sigaddset(&mut mask, libc::SIGHUP);
+            mask
+        }
+    }
+
+    fn new() -> Option<Self> {
+        let mask = Self::mask();
+        // SAFETY: valid mask pointer; on signalfd failure the signals are unblocked again so
+        // the window never ends up ignoring SIGTERM.
+        unsafe {
+            if libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
+                return None;
+            }
+            let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+            if fd < 0 {
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
+                return None;
+            }
+            Some(Self { fd: OwnedFd::from_raw_fd(fd) })
+        }
+    }
+
+    fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    /// True when a stop signal is pending (drains all of them).
+    fn take(&self) -> bool {
+        let mut got = false;
+        loop {
+            // SAFETY: reading into a properly sized, zeroed signalfd_siginfo.
+            let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+            let sz = std::mem::size_of::<libc::signalfd_siginfo>();
+            let n = unsafe {
+                libc::read(self.fd.as_raw_fd(), (&mut info as *mut libc::signalfd_siginfo).cast(), sz)
+            };
+            if n != sz as isize {
+                return got;
+            }
+            got = true;
+        }
+    }
+}
+
+impl Drop for StopSignals {
+    fn drop(&mut self) {
+        let mask = Self::mask();
+        // SAFETY: valid mask pointer; restores the default delivery for this thread.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
+        }
+    }
+}
+
 pub fn run_gui(parsed: &ParsedArgs) -> i32 {
     shm_surface::configure_glibc_allocator();
+    // Block SIGTERM / SIGINT / SIGHUP before any helper thread (D-Bus, worker) starts, so
+    // every thread inherits the mask and the signals arrive on `stop`.
+    let stop = StopSignals::new();
 
     let win_mode = match &parsed.mode {
         crate::cli::CliMode::Window(w) => w.clone(),
@@ -3221,6 +3440,15 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
     surf.ensure_size(&conn, ww, wh);
     let mut pal = Palette::from_snapshot(theme_cache.snapshot(), state.force_light);
     render_app(&mut surf, &mut text, &mut icons, &mut state, &pal, scale, true);
+    // Grow before the first map when the page needs more room (e.g. a two-line note).
+    let screen_h = u32::from(conn.setup().roots[screen_num].height_in_pixels);
+    let mut wh = wh;
+    if let Some(nh) = grown_height(state.content_min_h, wh, screen_h) {
+        let _ = conn.configure_window(win.window, &ConfigureWindowAux::new().height(nh));
+        wh = nh;
+        surf.ensure_size(&conn, ww, wh);
+        render_app(&mut surf, &mut text, &mut icons, &mut state, &pal, scale, true);
+    }
 
     // Fast `--shot PATH`: save rendered PNG directly after presenting to X11 window
     if let Some(ref shot_path) = parsed.shot {
@@ -3250,6 +3478,8 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
     window_geom::raise_and_activate(&conn, win.root, win.window);
 
     let phys_keys = PhysicalKeys::from_connection(&conn);
+    // Core key events then carry the active layout group (bits 13-14 of `state`).
+    state.level3_mask = crate::typing::enable(&conn);
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut wheel = WheelCoalescer::new();
     let mut clipboard = ClipboardManager::new(&conn).ok();
@@ -3260,7 +3490,14 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
     let mut caret_on = true;
     let mut last_blink = Instant::now();
     let mut last_theme_poll = Instant::now();
+    // Theme / font-smoothing live reload: inotify on the two config files, so an idle window
+    // sleeps in poll(2) with no timeout. Without inotify it falls back to a timed check.
+    let mut theme_watch = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
     let mut last_view = state.view;
+    // (view that grew the window, height before it grew): the scan page shares the
+    // wizard's window, which gets its own height back when the scan closes.
+    let mut grown_for: Option<(ActiveView, u32)> = None;
+    let mut last_grow_req: u32 = 0;
     let xfd = conn.stream().as_raw_fd();
 
     while !state.quit {
@@ -3284,8 +3521,16 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
             dirty = true;
         }
 
-        // Poll live theme changes every 250ms
-        if last_theme_poll.elapsed() >= Duration::from_millis(250) {
+        if stop.as_ref().is_some_and(StopSignals::take) {
+            break;
+        }
+
+        // Live theme changes (inotify-driven; timed fallback without inotify)
+        let theme_due = match theme_watch.as_mut() {
+            Some(w) => !w.drain_changes().is_empty(),
+            None => last_theme_poll.elapsed() >= THEME_FALLBACK_POLL,
+        };
+        if theme_due {
             last_theme_poll = Instant::now();
             if theme_cache.refresh() {
                 text.set_mode(TextMode::from(theme_cache.snapshot().font_smoothing));
@@ -3298,7 +3543,7 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
         if state.view == ActiveView::Create
             && state.create_focused
             && !state.is_overlay_active()
-            && last_blink.elapsed() >= Duration::from_millis(530)
+            && last_blink.elapsed() >= CARET_BLINK
         {
             caret_on = !caret_on;
             last_blink = Instant::now();
@@ -3309,6 +3554,16 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
         if state.view != last_view {
             last_view = state.view;
             window_geom::set_window_title(&conn, win.window, state.view.window_title());
+            if let Some((v, h0)) = grown_for {
+                if v != state.view {
+                    grown_for = None;
+                    last_grow_req = 0;
+                    if v == ActiveView::Scan && h0 < cur_h {
+                        let _ = conn.configure_window(win.window, &ConfigureWindowAux::new().height(h0));
+                        let _ = conn.flush();
+                    }
+                }
+            }
             dirty = true;
         }
 
@@ -3324,22 +3579,65 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
             );
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
             dirty = false;
+            if let Some(nh) = grown_height(state.content_min_h, cur_h, screen_h) {
+                if nh != last_grow_req && !window_geom::is_maximized(&conn, win.window) {
+                    last_grow_req = nh;
+                    if grown_for.is_none() {
+                        grown_for = Some((state.view, cur_h));
+                    }
+                    let _ = conn.configure_window(win.window, &ConfigureWindowAux::new().height(nh));
+                    let _ = conn.flush();
+                }
+            }
         }
 
-        // Wait for X11 events with short timeout (responsive to worker & theme)
-        let mut pfd = libc::pollfd {
-            fd: xfd,
-            events: libc::POLLIN,
-            revents: 0,
+        // Sleep until X11 / theme / signal input arrives. x11rb's own queue is checked first:
+        // replies read during render may have queued events that poll(2) would never report.
+        let first = match conn.poll_for_event() {
+            Ok(Some(ev)) => Some(ev),
+            Ok(None) => {
+                let caret_blinks = state.view == ActiveView::Create
+                    && state.create_focused
+                    && !state.is_overlay_active();
+                let timeout = loop_timeout_ms(
+                    state.worker_busy,
+                    caret_blinks.then(|| CARET_BLINK.saturating_sub(last_blink.elapsed())),
+                    theme_watch
+                        .is_none()
+                        .then(|| THEME_FALLBACK_POLL.saturating_sub(last_theme_poll.elapsed())),
+                );
+                let mut fds = vec![xfd];
+                if let Some(ref w) = theme_watch {
+                    fds.push(w.as_raw_fd());
+                }
+                if let Some(ref sfd) = stop {
+                    fds.push(sfd.raw_fd());
+                }
+                wait_readable(&fds, timeout);
+                None
+            }
+            Err(e) => {
+                // X server gone: quit instead of spinning on a dead socket.
+                eprintln!("{}: X11 connection lost: {e}", names::APP);
+                return 0;
+            }
         };
-        let timeout_ms = if state.worker_busy { 25 } else { 80 };
-        unsafe {
-            libc::poll(&mut pfd, 1, timeout_ms);
-        }
 
         // Drain all queued X11 events, coalescing MotionNotify
         let mut pending_motion: Option<(i32, i32)> = None;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        let mut first = first;
+        loop {
+            let ev = match first.take() {
+                Some(ev) => ev,
+                None => match conn.poll_for_event() {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => break,
+                    Err(e) => {
+                        eprintln!("{}: X11 connection lost: {e}", names::APP);
+                        return 0;
+                    }
+                },
+            };
             match ev {
                 Event::MotionNotify(m) => {
                     pending_motion = Some((m.event_x as i32, m.event_y as i32));
@@ -3545,6 +3843,12 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
     0
 }
 
+/// New window height when the page needs more than `cur_h` (capped at the screen), else `None`.
+pub(crate) fn grown_height(content_min_h: i32, cur_h: u32, screen_h: u32) -> Option<u32> {
+    let need = u32::try_from(content_min_h).ok()?.min(screen_h.max(1));
+    (need > cur_h).then_some(need)
+}
+
 fn hit_test(state: &AppState, px: i32, py: i32) -> Option<HitId> {
     if state.is_overlay_active() {
         for h in state.hits.iter().rev() {
@@ -3710,6 +4014,7 @@ fn handle_wheel(state: &mut AppState, px: i32, py: i32, dir: i32) -> bool {
             }
             false
         }
+        (ActiveView::Scan, _) => state.scan_wheel(px, py, dir),
         _ => false,
     }
 }
@@ -4783,10 +5088,13 @@ fn handle_key(
                 return;
             }
             _ => {
-                if !ctrl && !alt && (0x20..=0x7e).contains(&sym) {
-                    let ch = char::from_u32(sym).unwrap_or(' ');
-                    insert_into_create(state, &ch.to_string());
-                    return;
+                if !ctrl && !alt {
+                    // The active layout group's character (Ukrainian letters, apostrophe, ...),
+                    // not the group-0 keysym, which only ever typed Latin letters.
+                    if let Some(ch) = crate::typing::typed_char(conn, detail, mods, state.level3_mask) {
+                        insert_into_create(state, &ch.to_string());
+                        return;
+                    }
                 }
             }
         }
@@ -4837,14 +5145,13 @@ fn handle_key(
                     let cur = state.wizard_selected.unwrap_or(0);
                     let nxt = cur.saturating_sub(1);
                     state.wizard_selected = Some(nxt);
-                    if nxt < state.wizard_scroll {
-                        state.wizard_scroll = nxt;
-                    }
+                    state.ensure_wizard_selection_visible();
                 }
                 XK_DOWN if len > 0 => {
                     let cur = state.wizard_selected.unwrap_or(0);
                     let nxt = (cur + 1).min(len - 1);
                     state.wizard_selected = Some(nxt);
+                    state.ensure_wizard_selection_visible();
                 }
                 XK_HOME if len > 0 => {
                     state.wizard_selected = Some(0);
@@ -4852,14 +5159,17 @@ fn handle_key(
                 }
                 XK_END if len > 0 => {
                     state.wizard_selected = Some(len - 1);
+                    state.ensure_wizard_selection_visible();
                 }
                 XK_PAGE_UP if len > 0 => {
                     let cur = state.wizard_selected.unwrap_or(0);
                     state.wizard_selected = Some(cur.saturating_sub(5));
+                    state.ensure_wizard_selection_visible();
                 }
                 XK_PAGE_DOWN if len > 0 => {
                     let cur = state.wizard_selected.unwrap_or(0);
                     state.wizard_selected = Some((cur + 5).min(len - 1));
+                    state.ensure_wizard_selection_visible();
                 }
                 XK_SPACE if state.points.len() > SHORT_LIST => {
                     state.show_more = !state.show_more;
@@ -4939,4 +5249,158 @@ fn insert_into_create(state: &mut AppState, s: &str) {
         state.create_cursor += 1;
     }
     state.create_desc = chars.into_iter().collect();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo_state(view: ActiveView) -> AppState {
+        let root = env::temp_dir().join(format!("nfua-restore-ui-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&root);
+        let ctx = Ctx {
+            root: root.to_string_lossy().into_owned(),
+            proc_dir: root.join("proc").to_string_lossy().into_owned(),
+            uname_override: Some("6.8.0-50-generic".into()),
+            disk_override: Some((100 * names::GB, 50 * names::GB)),
+        };
+        AppState::new(ctx, view, true, Some(false))
+    }
+
+    #[test]
+    fn test_every_view_renders_on_tiny_windows_without_panicking() {
+        let Some(mut text) = TextEngine::new(None) else {
+            eprintln!("no usable font: skipped");
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let cache = ThemeCache::new();
+        let views = [
+            ActiveView::WizardWelcome,
+            ActiveView::WizardList,
+            ActiveView::WizardConfirm,
+            ActiveView::Create,
+            ActiveView::Configure,
+            ActiveView::Scan,
+            ActiveView::Result,
+        ];
+        for light in [false, true] {
+            let pal = Palette::from_snapshot(cache.snapshot(), Some(light));
+            for &(w, h) in &[(1u32, 1u32), (24, 18), (120, 90), (300, 160), (1240, 940)] {
+                for scale in [1.0f32, 2.0] {
+                    for view in views {
+                        let mut st = demo_state(view);
+                        st.create_focused = true;
+                        let mut surf = ShmSurface::new_offscreen(w, h);
+                        render_app(&mut surf, &mut text, &mut icons, &mut st, &pal, scale, true);
+                        // The message box overlay (clamped height) on the same tiny surface.
+                        st.overlay = OverlayModal::Message {
+                            title: "System Restore".into(),
+                            body: "A long body text that has to wrap over several lines.".into(),
+                            detail: Some("Detail line".into()),
+                            icon: RestoreIcon::History,
+                            is_error: false,
+                        };
+                        render_app(&mut surf, &mut text, &mut icons, &mut st, &pal, scale, true);
+                        st.overlay = OverlayModal::Progress {
+                            title: "System Restore".into(),
+                            words: "Working".into(),
+                            note: "Copying".into(),
+                            percent: Some(150.0),
+                            token: None,
+                            stopping: false,
+                        };
+                        render_app(&mut surf, &mut text, &mut icons, &mut st, &pal, scale, true);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_loop_sleeps_without_timeout_when_idle() {
+        assert_eq!(loop_timeout_ms(false, None, None), -1, "idle: no wakeups at all");
+        assert_eq!(loop_timeout_ms(true, None, None), 25);
+        assert_eq!(loop_timeout_ms(false, Some(Duration::from_millis(400)), None), 400);
+        assert_eq!(
+            loop_timeout_ms(true, Some(Duration::from_millis(5)), Some(Duration::from_millis(500))),
+            5,
+            "earliest deadline wins"
+        );
+        assert_eq!(loop_timeout_ms(false, Some(Duration::ZERO), None), 1, "never a 0 ms spin");
+        assert_eq!(poll_timeout_ms(Duration::from_micros(1001)), 2);
+        assert_eq!(poll_timeout_ms(Duration::from_secs(u64::MAX / 4)), i32::MAX);
+    }
+
+    #[test]
+    fn test_scan_display_notes_keeps_situational_warnings() {
+        let notes: Vec<String> = [
+            "general 1",
+            "general 2",
+            "restarts twice",
+            "undo point first",
+            "kernel not in the point",
+            "package list unreadable",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            scan_display_notes(&notes),
+            vec!["general 1", "general 2", "kernel not in the point", "package list unreadable"]
+        );
+        // The usual four notes still show only the two general ones (parity).
+        assert_eq!(scan_display_notes(&notes[..4]), vec!["general 1", "general 2"]);
+        assert!(scan_display_notes(&[]).is_empty());
+    }
+
+    #[test]
+    fn test_grown_height_only_grows_and_caps_at_screen() {
+        assert_eq!(grown_height(0, 940, 2160), None, "no requirement");
+        assert_eq!(grown_height(900, 940, 2160), None, "already tall enough");
+        assert_eq!(grown_height(940, 940, 2160), None);
+        assert_eq!(grown_height(1060, 940, 2160), Some(1060));
+        assert_eq!(grown_height(5000, 940, 2160), Some(2160), "capped at the screen");
+        assert_eq!(grown_height(-5, 940, 2160), None);
+    }
+
+    #[test]
+    fn test_wizard_keyboard_selection_scrolls_into_view() {
+        let mut st = demo_state(ActiveView::WizardList);
+        st.show_more = true;
+        st.wizard_vis_rows = 3;
+        st.wizard_scroll = 0;
+        st.wizard_selected = Some(5);
+        st.ensure_wizard_selection_visible();
+        assert_eq!(st.wizard_scroll, 3, "row 5 is the last of rows 3..=5");
+        st.wizard_selected = Some(1);
+        st.ensure_wizard_selection_visible();
+        assert_eq!(st.wizard_scroll, 1, "scrolls back up to a row above the view");
+        st.wizard_selected = Some(2);
+        st.ensure_wizard_selection_visible();
+        assert_eq!(st.wizard_scroll, 1, "already visible: no jump");
+    }
+
+    #[test]
+    fn test_wheel_scrolls_scan_tables_within_range() {
+        let mut st = demo_state(ActiveView::WizardList);
+        st.view = ActiveView::Scan;
+        let body = Rect::new(10, 100, 300, 60);
+        st.scan_tables = vec![(0, body), (1, Rect::new(10, 300, 300, 60))];
+        let sb = VScrollbar::from_counts(296, 100, 14, 60, 2, 5, 0, 10, 14).expect("scrollable");
+        assert_eq!(sb.max_scroll, 3);
+        st.sbs = vec![(SbTarget::Scan(0), sb)];
+
+        assert!(handle_wheel(&mut st, 50, 120, -1), "wheel down over the table scrolls it");
+        assert_eq!(st.scan_scroll[0], 1);
+        for _ in 0..10 {
+            handle_wheel(&mut st, 50, 120, -1);
+        }
+        assert_eq!(st.scan_scroll[0], 3, "stops at the last row");
+        assert!(handle_wheel(&mut st, 50, 120, 1));
+        assert_eq!(st.scan_scroll[0], 2, "wheel up scrolls back");
+        assert!(!handle_wheel(&mut st, 50, 320, -1), "table 1 fits: nothing to scroll");
+        assert_eq!(st.scan_scroll[1], 0);
+        assert!(!handle_wheel(&mut st, 500, 500, -1), "outside every table");
+    }
 }

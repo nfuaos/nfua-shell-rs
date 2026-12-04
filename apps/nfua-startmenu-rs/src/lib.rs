@@ -58,11 +58,11 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::catalog::{
     app_has_sub, load_control_panel, load_pins, load_usage, local_search, make_pin,
-    merge_searchd_and_local, notify_searchd_opened, ordered_home_apps_from, pin_id_for,
-    query_searchd, read_recent_files, record_usage, scan_desktop_apps, spawn_desktop_exec,
-    spawn_desktop_exec_as_admin, suggest_folder_name, xdg_application_dirs, xdg_icon_dirs,
-    ControlPanelEntry, DesktopAction, DesktopApp, IconCache, InotifyDirSet, RecentFile, Rgb,
-    SearchHit,
+    merge_searchd_and_local, notify_searchd_opened, ordered_all_categories, ordered_home_apps_from,
+    pin_id_for, query_searchd, read_recent_files, record_usage, scan_desktop_apps,
+    spawn_desktop_exec, spawn_desktop_exec_as_admin, suggest_folder_name, xdg_application_dirs,
+    xdg_icon_dirs, ControlPanelEntry, DesktopAction, DesktopApp, IconCache, InotifyDirSet,
+    RecentFile, Rgb, SearchHit,
 };
 use crate::flyout::{
     build_app_jump_list_flyout, build_control_panel_flyout, build_folder_flyout,
@@ -70,7 +70,9 @@ use crate::flyout::{
     FlyoutKind, HoverController, HoverTrigger, OpenFlyout, PendingHoverOp, PowerRun, POWER_DEFS,
 };
 use crate::gfx::{apply_rounded_shape_mask, search_char_index_at_x, SearchTextMetrics};
-use crate::render_classic::{paint_classic, HitAction, HitBox, HitCursor, PageMode};
+use crate::render_classic::{
+    paint_classic, ClassicDragVisual, HitAction, HitBox, HitCursor, ListRowKind, PageMode,
+};
 use crate::render_modern::{paint_modern, ModernDragVisual};
 use crate::settings::{
     add_to_folder, classic_preset_spec, compute_window_rect, config_path, display_user_raw,
@@ -89,6 +91,45 @@ static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Shorter of two `poll` timeouts where a negative value means "no timeout".
+fn merge_poll_timeout(a: libc::c_int, b: libc::c_int) -> libc::c_int {
+    match (a < 0, b < 0) {
+        (true, _) => b,
+        (_, true) => a,
+        _ => a.min(b),
+    }
+}
+
+/// `poll` that can't sleep through SIGTERM / SIGINT: both are blocked while `STOP_REQUESTED` is
+/// checked and only unblocked atomically inside `ppoll`, so an infinite idle timeout is safe.
+/// Returns -1 (like an `EINTR` poll) when a stop was already requested.
+fn poll_until_signal(fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> libc::c_int {
+    unsafe {
+        let mut block: libc::sigset_t = std::mem::zeroed();
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut block);
+        libc::sigaddset(&mut block, libc::SIGTERM);
+        libc::sigaddset(&mut block, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut old);
+        let rc = if STOP_REQUESTED.load(Ordering::SeqCst) {
+            -1
+        } else {
+            let ts = (timeout_ms >= 0).then(|| libc::timespec {
+                tv_sec: libc::time_t::from(timeout_ms / 1000),
+                tv_nsec: libc::c_long::from((timeout_ms % 1000) * 1_000_000),
+            });
+            libc::ppoll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                ts.as_ref().map_or(std::ptr::null(), |t| t as *const libc::timespec),
+                &old,
+            )
+        };
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+        rc
+    }
 }
 
 fn install_signals() {
@@ -537,11 +578,624 @@ impl SearchBoxState {
 }
 
 // ---------------------------------------------------------------------------
+// Pointer Mouse-Up Activation & Drag-to-Reorder State Machine
+// ---------------------------------------------------------------------------
+
+/// Minimum Manhattan pointer travel (in physical pixels) before a press becomes a drag.
+fn drag_threshold_px(scale: f32) -> i32 {
+    (6.0 * scale).round().max(5.0) as i32
+}
+
+fn same_hit_action(a: &HitAction, b: &HitAction) -> bool {
+    match (a, b) {
+        (HitAction::LaunchApp(x), HitAction::LaunchApp(y)) => x == y,
+        (HitAction::LaunchSearch(x), HitAction::LaunchSearch(y)) => {
+            x.kind == y.kind && x.path_or_id == y.path_or_id && x.title == y.title
+        }
+        (HitAction::OpenRecentFile(x), HitAction::OpenRecentFile(y)) => x == y,
+        (HitAction::ToggleAllPrograms, HitAction::ToggleAllPrograms) => true,
+        (HitAction::ToggleFullGrid, HitAction::ToggleFullGrid) => true,
+        (HitAction::ToggleCategory(x), HitAction::ToggleCategory(y)) => x == y,
+        (HitAction::OpenLink(x), HitAction::OpenLink(y)) => x == y,
+        (HitAction::OpenFolder(x), HitAction::OpenFolder(y)) => x == y,
+        (HitAction::CloseFolder, HitAction::CloseFolder) => true,
+        (HitAction::UngroupFolder(x), HitAction::UngroupFolder(y)) => x == y,
+        (HitAction::FocusFolderRename, HitAction::FocusFolderRename) => true,
+        (HitAction::RightItem(x), HitAction::RightItem(y)) => x == y,
+        (HitAction::RecentItemsMenu, HitAction::RecentItemsMenu) => true,
+        (HitAction::ControlPanelMenu, HitAction::ControlPanelMenu) => true,
+        (HitAction::PowerMain, HitAction::PowerMain) => true,
+        (HitAction::PowerMenu, HitAction::PowerMenu) => true,
+        (HitAction::FocusSearch, HitAction::FocusSearch) => true,
+        (HitAction::AccountButton, HitAction::AccountButton) => true,
+        (HitAction::Scrollbar, HitAction::Scrollbar) => true,
+        _ => false,
+    }
+}
+
+/// Topmost hit box containing the window-local point `(mx, my)`.
+fn topmost_hit_at(hit_boxes: &[HitBox], mx: i32, my: i32) -> Option<usize> {
+    hit_boxes.iter().rposition(|b| b.contains(mx, my))
+}
+
+/// Index of the first hit box whose action matches `action`.
+fn find_hit_by_action(hit_boxes: &[HitBox], action: &HitAction) -> Option<usize> {
+    hit_boxes
+        .iter()
+        .position(|b| same_hit_action(&b.action, action))
+}
+
+/// Hit boxes are rebuilt on every paint, so an index kept from the previous layout can point
+/// at a different row after a page switch, scroll or expand. Returns the corrected hover index
+/// when the stored one no longer sits under the pointer (`None` = nothing to change).
+fn reconcile_hover_idx(
+    hit_boxes: &[HitBox],
+    hover_idx: Option<usize>,
+    pointer: Option<(i32, i32)>,
+    win_wh: (i32, i32),
+) -> Option<Option<usize>> {
+    let idx = hover_idx?;
+    let (mx, my) = pointer?;
+    if mx < 0 || my < 0 || mx >= win_wh.0 || my >= win_wh.1 {
+        return None;
+    }
+    if hit_boxes.get(idx).is_some_and(|b| b.contains(mx, my)) {
+        return None;
+    }
+    Some(topmost_hit_at(hit_boxes, mx, my))
+}
+
+/// Classic layout: number of leading hit boxes that form the (scrollable) left list.
+/// The renderer pushes the list rows first, then the scrollbar and the All Programs / Back row.
+fn classic_list_row_count(hit_boxes: &[HitBox]) -> usize {
+    hit_boxes
+        .iter()
+        .position(|b| matches!(b.action, HitAction::Scrollbar | HitAction::ToggleAllPrograms))
+        .unwrap_or(hit_boxes.len())
+}
+
+/// Classic layout keyboard navigation never lands on boxes that draw no selection
+/// (the scrollbar track and the search box itself).
+fn classic_nav_candidates(hit_boxes: &[HitBox]) -> Vec<usize> {
+    hit_boxes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !matches!(b.action, HitAction::Scrollbar | HitAction::FocusSearch))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Next keyboard target among `candidates` (sorted ascending) from `cur`, clamped at the ends.
+fn classic_nav_step(candidates: &[usize], cur: Option<usize>, down: bool) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    match cur {
+        None => Some(if down {
+            candidates[0]
+        } else {
+            *candidates.last().unwrap()
+        }),
+        Some(c) => {
+            if down {
+                Some(
+                    candidates
+                        .iter()
+                        .copied()
+                        .find(|&i| i > c)
+                        .unwrap_or(*candidates.last().unwrap()),
+                )
+            } else {
+                Some(
+                    candidates
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|&i| i < c)
+                        .unwrap_or(candidates[0]),
+                )
+            }
+        }
+    }
+}
+
+/// Modern pinned grid drop target: `(group_target, insert_before)` for a drag of tile
+/// `src_idx` released at `(mx, my)`. Points in the gutter between two tiles of the same row
+/// resolve to an insertion next to the nearest tile instead of being a dead zone.
+fn grid_drop_target(
+    hit_boxes: &[HitBox],
+    src_idx: usize,
+    src_is_app: bool,
+    scale: f32,
+    mx: i32,
+    my: i32,
+) -> (Option<usize>, Option<usize>) {
+    for hb in hit_boxes {
+        let Some(tidx) = hb.tile_idx else {
+            continue;
+        };
+        if !hb.contains(mx, my) {
+            continue;
+        }
+        if tidx == src_idx {
+            return (None, None);
+        }
+        let margin = ((hb.w as f32) * 0.20).round().max(8.0) as i32;
+        if src_is_app && mx >= hb.x + margin && mx <= hb.x + hb.w - margin {
+            return (Some(tidx), None);
+        }
+        let before = mx < hb.x + hb.w / 2;
+        return (None, Some(if before { tidx } else { tidx + 1 }));
+    }
+    // Gutter: nearest tile in the same row within the gap tolerance.
+    let tol = (24.0 * scale).round() as i32;
+    let mut best: Option<(i32, &HitBox, usize)> = None;
+    for hb in hit_boxes {
+        let Some(tidx) = hb.tile_idx else {
+            continue;
+        };
+        if my < hb.y || my >= hb.y + hb.h {
+            continue;
+        }
+        let dist = if mx < hb.x {
+            hb.x - mx
+        } else if mx >= hb.x + hb.w {
+            mx - (hb.x + hb.w - 1)
+        } else {
+            0
+        };
+        if dist <= tol && best.map(|(d, _, _)| dist < d).unwrap_or(true) {
+            best = Some((dist, hb, tidx));
+        }
+    }
+    match best {
+        Some((_, hb, tidx)) => {
+            let before = mx < hb.x + hb.w / 2;
+            let ins = if before { tidx } else { tidx + 1 };
+            if ins == src_idx || ins == src_idx + 1 {
+                // Dropping right beside itself is a no-op.
+                (None, None)
+            } else {
+                (None, Some(ins))
+            }
+        }
+        None => (None, None),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PressedHit {
+    hit_idx: usize,
+    action: HitAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ListDragTarget {
+    HomeApp { app_id: String, is_pinned: bool },
+    AllCategory { category: String },
+}
+
+#[derive(Debug, Clone)]
+struct ListDragState {
+    target: ListDragTarget,
+    press_hit_idx: usize,
+    press_action: HitAction,
+    press_x: i32,
+    press_y: i32,
+    dragging: bool,
+    insert_before: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+enum PointerReleaseOutcome {
+    None,
+    Cancelled,
+    Activate(HitAction),
+    ReorderPinned { app_id: String, insert_before: usize },
+    ReorderCategory { category: String, insert_before: usize },
+}
+
+#[derive(Debug, Default)]
+struct PointerInteraction {
+    pressed_hit: Option<PressedHit>,
+    list_drag: Option<ListDragState>,
+}
+
+impl PointerInteraction {
+    fn is_active(&self) -> bool {
+        self.pressed_hit.is_some() || self.list_drag.is_some()
+    }
+
+    fn is_dragging(&self) -> bool {
+        self.list_drag.as_ref().map(|d| d.dragging).unwrap_or(false)
+    }
+
+    fn pressed_idx(&self) -> Option<usize> {
+        if let Some(ref d) = self.list_drag {
+            if !d.dragging {
+                return Some(d.press_hit_idx);
+            }
+            return None;
+        }
+        self.pressed_hit.as_ref().map(|p| p.hit_idx)
+    }
+
+    fn classic_drag_visual(&self) -> ClassicDragVisual {
+        let Some(ref d) = self.list_drag else {
+            return ClassicDragVisual::default();
+        };
+        if !d.dragging {
+            return ClassicDragVisual::default();
+        }
+        match &d.target {
+            ListDragTarget::HomeApp { app_id, .. } => ClassicDragVisual {
+                dragging_app_id: Some(app_id.clone()),
+                dragging_category: None,
+                pin_insert_before: d.insert_before,
+                cat_insert_before: None,
+            },
+            ListDragTarget::AllCategory { category } => ClassicDragVisual {
+                dragging_app_id: None,
+                dragging_category: Some(category.clone()),
+                pin_insert_before: None,
+                cat_insert_before: d.insert_before,
+            },
+        }
+    }
+
+    fn press(
+        &mut self,
+        layout: MenuLayout,
+        page: PageMode,
+        hit_boxes: &[HitBox],
+        idx: usize,
+        mx: i32,
+        my: i32,
+    ) {
+        self.pressed_hit = None;
+        self.list_drag = None;
+        let Some(hb) = hit_boxes.get(idx) else {
+            return;
+        };
+        if layout == MenuLayout::Classic {
+            if page == PageMode::Home {
+                if let (
+                    Some(row_kind @ (ListRowKind::PinnedApp(_) | ListRowKind::RecentApp)),
+                    HitAction::LaunchApp(app_id),
+                ) = (hb.list_row, &hb.action)
+                {
+                    self.list_drag = Some(ListDragState {
+                        target: ListDragTarget::HomeApp {
+                            app_id: app_id.clone(),
+                            is_pinned: matches!(row_kind, ListRowKind::PinnedApp(_)),
+                        },
+                        press_hit_idx: idx,
+                        press_action: hb.action.clone(),
+                        press_x: mx,
+                        press_y: my,
+                        dragging: false,
+                        insert_before: None,
+                    });
+                    return;
+                }
+            } else if page == PageMode::AllPrograms {
+                if let (Some(ListRowKind::AllCategory(_)), HitAction::ToggleCategory(cat)) =
+                    (hb.list_row, &hb.action)
+                {
+                    self.list_drag = Some(ListDragState {
+                        target: ListDragTarget::AllCategory {
+                            category: cat.clone(),
+                        },
+                        press_hit_idx: idx,
+                        press_action: hb.action.clone(),
+                        press_x: mx,
+                        press_y: my,
+                        dragging: false,
+                        insert_before: None,
+                    });
+                    return;
+                }
+            }
+        }
+        self.pressed_hit = Some(PressedHit {
+            hit_idx: idx,
+            action: hb.action.clone(),
+        });
+    }
+
+    fn motion(
+        &mut self,
+        hit_boxes: &[HitBox],
+        win_rect: [i32; 4],
+        scale: f32,
+        mx: i32,
+        my: i32,
+    ) -> (bool, bool, Option<usize>) {
+        let in_main = mx >= 0 && my >= 0 && mx < win_rect[2] && my < win_rect[3];
+        let cur_hover = if in_main {
+            hit_boxes
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, b)| b.contains(mx, my))
+                .map(|(i, _)| i)
+        } else {
+            None
+        };
+
+        if let Some(ref mut drag) = self.list_drag {
+            let dist = (mx - drag.press_x).abs() + (my - drag.press_y).abs();
+            let mut entered = false;
+            if !drag.dragging && dist >= drag_threshold_px(scale) {
+                drag.dragging = true;
+                entered = true;
+            }
+            if drag.dragging {
+                let slot =
+                    evaluate_list_drag_slot(&drag.target, hit_boxes, win_rect, scale, mx, my);
+                let changed = entered || drag.insert_before != slot;
+                drag.insert_before = slot;
+                return (changed, entered, None);
+            }
+            // While the button is held, only the pressed row may light up.
+            let press_idx = drag.press_hit_idx;
+            return (false, false, cur_hover.filter(|&i| i == press_idx));
+        }
+        if let Some(ref pressed) = self.pressed_hit {
+            return (false, false, cur_hover.filter(|&i| i == pressed.hit_idx));
+        }
+        (false, false, cur_hover)
+    }
+
+    fn release(
+        &mut self,
+        hit_boxes: &[HitBox],
+        win_rect: [i32; 4],
+        scale: f32,
+        mx: i32,
+        my: i32,
+    ) -> PointerReleaseOutcome {
+        let in_main = mx >= 0 && my >= 0 && mx < win_rect[2] && my < win_rect[3];
+        if let Some(drag) = self.list_drag.take() {
+            let moved_past_threshold =
+                (mx - drag.press_x).abs() + (my - drag.press_y).abs() >= drag_threshold_px(scale);
+            if drag.dragging || moved_past_threshold {
+                let slot =
+                    evaluate_list_drag_slot(&drag.target, hit_boxes, win_rect, scale, mx, my);
+                return match (drag.target, slot) {
+                    (ListDragTarget::HomeApp { app_id, .. }, Some(insert_before)) => {
+                        PointerReleaseOutcome::ReorderPinned {
+                            app_id,
+                            insert_before,
+                        }
+                    }
+                    (ListDragTarget::AllCategory { category }, Some(insert_before)) => {
+                        PointerReleaseOutcome::ReorderCategory {
+                            category,
+                            insert_before,
+                        }
+                    }
+                    (_, None) => PointerReleaseOutcome::Cancelled,
+                };
+            }
+            if in_main {
+                if let Some((idx, hb)) = hit_boxes
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, b)| b.contains(mx, my))
+                {
+                    if idx == drag.press_hit_idx && same_hit_action(&hb.action, &drag.press_action)
+                    {
+                        return PointerReleaseOutcome::Activate(hb.action.clone());
+                    }
+                }
+            }
+            return PointerReleaseOutcome::Cancelled;
+        }
+        if let Some(pressed) = self.pressed_hit.take() {
+            if in_main {
+                if let Some((idx, hb)) = hit_boxes
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, b)| b.contains(mx, my))
+                {
+                    if idx == pressed.hit_idx && same_hit_action(&hb.action, &pressed.action) {
+                        return PointerReleaseOutcome::Activate(hb.action.clone());
+                    }
+                }
+            }
+            return PointerReleaseOutcome::Cancelled;
+        }
+        PointerReleaseOutcome::None
+    }
+
+    fn cancel(&mut self) -> bool {
+        let had = self.is_active();
+        self.pressed_hit = None;
+        self.list_drag = None;
+        had
+    }
+}
+
+fn evaluate_list_drag_slot(
+    target: &ListDragTarget,
+    hit_boxes: &[HitBox],
+    win_rect: [i32; 4],
+    scale: f32,
+    mx: i32,
+    my: i32,
+) -> Option<usize> {
+    let margin_x = (30.0 * scale).round() as i32;
+    let margin_y = (16.0 * scale).round() as i32;
+    let list_bottom = hit_boxes
+        .iter()
+        .find(|hb| matches!(hb.action, HitAction::ToggleAllPrograms))
+        .map(|hb| hb.y)
+        .unwrap_or(win_rect[3]);
+
+    match target {
+        ListDragTarget::HomeApp { is_pinned, .. } => {
+            let mut pin_rows: Vec<(usize, &HitBox)> = hit_boxes
+                .iter()
+                .filter_map(|hb| match hb.list_row {
+                    Some(ListRowKind::PinnedApp(i)) => Some((i, hb)),
+                    _ => None,
+                })
+                .collect();
+            pin_rows.sort_by_key(|(i, _)| *i);
+
+            let has_recent = hit_boxes
+                .iter()
+                .any(|hb| hb.list_row == Some(ListRowKind::RecentApp));
+
+            let pane_hb = pin_rows
+                .first()
+                .map(|(_, hb)| *hb)
+                .or_else(|| {
+                    hit_boxes
+                        .iter()
+                        .find(|hb| hb.list_row == Some(ListRowKind::RecentApp))
+                })
+                .or_else(|| {
+                    hit_boxes
+                        .iter()
+                        .find(|hb| matches!(hb.action, HitAction::ToggleAllPrograms))
+                })?;
+
+            if mx < pane_hb.x - margin_x || mx > pane_hb.x + pane_hb.w + margin_x {
+                return None;
+            }
+
+            if pin_rows.is_empty() {
+                if my >= pane_hb.y - margin_y && my < list_bottom {
+                    return Some(0);
+                }
+                return None;
+            }
+
+            let first = pin_rows.first().unwrap().1;
+            let last = pin_rows.last().unwrap().1;
+            let row_h = last.h.max(1);
+
+            if my < first.y - margin_y {
+                return None;
+            }
+            let max_y = if has_recent || !*is_pinned {
+                (last.y + last.h + row_h / 2).min(list_bottom)
+            } else {
+                list_bottom
+            };
+            if my > max_y {
+                return None;
+            }
+
+            let mut slot = 0usize;
+            for (_, hb) in &pin_rows {
+                if my > hb.y + hb.h / 2 {
+                    slot += 1;
+                }
+            }
+            Some(slot)
+        }
+        ListDragTarget::AllCategory { .. } => {
+            let mut cat_rows: Vec<(usize, &HitBox)> = hit_boxes
+                .iter()
+                .filter_map(|hb| match hb.list_row {
+                    Some(ListRowKind::AllCategory(i)) => Some((i, hb)),
+                    _ => None,
+                })
+                .collect();
+            cat_rows.sort_by_key(|(i, _)| *i);
+            let first = cat_rows.first()?.1;
+            let last = cat_rows.last()?.1;
+
+            if mx < first.x - margin_x || mx > first.x + first.w + margin_x {
+                return None;
+            }
+            if my < first.y - margin_y || my > (last.y + last.h + last.h / 2).min(list_bottom) {
+                return None;
+            }
+
+            let mut slot = cat_rows[0].0;
+            for (abs_i, hb) in &cat_rows {
+                if my > hb.y + hb.h / 2 {
+                    slot = abs_i + 1;
+                }
+            }
+            Some(slot)
+        }
+    }
+}
+
+/// Reorder `current_pinned` by moving (or inserting, if dragged from Recent) `dragged_id`
+/// to `insert_before` within `visible_pinned_ids`, preserving any non-visible pins in order.
+fn reorder_pinned_list(
+    current_pinned: &[String],
+    visible_pinned_ids: &[String],
+    dragged_id: &str,
+    mut insert_before: usize,
+) -> Vec<String> {
+    let mut visible: Vec<String> = visible_pinned_ids.to_vec();
+    if let Some(old) = visible.iter().position(|id| id == dragged_id) {
+        visible.remove(old);
+        if insert_before > old {
+            insert_before -= 1;
+        }
+    }
+    let pos = insert_before.min(visible.len());
+    visible.insert(pos, dragged_id.to_string());
+    for p in current_pinned {
+        if !visible.iter().any(|v| v == p) {
+            visible.push(p.clone());
+        }
+    }
+    visible
+}
+
+fn move_pinned_by_delta(
+    current_pinned: &[String],
+    visible_pinned_ids: &[String],
+    app_id: &str,
+    delta: isize,
+) -> Vec<String> {
+    let Some(old) = visible_pinned_ids.iter().position(|id| id == app_id) else {
+        return current_pinned.to_vec();
+    };
+    let target = (old as isize + delta).clamp(0, visible_pinned_ids.len().saturating_sub(1) as isize) as usize;
+    if target == old {
+        return current_pinned.to_vec();
+    }
+    let insert_before = if delta > 0 { target + 1 } else { target };
+    reorder_pinned_list(current_pinned, visible_pinned_ids, app_id, insert_before)
+}
+
+fn reorder_all_categories(
+    ordered_cats: &[String],
+    dragged_cat: &str,
+    mut insert_before: usize,
+) -> Vec<String> {
+    let mut cats: Vec<String> = ordered_cats.to_vec();
+    let Some(old) = cats.iter().position(|c| c == dragged_cat) else {
+        return cats.into_iter().map(|c| format!("folder:/{c}")).collect();
+    };
+    cats.remove(old);
+    if insert_before > old {
+        insert_before -= 1;
+    }
+    let pos = insert_before.min(cats.len());
+    cats.insert(pos, dragged_cat.to_string());
+    cats.into_iter().map(|c| format!("folder:/{c}")).collect()
+}
+
+// ---------------------------------------------------------------------------
 // Drag State for Modern Pinned Grid Reorder / Folder Grouping
 // ---------------------------------------------------------------------------
 
 struct GridDragState {
     press_tile: usize,
+    press_hit_idx: usize,
     press_x: i32,
     press_y: i32,
     dragging: bool,
@@ -569,6 +1223,8 @@ struct StartMenuDaemon {
     text_engine: Option<TextEngine>,
     phys_keys: PhysicalKeys,
     kb_map: KeyboardLayoutMap,
+    /// XKB first event code once `XkbUseExtension` succeeded (layout group in key states).
+    xkb_event: Option<u8>,
     cursors: Option<CursorManager>,
     clipboard: Option<ClipboardManager>,
     xdnd: Option<XdndTarget>,
@@ -600,6 +1256,12 @@ struct StartMenuDaemon {
     dragging_scrollbar: Option<i32>,
     selected_idx: Option<usize>,
     hover_idx: Option<usize>,
+    /// Last known pointer position in window-local coordinates (None = outside / unknown).
+    last_pointer: Option<(i32, i32)>,
+    /// Keyboard selection to re-find by action after the next re-layout (scrolling).
+    selection_anchor: Option<HitAction>,
+    /// Keyboard selection that was scrolled out of view (Enter still activates it).
+    offscreen_selection: Option<HitAction>,
     hover: HoverController,
     open_flyout: Option<OpenFlyout>,
     flyout_win: Option<Window>,
@@ -608,6 +1270,7 @@ struct StartMenuDaemon {
     hit_boxes: Vec<HitBox>,
     modern_tiles: Vec<ModernTileEntry>,
     grid_drag: Option<GridDragState>,
+    pointer: PointerInteraction,
     win: Option<Window>,
     prev_focus: Option<Window>,
     gc: Option<u32>,
@@ -636,6 +1299,9 @@ impl StartMenuDaemon {
         let smoothing = theme::font_smoothing();
         // Lazy TextEngine & CursorManager: keep hidden --daemon idle RSS < 8 MB!
         let text_engine: Option<TextEngine> = None;
+        // XKB-aware first: without it the server reports group 0 for every key and Ukrainian
+        // search typing came out as Latin letters.
+        let xkb_event = nfua_common_rs::xkb::enable_xkb_text_input(&conn);
         let phys_keys = PhysicalKeys::from_connection(&conn);
         let kb_map = KeyboardLayoutMap::from_connection(&conn);
         let cursors: Option<CursorManager> = None;
@@ -705,6 +1371,7 @@ impl StartMenuDaemon {
             text_engine,
             phys_keys,
             kb_map,
+            xkb_event,
             cursors,
             clipboard,
             xdnd,
@@ -736,6 +1403,9 @@ impl StartMenuDaemon {
             dragging_scrollbar: None,
             selected_idx: None,
             hover_idx: None,
+            last_pointer: None,
+            selection_anchor: None,
+            offscreen_selection: None,
             hover: HoverController::new(),
             open_flyout: None,
             flyout_win: None,
@@ -744,6 +1414,7 @@ impl StartMenuDaemon {
             hit_boxes: Vec::new(),
             modern_tiles: Vec::new(),
             grid_drag: None,
+            pointer: PointerInteraction::default(),
             win: None,
             prev_focus: None,
             gc: None,
@@ -783,7 +1454,37 @@ impl StartMenuDaemon {
         self.rebuild_modern_tiles();
     }
 
+    fn persist_all_order(&mut self) {
+        let mut patch = Map::new();
+        patch.insert("all_order".into(), json!(self.cfg.all_order));
+        self.raw_cfg
+            .insert("all_order".into(), json!(self.cfg.all_order));
+        let _ = config::merge_write(&config_path(), &patch, &[], false);
+    }
+
+    fn cancel_pointer_interaction(&mut self) -> bool {
+        let mut cancelled = self.pointer.cancel();
+        if self.grid_drag.take().is_some() {
+            cancelled = true;
+        }
+        if self.dragging_scrollbar.take().is_some() {
+            cancelled = true;
+        }
+        if let Some(ref mut fly) = self.open_flyout {
+            if fly.pressed_idx.take().is_some() {
+                cancelled = true;
+            }
+        }
+        if cancelled {
+            if let (Some(w), Some(ref mut cm)) = (self.win, self.cursors.as_mut()) {
+                cm.set(&self.conn, w, CursorKind::Arrow);
+            }
+        }
+        cancelled
+    }
+
     fn reload_all_live(&mut self) {
+        self.cancel_pointer_interaction();
         self.raw_cfg = config::read(&config_path());
         self.cfg = MenuSettings::from_raw(&self.raw_cfg, &self.table);
         if let Some(ov) = self.layout_override {
@@ -824,6 +1525,7 @@ impl StartMenuDaemon {
     fn refresh_search(&mut self) {
         let q = self.search_box.text.trim().to_string();
         self.scroll_offset = 0;
+        self.offscreen_selection = None;
         if q.is_empty() {
             self.search_hits.clear();
             if self.page == PageMode::Search {
@@ -948,9 +1650,13 @@ impl StartMenuDaemon {
         self.dragging_scrollbar = None;
         self.selected_idx = None;
         self.hover_idx = None;
+        self.last_pointer = None;
+        self.selection_anchor = None;
+        self.offscreen_selection = None;
         self.hover.reset();
         self.close_flyout();
         self.grid_drag = None;
+        self.pointer.cancel();
         self.dragging_scrollbar = None;
         self.search_mouse.reset();
 
@@ -1072,6 +1778,7 @@ impl StartMenuDaemon {
         self.open_folder_id = None;
         self.renaming_folder = false;
         self.grid_drag = None;
+        self.pointer.cancel();
         self.dragging_scrollbar = None;
         self.search_mouse.reset();
         self.hover.reset();
@@ -1162,6 +1869,8 @@ impl StartMenuDaemon {
             MenuLayout::Classic => {
                 let (pinned, recent) = self.ordered_home_apps();
                 let active_fly = self.open_flyout.as_ref().map(|f| &f.kind);
+                let pressed_idx = self.pointer.pressed_idx();
+                let drag_vis = self.pointer.classic_drag_visual();
                 self.scrollbar = None;
                 paint_classic(
                     &mut self.surface,
@@ -1183,6 +1892,8 @@ impl StartMenuDaemon {
                     self.scroll_offset,
                     self.selected_idx,
                     self.hover_idx,
+                    pressed_idx,
+                    &drag_vis,
                     active_fly,
                     self.dragging_scrollbar.is_some(),
                     &mut self.hit_boxes,
@@ -1198,7 +1909,18 @@ impl StartMenuDaemon {
                         modern_apps.push(p.clone());
                     }
                 }
+                let pressed_idx = self.pointer.pressed_idx().or_else(|| {
+                    self.grid_drag
+                        .as_ref()
+                        .filter(|d| !d.dragging)
+                        .map(|d| d.press_hit_idx)
+                });
                 let drag_vis = ModernDragVisual {
+                    dragging_tile: self
+                        .grid_drag
+                        .as_ref()
+                        .filter(|d| d.dragging)
+                        .map(|d| d.press_tile),
                     group_target_tile: self
                         .grid_drag
                         .as_ref()
@@ -1245,6 +1967,7 @@ impl StartMenuDaemon {
                     self.scroll_offset,
                     self.selected_idx,
                     self.hover_idx,
+                    pressed_idx,
                     power_open,
                     active_tip,
                     &drag_vis,
@@ -1257,11 +1980,75 @@ impl StartMenuDaemon {
         }
     }
 
+    /// Re-anchor hover / keyboard selection after the hit boxes were rebuilt for a new layout.
+    /// Returns true when the frame must be rendered again with the corrected indices.
+    fn reconcile_after_layout(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(anchor) = self.selection_anchor.take() {
+            let new_sel = find_hit_by_action(&self.hit_boxes, &anchor);
+            self.offscreen_selection = if new_sel.is_none() { Some(anchor) } else { None };
+            if new_sel != self.selected_idx {
+                self.selected_idx = new_sel;
+                changed = true;
+            }
+        }
+        let busy = self.pointer.is_active()
+            || self.grid_drag.is_some()
+            || self.dragging_scrollbar.is_some();
+        if !busy {
+            if let Some(new_hover) = reconcile_hover_idx(
+                &self.hit_boxes,
+                self.hover_idx,
+                self.last_pointer,
+                (self.win_rect[2], self.win_rect[3]),
+            ) {
+                if new_hover != self.hover_idx {
+                    self.hover_idx = new_hover;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Scroll the list to `new_offset`, keeping the keyboard selection on the same item.
+    fn scroll_list_to(&mut self, new_offset: usize) -> bool {
+        if new_offset == self.scroll_offset {
+            return false;
+        }
+        let visible_sel = self
+            .selected_idx
+            .and_then(|i| self.hit_boxes.get(i))
+            .map(|b| b.action.clone());
+        self.selection_anchor = visible_sel.or_else(|| self.offscreen_selection.take());
+        self.scroll_offset = new_offset;
+        self.paint();
+        true
+    }
+
+    /// Paint after a drop / cancel, then light up whatever row now sits under the pointer.
+    fn repaint_with_hover_at(&mut self, mx: i32, my: i32) {
+        self.paint();
+        let in_main = mx >= 0 && my >= 0 && mx < self.win_rect[2] && my < self.win_rect[3];
+        let new_hover = if in_main {
+            topmost_hit_at(&self.hit_boxes, mx, my)
+        } else {
+            None
+        };
+        if new_hover != self.hover_idx {
+            self.hover_idx = new_hover;
+            self.paint();
+        }
+    }
+
     fn paint(&mut self) {
         let (Some(win), Some(gc)) = (self.win, self.gc) else {
             return;
         };
         self.render_frame_only();
+        if self.reconcile_after_layout() {
+            self.render_frame_only();
+        }
         let _ = self.surface.present(&self.conn, win, gc, self.depth);
         // Keep open flyout stacked cleanly above main Start Menu window
         if let (Some(fw), true) = (self.flyout_win, self.open_flyout.is_some()) {
@@ -1519,6 +2306,18 @@ impl StartMenuDaemon {
         if !self.visible {
             return;
         }
+        if self.pointer.is_active()
+            || self.grid_drag.is_some()
+            || self.dragging_scrollbar.is_some()
+            || self.search_mouse.dragging
+            || self
+                .open_flyout
+                .as_ref()
+                .and_then(|f| f.pressed_idx)
+                .is_some()
+        {
+            return;
+        }
         let now = Instant::now();
         if let Some(op) = self.hover.take_due_op(now) {
             match op {
@@ -1735,13 +2534,40 @@ impl StartMenuDaemon {
             .find(|a| a.id == app_id)
             .map(|a| a.actions.clone())
             .unwrap_or_default();
-        let items = build_app_context_menu_items(
+        let mut items = build_app_context_menu_items(
             is_pinned,
             is_modern,
             folder_id,
             &app_actions,
             &self.cfg.pinned_folders,
         );
+        let vis_pin_ids: Vec<String> = if !is_modern && is_pinned {
+            self.ordered_home_apps()
+                .0
+                .into_iter()
+                .map(|a| a.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !is_modern && is_pinned && vis_pin_ids.len() > 1 {
+            if let Some(pos) = vis_pin_ids.iter().position(|id| id == app_id) {
+                if let Some(unpin_idx) = items
+                    .iter()
+                    .position(|it| matches!(it, MenuItem::Action { id, .. } if id == "unpin_start"))
+                {
+                    items.insert(
+                        unpin_idx,
+                        MenuItem::action("move_down", "Move down")
+                            .with_enabled(pos + 1 < vis_pin_ids.len()),
+                    );
+                    items.insert(
+                        unpin_idx,
+                        MenuItem::action("move_up", "Move up").with_enabled(pos > 0),
+                    );
+                }
+            }
+        }
 
         let light = Some(self.menu_light_flag());
         let Some(chosen) = self.popup_menu_at(&items, root_x, root_y, light) else {
@@ -1794,6 +2620,22 @@ impl StartMenuDaemon {
             self.persist_pins_and_folders();
             self.last_action = format!("unpin:{app_id}");
             self.paint();
+        } else if chosen == "move_up" {
+            let np = move_pinned_by_delta(&self.cfg.pinned, &vis_pin_ids, app_id, -1);
+            if np != self.cfg.pinned {
+                self.cfg.pinned = np;
+                self.persist_pins_and_folders();
+                self.last_action = format!("reorder_pin:{app_id}");
+                self.paint();
+            }
+        } else if chosen == "move_down" {
+            let np = move_pinned_by_delta(&self.cfg.pinned, &vis_pin_ids, app_id, 1);
+            if np != self.cfg.pinned {
+                self.cfg.pinned = np;
+                self.persist_pins_and_folders();
+                self.last_action = format!("reorder_pin:{app_id}");
+                self.paint();
+            }
         } else if chosen == "move_front" {
             self.cfg.pinned =
                 move_tile_to_front(&self.cfg.pinned, &self.cfg.pinned_folders, false, app_id);
@@ -1879,12 +2721,11 @@ impl StartMenuDaemon {
                         Some(app.path.clone())
                     } else {
                         // Fallback: resolve executable from Exec= line via PATH
-                        let bin = app
-                            .exec
-                            .split_whitespace()
+                        let argv0 = catalog::split_exec_tokens(&app.exec)
+                            .into_iter()
                             .next()
-                            .unwrap_or("")
-                            .trim_matches('"');
+                            .unwrap_or_default();
+                        let bin = argv0.as_str();
                         let p = PathBuf::from(bin);
                         if p.is_file() {
                             Some(p)
@@ -2339,6 +3180,7 @@ impl StartMenuDaemon {
                 };
                 self.scroll_offset = 0;
                 self.selected_idx = None;
+                self.offscreen_selection = None;
                 self.open_folder_id = None;
                 self.paint();
             }
@@ -2611,6 +3453,15 @@ impl StartMenuDaemon {
         let alt = (state & 0x08) != 0;
         let g0 = self.phys_keys.group0_keysym(kc);
 
+        // 0. Escape cancels any active drag or held mouse press first (never launches, keeps menu open!)
+        if self.phys_keys.is_keycode(kc, XK_ESCAPE) && self.cancel_pointer_interaction() {
+            self.paint();
+            if self.open_flyout.is_some() {
+                self.paint_flyout_window();
+            }
+            return false;
+        }
+
         // 1. Folder Rename Input Mode
         if self.renaming_folder && self.open_folder_id.is_some() {
             if self.phys_keys.is_keycode(kc, XK_ESCAPE) {
@@ -2722,6 +3573,9 @@ impl StartMenuDaemon {
                     self.execute_action(hb.action, None);
                     return !self.visible;
                 }
+            } else if let Some(act) = self.offscreen_selection.take() {
+                self.execute_action(act, None);
+                return !self.visible;
             } else if self.page == PageMode::Search && !self.search_hits.is_empty() {
                 let hit = self.search_hits[0].clone();
                 self.execute_action(HitAction::LaunchSearch(hit), None);
@@ -2731,6 +3585,15 @@ impl StartMenuDaemon {
         }
 
         // 4. Arrow / Tab / Home / End Navigation
+        if self.cfg.layout == MenuLayout::Classic
+            && (self.phys_keys.is_keycode(kc, XK_DOWN)
+                || self.phys_keys.is_keycode(kc, XK_TAB)
+                || self.phys_keys.is_keycode(kc, XK_UP))
+        {
+            let down = !self.phys_keys.is_keycode(kc, XK_UP);
+            self.classic_keyboard_step(down);
+            return false;
+        }
         if self.phys_keys.is_keycode(kc, XK_DOWN) || self.phys_keys.is_keycode(kc, XK_TAB) {
             if !self.hit_boxes.is_empty() {
                 let step = if self.cfg.layout == MenuLayout::Modern
@@ -2747,6 +3610,7 @@ impl StartMenuDaemon {
                     Some(i) => (i + step).min(self.hit_boxes.len() - 1),
                 };
                 self.selected_idx = Some(next);
+                self.offscreen_selection = None;
                 self.paint();
             }
             return false;
@@ -2766,6 +3630,7 @@ impl StartMenuDaemon {
                     Some(i) => i.saturating_sub(step),
                 };
                 self.selected_idx = Some(next);
+                self.offscreen_selection = None;
                 self.paint();
             }
             return false;
@@ -2824,6 +3689,7 @@ impl StartMenuDaemon {
                     Some(i) => (i + 1).min(self.hit_boxes.len() - 1),
                 };
                 self.selected_idx = Some(next);
+                self.offscreen_selection = None;
                 self.paint();
             }
             return false;
@@ -2933,6 +3799,64 @@ impl StartMenuDaemon {
     // Drag-to-Reorder & Drag-to-Group Evaluation (Modern Grid)
     // -----------------------------------------------------------------------
 
+    /// Classic Up / Down / Tab: move between visible, selectable rows and scroll the list when
+    /// the selection leaves its first / last visible row.
+    fn classic_keyboard_step(&mut self, down: bool) {
+        self.offscreen_selection = None;
+        let rows = classic_list_row_count(&self.hit_boxes);
+        let cur = self.selected_idx;
+        let can_scroll_down = self
+            .scrollbar
+            .map(|sb| (self.scroll_offset as i32) < sb.max_scroll)
+            .unwrap_or(false);
+        let at_last_row = rows > 0 && cur == Some(rows - 1);
+        let at_first_row = rows > 0 && cur == Some(0);
+        if (down && at_last_row && can_scroll_down) || (!down && at_first_row && self.scroll_offset > 0)
+        {
+            let cur_action = cur
+                .and_then(|i| self.hit_boxes.get(i))
+                .map(|b| b.action.clone());
+            // Scroll one row at a time until a different item enters the edge slot
+            // (group headers in search results occupy rows without hit boxes).
+            loop {
+                let max = self.scrollbar.map(|sb| sb.max_scroll.max(0) as usize).unwrap_or(0);
+                if down {
+                    if self.scroll_offset >= max {
+                        break;
+                    }
+                    self.scroll_offset += 1;
+                } else {
+                    if self.scroll_offset == 0 {
+                        break;
+                    }
+                    self.scroll_offset -= 1;
+                }
+                self.render_frame_only();
+                let rows_now = classic_list_row_count(&self.hit_boxes);
+                if rows_now == 0 {
+                    break;
+                }
+                let edge = if down { rows_now - 1 } else { 0 };
+                let differs = match (&cur_action, self.hit_boxes.get(edge)) {
+                    (Some(a), Some(b)) => !same_hit_action(a, &b.action),
+                    _ => true,
+                };
+                if differs {
+                    self.selected_idx = Some(edge);
+                    break;
+                }
+            }
+            self.paint();
+            return;
+        }
+        let candidates = classic_nav_candidates(&self.hit_boxes);
+        let next = classic_nav_step(&candidates, cur, down);
+        if next != self.selected_idx {
+            self.selected_idx = next;
+            self.paint();
+        }
+    }
+
     fn evaluate_grid_drag(&mut self, mx: i32, my: i32) {
         let Some(ref mut drag) = self.grid_drag else {
             return;
@@ -2941,26 +3865,10 @@ impl StartMenuDaemon {
         drag.insert_before = None;
         let src_idx = drag.press_tile;
         let src_is_app = matches!(self.modern_tiles.get(src_idx), Some(ModernTileEntry::App(_)));
-
-        for hb in &self.hit_boxes {
-            let Some(tidx) = hb.tile_idx else {
-                continue;
-            };
-            if !hb.contains(mx, my) {
-                continue;
-            }
-            if tidx == src_idx {
-                return;
-            }
-            let margin = ((hb.w as f32) * 0.20).round().max(8.0) as i32;
-            if src_is_app && mx >= hb.x + margin && mx <= hb.x + hb.w - margin {
-                drag.group_target = Some(tidx);
-                return;
-            }
-            let before = mx < hb.x + hb.w / 2;
-            drag.insert_before = Some(if before { tidx } else { tidx + 1 });
-            return;
-        }
+        let (group, insert) =
+            grid_drop_target(&self.hit_boxes, src_idx, src_is_app, self.scale, mx, my);
+        drag.group_target = group;
+        drag.insert_before = insert;
     }
 
     fn finish_grid_drag(&mut self, mx: i32, my: i32) {
@@ -3017,6 +3925,7 @@ impl StartMenuDaemon {
             if np != self.cfg.pinned {
                 self.cfg.pinned = np;
                 self.persist_pins_and_folders();
+                self.last_action = format!("reorder_tile:{}", drag.press_tile);
             }
         }
         self.paint();
@@ -3062,6 +3971,8 @@ impl StartMenuDaemon {
             "flyout_items".into(),
             json!(self.open_flyout.as_ref().map(|f| f.items.len()).unwrap_or(0)),
         );
+        m.insert("pinned".into(), json!(self.cfg.pinned));
+        m.insert("all_order".into(), json!(self.cfg.all_order));
         m.insert(
             "pinned_folders_count".into(),
             json!(self.cfg.pinned_folders.len()),
@@ -3145,6 +4056,151 @@ impl StartMenuDaemon {
         }
     }
 
+    fn apply_pointer_motion(&mut self, rx: i32, ry: i32) {
+        if !self.visible {
+            return;
+        }
+        let mx = rx - self.win_rect[0];
+        let my = ry - self.win_rect[1];
+        self.last_pointer = if mx >= 0 && my >= 0 && mx < self.win_rect[2] && my < self.win_rect[3]
+        {
+            Some((mx, my))
+        } else {
+            None
+        };
+        if let Some(grab) = self.dragging_scrollbar {
+            if let Some(sb) = self.scrollbar {
+                let ns = sb.drag_scroll(my, grab).clamp(0, sb.max_scroll) as usize;
+                self.scroll_list_to(ns);
+            }
+            return;
+        }
+        if self.search_mouse.dragging {
+            self.handle_search_mouse_drag(mx);
+            return;
+        }
+        if self
+            .open_flyout
+            .as_ref()
+            .and_then(|f| f.pressed_idx)
+            .is_some()
+        {
+            let mut repaint_fly = false;
+            if let Some(ref mut fly) = self.open_flyout {
+                let new_hov = if fly.contains_root(rx, ry) {
+                    fly.hit_test_root(rx, ry)
+                } else {
+                    None
+                };
+                if fly.hovered_idx != new_hov {
+                    fly.hovered_idx = new_hov;
+                    repaint_fly = true;
+                }
+            }
+            if repaint_fly {
+                self.paint_flyout_window();
+            }
+            return;
+        }
+        if self.grid_drag.is_some() {
+            let mut entered_drag = false;
+            let mut is_dragging = false;
+            if let Some(ref mut drag) = self.grid_drag {
+                let dist = (mx - drag.press_x).abs() + (my - drag.press_y).abs();
+                if !drag.dragging && dist >= drag_threshold_px(self.scale) {
+                    drag.dragging = true;
+                    entered_drag = true;
+                }
+                is_dragging = drag.dragging;
+            }
+            if entered_drag {
+                self.close_flyout();
+                self.hover.pending = None;
+                self.hover_idx = None;
+                if let (Some(w), Some(ref mut cm)) = (self.win, self.cursors.as_mut()) {
+                    cm.set(&self.conn, w, CursorKind::Grabbing);
+                }
+            }
+            if is_dragging {
+                self.evaluate_grid_drag(mx, my);
+                self.paint();
+            } else {
+                let in_main = mx >= 0 && my >= 0 && mx < self.win_rect[2] && my < self.win_rect[3];
+                let press_idx = self.grid_drag.as_ref().map(|d| d.press_hit_idx);
+                // While the button is held, only the pressed tile may light up.
+                let new_hov = if in_main {
+                    topmost_hit_at(&self.hit_boxes, mx, my).filter(|&i| Some(i) == press_idx)
+                } else {
+                    None
+                };
+                if self.hover_idx != new_hov {
+                    self.hover_idx = new_hov;
+                    self.paint();
+                }
+            }
+            return;
+        }
+        if self.pointer.is_active() {
+            let (repaint_drag, entered_drag, new_hov) =
+                self.pointer
+                    .motion(&self.hit_boxes, self.win_rect, self.scale, mx, my);
+            if entered_drag {
+                self.close_flyout();
+                self.hover.pending = None;
+                self.hover_idx = None;
+                if let (Some(w), Some(ref mut cm)) = (self.win, self.cursors.as_mut()) {
+                    cm.set(&self.conn, w, CursorKind::Grabbing);
+                }
+            }
+            if self.pointer.is_dragging() {
+                if repaint_drag {
+                    self.paint();
+                }
+            } else if self.hover_idx != new_hov {
+                self.hover_idx = new_hov;
+                self.paint();
+            }
+            return;
+        }
+
+        let in_fly = self
+            .open_flyout
+            .as_ref()
+            .map(|f| f.contains_root(rx, ry))
+            .unwrap_or(false);
+        if in_fly {
+            if let (Some(fw), Some(ref mut cm)) = (self.flyout_win, self.cursors.as_mut()) {
+                cm.set(&self.conn, fw, CursorKind::Arrow);
+            }
+        } else if mx >= 0 && my >= 0 && mx < self.win_rect[2] && my < self.win_rect[3] {
+            self.update_cursor_for_pos(mx, my);
+        }
+
+        let layout = self.cfg.layout;
+        let page = self.page;
+        let search_empty = self.search_box.is_empty();
+        let hover_ms = self.cfg.hover_ms.max(0) as u64;
+        let apps = &self.apps;
+        let eff = self.hover.on_pointer_motion(
+            rx,
+            ry,
+            Instant::now(),
+            layout,
+            hover_ms,
+            self.win_rect,
+            &self.hit_boxes,
+            &mut self.hover_idx,
+            &mut self.open_flyout,
+            |hb| Self::hover_trigger_for_action(layout, page, search_empty, apps, &hb.action),
+        );
+        if eff.repaint_main {
+            self.paint();
+        }
+        if eff.repaint_flyout {
+            self.paint_flyout_window();
+        }
+    }
+
     fn drain_x11_events(
         &mut self,
         active_grab: &mut ActiveInputGrab<'_>,
@@ -3157,6 +4213,15 @@ impl StartMenuDaemon {
         while let Ok(Some(ev)) = self.conn.poll_for_event() {
             match ev {
                 Event::MappingNotify(_) => {
+                    self.phys_keys = PhysicalKeys::from_connection(&self.conn);
+                    self.kb_map.reload(&self.conn);
+                }
+                // An XKB-aware client gets XKB NewKeyboard/Map notifies instead of MappingNotify.
+                Event::Unknown(ref raw)
+                    if self
+                        .xkb_event
+                        .is_some_and(|code| nfua_common_rs::xkb::is_xkb_keymap_change(raw, code)) =>
+                {
                     self.phys_keys = PhysicalKeys::from_connection(&self.conn);
                     self.kb_map.reload(&self.conn);
                 }
@@ -3237,6 +4302,7 @@ impl StartMenuDaemon {
                         && ry >= self.win_rect[1]
                         && ry < self.win_rect[1] + self.win_rect[3];
                     if !in_fly && !in_main {
+                        self.last_pointer = None;
                         let mut rep_main = false;
                         if self.hover_idx.take().is_some() {
                             rep_main = true;
@@ -3257,6 +4323,9 @@ impl StartMenuDaemon {
                     }
                 }
                 Event::KeyPress(kp) if self.visible => {
+                    if let Some((px, py)) = pending_motion_root.take() {
+                        self.apply_pointer_motion(px, py);
+                    }
                     if self.handle_key_press(kp.detail, u16::from(kp.state)) {
                         active_grab.release_all();
                         *last_grab_attempt = None;
@@ -3266,13 +4335,23 @@ impl StartMenuDaemon {
                     pending_motion_root = Some((mn.root_x as i32, mn.root_y as i32));
                 }
                 Event::ButtonRelease(br) if self.visible && br.detail == 1 => {
+                    if let Some((px, py)) = pending_motion_root.take() {
+                        self.apply_pointer_motion(px, py);
+                    }
                     if self.dragging_scrollbar.take().is_some() {
                         self.paint();
                         continue;
                     }
+                    let has_flyout_press = self
+                        .open_flyout
+                        .as_ref()
+                        .and_then(|f| f.pressed_idx)
+                        .is_some();
                     // Ignore stray launch double-click release when no drag/click began inside menu
                     if self.in_launch_grace()
+                        && !self.pointer.is_active()
                         && self.grid_drag.is_none()
+                        && !has_flyout_press
                         && !self.search_mouse.dragging
                     {
                         continue;
@@ -3281,33 +4360,150 @@ impl StartMenuDaemon {
                         self.handle_search_mouse_release();
                         continue;
                     }
-                    let mx = br.root_x as i32 - self.win_rect[0];
-                    let my = br.root_y as i32 - self.win_rect[1];
-                    if let Some(ref drag) = self.grid_drag {
-                        if drag.dragging {
-                            self.finish_grid_drag(mx, my);
-                            continue;
-                        }
-                    }
-                    if let Some(drag) = self.grid_drag.take() {
-                        if let Some(hb) = self
-                            .hit_boxes
-                            .iter()
-                            .find(|b| b.tile_idx == Some(drag.press_tile) && b.contains(mx, my))
-                            .cloned()
-                        {
-                            self.execute_action(
-                                hb.action,
-                                Some((br.root_x as i32, br.root_y as i32)),
-                            );
+                    let rx = br.root_x as i32;
+                    let ry = br.root_y as i32;
+                    let mx = rx - self.win_rect[0];
+                    let my = ry - self.win_rect[1];
+
+                    // 1. Mouse-up activation inside an open Flyout popup window
+                    if has_flyout_press {
+                        let pidx = self
+                            .open_flyout
+                            .as_mut()
+                            .and_then(|f| f.pressed_idx.take());
+                        let act = self.open_flyout.as_ref().and_then(|f| {
+                            if f.contains_root(rx, ry) && f.hit_test_root(rx, ry) == pidx {
+                                pidx.and_then(|i| f.items.get(i))
+                                    .and_then(|it| it.action.clone())
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(fa) = act {
+                            self.execute_flyout_action(fa);
                             if !self.visible {
                                 active_grab.release_all();
                                 *last_grab_attempt = None;
                             }
+                        } else if self.open_flyout.is_some() {
+                            self.paint_flyout_window();
+                        }
+                        continue;
+                    }
+
+                    // 2. Modern Pinned Grid drag-reorder/group or mouse-up tile launch
+                    if let Some(ref drag) = self.grid_drag {
+                        if drag.dragging {
+                            self.finish_grid_drag(mx, my);
+                            self.update_cursor_for_pos(mx, my);
+                            self.repaint_with_hover_at(mx, my);
+                            continue;
+                        }
+                    }
+                    if let Some(drag) = self.grid_drag.take() {
+                        self.update_cursor_for_pos(mx, my);
+                        let in_main = mx >= 0
+                            && my >= 0
+                            && mx < self.win_rect[2]
+                            && my < self.win_rect[3];
+                        if in_main {
+                            if let Some(hb) = self
+                                .hit_boxes
+                                .iter()
+                                .find(|b| b.tile_idx == Some(drag.press_tile) && b.contains(mx, my))
+                                .cloned()
+                            {
+                                self.execute_action(hb.action, Some((rx, ry)));
+                                if !self.visible {
+                                    active_grab.release_all();
+                                    *last_grab_attempt = None;
+                                }
+                                continue;
+                            }
+                        }
+                        self.repaint_with_hover_at(mx, my);
+                        continue;
+                    }
+
+                    // 3. Classic drag-to-reorder / drag-to-pin OR mouse-up click activation
+                    if self.pointer.is_active() {
+                        let was_dragging = self.pointer.is_dragging();
+                        match self
+                            .pointer
+                            .release(&self.hit_boxes, self.win_rect, self.scale, mx, my)
+                        {
+                            PointerReleaseOutcome::Activate(act) => {
+                                self.execute_action(act, Some((rx, ry)));
+                                if !self.visible {
+                                    active_grab.release_all();
+                                    *last_grab_attempt = None;
+                                }
+                            }
+                            PointerReleaseOutcome::ReorderPinned {
+                                app_id,
+                                insert_before,
+                            } => {
+                                let mut vis_pins: Vec<(usize, String)> = self
+                                    .hit_boxes
+                                    .iter()
+                                    .filter_map(|hb| match (hb.list_row, &hb.action) {
+                                        (
+                                            Some(ListRowKind::PinnedApp(i)),
+                                            HitAction::LaunchApp(id),
+                                        ) => Some((i, id.clone())),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                vis_pins.sort_by_key(|(i, _)| *i);
+                                let vis_ids: Vec<String> =
+                                    vis_pins.into_iter().map(|(_, id)| id).collect();
+                                let new_pinned = reorder_pinned_list(
+                                    &self.cfg.pinned,
+                                    &vis_ids,
+                                    &app_id,
+                                    insert_before,
+                                );
+                                if new_pinned != self.cfg.pinned {
+                                    self.cfg.pinned = new_pinned;
+                                    self.persist_pins_and_folders();
+                                    self.last_action = format!("reorder_pin:{app_id}");
+                                }
+                                self.update_cursor_for_pos(mx, my);
+                                self.repaint_with_hover_at(mx, my);
+                            }
+                            PointerReleaseOutcome::ReorderCategory {
+                                category,
+                                insert_before,
+                            } => {
+                                let ordered_cats =
+                                    ordered_all_categories(&self.apps, &self.cfg.all_order);
+                                let new_order = reorder_all_categories(
+                                    &ordered_cats,
+                                    &category,
+                                    insert_before,
+                                );
+                                if new_order != self.cfg.all_order {
+                                    self.cfg.all_order = new_order;
+                                    self.persist_all_order();
+                                    self.last_action = format!("reorder_cat:{category}");
+                                }
+                                self.update_cursor_for_pos(mx, my);
+                                self.repaint_with_hover_at(mx, my);
+                            }
+                            PointerReleaseOutcome::Cancelled => {
+                                if was_dragging {
+                                    self.update_cursor_for_pos(mx, my);
+                                }
+                                self.repaint_with_hover_at(mx, my);
+                            }
+                            PointerReleaseOutcome::None => {}
                         }
                     }
                 }
                 Event::ButtonPress(bp) if self.visible => {
+                    if let Some((px, py)) = pending_motion_root.take() {
+                        self.apply_pointer_motion(px, py);
+                    }
                     let rx = bp.root_x as i32;
                     let ry = bp.root_y as i32;
                     let in_fly = self
@@ -3324,6 +4520,9 @@ impl StartMenuDaemon {
                     if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
                         if in_main && !in_fly {
                             self.close_flyout();
+                            if !self.pointer.is_dragging() {
+                                self.pointer.cancel();
+                            }
                             if let Some(sb) = self.scrollbar {
                                 let max_off = sb.max_scroll.max(0) as usize;
                                 let next = if dir > 0 {
@@ -3331,30 +4530,30 @@ impl StartMenuDaemon {
                                 } else {
                                     (self.scroll_offset + 1).min(max_off)
                                 };
-                                if next != self.scroll_offset {
-                                    self.scroll_offset = next;
-                                    self.paint();
-                                }
+                                self.scroll_list_to(next);
                             }
                         }
                         continue;
                     }
 
-                    // 1. Click inside an open Flyout popup window -> execute its action & close both!
+                    // 1. Click inside an open Flyout popup window -> arm on press, activate on mouse-up!
                     if in_fly {
                         if bp.detail == 1 {
-                            let act = self.open_flyout.as_ref().and_then(|f| {
-                                f.hit_test_root(rx, ry)
-                                    .and_then(|i| f.items.get(i))
-                                    .and_then(|it| it.action.clone())
-                            });
-                            if let Some(fa) = act {
-                                self.execute_flyout_action(fa);
-                                if !self.visible {
-                                    active_grab.release_all();
-                                    *last_grab_attempt = None;
+                            self.cancel_pointer_interaction();
+                            let hit = self
+                                .open_flyout
+                                .as_ref()
+                                .and_then(|f| f.hit_test_root(rx, ry));
+                            if let Some(idx) = hit {
+                                if let Some(ref mut fly) = self.open_flyout {
+                                    fly.pressed_idx = Some(idx);
+                                    fly.hovered_idx = Some(idx);
                                 }
+                                self.paint_flyout_window();
                             }
+                        } else if bp.detail == 3 && self.cancel_pointer_interaction() {
+                            self.paint();
+                            self.paint_flyout_window();
                         }
                         continue;
                     }
@@ -3371,6 +4570,14 @@ impl StartMenuDaemon {
                     }
 
                     if bp.detail == 3 {
+                        // Right-click while actively dragging cancels the drag cleanly without launching or opening a menu!
+                        let was_dragging = self.pointer.is_dragging()
+                            || self.grid_drag.as_ref().map(|d| d.dragging).unwrap_or(false);
+                        if self.cancel_pointer_interaction() && was_dragging {
+                            self.update_cursor_for_pos(mx, my);
+                            self.paint();
+                            continue;
+                        }
                         // Right-click context menu! Close any hover flyout & release Start Menu grab first.
                         self.close_flyout();
                         self.hover.pending = None;
@@ -3482,23 +4689,29 @@ impl StartMenuDaemon {
                     }
 
                     if bp.detail == 1 {
+                        self.cancel_pointer_interaction();
+                        self.offscreen_selection = None;
                         if let Some(sb) = self.scrollbar {
                             if let Some((grab, jumped)) = sb.on_press(mx, my) {
                                 self.close_flyout();
-                                if let Some(ns) = jumped {
-                                    self.scroll_offset = ns.clamp(0, sb.max_scroll) as usize;
-                                }
                                 self.dragging_scrollbar = Some(grab);
+                                if let Some(ns) = jumped {
+                                    let ns = ns.clamp(0, sb.max_scroll) as usize;
+                                    if self.scroll_list_to(ns) {
+                                        continue;
+                                    }
+                                }
                                 self.paint();
                                 continue;
                             }
                         }
-                        if let Some(hb) = self
+                        if let Some((hit_idx, hb)) = self
                             .hit_boxes
                             .iter()
+                            .enumerate()
                             .rev()
-                            .find(|b| b.contains(mx, my))
-                            .cloned()
+                            .find(|(_, b)| b.contains(mx, my))
+                            .map(|(i, b)| (i, b.clone()))
                         {
                             // Exact click / double-click / triple-click / drag-select inside search box!
                             if matches!(hb.action, HitAction::FocusSearch) {
@@ -3514,23 +4727,34 @@ impl StartMenuDaemon {
                             {
                                 if let Some(tidx) = hb.tile_idx {
                                     self.close_flyout();
+                                    self.hover.pending = None;
                                     self.grid_drag = Some(GridDragState {
                                         press_tile: tidx,
+                                        press_hit_idx: hit_idx,
                                         press_x: mx,
                                         press_y: my,
                                         dragging: false,
                                         group_target: None,
                                         insert_before: None,
                                     });
+                                    self.hover_idx = Some(hit_idx);
+                                    self.paint();
                                     continue;
                                 }
                             }
 
-                            self.execute_action(hb.action, Some((rx, ry)));
-                            if !self.visible {
-                                active_grab.release_all();
-                                *last_grab_attempt = None;
-                            }
+                            // Defer ALL other items to mouse-up (and enable Classic drag-to-reorder / drag-to-pin)!
+                            self.hover.pending = None;
+                            self.pointer.press(
+                                self.cfg.layout,
+                                self.page,
+                                &self.hit_boxes,
+                                hit_idx,
+                                mx,
+                                my,
+                            );
+                            self.hover_idx = Some(hit_idx);
+                            self.paint();
                         } else if self.open_flyout.is_some() {
                             self.close_flyout();
                             self.paint();
@@ -3543,76 +4767,7 @@ impl StartMenuDaemon {
 
         // Apply coalesced root-space MotionNotify once per drain!
         if let Some((rx, ry)) = pending_motion_root {
-            if self.visible {
-                let mx = rx - self.win_rect[0];
-                let my = ry - self.win_rect[1];
-                if let Some(grab) = self.dragging_scrollbar {
-                    if let Some(sb) = self.scrollbar {
-                        let ns = sb.drag_scroll(my, grab).clamp(0, sb.max_scroll) as usize;
-                        if ns != self.scroll_offset {
-                            self.scroll_offset = ns;
-                            self.paint();
-                        }
-                    }
-                } else if self.search_mouse.dragging {
-                    self.handle_search_mouse_drag(mx);
-                } else if let Some(ref mut drag) = self.grid_drag {
-                    let dist = (mx - drag.press_x).abs() + (my - drag.press_y).abs();
-                    if !drag.dragging && dist >= (8.0 * self.scale).round() as i32 {
-                        drag.dragging = true;
-                    }
-                    if drag.dragging {
-                        self.evaluate_grid_drag(mx, my);
-                        self.paint();
-                    }
-                } else {
-                    let in_fly = self
-                        .open_flyout
-                        .as_ref()
-                        .map(|f| f.contains_root(rx, ry))
-                        .unwrap_or(false);
-                    if in_fly {
-                        if let (Some(fw), Some(ref mut cm)) = (self.flyout_win, self.cursors.as_mut()) {
-                            cm.set(&self.conn, fw, CursorKind::Arrow);
-                        }
-                    } else if mx >= 0 && my >= 0 && mx < self.win_rect[2] && my < self.win_rect[3]
-                    {
-                        self.update_cursor_for_pos(mx, my);
-                    }
-
-                    let layout = self.cfg.layout;
-                    let page = self.page;
-                    let search_empty = self.search_box.is_empty();
-                    let hover_ms = self.cfg.hover_ms.max(0) as u64;
-                    let apps = &self.apps;
-                    let eff = self.hover.on_pointer_motion(
-                        rx,
-                        ry,
-                        Instant::now(),
-                        layout,
-                        hover_ms,
-                        self.win_rect,
-                        &self.hit_boxes,
-                        &mut self.hover_idx,
-                        &mut self.open_flyout,
-                        |hb| {
-                            Self::hover_trigger_for_action(
-                                layout,
-                                page,
-                                search_empty,
-                                apps,
-                                &hb.action,
-                            )
-                        },
-                    );
-                    if eff.repaint_main {
-                        self.paint();
-                    }
-                    if eff.repaint_flyout {
-                        self.paint_flyout_window();
-                    }
-                }
-            }
+            self.apply_pointer_motion(rx, ry);
         }
     }
 
@@ -3706,21 +4861,19 @@ impl StartMenuDaemon {
             let mut poll_timeout_ms: libc::c_int =
                 if self.visible && !self.drag_no_grab && !active_grab.is_complete() {
                     GRAB_RETRY_MS as libc::c_int
-                } else {
+                } else if self.visible {
                     1000
+                } else {
+                    // Hidden daemon: every wake source is an fd (X11, IPC, inotify) or a signal
+                    // (unblocked atomically inside ppoll), so block with zero idle wakeups.
+                    -1
                 };
             if self.visible {
                 if let Some(ht) = self.hover.poll_timeout_ms(Instant::now()) {
-                    poll_timeout_ms = poll_timeout_ms.min(ht as libc::c_int);
+                    poll_timeout_ms = merge_poll_timeout(poll_timeout_ms, ht as libc::c_int);
                 }
             }
-            let rc = unsafe {
-                libc::poll(
-                    fds.as_mut_ptr(),
-                    fds.len() as libc::nfds_t,
-                    poll_timeout_ms,
-                )
-            };
+            let rc = poll_until_signal(&mut fds, poll_timeout_ms);
             if rc < 0 {
                 continue;
             }
@@ -4526,7 +5679,7 @@ mod tests {
     use super::*;
     use crate::catalog::NFUA_OS_LINKS;
     use crate::settings::PinnedFolder;
-    use crate::x11_input::keysym_to_char;
+    use nfua_common_rs::xkb::keysym_to_char;
 
     #[test]
     fn test_startmenu_size_presets_and_r35_links() {
@@ -4671,6 +5824,76 @@ mod tests {
         assert_eq!(keysym_to_char(0x06ad), Some('ґ'));
         assert_eq!(keysym_to_char(0x06cb), Some('к'));
         assert_eq!(keysym_to_char(0x0100_0407), Some('Ї'));
+        // Legacy keysyms outside the Ukrainian alphabet (io, yeru, e-rev, hardsign) decode to None.
+        for ks in [0x06a3u32, 0x06d9, 0x06dc, 0x06df, 0x06b3, 0x06f9, 0x06fc, 0x06ff] {
+            assert_eq!(keysym_to_char(ks), None, "keysym {ks:#x}");
+        }
+    }
+
+    #[test]
+    fn test_diamond_idle_poll_timeouts_and_ppoll_wakeups() {
+        assert_eq!(merge_poll_timeout(-1, 16), 16);
+        assert_eq!(merge_poll_timeout(1000, -1), 1000);
+        assert_eq!(merge_poll_timeout(-1, -1), -1);
+        assert_eq!(merge_poll_timeout(30, 16), 16);
+        // A readable fd wakes the (otherwise infinite) wait; an idle one times out cleanly.
+        let mut pfd = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        let mut fds = [libc::pollfd { fd: pfd[0], events: libc::POLLIN, revents: 0 }];
+        assert_eq!(poll_until_signal(&mut fds, 0), 0);
+        assert_eq!(unsafe { libc::write(pfd[1], b"x".as_ptr().cast(), 1) }, 1);
+        assert_eq!(poll_until_signal(&mut fds, -1), 1);
+        assert_ne!(fds[0].revents & libc::POLLIN, 0);
+        unsafe {
+            libc::close(pfd[0]);
+            libc::close(pfd[1]);
+        }
+    }
+
+    #[test]
+    fn test_diamond_desktop_exec_quoting_keeps_argv_intact() {
+        use crate::catalog::split_exec_tokens;
+        assert_eq!(
+            split_exec_tokens(r#""/opt/My App/run" --name "a b" %U"#),
+            vec!["/opt/My App/run", "--name", "a b"]
+        );
+        // Single-quoted paths as written by make_pin().
+        assert_eq!(
+            split_exec_tokens(r"xdg-open '/home/user/My Docs/it'\''s.txt'"),
+            vec!["xdg-open", "/home/user/My Docs/it's.txt"]
+        );
+        // Shell metacharacters are plain argv text (no shell is ever involved).
+        assert_eq!(split_exec_tokens("echo ;rm -rf ~ $(x)"), vec!["echo", ";rm", "-rf", "~", "$(x)"]);
+        // Garbage / empty / unterminated input never panics.
+        assert!(split_exec_tokens("").is_empty());
+        assert!(split_exec_tokens("   %f %U ").is_empty());
+        assert_eq!(split_exec_tokens("\"unterminated arg"), vec!["unterminated arg"]);
+        assert_eq!(split_exec_tokens("trailing\\"), vec!["trailing"]);
+    }
+
+    #[test]
+    fn test_diamond_search_typing_follows_layout_group_and_altgr() {
+        use crate::x11_input::KeyboardLayoutMap;
+        use nfua_common_rs::xkb::CoreKeymap;
+        // keycode 10: us g/G, ua г/Г, then G1 levels 3/4 empty, G2 levels 3/4 = ґ/Ґ.
+        let map = CoreKeymap::from_parts(
+            10,
+            8,
+            vec![0x67, 0x47, 0x06c7, 0x06e7, 0, 0, 0x06ad, 0x06bd],
+        );
+        let kb = KeyboardLayoutMap::from_parts(map, 0x80);
+        let g1: u16 = 1 << 13;
+        assert_eq!(kb.decode_char(10, 0), Some('g'));
+        assert_eq!(kb.decode_char(10, 0x01), Some('G'));
+        assert_eq!(kb.decode_char(10, g1), Some('г'));
+        assert_eq!(kb.decode_char(10, g1 | 0x02), Some('Г'));
+        assert_eq!(kb.decode_char(10, g1 | 0x80), Some('ґ'));
+        assert_eq!(kb.decode_char(10, g1 | 0x80 | 0x01), Some('Ґ'));
+        // Out-of-range keycodes and an empty map never panic.
+        assert_eq!(kb.decode_char(255, 0), None);
+        assert_eq!(kb.decode_char(0, 0), None);
+        let empty = KeyboardLayoutMap::from_parts(CoreKeymap::default(), 0);
+        assert_eq!(empty.decode_char(10, g1), None);
     }
 
     #[test]
@@ -5016,9 +6239,9 @@ mod tests {
                     "type": "folder",
                     "cat": "folders",
                     "name": "greeter",
-                    "path": "/home/user/Claude/nfua-greeter/greeter",
-                    "dir": "/home/user/Claude/nfua-greeter",
-                    "key": "file:/home/user/Claude/nfua-greeter/greeter"
+                    "path": "/home/user/Projects/nfua-greeter/greeter",
+                    "dir": "/home/user/Projects/nfua-greeter",
+                    "key": "file:/home/user/Projects/nfua-greeter/greeter"
                 },
                 {
                     "type": "file",
@@ -5401,5 +6624,517 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn sample_classic_home_hit_boxes() -> Vec<HitBox> {
+        // 200% scale Classic layout (814x980 window, 64px row height)
+        let mut hbs = Vec::new();
+        for (i, id) in ["alpha.desktop", "beta.desktop", "gamma.desktop"]
+            .iter()
+            .enumerate()
+        {
+            let mut hb = HitBox::new(
+                10,
+                10 + (i as i32) * 64,
+                480,
+                64,
+                HitAction::LaunchApp((*id).into()),
+                HitCursor::Arrow,
+            );
+            hb.list_row = Some(ListRowKind::PinnedApp(i));
+            hbs.push(hb);
+        }
+        // Recent app below separator (y = 10 + 3*64 + 6 = 208)
+        let mut rec = HitBox::new(
+            10,
+            208,
+            480,
+            64,
+            HitAction::LaunchApp("delta.desktop".into()),
+            HitCursor::Arrow,
+        );
+        rec.list_row = Some(ListRowKind::RecentApp);
+        hbs.push(rec);
+
+        // All Programs toggle row
+        hbs.push(HitBox::new(
+            10,
+            780,
+            480,
+            64,
+            HitAction::ToggleAllPrograms,
+            HitCursor::Arrow,
+        ));
+
+        // Right-pane Settings & Run... items
+        hbs.push(HitBox::new(
+            500,
+            400,
+            300,
+            64,
+            HitAction::RightItem("Settings".into()),
+            HitCursor::Arrow,
+        ));
+        hbs.push(HitBox::new(
+            500,
+            464,
+            300,
+            64,
+            HitAction::RightItem("Run...".into()),
+            HitCursor::Arrow,
+        ));
+        hbs
+    }
+
+    #[test]
+    fn test_mouse_up_activation_and_move_away_cancel() {
+        let hbs = sample_classic_home_hit_boxes();
+        let win_rect = [0, 0, 814, 980];
+        let scale = 2.0;
+
+        // 1. Press + tiny jitter (< threshold) + release on same pinned item -> triggers launch!
+        let mut ptr = PointerInteraction::default();
+        ptr.press(MenuLayout::Classic, PageMode::Home, &hbs, 0, 120, 40);
+        assert!(ptr.is_active());
+        assert!(!ptr.is_dragging());
+        assert_eq!(ptr.pressed_idx(), Some(0));
+        let (_, entered, hov) = ptr.motion(&hbs, win_rect, scale, 122, 42);
+        assert!(!entered);
+        assert!(!ptr.is_dragging());
+        assert_eq!(hov, Some(0));
+        match ptr.release(&hbs, win_rect, scale, 122, 42) {
+            PointerReleaseOutcome::Activate(HitAction::LaunchApp(id)) => {
+                assert_eq!(id, "alpha.desktop");
+            }
+            other => panic!("expected LaunchApp(alpha.desktop), got {other:?}"),
+        }
+        assert!(!ptr.is_active());
+
+        // 2. Press + release on same right-pane item -> activates Settings
+        ptr.press(MenuLayout::Classic, PageMode::Home, &hbs, 5, 600, 430);
+        assert_eq!(ptr.pressed_idx(), Some(5));
+        match ptr.release(&hbs, win_rect, scale, 602, 431) {
+            PointerReleaseOutcome::Activate(HitAction::RightItem(lbl)) => {
+                assert_eq!(lbl, "Settings");
+            }
+            other => panic!("expected RightItem(Settings), got {other:?}"),
+        }
+
+        // 3. Press on Settings + move away to Run... + release -> cancels launch!
+        ptr.press(MenuLayout::Classic, PageMode::Home, &hbs, 5, 600, 430);
+        let (_, _, hov_away) = ptr.motion(&hbs, win_rect, scale, 600, 490);
+        // While the button is held only the pressed row may light up (audit 2026-12-03).
+        assert_eq!(hov_away, None);
+        let (_, _, hov_back) = ptr.motion(&hbs, win_rect, scale, 600, 432);
+        assert_eq!(hov_back, Some(5));
+        let (_, _, hov_away) = ptr.motion(&hbs, win_rect, scale, 600, 490);
+        assert_eq!(hov_away, None);
+        match ptr.release(&hbs, win_rect, scale, 600, 490) {
+            PointerReleaseOutcome::Cancelled => {}
+            other => panic!("expected Cancelled on move-away release, got {other:?}"),
+        }
+
+        // 4. Press on Settings + move outside window + release -> cancels launch!
+        ptr.press(MenuLayout::Classic, PageMode::Home, &hbs, 5, 600, 430);
+        let (_, _, hov_out) = ptr.motion(&hbs, win_rect, scale, 900, 430);
+        assert_eq!(hov_out, None);
+        match ptr.release(&hbs, win_rect, scale, 900, 430) {
+            PointerReleaseOutcome::Cancelled => {}
+            other => panic!("expected Cancelled outside window, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_classic_pinned_drag_reorder_pin_from_recent_and_persist() {
+        let hbs = sample_classic_home_hit_boxes();
+        let win_rect = [0, 0, 814, 980];
+        let scale = 2.0;
+
+        // 1. Drag alpha.desktop (index 0) past gamma.desktop (index 2) -> reorders, does NOT launch
+        let mut ptr = PointerInteraction::default();
+        ptr.press(MenuLayout::Classic, PageMode::Home, &hbs, 0, 120, 40);
+        let (repaint, entered, _) = ptr.motion(&hbs, win_rect, scale, 120, 190);
+        assert!(entered);
+        assert!(repaint);
+        assert!(ptr.is_dragging());
+        let vis = ptr.classic_drag_visual();
+        assert_eq!(vis.dragging_app_id.as_deref(), Some("alpha.desktop"));
+        assert_eq!(vis.pin_insert_before, Some(3));
+
+        let (app_id, slot) = match ptr.release(&hbs, win_rect, scale, 120, 190) {
+            PointerReleaseOutcome::ReorderPinned {
+                app_id,
+                insert_before,
+            } => (app_id, insert_before),
+            other => panic!("expected ReorderPinned, got {other:?}"),
+        };
+        assert_eq!(app_id, "alpha.desktop");
+        assert_eq!(slot, 3);
+
+        // Apply reorder while preserving a non-visible pinned entry at the end
+        let current = vec![
+            "alpha.desktop".into(),
+            "beta.desktop".into(),
+            "gamma.desktop".into(),
+            "uninstalled.desktop".into(),
+        ];
+        let visible = vec![
+            "alpha.desktop".into(),
+            "beta.desktop".into(),
+            "gamma.desktop".into(),
+        ];
+        let reordered = reorder_pinned_list(&current, &visible, &app_id, slot);
+        assert_eq!(
+            reordered,
+            vec![
+                "beta.desktop",
+                "gamma.desktop",
+                "alpha.desktop",
+                "uninstalled.desktop",
+            ]
+        );
+
+        // Persist to disk and reload via MenuSettings::from_raw
+        let tmp = env::temp_dir().join(format!(
+            "nfua-startmenu-pin-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg_file = tmp.join("config.json");
+        let mut patch = Map::new();
+        patch.insert("pinned".into(), json!(reordered));
+        config::merge_write(&cfg_file, &patch, &[], false).unwrap();
+        let raw = config::read(&cfg_file);
+        let loaded = MenuSettings::from_raw(&raw, &key_table());
+        assert_eq!(
+            loaded.pinned,
+            vec![
+                "beta.desktop",
+                "gamma.desktop",
+                "alpha.desktop",
+                "uninstalled.desktop",
+            ]
+        );
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 2. Drag Recent app (delta.desktop) UP into pinned slot 1 -> pins at index 1, does NOT launch
+        ptr.press(MenuLayout::Classic, PageMode::Home, &hbs, 3, 120, 240);
+        let (_, entered_rec, _) = ptr.motion(&hbs, win_rect, scale, 120, 80);
+        assert!(entered_rec);
+        assert_eq!(ptr.classic_drag_visual().pin_insert_before, Some(1));
+        match ptr.release(&hbs, win_rect, scale, 120, 80) {
+            PointerReleaseOutcome::ReorderPinned {
+                app_id,
+                insert_before,
+            } => {
+                assert_eq!(app_id, "delta.desktop");
+                assert_eq!(insert_before, 1);
+                let after = reorder_pinned_list(&visible, &visible, &app_id, insert_before);
+                assert_eq!(
+                    after,
+                    vec![
+                        "alpha.desktop",
+                        "delta.desktop",
+                        "beta.desktop",
+                        "gamma.desktop",
+                    ]
+                );
+            }
+            other => panic!("expected ReorderPinned from Recent, got {other:?}"),
+        }
+
+        // 3. Move Up / Move Down context menu helper stays exact and clamped
+        assert_eq!(
+            move_pinned_by_delta(&current, &visible, "beta.desktop", -1),
+            vec![
+                "beta.desktop",
+                "alpha.desktop",
+                "gamma.desktop",
+                "uninstalled.desktop",
+            ]
+        );
+        assert_eq!(
+            move_pinned_by_delta(&current, &visible, "beta.desktop", 1),
+            vec![
+                "alpha.desktop",
+                "gamma.desktop",
+                "beta.desktop",
+                "uninstalled.desktop",
+            ]
+        );
+        assert_eq!(
+            move_pinned_by_delta(&current, &visible, "alpha.desktop", -1),
+            current
+        );
+    }
+
+    #[test]
+    fn test_drag_cancel_via_escape_and_invalid_drop() {
+        let hbs = sample_classic_home_hit_boxes();
+        let win_rect = [0, 0, 814, 980];
+        let scale = 2.0;
+
+        // 1. Escape / right-click cancel mid-drag -> clears state, subsequent release does nothing
+        let mut ptr = PointerInteraction::default();
+        ptr.press(MenuLayout::Classic, PageMode::Home, &hbs, 0, 120, 40);
+        ptr.motion(&hbs, win_rect, scale, 120, 150);
+        assert!(ptr.is_dragging());
+        assert!(ptr.cancel());
+        assert!(!ptr.is_active());
+        assert!(!ptr.classic_drag_visual().is_active());
+        match ptr.release(&hbs, win_rect, scale, 120, 150) {
+            PointerReleaseOutcome::None => {}
+            other => panic!("expected None after cancel, got {other:?}"),
+        }
+
+        // 2. Drag sideways far outside left pane (> 30 lpx) -> invalid drop -> Cancelled, no launch
+        ptr.press(MenuLayout::Classic, PageMode::Home, &hbs, 0, 120, 40);
+        ptr.motion(&hbs, win_rect, scale, 650, 100);
+        assert!(ptr.is_dragging());
+        assert_eq!(ptr.classic_drag_visual().pin_insert_before, None);
+        match ptr.release(&hbs, win_rect, scale, 650, 100) {
+            PointerReleaseOutcome::Cancelled => {}
+            other => panic!("expected Cancelled on sideways out-of-pane drop, got {other:?}"),
+        }
+
+        // 3. Drag Recent app and release inside Recent area (below pinned zone) -> Cancelled
+        ptr.press(MenuLayout::Classic, PageMode::Home, &hbs, 3, 120, 240);
+        ptr.motion(&hbs, win_rect, scale, 120, 320);
+        assert!(ptr.is_dragging());
+        assert_eq!(ptr.classic_drag_visual().pin_insert_before, None);
+        match ptr.release(&hbs, win_rect, scale, 120, 320) {
+            PointerReleaseOutcome::Cancelled => {}
+            other => panic!("expected Cancelled on Recent-to-Recent drop, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_classic_all_programs_category_drag_reorder() {
+        let win_rect = [0, 0, 814, 980];
+        let scale = 2.0;
+        let cats = ["Development", "Games", "Office"];
+        let mut hbs = Vec::new();
+        for (i, c) in cats.iter().enumerate() {
+            let mut hb = HitBox::new(
+                10,
+                10 + (i as i32) * 52,
+                480,
+                52,
+                HitAction::ToggleCategory((*c).into()),
+                HitCursor::Arrow,
+            );
+            hb.list_row = Some(ListRowKind::AllCategory(i));
+            hbs.push(hb);
+        }
+        hbs.push(HitBox::new(
+            10,
+            780,
+            480,
+            64,
+            HitAction::ToggleAllPrograms,
+            HitCursor::Arrow,
+        ));
+
+        // Plain click toggles category
+        let mut ptr = PointerInteraction::default();
+        ptr.press(MenuLayout::Classic, PageMode::AllPrograms, &hbs, 1, 100, 80);
+        match ptr.release(&hbs, win_rect, scale, 100, 82) {
+            PointerReleaseOutcome::Activate(HitAction::ToggleCategory(c)) => {
+                assert_eq!(c, "Games");
+            }
+            other => panic!("expected ToggleCategory(Games), got {other:?}"),
+        }
+
+        // Drag "Office" (idx 2) above "Development" (idx 0) -> ReorderCategory, does NOT toggle
+        ptr.press(MenuLayout::Classic, PageMode::AllPrograms, &hbs, 2, 100, 140);
+        let (_, entered, _) = ptr.motion(&hbs, win_rect, scale, 100, 20);
+        assert!(entered);
+        assert_eq!(ptr.classic_drag_visual().cat_insert_before, Some(0));
+        match ptr.release(&hbs, win_rect, scale, 100, 20) {
+            PointerReleaseOutcome::ReorderCategory {
+                category,
+                insert_before,
+            } => {
+                assert_eq!(category, "Office");
+                assert_eq!(insert_before, 0);
+                let ordered: Vec<String> = cats.iter().map(|s| (*s).to_string()).collect();
+                assert_eq!(
+                    reorder_all_categories(&ordered, &category, insert_before),
+                    vec!["folder:/Office", "folder:/Development", "folder:/Games"]
+                );
+            }
+            other => panic!("expected ReorderCategory, got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Manual GUI audit 2026-12-03 regressions
+    // -----------------------------------------------------------------------
+
+    fn hb_at(y: i32, action: HitAction) -> HitBox {
+        HitBox::new(10, y, 480, 56, action, HitCursor::Arrow)
+    }
+
+    fn search_hit(title: &str) -> SearchHit {
+        SearchHit {
+            group: "Programs".into(),
+            kind: "app".into(),
+            title: title.into(),
+            subtitle: String::new(),
+            icon: String::new(),
+            path_or_id: format!("{title}.desktop"),
+            argv: Vec::new(),
+            terminal: false,
+            searchd_key: String::new(),
+            from_searchd: false,
+        }
+    }
+
+    #[test]
+    fn test_audit_stale_hover_index_is_reconciled_after_relayout() {
+        // Home layout: pointer on "All Programs" (index 3)
+        let home = vec![
+            hb_at(0, HitAction::LaunchApp("a".into())),
+            hb_at(56, HitAction::LaunchApp("b".into())),
+            hb_at(112, HitAction::LaunchApp("c".into())),
+            hb_at(780, HitAction::ToggleAllPrograms),
+        ];
+        let ptr = Some((100, 800));
+        assert_eq!(reconcile_hover_idx(&home, Some(3), ptr, (814, 980)), None);
+        // All Programs layout: twelve category rows come first, Back is now index 12.
+        let mut all: Vec<HitBox> = (0..12)
+            .map(|i| hb_at(i * 56, HitAction::ToggleCategory(format!("cat{i}"))))
+            .collect();
+        all.push(hb_at(780, HitAction::ToggleAllPrograms));
+        // Stale index 3 now points at "cat3" far above the pointer -> must move to Back.
+        assert_eq!(reconcile_hover_idx(&all, Some(3), ptr, (814, 980)), Some(Some(12)));
+        // Pointer over nothing -> hover cleared.
+        assert_eq!(
+            reconcile_hover_idx(&all, Some(3), Some((100, 900)), (814, 980)),
+            Some(None)
+        );
+        // No hover, unknown pointer, or pointer outside the window -> untouched.
+        assert_eq!(reconcile_hover_idx(&all, None, ptr, (814, 980)), None);
+        assert_eq!(reconcile_hover_idx(&all, Some(3), None, (814, 980)), None);
+        assert_eq!(reconcile_hover_idx(&all, Some(3), Some((900, 10)), (814, 980)), None);
+    }
+
+    #[test]
+    fn test_audit_classic_keyboard_skips_scrollbar_and_search_box() {
+        let mut hbs: Vec<HitBox> = (0..3)
+            .map(|i| hb_at(i * 56, HitAction::LaunchSearch(search_hit(&format!("r{i}")))))
+            .collect();
+        hbs.push(HitBox::new(490, 0, 10, 700, HitAction::Scrollbar, HitCursor::Arrow));
+        hbs.push(hb_at(780, HitAction::ToggleAllPrograms));
+        hbs.push(hb_at(900, HitAction::FocusSearch));
+        hbs.push(HitBox::new(520, 40, 280, 56, HitAction::RightItem("Documents".into()), HitCursor::Arrow));
+        assert_eq!(classic_list_row_count(&hbs), 3);
+        let cands = classic_nav_candidates(&hbs);
+        assert_eq!(cands, vec![0, 1, 2, 4, 6]);
+        // Down from the last result skips the scrollbar (3) and lands on Back (4)
+        assert_eq!(classic_nav_step(&cands, Some(2), true), Some(4));
+        // Down from Back skips the search box (5)
+        assert_eq!(classic_nav_step(&cands, Some(4), true), Some(6));
+        // Clamped at both ends
+        assert_eq!(classic_nav_step(&cands, Some(6), true), Some(6));
+        assert_eq!(classic_nav_step(&cands, Some(0), false), Some(0));
+        // Up from Back returns to the last result, never the scrollbar
+        assert_eq!(classic_nav_step(&cands, Some(4), false), Some(2));
+        // Fresh start
+        assert_eq!(classic_nav_step(&cands, None, true), Some(0));
+        assert_eq!(classic_nav_step(&cands, None, false), Some(6));
+        assert_eq!(classic_nav_step(&[], None, true), None);
+    }
+
+    #[test]
+    fn test_audit_selection_found_by_action_after_scroll() {
+        let before: Vec<HitBox> = ["echo", "epic", "alpha"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| hb_at(i as i32 * 56, HitAction::LaunchSearch(search_hit(t))))
+            .collect();
+        let anchor = before[1].action.clone();
+        // After scrolling by one row the same item sits at index 0
+        let after: Vec<HitBox> = ["epic", "alpha", "blackmagic"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| hb_at(i as i32 * 56, HitAction::LaunchSearch(search_hit(t))))
+            .collect();
+        assert_eq!(find_hit_by_action(&after, &anchor), Some(0));
+        // Scrolled out of view entirely -> not found (kept off-screen by the daemon)
+        let gone: Vec<HitBox> = ["alpha", "blackmagic"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| hb_at(i as i32 * 56, HitAction::LaunchSearch(search_hit(t))))
+            .collect();
+        assert_eq!(find_hit_by_action(&gone, &anchor), None);
+    }
+
+    #[test]
+    fn test_audit_list_drag_press_hover_confined_to_pressed_row() {
+        let hbs = sample_classic_home_hit_boxes();
+        let win_rect = [0, 0, 814, 980];
+        let mut ptr = PointerInteraction::default();
+        // Pinned row press, jitter below the drag threshold onto the row edge
+        ptr.press(MenuLayout::Classic, PageMode::Home, &hbs, 0, 120, 70);
+        let (_, entered, hov) = ptr.motion(&hbs, win_rect, 2.0, 120, 74);
+        assert!(!entered);
+        // Pointer now over the neighbouring row (beta): no highlight anywhere
+        assert_eq!(hov, None);
+        assert!(matches!(ptr.release(&hbs, win_rect, 2.0, 120, 74), PointerReleaseOutcome::Cancelled));
+        // Same press staying on the row keeps it lit
+        ptr.press(MenuLayout::Classic, PageMode::Home, &hbs, 0, 120, 40);
+        let (_, _, hov) = ptr.motion(&hbs, win_rect, 2.0, 121, 41);
+        assert_eq!(hov, Some(0));
+    }
+
+    fn tile_row() -> Vec<HitBox> {
+        // 200% Modern pinned grid: 176 px tiles on a 192 px pitch (16 px gutters)
+        (0..6)
+            .map(|i| {
+                let mut hb = HitBox::new(
+                    42 + i * 192,
+                    200,
+                    176,
+                    176,
+                    HitAction::LaunchApp(format!("t{i}")),
+                    HitCursor::Pointer,
+                );
+                hb.tile_idx = Some(i as usize);
+                hb
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_audit_modern_grid_gutter_is_not_a_dead_drop_zone() {
+        let hbs = tile_row();
+        // Gutter between tile 3 (ends at 794) and tile 4 (starts at 810)
+        assert_eq!(grid_drop_target(&hbs, 0, true, 2.0, 800, 260), (None, Some(4)));
+        assert_eq!(grid_drop_target(&hbs, 0, true, 2.0, 805, 260), (None, Some(4)));
+        // Inside a tile edge still inserts, centre still groups
+        assert_eq!(grid_drop_target(&hbs, 0, true, 2.0, 780, 260), (None, Some(4)));
+        assert_eq!(grid_drop_target(&hbs, 0, true, 2.0, 706, 260), (Some(3), None));
+        // Folder sources never group
+        assert_eq!(grid_drop_target(&hbs, 0, false, 2.0, 650, 260), (None, Some(3)));
+        // Gutter right beside the source tile is a no-op
+        assert_eq!(grid_drop_target(&hbs, 2, true, 2.0, 418, 260), (None, None));
+        assert_eq!(grid_drop_target(&hbs, 2, true, 2.0, 610, 260), (None, None));
+        // Over the source itself or far below the row -> nothing
+        assert_eq!(grid_drop_target(&hbs, 0, true, 2.0, 100, 260), (None, None));
+        assert_eq!(grid_drop_target(&hbs, 0, true, 2.0, 800, 600), (None, None));
+        // Far outside the row horizontally -> nothing
+        assert_eq!(grid_drop_target(&hbs, 0, true, 2.0, 1240, 260), (None, None));
+    }
+
+    #[test]
+    fn test_audit_expanded_tree_chevron_points_down() {
+        let pts = crate::gfx::triangle_down_points(100.0, 50.0, 7.0);
+        // Flat base on top, apex below and centred on the collapsed arrow's centre
+        assert_eq!(pts[0].1, pts[1].1);
+        assert!(pts[2].1 > pts[0].1);
+        assert!((pts[2].0 - 103.5).abs() < 0.01);
+        assert!(((pts[0].0 + pts[1].0) / 2.0 - pts[2].0).abs() < 0.01);
     }
 }

@@ -200,6 +200,12 @@ impl Drop for CoverLoader {
     }
 }
 
+/// Scaled length in `1..=target` (never panics, even for a 0 px target).
+fn fit_len(v: f32, target: u32) -> u32 {
+    let hi = i32::try_from(target).unwrap_or(i32::MAX);
+    nfua_common_rs::scrollbar::clamp_len(v.round() as i32, 1, hi) as u32
+}
+
 pub fn decode_file(path: &Path, target_w: u32, target_h: u32, mode: CoverMode) -> Option<DecodedImage> {
     let im = image::ImageReader::open(path)
         .ok()?
@@ -208,7 +214,7 @@ pub fn decode_file(path: &Path, target_w: u32, target_h: u32, mode: CoverMode) -
         .decode()
         .ok()?;
     let (sw, sh) = im.dimensions();
-    if sw == 0 || sh == 0 {
+    if sw == 0 || sh == 0 || target_w == 0 || target_h == 0 {
         return None;
     }
     let resized = match mode {
@@ -227,8 +233,8 @@ pub fn decode_file(path: &Path, target_w: u32, target_h: u32, mode: CoverMode) -
             let fx = target_w as f32 / sw as f32;
             let fy = target_h as f32 / sh as f32;
             let f = fx.min(fy);
-            let rw = ((sw as f32 * f).round() as u32).clamp(1, target_w);
-            let rh = ((sh as f32 * f).round() as u32).clamp(1, target_h);
+            let rw = fit_len(sw as f32 * f, target_w);
+            let rh = fit_len(sh as f32 * f, target_h);
             im.resize_exact(rw, rh, FilterType::Triangle).to_rgba8()
         }
     };
@@ -251,4 +257,36 @@ pub fn decode_file(path: &Path, target_w: u32, target_h: u32, mode: CoverMode) -
         bgra,
         has_alpha,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_len_never_panics_on_zero_or_huge_targets() {
+        assert_eq!(fit_len(50.4, 100), 50);
+        assert_eq!(fit_len(0.2, 100), 1);
+        assert_eq!(fit_len(500.0, 100), 100);
+        assert_eq!(fit_len(10.0, 0), 1);
+        assert_eq!(fit_len(f32::NAN, 10), 1);
+    }
+
+    #[test]
+    fn decode_rejects_garbage_and_zero_targets() {
+        let dir = std::env::temp_dir().join(format!("nfua-games-cover-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let bad = dir.join("bad.png");
+        std::fs::write(&bad, b"\x89PNG\r\n\x1a\ntruncated").unwrap();
+        assert!(decode_file(&bad, 10, 10, CoverMode::Fit).is_none());
+        assert!(decode_file(&dir.join("missing.png"), 10, 10, CoverMode::Crop).is_none());
+        let ok = dir.join("ok.png");
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([1, 2, 3, 255])).save(&ok).unwrap();
+        assert!(decode_file(&ok, 0, 10, CoverMode::Fit).is_none());
+        assert!(decode_file(&ok, 10, 0, CoverMode::Crop).is_none());
+        let img = decode_file(&ok, 2, 2, CoverMode::Fit).unwrap();
+        assert_eq!((img.w, img.h), (2, 1));
+        assert_eq!(&img.bgra[..4], &[3, 2, 1, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

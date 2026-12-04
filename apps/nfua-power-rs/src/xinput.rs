@@ -379,7 +379,10 @@ fn build_keymaps(conn: &RustConnection) -> (HashMap<u8, &'static str>, HashMap<u
             if per > 0 {
                 for idx in 0..count as usize {
                     let kc = min_kc.wrapping_add(idx as u8);
-                    let row = &reply.keysyms[idx * per..(idx + 1) * per];
+                    // A short (malformed) reply must not panic the power-button handler.
+                    let Some(row) = reply.keysyms.get(idx * per..(idx + 1) * per) else {
+                        break;
+                    };
                     for &sym in row {
                         if sym == 0 {
                             continue;

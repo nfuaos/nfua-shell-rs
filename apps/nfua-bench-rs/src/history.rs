@@ -67,9 +67,7 @@ fn write_runs(runs: &[Value]) -> Result<(), String> {
     doc.insert("runs".into(), Value::Array(runs.to_vec()));
     let mut text = serde_json::to_string_pretty(&Value::Object(doc)).map_err(|e| e.to_string())?;
     text.push('\n');
-    let tmp = PathBuf::from(format!("{}.tmp.{}", p.display(), std::process::id()));
-    fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &p).map_err(|e| e.to_string())
+    nfua_common_rs::config::atomic_write_text(&p, &text).map_err(|e| e.to_string())
 }
 
 fn gen_run_id() -> String {

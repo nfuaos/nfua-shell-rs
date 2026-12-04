@@ -628,7 +628,13 @@ fn collect_files(
 }
 
 fn scan_file_category(cid: &str, ctx: &Ctx) -> ScanResult {
-    let pol = file_policy(cid).expect("file policy");
+    let Some(pol) = file_policy(cid) else {
+        return ScanResult {
+            available: false,
+            reason: format!("unknown category: {cid}"),
+            ..ScanResult::default()
+        };
+    };
     let (fence_opt, roots, why) = usable_roots(cid, ctx, pol.system);
     let Some(fence) = fence_opt else {
         let fallback_view = category_roots(cid, ctx).into_iter().next();
@@ -660,7 +666,13 @@ fn clean_file_category<F>(cid: &str, ctx: &Ctx, mut report: Option<F>) -> Cleane
 where
     F: FnMut(u64),
 {
-    let pol = file_policy(cid).expect("file policy");
+    let Some(pol) = file_policy(cid) else {
+        return CleanedResult {
+            id: cid.to_string(),
+            detail: format!("unknown category: {cid}"),
+            ..CleanedResult::default()
+        };
+    };
     let (fence_opt, roots, why) = usable_roots(cid, ctx, pol.system);
     let Some(fence) = fence_opt else {
         return CleanedResult {

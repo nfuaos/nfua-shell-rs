@@ -1,4 +1,4 @@
-//! Text normalization, word tokenization, wrong-layout variants (US <-> Ukrainian/Russian),
+//! Text normalization, word tokenization, wrong-layout variants (US <-> Ukrainian),
 //! Cyrillic transliteration, Damerau-Levenshtein typo tolerance, and match quality scoring.
 //!
 //! Mirrors `nfua-search/textutil.py` with full UTF-8 / Cyrillic support (preserving distinct
@@ -14,7 +14,7 @@ pub const INFIX: u8 = 2;
 pub const NONE: u8 = 0;
 
 /// Fold UTF-8 text to lowercase and strip common Latin diacritics while preserving
-/// distinct Cyrillic/Ukrainian characters (`й`, `ї`, `і`, `є`, `ґ`, `ё`).
+/// distinct Ukrainian characters (`й`, `ї`, `і`, `є`, `ґ`).
 pub fn fold(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -164,7 +164,6 @@ pub fn query_words(q: &str) -> Vec<String> {
 
 const EN_KEYS: &str = "`qwertyuiop[]asdfghjkl;'zxcvbnm,./";
 const UA_KEYS: &str = "'йцукенгшщзхїфівапролджєячсмитьбю.";
-const RU_KEYS: &str = "ёйцукенгшщзхъфывапролджэячсмитьбю.";
 
 fn map_layout(s: &str, from: &str, to: &str) -> String {
     let from_chars: Vec<char> = from.chars().collect();
@@ -187,32 +186,29 @@ fn map_layout(s: &str, from: &str, to: &str) -> String {
 }
 
 fn is_cyrillic(c: char) -> bool {
-    matches!(c, 'а'..='я' | 'ё' | 'і' | 'ї' | 'є' | 'ґ')
+    matches!(c, 'а'..='я' | 'і' | 'ї' | 'є' | 'ґ')
 }
 
-/// Generate wrong-keyboard-layout variants (US <-> Ukrainian / Russian) for single-script queries.
+/// Generate wrong-keyboard-layout variants (US <-> Ukrainian) for single-script queries.
 pub fn layout_variants(q: &str) -> Vec<String> {
     let lower = q.to_lowercase();
     let has_lat = lower.chars().any(|c| c.is_ascii_lowercase());
     let has_cyr = lower.chars().any(is_cyrillic);
     let mut out = Vec::new();
     if has_cyr && !has_lat {
-        // Try mapping Ukrainian + Russian Cyrillic keys back to US QWERTY.
+        // Try mapping Ukrainian keys back to US QWERTY.
         let mut en = String::with_capacity(lower.len());
         let en_chars: Vec<char> = EN_KEYS.chars().collect();
         let ua_chars: Vec<char> = UA_KEYS.chars().collect();
-        let ru_chars: Vec<char> = RU_KEYS.chars().collect();
         for ch in lower.chars() {
             if ch == 'ґ' {
                 en.push('\\');
             } else if ch != '\'' && ch != '.' {
-                if let Some(i) = ua_chars.iter().position(|&c| c == ch) {
-                    en.push(en_chars[i]);
-                } else if let Some(i) = ru_chars.iter().position(|&c| c == ch) {
-                    en.push(en_chars[i]);
-                } else {
-                    en.push(ch);
-                }
+                let mapped = ua_chars
+                    .iter()
+                    .position(|&c| c == ch)
+                    .and_then(|i| en_chars.get(i).copied());
+                en.push(mapped.unwrap_or(ch));
             } else {
                 en.push(ch);
             }
@@ -222,12 +218,8 @@ pub fn layout_variants(q: &str) -> Vec<String> {
         }
     } else if has_lat && !has_cyr {
         let ua = map_layout(&lower, EN_KEYS, UA_KEYS);
-        let ru = map_layout(&lower, EN_KEYS, RU_KEYS);
         if ua != lower {
-            out.push(ua.clone());
-        }
-        if ru != lower && ru != ua {
-            out.push(ru);
+            out.push(ua);
         }
     }
     out
@@ -245,11 +237,11 @@ pub fn translit(s: &str) -> String {
             'г' => out.push('h'),
             'ґ' => out.push('g'),
             'д' => out.push('d'),
-            'е' | 'э' => out.push('e'),
+            'е' => out.push('e'),
             'є' => out.push_str("ye"),
             'ж' => out.push_str("zh"),
             'з' => out.push('z'),
-            'и' | 'й' | 'ы' => out.push('y'),
+            'и' | 'й' => out.push('y'),
             'і' => out.push('i'),
             'ї' => out.push_str("yi"),
             'к' => out.push('k'),
@@ -270,8 +262,7 @@ pub fn translit(s: &str) -> String {
             'щ' => out.push_str("shch"),
             'ю' => out.push_str("yu"),
             'я' => out.push_str("ya"),
-            'ё' => out.push_str("yo"),
-            'ь' | 'ъ' | '\'' | 'ʼ' => {}
+            'ь' | '\'' | 'ʼ' => {}
             other => out.push(other),
         }
     }
@@ -443,8 +434,10 @@ mod tests {
     fn test_layout_variants_and_translit() {
         let v = layout_variants("ghbdsn");
         assert!(v.contains(&"привіт".to_string()));
-        let back = layout_variants("ыефке");
+        let back = layout_variants("іефке");
         assert!(back.contains(&"start".to_string()));
+        // Ukrainian layout only: exactly one variant per Latin query.
+        assert_eq!(layout_variants("ghbdsn").len(), 1);
         assert_eq!(translit("Привіт"), "pryvit");
     }
 

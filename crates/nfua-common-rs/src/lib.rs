@@ -29,3 +29,4 @@ pub mod window_icon;
 pub mod x11;
 pub mod xcursor;
 pub mod xdnd;
+pub mod xkb;

@@ -12,10 +12,14 @@
 //! and `--shot` captures.
 
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::Once;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt, EventMask, KeyButMask, PropMode, Window,
+    AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, InputFocus, KeyButMask, MapState,
+    PropMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -324,6 +328,116 @@ fn wrap_lines(
     out
 }
 
+// ---------------------------------------------------------------------------
+// Termination-safe modal loops
+// ---------------------------------------------------------------------------
+
+static DIALOG_ABORT: AtomicBool = AtomicBool::new(false);
+const MAX_SIG: usize = 65;
+#[allow(clippy::declare_interior_mutable_const)]
+const PREV_INIT: AtomicUsize = AtomicUsize::new(0);
+#[allow(clippy::declare_interior_mutable_const)]
+const FLAGS_INIT: AtomicI32 = AtomicI32::new(0);
+static PREV_HANDLER: [AtomicUsize; MAX_SIG] = [PREV_INIT; MAX_SIG];
+static PREV_FLAGS: [AtomicI32; MAX_SIG] = [FLAGS_INIT; MAX_SIG];
+static TERM_CHAIN: Once = Once::new();
+
+/// Ask every open shared modal dialog to close (as Cancel) at its next loop tick.
+/// Async-signal-safe: apps may call it from their own SIGTERM handler.
+pub fn request_dialog_abort() {
+    DIALOG_ABORT.store(true, Ordering::SeqCst);
+}
+
+/// `true` once a termination request reached the shared dialogs.
+pub fn dialog_abort_requested() -> bool {
+    DIALOG_ABORT.load(Ordering::SeqCst)
+}
+
+/// Reset the abort flag (e.g. after an app decided to keep running).
+pub fn clear_dialog_abort() {
+    DIALOG_ABORT.store(false, Ordering::SeqCst);
+}
+
+extern "C" fn chained_term_handler(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+    DIALOG_ABORT.store(true, Ordering::SeqCst);
+    let idx = sig as usize;
+    if idx >= MAX_SIG {
+        return;
+    }
+    let prev = PREV_HANDLER[idx].load(Ordering::SeqCst);
+    if prev == libc::SIG_DFL || prev == libc::SIG_IGN || prev == 0 {
+        return;
+    }
+    unsafe {
+        if PREV_FLAGS[idx].load(Ordering::SeqCst) & libc::SA_SIGINFO != 0 {
+            let f: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+                std::mem::transmute(prev);
+            f(sig, info, ctx);
+        } else {
+            let f: extern "C" fn(libc::c_int) = std::mem::transmute(prev);
+            f(sig);
+        }
+    }
+}
+
+/// Chain the dialog-abort flag in front of the app's own handler for `sig`.
+/// Only chains when the app installed a real handler (a `SIG_DFL` signal already ends the
+/// process, a `SIG_IGN` one must stay ignored). Returns `true` if chained.
+fn chain_signal(sig: libc::c_int) -> bool {
+    let idx = sig as usize;
+    if idx == 0 || idx >= MAX_SIG {
+        return false;
+    }
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 {
+            return false;
+        }
+        let h = old.sa_sigaction;
+        if h == libc::SIG_DFL || h == libc::SIG_IGN || h == chained_term_handler as *const () as usize {
+            return false;
+        }
+        PREV_HANDLER[idx].store(h, Ordering::SeqCst);
+        PREV_FLAGS[idx].store(old.sa_flags, Ordering::SeqCst);
+        let mut new: libc::sigaction = std::mem::zeroed();
+        new.sa_sigaction = chained_term_handler as *const () as usize;
+        new.sa_mask = old.sa_mask;
+        new.sa_flags = (old.sa_flags | libc::SA_SIGINFO) & !libc::SA_RESETHAND;
+        libc::sigaction(sig, &new, std::ptr::null_mut()) == 0
+    }
+}
+
+/// Make SIGTERM / SIGINT close open shared dialogs instead of leaving the nested modal loop
+/// spinning while the app's main loop waits for it (once per process, lazily on first dialog).
+pub fn ensure_term_chain() {
+    TERM_CHAIN.call_once(|| {
+        chain_signal(libc::SIGTERM);
+        chain_signal(libc::SIGINT);
+    });
+}
+
+/// Choose which window gets focus back when a modal closes: the transient parent when known,
+/// else whatever had focus before the modal opened (never `None` / `PointerRoot` / root / self).
+pub fn focus_restore_target(parent: Window, root: Window, prev_focus: Window, modal: Window) -> Option<Window> {
+    let usable = |w: Window| w > 1 && w != root && w != modal;
+    if usable(parent) {
+        Some(parent)
+    } else if usable(prev_focus) {
+        Some(prev_focus)
+    } else {
+        None
+    }
+}
+
+/// Track held mouse buttons from events on `win` (bit `n` = button `n`).
+fn update_held_buttons(held: u32, ev: &Event, win: Window) -> u32 {
+    match ev {
+        Event::ButtonPress(bp) if bp.event == win && bp.detail < 32 => held | (1u32 << bp.detail),
+        Event::ButtonRelease(br) if br.event == win && br.detail < 32 => held & !(1u32 << br.detail),
+        _ => held,
+    }
+}
+
 struct ModalWindow<'a> {
     conn: &'a RustConnection,
     win: Window,
@@ -332,6 +446,11 @@ struct ModalWindow<'a> {
     wm_protocols: u32,
     wm_delete_window: u32,
     surf: ShmSurface,
+    root: Window,
+    parent: Window,
+    prev_focus: Window,
+    held_buttons: u32,
+    focused_once: bool,
 }
 
 impl<'a> ModalWindow<'a> {
@@ -431,6 +550,13 @@ impl<'a> ModalWindow<'a> {
 
         let mut surf = ShmSurface::new(conn);
         surf.ensure_size(conn, cw, ch);
+        ensure_term_chain();
+        let prev_focus = conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.focus)
+            .unwrap_or(0);
 
         Ok(Self {
             conn,
@@ -440,18 +566,84 @@ impl<'a> ModalWindow<'a> {
             wm_protocols: zfw.wm_protocols,
             wm_delete_window: zfw.wm_delete_window,
             surf,
+            root,
+            parent,
+            prev_focus,
+            held_buttons: 0,
+            focused_once: false,
         })
     }
 
     fn map_and_present(&self) {
         let _ = self.conn.map_window(self.win);
-        let _ = self.conn.set_input_focus(
-            x11rb::protocol::xproto::InputFocus::POINTER_ROOT,
-            self.win,
-            x11rb::CURRENT_TIME,
-        );
+        self.request_active(self.win);
         let _ = self.surf.present(self.conn, self.win, self.gc, self.depth);
         let _ = self.conn.flush();
+    }
+
+    /// Ask the window manager to activate `w` (`_NET_ACTIVE_WINDOW`, source = application).
+    fn request_active(&self, w: Window) {
+        let Ok(Ok(atom)) = self
+            .conn
+            .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+            .map(|c| c.reply())
+        else {
+            return;
+        };
+        let ev = ClientMessageEvent::new(32, w, atom.atom, [1u32, x11rb::CURRENT_TIME, self.win, 0, 0]);
+        let _ = self.conn.send_event(
+            false,
+            self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        );
+    }
+
+    /// Common per-event bookkeeping: focus the modal once it is actually mapped (setting
+    /// focus on an unviewable window is a `BadMatch`), and track held buttons.
+    fn note_event(&mut self, ev: &Event) {
+        if let Event::MapNotify(m) = ev {
+            if m.window == self.win && !self.focused_once {
+                self.focused_once = true;
+                let _ = self.conn.set_input_focus(InputFocus::PARENT, self.win, x11rb::CURRENT_TIME);
+                let _ = self.conn.flush();
+            }
+        }
+        self.held_buttons = update_held_buttons(self.held_buttons, ev, self.win);
+    }
+
+    /// Swallow the trailing `ButtonRelease` of a click that closed the modal, so it is not
+    /// delivered to (and does not activate) the control under the pointer in the parent.
+    fn drain_held_buttons(&mut self) {
+        if self.held_buttons == 0 {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while self.held_buttons != 0 && Instant::now() < deadline {
+            match self.conn.poll_for_event() {
+                Ok(Some(ev)) => self.held_buttons = update_held_buttons(self.held_buttons, &ev, self.win),
+                Ok(None) => poll_x11(self.conn, 10),
+                Err(_) => break,
+            }
+        }
+        self.held_buttons = 0;
+    }
+
+    /// Give focus back to the parent (or the previously focused window) if it is still mapped.
+    fn restore_focus(&self) {
+        let Some(target) = focus_restore_target(self.parent, self.root, self.prev_focus, self.win) else {
+            return;
+        };
+        let viewable = self
+            .conn
+            .get_window_attributes(target)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|a| a.map_state == MapState::VIEWABLE);
+        if viewable {
+            self.request_active(target);
+            let _ = self.conn.set_input_focus(InputFocus::PARENT, target, x11rb::CURRENT_TIME);
+        }
     }
 
     fn present(&self) {
@@ -462,10 +654,12 @@ impl<'a> ModalWindow<'a> {
 
 impl Drop for ModalWindow<'_> {
     fn drop(&mut self) {
+        self.drain_held_buttons();
         let _ = self.conn.unmap_window(self.win);
         self.surf.release(self.conn);
         let _ = self.conn.free_gc(self.gc);
         let _ = self.conn.destroy_window(self.win);
+        self.restore_focus();
         let _ = self.conn.sync();
     }
 }
@@ -618,6 +812,9 @@ pub fn show_unsaved_changes_dialog(
     let mut choice = UnsavedChoice::Cancel;
     let mut open = true;
     while open {
+        if dialog_abort_requested() {
+            break;
+        }
         let mut dirty = false;
         loop {
             let ev = match conn.poll_for_event() {
@@ -629,6 +826,7 @@ pub fn show_unsaved_changes_dialog(
                     break;
                 }
             };
+            mw.note_event(&ev);
             match ev {
                 Event::Expose(e) if e.window == mw.win && e.count == 0 => {
                     dirty = true;
@@ -944,6 +1142,9 @@ pub fn show_confirm_dialog(
     let mut confirmed = false;
     let mut open = true;
     while open {
+        if dialog_abort_requested() {
+            break;
+        }
         let mut dirty = false;
         loop {
             let ev = match conn.poll_for_event() {
@@ -955,6 +1156,7 @@ pub fn show_confirm_dialog(
                     break;
                 }
             };
+            mw.note_event(&ev);
             match ev {
                 Event::Expose(e) if e.window == mw.win && e.count == 0 => {
                     dirty = true;
@@ -1283,8 +1485,11 @@ fn render_about_inner(
         if max_scroll > 0 {
             let tr = DlgRect::new(list_rect.x + list_rect.w - sb_w, list_rect.y, sb_w, list_rect.h);
             surf.fill_rect(tr.x, tr.y, tr.w, tr.h, pal.sb_track);
-            let th = (((list_rect.h as f32 / total_h.max(1) as f32) * tr.h as f32).round() as i32)
-                .clamp(s(24), tr.h);
+            let th = crate::scrollbar::clamp_len(
+                ((list_rect.h as f32 / total_h.max(1) as f32) * tr.h as f32).round() as i32,
+                s(24),
+                tr.h,
+            );
             let avail = (tr.h - th).max(0);
             let ty = tr.y + ((*scroll_px as f32 / max_scroll as f32) * avail as f32).round() as i32;
             let thumb = DlgRect::new(tr.x + s(2), ty, (tr.w - s(4)).max(4), th);
@@ -1401,6 +1606,9 @@ pub fn show_about_dialog(
 
     let mut open = true;
     while open {
+        if dialog_abort_requested() {
+            break;
+        }
         let mut dirty = false;
         loop {
             let ev = match conn.poll_for_event() {
@@ -1412,6 +1620,7 @@ pub fn show_about_dialog(
                     break;
                 }
             };
+            mw.note_event(&ev);
             match ev {
                 Event::Expose(e) if e.window == mw.win && e.count == 0 => dirty = true,
                 Event::Expose(e) if e.window == parent && e.count == 0 => on_parent_expose(),
@@ -1685,8 +1894,11 @@ fn render_shortcuts_inner(
     if max_scroll > 0 {
         let tr = DlgRect::new(list_rect.x + list_rect.w - sb_w, list_rect.y, sb_w, list_rect.h);
         surf.fill_rect(tr.x, tr.y, tr.w, tr.h, pal.sb_track);
-        let th = (((list_rect.h as f32 / total_h.max(1) as f32) * tr.h as f32).round() as i32)
-            .clamp(s(24), tr.h);
+        let th = crate::scrollbar::clamp_len(
+            ((list_rect.h as f32 / total_h.max(1) as f32) * tr.h as f32).round() as i32,
+            s(24),
+            tr.h,
+        );
         let avail = (tr.h - th).max(0);
         let ty = tr.y + ((*scroll_px as f32 / max_scroll as f32) * avail as f32).round() as i32;
         let thumb = DlgRect::new(tr.x + s(2), ty, (tr.w - s(4)).max(4), th);
@@ -1814,6 +2026,9 @@ pub fn show_shortcuts_dialog(
 
     let mut open = true;
     while open {
+        if dialog_abort_requested() {
+            break;
+        }
         let mut dirty = false;
         loop {
             let ev = match conn.poll_for_event() {
@@ -1825,6 +2040,7 @@ pub fn show_shortcuts_dialog(
                     break;
                 }
             };
+            mw.note_event(&ev);
             match ev {
                 Event::Expose(e) if e.window == mw.win && e.count == 0 => dirty = true,
                 Event::Expose(e) if e.window == parent && e.count == 0 => on_parent_expose(),
@@ -1965,6 +2181,64 @@ pub fn show_shortcuts_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_focus_restore_target_prefers_parent_then_previous() {
+        let (root, modal) = (0x100, 0x500);
+        assert_eq!(focus_restore_target(0x200, root, 0x300, modal), Some(0x200));
+        assert_eq!(focus_restore_target(0, root, 0x300, modal), Some(0x300));
+        assert_eq!(focus_restore_target(root, root, 0x300, modal), Some(0x300));
+        // PointerRoot (1) / None (0) / root / the modal itself are never focus targets
+        assert_eq!(focus_restore_target(0, root, 1, modal), None);
+        assert_eq!(focus_restore_target(0, root, 0, modal), None);
+        assert_eq!(focus_restore_target(0, root, root, modal), None);
+        assert_eq!(focus_restore_target(0, root, modal, modal), None);
+    }
+
+    #[test]
+    fn test_held_buttons_tracking_swallows_trailing_release() {
+        use x11rb::protocol::xproto::{ButtonPressEvent, ButtonReleaseEvent};
+        let win = 0x42;
+        let press = Event::ButtonPress(ButtonPressEvent { event: win, detail: 1, ..Default::default() });
+        let release = Event::ButtonRelease(ButtonReleaseEvent { event: win, detail: 1, ..Default::default() });
+        let other = Event::ButtonRelease(ButtonReleaseEvent { event: 0x99, detail: 1, ..Default::default() });
+        let held = update_held_buttons(0, &press, win);
+        assert_eq!(held, 1 << 1);
+        assert_eq!(update_held_buttons(held, &other, win), held, "other windows don't count");
+        assert_eq!(update_held_buttons(held, &release, win), 0);
+    }
+
+    static APP_HANDLER_HITS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn fake_app_handler(_: libc::c_int) {
+        APP_HANDLER_HITS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn test_term_chain_sets_abort_and_keeps_app_handler() {
+        // SIGUSR2 stands in for SIGTERM so the test binary is never at risk.
+        let sig = libc::SIGUSR2;
+        unsafe {
+            libc::signal(sig, fake_app_handler as *const () as usize as libc::sighandler_t);
+        }
+        clear_dialog_abort();
+        assert!(chain_signal(sig), "real app handler gets chained");
+        assert!(!chain_signal(sig), "chaining is idempotent");
+        unsafe {
+            libc::raise(sig);
+        }
+        assert!(dialog_abort_requested(), "abort flag set by the signal");
+        assert_eq!(APP_HANDLER_HITS.load(Ordering::SeqCst), 1, "app handler still runs");
+        clear_dialog_abort();
+        unsafe {
+            libc::signal(sig, libc::SIG_IGN);
+        }
+        // Ignored / default signals are never chained
+        assert!(!chain_signal(sig));
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+        }
+        assert!(!chain_signal(sig));
+    }
 
     #[test]
     fn test_dlg_palette_contrast_extremes_and_canonical_logo_colors() {

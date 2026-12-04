@@ -1333,6 +1333,41 @@ pub fn tile_name(snap: &NetworkSnapshot, d: &Device) -> String {
     d.iface.clone()
 }
 
+/// Second line of an adapter in Network Connections (tile line 2 and the Details view's
+/// Status column): the network for a connected adapter, otherwise its state.
+pub fn adapter_status_line(d: &Device) -> String {
+    if d.state == K::ACTIVATED {
+        connected_line(d)
+    } else {
+        device_state_text(d)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdapterNav {
+    Prev,
+    Next,
+    First,
+    Last,
+}
+
+/// Keyboard selection in Network Connections: the adapter Up / Down / Home / End moves
+/// to. With nothing (or a vanished adapter) selected, Up / Down pick the first one.
+pub fn adapter_nav_step(ifaces: &[String], cur: Option<&str>, nav: AdapterNav) -> Option<String> {
+    if ifaces.is_empty() {
+        return None;
+    }
+    let last = ifaces.len() - 1;
+    let pos = cur.and_then(|c| ifaces.iter().position(|i| i == c));
+    let idx = match (nav, pos) {
+        (AdapterNav::First, _) | (AdapterNav::Prev, None) | (AdapterNav::Next, None) => 0,
+        (AdapterNav::Last, _) => last,
+        (AdapterNav::Prev, Some(p)) => p.saturating_sub(1),
+        (AdapterNav::Next, Some(p)) => (p + 1).min(last),
+    };
+    Some(ifaces[idx].clone())
+}
+
 pub fn connected_line(d: &Device) -> String {
     if d.kind == "wifi" {
         return if d.connection_id.is_empty() {
@@ -1557,6 +1592,68 @@ mod tests {
         assert_eq!(bars(30), 2);
         assert_eq!(bars(10), 1);
         assert_eq!(bars(0), 0);
+    }
+
+    fn eth(iface: &str, state: u32, conn_id: &str) -> Device {
+        Device {
+            iface: iface.to_string(),
+            kind: "ethernet".to_string(),
+            state,
+            managed: true,
+            real: true,
+            connection_id: conn_id.to_string(),
+            ip4_connectivity: K::CONN_FULL,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn adapter_status_line_never_repeats_the_name() {
+        // Details view's Status column used to show "Wired connection 1" again for a
+        // connected adapter while the tile showed "Network".
+        let d = eth("enp1s0", K::ACTIVATED, "Wired connection 1");
+        assert_eq!(adapter_status_line(&d), "Network");
+        assert_eq!(adapter_status_line(&d), connected_line(&d));
+        let mut off = eth("enp2s0", K::UNAVAILABLE, "");
+        off.carrier = false;
+        assert_eq!(adapter_status_line(&off), "Network cable unplugged");
+    }
+
+    #[test]
+    fn unplugged_adapter_named_after_its_profile() {
+        // The Ethernet page and the Status title showed "enp2s0" while Network
+        // Connections showed the profile name for the same adapter.
+        let off = eth("enp2s0", K::UNAVAILABLE, "");
+        let snap = NetworkSnapshot {
+            devices: vec![off.clone()],
+            profiles: vec![ProfileSummary {
+                path: "/p/2".to_string(),
+                id: "Wired connection 2".to_string(),
+                prof_type: "802-3-ethernet".to_string(),
+                interface: "enp2s0".to_string(),
+                autoconnect: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(tile_name(&snap, &off), "Wired connection 2");
+        let bare = NetworkSnapshot::default();
+        assert_eq!(tile_name(&bare, &off), "enp2s0");
+    }
+
+    #[test]
+    fn adapter_keyboard_navigation() {
+        let l: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(adapter_nav_step(&l, None, AdapterNav::Next).as_deref(), Some("a"));
+        assert_eq!(adapter_nav_step(&l, None, AdapterNav::Prev).as_deref(), Some("a"));
+        assert_eq!(adapter_nav_step(&l, Some("a"), AdapterNav::Next).as_deref(), Some("b"));
+        assert_eq!(adapter_nav_step(&l, Some("c"), AdapterNav::Next).as_deref(), Some("c"));
+        assert_eq!(adapter_nav_step(&l, Some("b"), AdapterNav::Prev).as_deref(), Some("a"));
+        assert_eq!(adapter_nav_step(&l, Some("a"), AdapterNav::Prev).as_deref(), Some("a"));
+        assert_eq!(adapter_nav_step(&l, Some("b"), AdapterNav::Last).as_deref(), Some("c"));
+        assert_eq!(adapter_nav_step(&l, Some("c"), AdapterNav::First).as_deref(), Some("a"));
+        assert_eq!(adapter_nav_step(&l, Some("gone"), AdapterNav::Next).as_deref(), Some("a"));
+        assert_eq!(adapter_nav_step(&[], Some("a"), AdapterNav::Next), None);
     }
 
     #[test]

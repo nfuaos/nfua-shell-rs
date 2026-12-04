@@ -72,14 +72,35 @@ impl SecretString {
             .map(|(i, _)| i)
             .unwrap_or(self.buf.len());
         let mut tmp = [0u8; 4];
-        let enc = ch.encode_utf8(&mut tmp).as_bytes();
-        self.buf.splice(byte_idx..byte_idx, enc.iter().copied());
+        let enc_len = ch.encode_utf8(&mut tmp).len();
+        self.reserve_zeroizing(enc_len);
+        self.buf.splice(byte_idx..byte_idx, tmp[..enc_len].iter().copied());
         for b in &mut tmp {
             unsafe {
                 ptr::write_volatile(b, 0);
             }
         }
         compiler_fence(Ordering::SeqCst);
+    }
+
+    /// Make room for `extra` more bytes without leaving a plaintext copy behind: a plain
+    /// `Vec` growth would `realloc` and free the old block with the secret still in it, so the
+    /// bytes are moved into a fresh, larger buffer and the old one is wiped first.
+    fn reserve_zeroizing(&mut self, extra: usize) {
+        let need = self.buf.len().saturating_add(extra);
+        if need <= self.buf.capacity() {
+            return;
+        }
+        let new_cap = need.max(self.buf.capacity().saturating_mul(2)).max(32);
+        let mut fresh = Vec::with_capacity(new_cap);
+        fresh.extend_from_slice(&self.buf);
+        for b in &mut self.buf {
+            unsafe {
+                ptr::write_volatile(b, 0);
+            }
+        }
+        compiler_fence(Ordering::SeqCst);
+        self.buf = fresh;
     }
 
     pub fn remove_char_at(&mut self, char_idx: usize) -> bool {
@@ -618,6 +639,29 @@ pub fn classify_secret_kind(conn_type: &str, setting: &str) -> SecretKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_secret_string_growth_keeps_content_and_capacity_grows_in_place() {
+        let mut sec = SecretString::new();
+        let text = "Пароль-ґЄї-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOP";
+        for (i, ch) in text.chars().enumerate() {
+            sec.insert_char_at(i, ch);
+        }
+        assert_eq!(sec.as_str(), text);
+        // Insert in the middle and at an out-of-range index (appends, never panics)
+        sec.insert_char_at(1, 'X');
+        sec.insert_char_at(10_000, 'Z');
+        assert_eq!(sec.char_len(), text.chars().count() + 2);
+        assert!(sec.as_str().starts_with("ПXароль"));
+        assert!(sec.as_str().ends_with('Z'));
+        // Out-of-range removal is a no-op
+        assert!(!sec.remove_char_at(10_000));
+        let cap_before = sec.buf.capacity();
+        sec.reserve_zeroizing(0);
+        assert_eq!(sec.buf.capacity(), cap_before);
+        sec.clear();
+        assert!(sec.is_empty());
+    }
 
     #[test]
     fn test_secret_string_redacted_and_zeroized() {

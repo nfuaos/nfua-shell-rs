@@ -545,6 +545,52 @@ fn test_custom_icon_slot_png_resolution_and_fallback() {
 }
 
 #[test]
+fn test_slot_icon_picks_the_device_pixel_png_at_200_percent() {
+    // Regression (manual QA 2026-12-04): at 200 % the 32 px text icon is drawn 64 device
+    // px wide, but the slot was resolved for 32 px, so `<name>_32.png` got upscaled
+    // (blurry) although a sharp `<name>_64.png` sat next to it.
+    let mut env = HiddenXvfb::start();
+    let folder = env.root_dir.join("slot-icons");
+    fs::create_dir_all(&folder).unwrap();
+    write_tiny_png(&folder.join("airplane_32.png"), 32, 32, [255, 0, 0, 255]);
+    write_tiny_png(&folder.join("airplane_64.png"), 64, 64, [0, 200, 0, 255]);
+
+    fs::create_dir_all(env.icons_path().parent().unwrap()).unwrap();
+    fs::write(
+        env.icons_path(),
+        serde_json::json!({
+            "format": 1,
+            "slots": {
+                "osd.airplane-on": {
+                    "source": folder.join("airplane").to_string_lossy(),
+                    "tint": false
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    env.start_daemon();
+    assert_eq!(
+        ipc::ask(
+            &env.sock_path(),
+            r#"TEXT {"title":"Airplane mode on","sub":"","icon":"slot:osd.airplane-on","ms":3000}"#,
+            Duration::from_secs(1)
+        ),
+        AskResult::Reply("OK".into())
+    );
+    let st = env.status();
+    assert_eq!(st["scale"], Value::from(2.0));
+    assert_eq!(st["text"]["slot_drawn"], Value::from("picture"));
+    assert_eq!(
+        st["text"]["icon_src_px"],
+        Value::from(64),
+        "200 % must draw the 64 px source, not an upscaled 32 px one"
+    );
+}
+
+#[test]
 fn test_live_mpris_dbus_session_and_transport_controls() {
     let env = HiddenXvfb::start();
     let wpctl = env.stub_dir.join("wpctl");

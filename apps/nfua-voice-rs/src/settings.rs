@@ -11,7 +11,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 
 pub const LANGS: &[&str] = &[
-    "layout", "auto", "en", "uk", "de", "pl", "fr", "es", "it", "ru", "cs", "pt", "nl",
+    "layout", "auto", "en", "uk", "de", "pl", "fr", "es", "it", "cs", "pt", "nl",
 ];
 pub const MODELS: &[&str] = &["large-v3-turbo", "large-v3", "medium", "small", "base"];
 pub const DEVICES: &[&str] = &["auto", "cuda", "cpu"];
@@ -214,7 +214,7 @@ pub fn keys_markdown() -> String {
         ),
         (
             "language",
-            "layout / auto / en / uk / de / pl / fr / es / it / ru / cs / pt / nl",
+            "layout / auto / en / uk / de / pl / fr / es / it / cs / pt / nl",
             "layout",
             "layout = the keyboard layout active at the key press; auto = detect",
         ),
@@ -559,6 +559,21 @@ pub fn aliases_map() -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_settings_reject_malformed_and_russian() {
+        // Zero-Russian rule: Russian is never a selectable speech language.
+        assert!(validate_and_parse("language", "ru").is_err());
+        assert!(!LANGS.contains(&"ru"));
+        // Malformed / hostile numbers never pass (they would panic Duration later).
+        for bad in ["NaN", "inf", "-inf", "1e308", "", "  ", "8s", "\u{0}"] {
+            assert!(validate_and_parse("confirm_s", bad).is_err(), "{bad:?}");
+            assert!(validate_and_parse("max_s", bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_and_parse("idle_s", "-2").is_err());
+        assert!(validate_and_parse("idle_s", "99999999999999999999").is_err());
+        assert!(validate_and_parse("beam_size", "0").is_err());
+    }
 
     #[test]
     fn test_settings_validation() {

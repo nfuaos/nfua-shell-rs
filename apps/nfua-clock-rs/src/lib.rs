@@ -11,6 +11,7 @@ mod alerts;
 mod draw;
 mod durations;
 mod engine;
+mod typing;
 mod ui;
 mod winstate;
 
@@ -22,6 +23,7 @@ use crate::winstate::SavedGeometry;
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult};
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{self, detect_scale_strict, PhysicalKeys, ShmSurface};
@@ -30,12 +32,12 @@ use nfua_common_rs::theme::{self, FontSmoothing, ThemeMode};
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -46,10 +48,61 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
+/// Longest accepted control-socket request line.
+const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Write end of the main loop's wake pipe, so SIGTERM / SIGINT break an idle `poll(2)` at once
+/// (the signal may land on a helper thread, which would not interrupt the main thread's poll).
+static SIG_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_sig(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+    let fd = SIG_WAKE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let b = [1u8];
+        // SAFETY: write(2) is async-signal-safe; the fd is a non-blocking pipe end.
+        unsafe {
+            let _ = libc::write(fd, b.as_ptr().cast(), 1);
+        }
+    }
+}
+
+/// `poll(2)` timeout for one main-loop pass. `-1` (sleep until an event) only when nothing is
+/// time-based and config changes arrive through inotify, so an idle window costs zero wakeups.
+#[allow(clippy::too_many_arguments)]
+fn loop_poll_ms(
+    active_tick: bool,
+    tick_ms: u64,
+    since_tick_ms: u64,
+    sound_active: bool,
+    next_deadline_in: Option<f64>,
+    holder_pending: bool,
+    have_watcher: bool,
+    geom_dirty: bool,
+) -> i32 {
+    let mut ms: i32 = if active_tick {
+        tick_ms.saturating_sub(since_tick_ms).max(5) as i32
+    } else if sound_active {
+        100
+    } else if let Some(left) = next_deadline_in {
+        // Capped at 5 s: poll(2) sleeps on the monotonic clock, so a suspend / wall-clock jump
+        // is noticed within that cap. A NaN or negative gap is due now.
+        if left.is_finite() {
+            (left * 1000.0).ceil().clamp(10.0, 5000.0) as i32
+        } else {
+            10
+        }
+    } else if holder_pending || !have_watcher {
+        // Ringing items expire by time; without inotify the config files are polled.
+        500
+    } else {
+        -1
+    };
+    if geom_dirty {
+        ms = if ms < 0 { 100 } else { ms.min(100) };
+    }
+    ms
 }
 
 fn automation_gate(standalone: bool) -> Option<String> {
@@ -518,6 +571,15 @@ fn run_app(opts: RunOpts) -> i32 {
     let mut eng = Engine::load();
     let gated = automation_gate(opts.standalone);
     let alerts = AlertManager::new(gated.is_none() && opts.shot.is_none());
+    SIG_WAKE_FD.store(alerts.wake_tx_fd(), Ordering::SeqCst);
+    // Declared after `alerts`, so it is dropped first: the handler never writes to a closed pipe.
+    struct SigWakeGuard;
+    impl Drop for SigWakeGuard {
+        fn drop(&mut self) {
+            SIG_WAKE_FD.store(-1, Ordering::SeqCst);
+        }
+    }
+    let _sig_wake_guard = SigWakeGuard;
     let mut dnd = FocusHold::new();
 
     let now0 = engine::wall_now();
@@ -543,6 +605,7 @@ fn run_app(opts: RunOpts) -> i32 {
     let root_depth = screen.root_depth;
     let scale = detect_scale_strict(Some(&conn), screen_num);
     let pkeys = PhysicalKeys::from_connection(&conn);
+    typing::enable_xkb_group_reporting(&conn);
     let atoms = intern_atoms(&conn);
 
     let (mut light, mut accent_hex, mut smoothing) = effective_light_mode(&settings);
@@ -574,8 +637,11 @@ fn run_app(opts: RunOpts) -> i32 {
         .unwrap_or(ClockTab::Timer);
     let mut last_geom: Option<SavedGeometry> = saved_geom;
 
-    let win = conn.generate_id().unwrap();
-    let gc = conn.generate_id().unwrap();
+    let (Ok(win), Ok(gc)) = (conn.generate_id(), conn.generate_id()) else {
+        eprintln!("{APP}: X11 error: out of resource ids");
+        let _ = fs::remove_file(&sock_path);
+        return 1;
+    };
     let aux = CreateWindowAux::new()
         .background_pixmap(BackPixmap::NONE)
         .bit_gravity(Gravity::NORTH_WEST)
@@ -684,6 +750,17 @@ fn run_app(opts: RunOpts) -> i32 {
     let mut fonts_sig = config::signature(&theme::fonts_file());
     let mut settings_sig = config::signature(&Settings::path());
     let mut engine_sig = config::signature(&Engine::state_path());
+    // inotify replaces the 500 ms stat polling of theme / fonts / settings / state files.
+    let mut watcher = FileWatcher::new(&[
+        theme::theme_file(),
+        theme::fonts_file(),
+        Settings::path(),
+        Engine::state_path(),
+    ])
+    .ok();
+    let watch_fd = watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
+    // Voice helper children, reaped as they exit (never left as zombies).
+    let mut voice_children: Vec<std::process::Child> = Vec::new();
 
     while running && !STOP.load(Ordering::SeqCst) {
         let mut need_repaint = false;
@@ -806,12 +883,15 @@ fn run_app(opts: RunOpts) -> i32 {
                         }
                         UiEffect::LaunchVoice => {
                             if let Some(vp) = alerts::which_in_path("nfua-voice") {
-                                let _ = Command::new(vp)
+                                if let Ok(child) = Command::new(vp)
                                     .args(["--listen-once", "--for", "clock"])
                                     .stdin(Stdio::null())
                                     .stdout(Stdio::null())
                                     .stderr(Stdio::null())
-                                    .spawn();
+                                    .spawn()
+                                {
+                                    voice_children.push(child);
+                                }
                             }
                         }
                         UiEffect::ThemeChanged => {
@@ -859,7 +939,9 @@ fn run_app(opts: RunOpts) -> i32 {
                 Event::KeyPress(kp) => {
                     let shift = kp.state.contains(KeyButMask::SHIFT);
                     let ks = pkeys.shifted_keysym(kp.detail, shift);
-                    let (dirty, eff) = ui.on_key_press(ks, &mut eng, &mut settings, now);
+                    let typed = typing::typed_char(&conn, kp.detail, kp.state);
+                    let (dirty, eff) =
+                        ui.on_key_press_typed(ks, typed, &mut eng, &mut settings, now);
                     if dirty {
                         need_repaint = true;
                     }
@@ -970,8 +1052,14 @@ fn run_app(opts: RunOpts) -> i32 {
         }
         let sound_active = alerts.sound.poll();
 
-        // 4. Periodic live theme / settings reload (every 500ms)
-        if last_theme_check.elapsed() >= Duration::from_millis(500) {
+        voice_children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+
+        // 4. Live theme / settings reload: on inotify changes (or every 500 ms without inotify)
+        let files_changed = match watcher.as_mut() {
+            Some(w) => !w.drain_changes().is_empty(),
+            None => last_theme_check.elapsed() >= Duration::from_millis(500),
+        };
+        if files_changed {
             last_theme_check = Instant::now();
             let ts = config::signature(&theme::theme_file());
             let fsig = config::signature(&theme::fonts_file());
@@ -1053,19 +1141,16 @@ fn run_app(opts: RunOpts) -> i32 {
         }
 
         // 7. Compute optimal poll timeout (0.00% CPU when idle!)
-        let mut poll_ms: i32 = if active_tick {
-            let elapsed = last_tick_render.elapsed().as_millis() as u64;
-            tick_ms.saturating_sub(elapsed).max(5) as i32
-        } else if sound_active {
-            100
-        } else if let Some(dl) = eng.next_deadline() {
-            ((dl - now) * 1000.0).ceil().clamp(10.0, 500.0) as i32
-        } else {
-            500
-        };
-        if geom_dirty_since.is_some() {
-            poll_ms = poll_ms.min(100);
-        }
+        let poll_ms = loop_poll_ms(
+            active_tick,
+            tick_ms,
+            last_tick_render.elapsed().as_millis() as u64,
+            sound_active,
+            eng.next_deadline().map(|dl| dl - now),
+            eng.needs_holder(now) || !voice_children.is_empty(),
+            watcher.is_some(),
+            geom_dirty_since.is_some(),
+        );
 
         let mut pfds = [
             libc::pollfd {
@@ -1083,6 +1168,11 @@ fn run_app(opts: RunOpts) -> i32 {
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: watch_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
         let mut nfds: libc::nfds_t = 1;
         if sfd >= 0 {
@@ -1091,6 +1181,10 @@ fn run_app(opts: RunOpts) -> i32 {
         }
         if wfd >= 0 {
             pfds[nfds as usize].fd = wfd;
+            nfds += 1;
+        }
+        if watch_fd >= 0 {
+            pfds[nfds as usize].fd = watch_fd;
             nfds += 1;
         }
         unsafe {
@@ -1188,7 +1282,8 @@ fn handle_socket_client(
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut line = String::new();
-    let mut reader = BufReader::new(&stream);
+    // One request line, capped: a client streaming bytes without a newline cannot grow memory.
+    let mut reader = BufReader::new(&stream).take(MAX_REQUEST_BYTES);
     if reader.read_line(&mut line).is_err() {
         return;
     }
@@ -1998,4 +2093,29 @@ mod tests {
         assert!(eng.ringing_alarms.is_empty());
         assert!(!alerts.sound.is_playing());
     }
+
+    #[test]
+    fn test_idle_loop_sleeps_until_an_event() {
+        // Visible, nothing running, inotify available: no timed wakeups at all.
+        assert_eq!(loop_poll_ms(false, 1000, 0, false, None, false, true, false), -1);
+        // Without inotify the config files are polled every 500 ms.
+        assert_eq!(loop_poll_ms(false, 1000, 0, false, None, false, false, false), 500);
+        // Ringing items that expire by time keep a slow wakeup.
+        assert_eq!(loop_poll_ms(false, 1000, 0, false, None, true, true, false), 500);
+        // A pending geometry save wakes within 100 ms even when otherwise idle.
+        assert_eq!(loop_poll_ms(false, 1000, 0, false, None, false, true, true), 100);
+    }
+
+    #[test]
+    fn test_poll_timeout_follows_deadlines_and_survives_bad_values() {
+        assert_eq!(loop_poll_ms(false, 1000, 0, false, Some(2.0), false, true, false), 2000);
+        assert_eq!(loop_poll_ms(false, 1000, 0, false, Some(3600.0), false, true, false), 5000);
+        assert_eq!(loop_poll_ms(false, 1000, 0, false, Some(-5.0), false, true, false), 10);
+        assert_eq!(loop_poll_ms(false, 1000, 0, false, Some(f64::NAN), false, true, false), 10);
+        assert_eq!(loop_poll_ms(false, 1000, 0, false, Some(f64::INFINITY), false, true, false), 10);
+        assert_eq!(loop_poll_ms(false, 1000, 0, true, Some(60.0), false, true, false), 100);
+        assert_eq!(loop_poll_ms(true, 200, 50, false, None, false, true, false), 150);
+        assert_eq!(loop_poll_ms(true, 33, 10_000, false, None, false, true, false), 5);
+    }
+
 }

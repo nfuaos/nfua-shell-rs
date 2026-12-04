@@ -40,6 +40,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::client::DaemonClient;
+use crate::keytext::TextKeymap;
 use crate::model::{
     self, StatusSnapshot, APP, COMMAND, DISPLAY_NAME, MAX_NAME_CHARS, MAX_REPLY_CHARS, VERSION,
 };
@@ -70,6 +71,35 @@ fn install_ui_signals() {
             on_ui_sig as *const () as usize as libc::sighandler_t,
         );
     }
+}
+
+/// Caret blink half-period.
+const CARET_BLINK: Duration = Duration::from_millis(530);
+/// Daemon status poll while it runs, and the slower retry while it is offline (the offline
+/// path also tries D-Bus, which opens a fresh session connection on every attempt).
+const STATUS_POLL: Duration = Duration::from_millis(350);
+const STATUS_POLL_OFFLINE: Duration = Duration::from_millis(1500);
+/// Theme / font smoothing re-check.
+const THEME_CHECK: Duration = Duration::from_millis(800);
+/// Longest single `poll()` sleep; every real wakeup source is an fd or one of the timers above.
+const MAX_IDLE_WAIT: Duration = Duration::from_millis(1000);
+
+/// `poll()` timeout until the nearest timer is due, instead of a fixed short tick.
+/// `None` entries are timers that are not armed. Right after a paint the loop must not
+/// sleep: replies read while painting can leave X events queued inside the connection,
+/// where `poll()` on the socket fd cannot see them.
+fn idle_wait_ms(just_painted: bool, due_in: &[Option<Duration>]) -> libc::c_int {
+    if just_painted {
+        return 0;
+    }
+    let wait = due_in
+        .iter()
+        .flatten()
+        .copied()
+        .fold(MAX_IDLE_WAIT, Duration::min);
+    // Round up so we wake when the timer is due, not 1 ms early followed by a 0 ms spin.
+    let ms = wait.as_micros().div_ceil(1000);
+    ms.min(MAX_IDLE_WAIT.as_millis()) as libc::c_int
 }
 
 pub struct MainLaunchOpts {
@@ -132,44 +162,6 @@ fn set_net_wm_icon(conn: &RustConnection, win: Window) {
         }
     }
     let _ = conn.change_property32(PropMode::REPLACE, win, atom, AtomEnum::CARDINAL, &data);
-}
-
-/// Decode X11 keysym (group 0/shifted or Unicode 0x0100_XXXX or Cyrillic 0x06XX) into a char.
-fn keysym_to_char(sym: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&sym) {
-        return char::from_u32(sym);
-    }
-    if (0x0100_0000..=0x0110_ffff).contains(&sym) {
-        return char::from_u32(sym - 0x0100_0000);
-    }
-    // Common X11 Cyrillic keysyms (Ukrainian + standard)
-    let cyr = match sym {
-        0x06a4 => Some('є'),
-        0x06b4 => Some('Є'),
-        0x06a6 => Some('і'),
-        0x06b6 => Some('І'),
-        0x06a7 => Some('ї'),
-        0x06b7 => Some('Ї'),
-        0x06ad => Some('ґ'),
-        0x06bd => Some('Ґ'),
-        0x06c0..=0x06df => {
-            // Standard X11 KOI8-ordered Cyrillic lower/upper map for common letters
-            const LOWER: [char; 32] = [
-                'ю', 'а', 'б', 'ц', 'д', 'е', 'ф', 'г', 'х', 'и', 'й', 'к', 'л', 'м', 'н', 'о',
-                'п', 'я', 'р', 'с', 'т', 'у', 'ж', 'в', 'ь', 'ы', 'з', 'ш', 'э', 'щ', 'ч', 'ъ',
-            ];
-            LOWER.get((sym - 0x06c0) as usize).copied()
-        }
-        0x06e0..=0x06ff => {
-            const UPPER: [char; 32] = [
-                'Ю', 'А', 'Б', 'Ц', 'Д', 'Е', 'Ф', 'Г', 'Х', 'И', 'Й', 'К', 'Л', 'М', 'Н', 'О',
-                'П', 'Я', 'Р', 'С', 'Т', 'У', 'Ж', 'В', 'Ь', 'Ы', 'З', 'Ш', 'Э', 'Щ', 'Ч', 'Ъ',
-            ];
-            UPPER.get((sym - 0x06e0) as usize).copied()
-        }
-        _ => None,
-    };
-    cyr
 }
 
 const XK_BACKSPACE: u32 = 0xff08;
@@ -236,8 +228,8 @@ fn open_file_picker(folder_mode: bool) -> Vec<String> {
 
 fn launch_firewall_helper() -> Result<(), String> {
     for bin in ["nfua-firewall", "nfua-firewall-rs"] {
-        if Command::new(bin)
-            .args([
+        let mut cmd = Command::new(bin);
+        cmd.args([
                 "--page",
                 "apps",
                 "--allow-port",
@@ -247,14 +239,36 @@ fn launch_firewall_helper() -> Result<(), String> {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
-        {
+            .stderr(Stdio::null());
+        // `spawn_reaped` waits for the child on a helper thread: a bare `spawn()` left a
+        // zombie behind for as long as this window stayed open.
+        if nfua_common_rs::paths::spawn_reaped(&mut cmd).is_ok() {
             return Ok(());
         }
     }
     Err("The firewall program was not found.".into())
+}
+
+/// Command line + environment for the quick-reply window. The message itself (app, sender,
+/// text) travels in the child's environment, never on its command line: any local user can
+/// read every process's command line (`ps`, `/proc/PID/cmdline`), while the environment is
+/// readable only by the owner.
+pub fn reply_launch_parts(
+    note: &crate::model::NotificationItem,
+    reply_id: &str,
+) -> (Vec<String>, Vec<(&'static str, String)>) {
+    let args = vec![
+        "--reply".to_string(),
+        note.device_id.clone(),
+        "--reply-id".to_string(),
+        reply_id.to_string(),
+    ];
+    let envs = vec![
+        (crate::model::REPLY_ENV_APP, note.app.clone()),
+        (crate::model::REPLY_ENV_TITLE, note.title.clone()),
+        (crate::model::REPLY_ENV_TEXT, note.text.clone()),
+    ];
+    (args, envs)
 }
 
 pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
@@ -351,7 +365,8 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
     if let Some(ref xd) = xdnd {
         let _ = xd.advertise(&conn, win.window);
     }
-    let phys_keys = PhysicalKeys::from_connection(&conn);
+    let mut phys_keys = PhysicalKeys::from_connection(&conn);
+    let mut text_keys = TextKeymap::from_connection(&conn);
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, ww, wh);
 
@@ -570,14 +585,15 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
         }
 
         // Caret blink when text input focused
-        if focus != FocusField::None && last_caret_flip.elapsed() >= Duration::from_millis(530) {
+        if focus != FocusField::None && last_caret_flip.elapsed() >= CARET_BLINK {
             caret_visible = !caret_visible;
             last_caret_flip = Instant::now();
             dirty = true;
         }
 
-        // Periodic daemon poll (~350ms)
-        if last_poll.elapsed() >= Duration::from_millis(350) {
+        // Periodic daemon poll (~350 ms; slower while the daemon is offline)
+        let status_period = if status.running { STATUS_POLL } else { STATUS_POLL_OFFLINE };
+        if last_poll.elapsed() >= status_period {
             let before_running = status.running;
             let before_devs = status.devices.clone();
             let before_tr = status.transfers.clone();
@@ -604,7 +620,7 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
         }
 
         // Periodic theme/font smoothing reload (~800ms)
-        if last_theme_check.elapsed() >= Duration::from_millis(800) {
+        if last_theme_check.elapsed() >= THEME_CHECK {
             let new_pal = Palette::load_now();
             if new_pal != pal {
                 pal = new_pal;
@@ -1384,21 +1400,11 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
                                 if let Some(note) =
                                     status.notifications.iter().find(|n| n.id == nid).cloned()
                                 {
-                                    if let Some(rid) = note.reply_id {
+                                    if let Some(rid) = note.reply_id.clone() {
                                         let mut cmd =
                                             nfua_common_rs::paths::self_command("nfua-phonelink");
-                                        cmd.args([
-                                            "--reply",
-                                            &note.device_id,
-                                            "--reply-id",
-                                            &rid,
-                                            "--app",
-                                            &note.app,
-                                            "--title",
-                                            &note.title,
-                                            "--text",
-                                            &note.text,
-                                        ]);
+                                        let (args, envs) = reply_launch_parts(&note, &rid);
+                                        cmd.args(args).envs(envs);
                                         let _ = nfua_common_rs::paths::spawn_reaped(&mut cmd);
                                     }
                                 }
@@ -1407,12 +1413,14 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
                         _ => {}
                     }
                 }
+                Event::MappingNotify(_) => {
+                    phys_keys = PhysicalKeys::from_connection(&conn);
+                    text_keys = TextKeymap::from_connection(&conn);
+                }
                 Event::KeyPress(kp) => {
-                    let shift = kp.state.contains(KeyButMask::SHIFT);
                     let ctrl = kp.state.contains(KeyButMask::CONTROL);
                     let alt = kp.state.contains(KeyButMask::MOD1);
                     let base_sym = phys_keys.group0_keysym(kp.detail);
-                    let sym = phys_keys.shifted_keysym(kp.detail, shift);
                     let ro = model::safety_gate().is_some();
 
                     if base_sym == XK_F1 {
@@ -1552,7 +1560,7 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
                                 XK_HOME => fld.home(),
                                 XK_END => fld.end(),
                                 _ => {
-                                    if let Some(ch) = keysym_to_char(sym) {
+                                    if let Some(ch) = text_keys.char_for(Some(&conn), kp.detail, kp.state) {
                                         let mut s = String::new();
                                         s.push(ch);
                                         fld.insert_str(&s);
@@ -1642,6 +1650,7 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
             }
         }
 
+        let just_painted = dirty;
         if dirty {
             hits = do_paint(
                 &mut surf,
@@ -1686,8 +1695,21 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
             },
         ];
         let nfds = if ufd >= 0 { 2 } else { 1 };
+        let status_period = if status.running { STATUS_POLL } else { STATUS_POLL_OFFLINE };
+        let timeout = idle_wait_ms(
+            just_painted,
+            &[
+                Some(status_period.saturating_sub(last_poll.elapsed())),
+                Some(THEME_CHECK.saturating_sub(last_theme_check.elapsed())),
+                (focus != FocusField::None).then(|| CARET_BLINK.saturating_sub(last_caret_flip.elapsed())),
+                error_msg
+                    .as_ref()
+                    .map(|(_, dl)| dl.saturating_duration_since(Instant::now())),
+            ],
+        );
+        let _ = conn.flush();
         unsafe {
-            libc::poll(pfds.as_mut_ptr(), nfds, 80);
+            libc::poll(pfds.as_mut_ptr(), nfds, timeout);
         }
     }
 
@@ -1761,7 +1783,8 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
 
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut clip = ClipboardManager::new(&conn).ok();
-    let phys_keys = PhysicalKeys::from_connection(&conn);
+    let mut phys_keys = PhysicalKeys::from_connection(&conn);
+    let mut text_keys = TextKeymap::from_connection(&conn);
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, ww, wh);
 
@@ -1839,7 +1862,7 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
 
     let xfd = conn.stream().as_raw_fd();
     while !UI_STOP.load(Ordering::SeqCst) {
-        if last_caret.elapsed() >= Duration::from_millis(530) {
+        if last_caret.elapsed() >= CARET_BLINK {
             caret_visible = !caret_visible;
             last_caret = Instant::now();
             dirty = true;
@@ -1923,11 +1946,13 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
                         }
                     }
                 }
+                Event::MappingNotify(_) => {
+                    phys_keys = PhysicalKeys::from_connection(&conn);
+                    text_keys = TextKeymap::from_connection(&conn);
+                }
                 Event::KeyPress(kp) => {
-                    let shift = kp.state.contains(KeyButMask::SHIFT);
                     let ctrl = kp.state.contains(KeyButMask::CONTROL);
                     let base = phys_keys.group0_keysym(kp.detail);
-                    let sym = phys_keys.shifted_keysym(kp.detail, shift);
                     if base == XK_ESCAPE {
                         UI_STOP.store(true, Ordering::SeqCst);
                         break;
@@ -1977,7 +2002,7 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
                         XK_RIGHT => field.move_right(),
                         XK_RETURN | XK_KP_ENTER => field.insert_str("\n"),
                         _ => {
-                            if let Some(ch) = keysym_to_char(sym) {
+                            if let Some(ch) = text_keys.char_for(Some(&conn), kp.detail, kp.state) {
                                 let mut s = String::new();
                                 s.push(ch);
                                 field.insert_str(&s);
@@ -1991,6 +2016,7 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
                 _ => {}
             }
         }
+        let just_painted = dirty;
         if dirty {
             hits = paint_reply(
                 &mut surf,
@@ -2011,8 +2037,10 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
             events: libc::POLLIN,
             revents: 0,
         };
+        let timeout = idle_wait_ms(just_painted, &[Some(CARET_BLINK.saturating_sub(last_caret.elapsed()))]);
+        let _ = conn.flush();
         unsafe {
-            libc::poll(&mut pfd, 1, 80);
+            libc::poll(&mut pfd, 1, timeout);
         }
     }
 
@@ -2028,5 +2056,53 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_wait_follows_the_nearest_timer() {
+        // Right after a paint: never sleep (events may sit in the connection's queue).
+        assert_eq!(idle_wait_ms(true, &[Some(Duration::from_millis(500))]), 0);
+        // Nothing armed: the long idle cap, not a short busy tick.
+        assert_eq!(idle_wait_ms(false, &[None, None]), 1000);
+        assert_eq!(idle_wait_ms(false, &[]), 1000);
+        // Nearest armed timer wins; values above the cap are capped.
+        assert_eq!(
+            idle_wait_ms(
+                false,
+                &[Some(Duration::from_millis(350)), None, Some(Duration::from_millis(120))]
+            ),
+            120
+        );
+        assert_eq!(idle_wait_ms(false, &[Some(Duration::from_secs(8))]), 1000);
+        // Overdue timers poll without blocking; sub-millisecond waits round up, not to 0.
+        assert_eq!(idle_wait_ms(false, &[Some(Duration::ZERO)]), 0);
+        assert_eq!(idle_wait_ms(false, &[Some(Duration::from_micros(300))]), 1);
+    }
+
+    /// Regression: the reply window got the message on its command line, readable by every
+    /// local user through `ps` / `/proc/PID/cmdline`.
+    #[test]
+    fn reply_launch_keeps_message_off_the_command_line() {
+        let note = crate::model::NotificationItem {
+            id: "n-1".into(),
+            device_id: "pixel-001".into(),
+            app: "Chat".into(),
+            title: "Олена".into(),
+            text: "Секретний код 1234".into(),
+            reply_id: Some("r-1".into()),
+            timestamp: 0,
+        };
+        let (args, envs) = reply_launch_parts(&note, "r-1");
+        assert_eq!(args, ["--reply", "pixel-001", "--reply-id", "r-1"]);
+        let joined = args.join(" ");
+        assert!(!joined.contains("Секретний") && !joined.contains("Олена"));
+        assert!(envs.contains(&(crate::model::REPLY_ENV_TEXT, "Секретний код 1234".to_string())));
+        assert!(envs.contains(&(crate::model::REPLY_ENV_TITLE, "Олена".to_string())));
+        assert!(envs.contains(&(crate::model::REPLY_ENV_APP, "Chat".to_string())));
     }
 }

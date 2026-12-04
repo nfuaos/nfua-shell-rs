@@ -196,7 +196,8 @@ pub fn stroke_rounded_rect(
             let d = sdf_rounded_box(fx, fy, hx, hy, rf);
             // Inside outer edge (d <= 0) and outside inner edge (d >= -tf)
             let outer_cov = (0.5 - d).clamp(0.0, 1.0);
-            let inner_cov = (0.5 - (-d - tf)).clamp(0.0, 1.0);
+            // Coverage of the inner (hole) shape, whose edge sits at d = -thick.
+            let inner_cov = (0.5 - (d + tf)).clamp(0.0, 1.0);
             let cov = (outer_cov * (1.0 - inner_cov)).clamp(0.0, 1.0);
             if cov > 0.001 {
                 let a = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -274,6 +275,51 @@ pub fn fill_pill(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, rgb: Rgb
 /// Stroke a capsule pill border (`radius = h / 2`).
 pub fn stroke_pill(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, thick: i32, rgb: Rgb) {
     stroke_rounded_rect(surf, x, y, w, h, h / 2, thick, rgb);
+}
+
+/// Pixels of a screen band saved before drawing scrolled content that may spill out of its
+/// viewport, so the fixed chrome around it (search bar, headers) can be put back afterwards.
+pub struct SavedBand {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    rows: Vec<u8>,
+}
+
+impl SavedBand {
+    /// Copy `(x, y, w, h)` (clamped to the surface) out of `surf`.
+    pub fn save(surf: &ShmSurface, x: i32, y: i32, w: i32, h: i32) -> Self {
+        let bw = surf.width() as i32;
+        let bh = surf.height() as i32;
+        let x0 = x.clamp(0, bw);
+        let y0 = y.clamp(0, bh);
+        let x1 = (x + w.max(0)).clamp(0, bw);
+        let y1 = (y + h.max(0)).clamp(0, bh);
+        let (w, h) = (x1 - x0, y1 - y0);
+        let stride = bw as usize * 4;
+        let buf = surf.pixels();
+        let mut rows = Vec::with_capacity((w * h * 4).max(0) as usize);
+        for py in y0..y1 {
+            let off = py as usize * stride + x0 as usize * 4;
+            rows.extend_from_slice(&buf[off..off + w as usize * 4]);
+        }
+        Self { x: x0, y: y0, w, h, rows }
+    }
+
+    /// Write the saved pixels back to the same place.
+    pub fn restore(&self, surf: &mut ShmSurface) {
+        if self.w <= 0 || self.h <= 0 {
+            return;
+        }
+        let stride = surf.width() as usize * 4;
+        let row_len = self.w as usize * 4;
+        let buf = surf.pixels_mut();
+        for (i, row) in self.rows.chunks_exact(row_len).enumerate() {
+            let off = (self.y as usize + i) * stride + self.x as usize * 4;
+            buf[off..off + row_len].copy_from_slice(row);
+        }
+    }
 }
 
 /// Fill an anti-aliased circle centered at `(cx, cy)` with radius `r`.
@@ -713,5 +759,62 @@ pub fn draw_icon_look_preview(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn px(surf: &ShmSurface, x: i32, y: i32) -> (u8, u8, u8) {
+        let off = ((y as usize) * surf.width() as usize + x as usize) * 4;
+        let b = surf.pixels();
+        (b[off + 2], b[off + 1], b[off])
+    }
+
+    /// Regression: the inner-edge coverage had its sign flipped, so a rounded stroke
+    /// painted the whole interior (solid "Active" pill, thick frames on every card).
+    #[test]
+    fn stroke_rounded_rect_leaves_interior_untouched() {
+        let mut surf = ShmSurface::new_offscreen(120, 80);
+        surf.fill_rect(0, 0, 120, 80, (0, 0, 0));
+        stroke_rounded_rect(&mut surf, 10, 10, 100, 60, 12, 2, (255, 0, 0));
+        // Ring pixels on each straight edge are painted.
+        assert_eq!(px(&surf, 60, 10), (255, 0, 0));
+        assert_eq!(px(&surf, 60, 69), (255, 0, 0));
+        assert_eq!(px(&surf, 10, 40), (255, 0, 0));
+        assert_eq!(px(&surf, 109, 40), (255, 0, 0));
+        // Interior next to the corners and edges stays background.
+        for &(x, y) in &[(20, 20), (100, 20), (20, 60), (100, 60), (60, 14), (14, 40), (60, 40)] {
+            assert_eq!(px(&surf, x, y), (0, 0, 0), "interior pixel ({x},{y}) was painted");
+        }
+        // Outside stays background.
+        assert_eq!(px(&surf, 5, 5), (0, 0, 0));
+    }
+
+    #[test]
+    fn stroke_pill_is_a_ring_not_a_fill() {
+        let mut surf = ShmSurface::new_offscreen(100, 40);
+        surf.fill_rect(0, 0, 100, 40, (0, 0, 0));
+        fill_pill(&mut surf, 10, 10, 80, 20, (0, 40, 0));
+        stroke_pill(&mut surf, 10, 10, 80, 20, 2, (0, 255, 0));
+        assert_eq!(px(&surf, 50, 10), (0, 255, 0));
+        // Centre keeps the pill's fill colour so the badge text stays readable.
+        assert_eq!(px(&surf, 50, 20), (0, 40, 0));
+        assert_eq!(px(&surf, 22, 20), (0, 40, 0));
+    }
+
+    #[test]
+    fn saved_band_restores_only_its_rect() {
+        let mut surf = ShmSurface::new_offscreen(40, 30);
+        surf.fill_rect(0, 0, 40, 30, (10, 20, 30));
+        let band = SavedBand::save(&surf, 0, 0, 40, 10);
+        let clamped = SavedBand::save(&surf, -5, 25, 100, 50); // spills past the surface
+        surf.fill_rect(0, 0, 40, 30, (200, 0, 0));
+        band.restore(&mut surf);
+        clamped.restore(&mut surf);
+        assert_eq!(px(&surf, 39, 9), (10, 20, 30));
+        assert_eq!(px(&surf, 0, 10), (200, 0, 0));
+        assert_eq!(px(&surf, 20, 29), (10, 20, 30));
     }
 }

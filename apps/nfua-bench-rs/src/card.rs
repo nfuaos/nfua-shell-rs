@@ -7,7 +7,7 @@ use crate::{history, privacy, scoring};
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 use nfua_common_rs::theme;
 use serde_json::{Map, Value};
-use std::fs::{self, File};
+use std::fs;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use tiny_skia::{
@@ -154,9 +154,31 @@ fn draw_wrapped_centered(
     }
 }
 
-pub fn render_pixmap(result: &Value, delta: Option<&Value>, extra_redact: &[&str]) -> Pixmap {
-    let mut pm = Pixmap::new(CARD_W, CARD_H).expect("flex card pixmap");
-    let mut te = TextEngine::new(None).expect("TextEngine available");
+/// The compare delta exactly as the window and `--compare` show it: the compare result's own
+/// `delta_text` (its % comes from the measured metrics), with the Elo-curve estimate only as a
+/// fallback for delta objects without one. None for a zero delta.
+fn delta_summary(delta: &Value) -> Option<String> {
+    let d_elo = delta.get("delta_elo").and_then(Value::as_i64)?;
+    if d_elo == 0 {
+        return None;
+    }
+    Some(
+        delta
+            .get("delta_text")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| scoring::format_elo_delta(d_elo as f64, None, None)),
+    )
+}
+
+pub fn render_pixmap(
+    result: &Value,
+    delta: Option<&Value>,
+    extra_redact: &[&str],
+) -> Result<Pixmap, String> {
+    let mut pm = Pixmap::new(CARD_W, CARD_H).ok_or("could not allocate the card image")?;
+    let mut te = TextEngine::new(None).ok_or("no usable font for the card")?;
     te.set_mode(TextMode::Smooth);
     let mut cache = AssetCache::default();
 
@@ -588,13 +610,8 @@ pub fn render_pixmap(result: &Value, delta: Option<&Value>, extra_redact: &[&str
 
     // World Percentile + Compare delta
     let mut pct_line = format!("Top {w_pct}% in the world");
-    if let Some(d_elo) = delta.and_then(|d| d.get("delta_elo")).and_then(Value::as_i64) {
-        if d_elo != 0 {
-            pct_line = format!(
-                "{pct_line}  ·  {}",
-                scoring::format_elo_delta(d_elo as f64, None, None)
-            );
-        }
+    if let Some(d_txt) = delta.and_then(delta_summary) {
+        pct_line = format!("{pct_line}  ·  {d_txt}");
     }
     draw_text_rgba(
         &mut pm,
@@ -814,7 +831,7 @@ pub fn render_pixmap(result: &Value, delta: Option<&Value>, extra_redact: &[&str
         0,
     );
 
-    pm
+    Ok(pm)
 }
 
 /// Encode premultiplied RGBA `Pixmap` to unpremultiplied RGBA PNG bytes with ZERO tEXt/iTXt chunks.
@@ -850,7 +867,7 @@ pub fn png_bytes(
     delta: Option<&Value>,
     extra_redact: &[&str],
 ) -> Result<Vec<u8>, String> {
-    let pm = render_pixmap(result, delta, extra_redact);
+    let pm = render_pixmap(result, delta, extra_redact)?;
     encode_pixmap_png(&pm)
 }
 
@@ -871,13 +888,56 @@ pub fn save_png(
     if let Some(parent) = abs.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = PathBuf::from(format!("{}.tmp", abs.display()));
-    {
-        let f = File::create(&tmp).map_err(|e| e.to_string())?;
-        let mut bw = BufWriter::new(f);
-        use std::io::Write;
-        bw.write_all(&bytes).map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp, &abs).map_err(|e| e.to_string())?;
+    write_bytes_atomic(&abs, &bytes).map_err(|e| e.to_string())?;
     Ok(abs)
+}
+
+/// Write `bytes` to `path` via a fresh `O_EXCL` temp sibling (never follows a planted
+/// symlink, never clobbers another writer's temp) + `rename`; the temp is removed on failure.
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp.{}", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let _ = fs::remove_file(&tmp);
+    let res = (|| {
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp)?;
+        let mut bw = BufWriter::new(f);
+        bw.write_all(bytes)?;
+        bw.flush()?;
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn card_delta_matches_compare_text() {
+        // Same compare object the window shows as "-11 ELO (-3.7%)": the card must not
+        // recompute a different % from the composite Elo curve.
+        let d = json!({"delta_elo": -11, "delta_pct": -3.7, "delta_text": "-11 ELO (-3.7%)"});
+        assert_eq!(delta_summary(&d).as_deref(), Some("-11 ELO (-3.7%)"));
+        assert_ne!(
+            delta_summary(&d),
+            Some(scoring::format_elo_delta(-11.0, None, None))
+        );
+        // Fallback without delta_text, and nothing for a zero delta.
+        assert_eq!(
+            delta_summary(&json!({"delta_elo": 65})),
+            Some(scoring::format_elo_delta(65.0, None, None))
+        );
+        assert_eq!(delta_summary(&json!({"delta_elo": 0, "delta_text": "0 ELO"})), None);
+    }
 }

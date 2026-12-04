@@ -30,6 +30,9 @@ pub struct LockedPasswordBuf {
     ptr: *mut u8,
     cap: usize,
     len: usize,
+    /// A multi-byte UTF-8 character did not fit: drop its continuation bytes too,
+    /// so the buffer never holds half a character (e.g. a Cyrillic letter at the limit).
+    skip_cont: bool,
 }
 
 impl LockedPasswordBuf {
@@ -56,6 +59,7 @@ impl LockedPasswordBuf {
             ptr: ptr.cast::<u8>(),
             cap,
             len: 0,
+            skip_cont: false,
         })
     }
 
@@ -72,6 +76,22 @@ impl LockedPasswordBuf {
     }
 
     pub fn push_byte(&mut self, b: u8) -> bool {
+        if (b & 0xc0) == 0x80 {
+            if self.skip_cont {
+                return false;
+            }
+        } else {
+            let need = match b {
+                0xf0..=0xff => 4,
+                0xe0..=0xef => 3,
+                0xc0..=0xdf => 2,
+                _ => 1,
+            };
+            self.skip_cont = self.len + need > PWMAX;
+            if self.skip_cont {
+                return false;
+            }
+        }
         if self.len >= PWMAX {
             return false;
         }
@@ -113,6 +133,7 @@ impl LockedPasswordBuf {
         }
         compiler_fence(Ordering::SeqCst);
         self.len = 0;
+        self.skip_cont = false;
     }
 }
 

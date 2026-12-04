@@ -1,4 +1,4 @@
-//! `nfua-search-ui-rs`: Drop-in Rust Win+S Instant Search Flyout daemon (`< 6 MB` hidden RSS,
+//! `nfua-search-ui-rs`: Drop-in Rust Super+S Instant Search Flyout daemon (`< 6 MB` hidden RSS,
 //! `< 10 ms` show latency, 1:1 pixel & behavior parity with `nfua-search` at 200% HiDPI).
 //!
 //! Connects directly to Python `searchd.py` OR Rust `nfua-searchd-rs` over the canonical
@@ -49,6 +49,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::glyphs::ThumbCache;
 use crate::keymap::{
+    mapping_reload_needed,
     MultiGroupKeymap, XK_BACKSPACE, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME,
     XK_ISO_LEFT_TAB, XK_KP_ENTER, XK_LEFT, XK_PAGE_DOWN, XK_PAGE_UP, XK_RETURN, XK_RIGHT, XK_TAB,
     XK_UP,
@@ -71,9 +72,9 @@ use crate::render::{
 const APP: &str = "nfua-search-flyout";
 
 const HELP: &str = "\
-nfua-search-ui-rs: drop-in Rust Win+S Search flyout for NFUA OS.
+nfua-search-ui-rs: drop-in Rust Super+S Search flyout for NFUA OS.
 
-    nfua-search-ui-rs                     toggle the flyout (Win+S)
+    nfua-search-ui-rs                     toggle the flyout (Super+S)
     nfua-search-ui-rs --show              open the flyout
     nfua-search-ui-rs --toggle            toggle the flyout
     nfua-search-ui-rs --pill-rect X,Y,W,H open inline over taskbar search pill
@@ -127,6 +128,49 @@ fn read_taskbar_pill_style() -> (Option<(u8, u8, u8)>, String) {
         .unwrap_or("Type here to search")
         .to_string();
     (bg_override, placeholder)
+}
+
+/// A left press on an activatable target (row, home tile, preview action) waiting for its release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PressArm {
+    hit: HitKind,
+    /// Key of the item selected at press time: an async result refresh between press and
+    /// release must not activate a different item that now sits under the same row index.
+    key: Option<String>,
+}
+
+/// Click-on-release rule: the press and the release must land on the same activatable target,
+/// and the selected item must still be the one that was pressed. Dragging away cancels.
+fn release_completes_click(armed: Option<&PressArm>, released: Option<HitKind>, key_now: Option<&str>) -> bool {
+    let Some(arm) = armed else {
+        return false;
+    };
+    if released != Some(arm.hit) || arm.key.as_deref() != key_now {
+        return false;
+    }
+    matches!(arm.hit, HitKind::Row(_) | HitKind::Tile(_, _) | HitKind::Act(_))
+}
+
+/// Turn clipboard text into a one-line query: every control character (newline, CR, tab,
+/// form feed...) becomes a plain space, so no invisible characters end up in the box or in
+/// the web-search URL; trimmed and capped at 300 characters.
+/// Longest query (in chars) the box accepts from typing, paste or IPC.
+const MAX_QUERY_CHARS: usize = 300;
+
+/// One-line query text: control chars become spaces, capped at `MAX_QUERY_CHARS`.
+fn sanitize_query(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_QUERY_CHARS)
+        .collect()
+}
+
+fn clean_pasted_query(raw: &str) -> String {
+    let one_line: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    one_line.trim().chars().take(MAX_QUERY_CHARS).collect()
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -309,6 +353,8 @@ struct FlyoutApp {
     // Timing & telemetry
     t_key: Option<Instant>,
     last_box_click: Option<Instant>,
+    /// Left press armed on a row / tile / action: it fires on the release over the same target.
+    press: Option<PressArm>,
     lat_ms: Vec<f64>,
     show_ms: f64,
     query_ms: f64,
@@ -382,6 +428,7 @@ impl FlyoutApp {
             pin_fail: None,
             t_key: None,
             last_box_click: None,
+            press: None,
             lat_ms: Vec::new(),
             show_ms: 0.0,
             query_ms: 0.0,
@@ -422,7 +469,7 @@ impl FlyoutApp {
     }
 
     /// Whether `nfua-search-ui` itself owns keyboard/pointer grabs, text editing, and caret blink.
-    /// True in normal `Win+S` mode AND seamless inline taskbar `pill_rect` mode.
+    /// True in normal `Super+S` mode AND seamless inline taskbar `pill_rect` mode.
     fn owns_input(&self) -> bool {
         self.box_state.is_none()
     }
@@ -898,7 +945,7 @@ impl FlyoutApp {
         for &c in &chars[b..] {
             out.push(c);
         }
-        if out.chars().count() > 300 {
+        if out.chars().count() > MAX_QUERY_CHARS {
             return;
         }
         self.query = out;
@@ -1036,7 +1083,7 @@ impl FlyoutApp {
         if ctrl && !alt {
             match g0 {
                 0x61 | 0x41 => {
-                    // Ctrl+A (Select All, layout-independent via group0_keysym)
+                    // Ctrl+A (Select All, layout-independent via shortcut_keysym)
                     let n = self.query_char_len();
                     if n > 0 {
                         self.anchor = Some(0);
@@ -1333,7 +1380,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
     let scr_w = screen.width_in_pixels as i32;
     let scr_h = screen.height_in_pixels as i32;
     let scale = detect_scale_strict(Some(&conn), screen_num);
-    let keymap = MultiGroupKeymap::from_connection(&conn);
+    let mut keymap = MultiGroupKeymap::from_connection(&conn);
 
     let (win, gc) = match create_popup_window(
         &conn,
@@ -1569,6 +1616,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
         app.pill_rect = None;
         app.dragging_box = false;
         app.dragging_scrollbar = None;
+        app.press = None;
         app.hover = None;
         app.cat = 0;
         surface.release(conn);
@@ -1602,7 +1650,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
             app.pill_placeholder = ph_txt;
         }
         if let Some(txt) = initial_text {
-            app.query = txt.to_string();
+            app.query = sanitize_query(txt);
             app.cur = app.query.chars().count();
             app.anchor = None;
         } else if !app.query.is_empty() {
@@ -1796,6 +1844,13 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                 Event::SelectionClear(ev) => {
                     clip.handle_selection_clear(&ev);
                 }
+                Event::MappingNotify(m) => {
+                    // Layout switch / setxkbmap / temporary remaps: re-read the table so
+                    // typed keys never decode through a stale keymap.
+                    if mapping_reload_needed(m.request) {
+                        keymap = MultiGroupKeymap::from_connection(&conn);
+                    }
+                }
                 Event::Expose(e) if app.visible => {
                     if e.window == win {
                         let _ = surface.present(&conn, win, gc, depth);
@@ -1823,9 +1878,55 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                         if app.dragging_scrollbar.take().is_some() {
                             need_repaint = true;
                         }
+                        let armed = app.press.take();
+                        if armed.is_some() {
+                            let ex = br.event_x as i32;
+                            let ey = br.event_y as i32;
+                            let released = if br.event == win
+                                && ex >= 0
+                                && ey >= 0
+                                && ex < app.phys_w() as i32
+                                && ey < app.phys_h() as i32
+                            {
+                                let lx = (ex as f32 / app.scale).round() as i32;
+                                let ly = (ey as f32 / app.scale).round() as i32;
+                                app.hit_at(lx, ly)
+                            } else {
+                                None
+                            };
+                            let key_now = app.selected_key();
+                            if release_completes_click(armed.as_ref(), released, key_now.as_deref()) {
+                                let close = match armed.map(|a| a.hit) {
+                                    Some(HitKind::Act(aidx)) => {
+                                        match app.actions.get(aidx).map(|a| a.id.clone()) {
+                                            Some(aid) => app.do_action(&aid, true, &conn, win, &mut clip),
+                                            None => false,
+                                        }
+                                    }
+                                    _ => app.activate(&conn, win, &mut clip),
+                                };
+                                if close {
+                                    do_hide(
+                                        &conn,
+                                        &mut surface,
+                                        &mut pill_surface,
+                                        &mut icons,
+                                        &mut thumbs,
+                                        &mut cursors,
+                                        &mut kbd_grab,
+                                        &mut ptr_grab,
+                                        &mut app,
+                                    );
+                                } else {
+                                    need_repaint = true;
+                                }
+                            }
+                        }
                     }
                 }
                 Event::ButtonPress(bp) if app.visible => {
+                    // Any new press drops a stale arm (e.g. its release went to another window).
+                    app.press = None;
                     let rx = bp.root_x as i32;
                     let ry = bp.root_y as i32;
 
@@ -2182,19 +2283,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                     }
                                 }
                             } else if !is_chev && left_btn {
-                                if app.activate(&conn, win, &mut clip) {
-                                    do_hide(
-                                        &conn,
-                                        &mut surface,
-                                        &mut pill_surface,
-                                        &mut icons,
-                                        &mut thumbs,
-                                        &mut cursors,
-                                        &mut kbd_grab,
-                                        &mut ptr_grab,
-                                        &mut app,
-                                    );
-                                }
+                                app.press = Some(PressArm { hit, key: app.selected_key() });
                             }
                         }
                         HitKind::Tile(ridx, tidx) => {
@@ -2267,38 +2356,12 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                     acquire_focus_and_grabs(&conn, win, &mut kbd_grab, &mut ptr_grab);
                                 }
                             } else if left_btn {
-                                if app.activate(&conn, win, &mut clip) {
-                                    do_hide(
-                                        &conn,
-                                        &mut surface,
-                                        &mut pill_surface,
-                                        &mut icons,
-                                        &mut thumbs,
-                                        &mut cursors,
-                                        &mut kbd_grab,
-                                        &mut ptr_grab,
-                                        &mut app,
-                                    );
-                                }
+                                app.press = Some(PressArm { hit, key: app.selected_key() });
                             }
                         }
                         HitKind::Act(aidx) if left_btn => {
-                            if let Some(aid) = app.actions.get(aidx).map(|a| a.id.clone()) {
-                                if app.do_action(&aid, true, &conn, win, &mut clip) {
-                                    do_hide(
-                                        &conn,
-                                        &mut surface,
-                                        &mut pill_surface,
-                                        &mut icons,
-                                        &mut thumbs,
-                                        &mut cursors,
-                                        &mut kbd_grab,
-                                        &mut ptr_grab,
-                                        &mut app,
-                                    );
-                                } else {
-                                    need_repaint = true;
-                                }
+                            if app.actions.get(aidx).is_some() {
+                                app.press = Some(PressArm { hit, key: app.selected_key() });
                             }
                         }
                         HitKind::Recent(ridx) => {
@@ -2363,7 +2426,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                     let shift = (st & 0x0001) != 0;
                     let ctrl = (st & 0x0004) != 0;
                     let alt = (st & 0x0008) != 0;
-                    let g0 = keymap.group0_keysym(e.detail);
+                    let g0 = keymap.shortcut_keysym(e.detail);
                     let ks = keymap.keysym_for_event(e.detail, st);
 
                     if g0 == XK_ESCAPE || ks == XK_ESCAPE {
@@ -2511,12 +2574,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                     if let Some(raw) =
                                         clip.read_text(&conn, win, false, Duration::from_millis(180))
                                     {
-                                        let cleaned: String = raw
-                                            .replace(['\r', '\n'], " ")
-                                            .trim()
-                                            .chars()
-                                            .take(300)
-                                            .collect();
+                                        let cleaned = clean_pasted_query(&raw);
                                         if !cleaned.is_empty() {
                                             let (a, b) = sel.unwrap_or((app.cur, app.cur));
                                             app.replace_range(a, b, &cleaned);
@@ -2708,6 +2766,8 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                         Some("OK".into())
                     }
                     "QUERY" => {
+                        let rest = sanitize_query(rest);
+                        let rest = rest.as_str();
                         if app.visible && app.owns_input() {
                             app.query = rest.to_string();
                             app.cur = app.query.chars().count();
@@ -3439,7 +3499,48 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_pill_rect_valid_and_invalid() {
+    fn test_clean_pasted_query_drops_invisible_control_chars() {
+        assert_eq!(clean_pasted_query("line one\nline two\tTAB"), "line one line two TAB");
+        assert_eq!(clean_pasted_query("\r\n  звіт\u{0c}бюджет \n"), "звіт бюджет");
+        assert_eq!(clean_pasted_query("\t\n"), "");
+        assert_eq!(clean_pasted_query(&"x".repeat(500)).chars().count(), 300);
+        assert!(!clean_pasted_query("a\u{7f}b\u{0}c").chars().any(char::is_control));
+    }
+
+    #[test]
+    fn test_ipc_query_is_one_line_and_capped() {
+        // IPC / --query text keeps inner and trailing spaces but never control chars or huge input
+        assert_eq!(sanitize_query("budget "), "budget ");
+        assert_eq!(sanitize_query("a\tb\u{1b}[31m"), "a b [31m");
+        assert_eq!(sanitize_query(&"ї".repeat(10_000)).chars().count(), MAX_QUERY_CHARS);
+        assert_eq!(sanitize_query(""), "");
+    }
+
+    #[test]
+    fn test_click_activates_on_release_over_same_target_only() {
+        let arm = PressArm { hit: HitKind::Row(3), key: Some("app:a".into()) };
+        // Press + release on the same row with the same item -> activate
+        assert!(release_completes_click(Some(&arm), Some(HitKind::Row(3)), Some("app:a")));
+        // Drag away to another row / outside the window -> cancelled
+        assert!(!release_completes_click(Some(&arm), Some(HitKind::Row(4)), Some("app:a")));
+        assert!(!release_completes_click(Some(&arm), None, Some("app:a")));
+        // Results refreshed between press and release: another item now sits at row 3
+        assert!(!release_completes_click(Some(&arm), Some(HitKind::Row(3)), Some("app:b")));
+        // Nothing armed (e.g. release after a tab click) -> nothing happens
+        assert!(!release_completes_click(None, Some(HitKind::Row(3)), Some("app:a")));
+        // Tiles and preview actions use the same rule; chevrons / tabs never arm
+        let tile = PressArm { hit: HitKind::Tile(1, 2), key: Some("app:t".into()) };
+        assert!(release_completes_click(Some(&tile), Some(HitKind::Tile(1, 2)), Some("app:t")));
+        assert!(!release_completes_click(Some(&tile), Some(HitKind::Tile(1, 3)), Some("app:t")));
+        let act = PressArm { hit: HitKind::Act(0), key: Some("file:/x".into()) };
+        assert!(release_completes_click(Some(&act), Some(HitKind::Act(0)), Some("file:/x")));
+        assert!(!release_completes_click(Some(&act), Some(HitKind::Act(1)), Some("file:/x")));
+        let chev = PressArm { hit: HitKind::Chev(3), key: Some("app:a".into()) };
+        assert!(!release_completes_click(Some(&chev), Some(HitKind::Chev(3)), Some("app:a")));
+    }
+
+    #[test]
+        fn test_parse_pill_rect_valid_and_invalid() {
         assert_eq!(parse_pill_rect("108,2078,592,68"), Some((108, 2078, 592, 68)));
         assert_eq!(parse_pill_rect(" 108, 2078, 592, 68 "), Some((108, 2078, 592, 68)));
         assert_eq!(parse_pill_rect("108 2078 592 68"), Some((108, 2078, 592, 68)));
@@ -3454,13 +3555,13 @@ mod tests {
     #[test]
     fn test_pill_rect_layout_hides_duplicate_panel_box_and_keeps_input() {
         let mut app = FlyoutApp::new(3840, 2160, 2.0, true, true);
-        // Plain Win+S / icon mode: pill_rect == None -> internal panel box IS shown
+        // Plain Super+S / icon mode: pill_rect == None -> internal panel box IS shown
         app.pill_rect = None;
         app.choose_layout_and_place();
         assert!(app.has_panel_box());
         assert!(app.owns_input());
         let reg_normal = app.regions();
-        assert!(reg_normal.box_rect.h > 0, "Normal Win+S must show internal search box");
+        assert!(reg_normal.box_rect.h > 0, "Normal Super+S must show internal search box");
         let normal_h = app.h;
 
         // Taskbar pill mode: pill_rect == Some(...) -> internal duplicate box is HIDDEN,

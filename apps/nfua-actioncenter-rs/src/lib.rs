@@ -23,7 +23,7 @@ use std::env;
 use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -79,9 +79,38 @@ const ID: &str = "actioncenter";
 const UNDO_MS: u64 = 8000;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Write end of the main loop's wake pipe (`-1` when no loop is running).
+/// SIGTERM can be delivered to any thread (zbus, refresh); with an infinite
+/// `poll` timeout the main thread would then sleep on, so the handler pokes
+/// the pipe (`write(2)` is async-signal-safe) to wake it for a clean exit.
+static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+    let fd = SIGNAL_WAKE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let byte = [1u8; 1];
+        unsafe {
+            let _ = libc::write(fd, byte.as_ptr().cast(), 1);
+        }
+    }
+}
+
+/// Publishes the wake-pipe fd to the signal handler; disarms on every return
+/// path (declared after `wake_w`, so it drops before the fd is closed).
+struct SignalWakeGuard;
+
+impl SignalWakeGuard {
+    fn arm(fd: libc::c_int) -> Self {
+        SIGNAL_WAKE_FD.store(fd, Ordering::SeqCst);
+        SignalWakeGuard
+    }
+}
+
+impl Drop for SignalWakeGuard {
+    fn drop(&mut self) {
+        SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
+    }
 }
 
 fn install_signals() {
@@ -647,6 +676,25 @@ fn active_window_fullscreen(conn: &RustConnection, root: Window) -> bool {
     srep.value32().is_some_and(|mut it| it.any(|a| a == a_fs.atom))
 }
 
+/// `WheelCoalescer::dir_from_button` maps wheel-up (button 4) to `+1` and wheel-down
+/// (button 5) to `-1`; a positive direction therefore means "up" (scroll toward older
+/// notifications at the top, raise volume / brightness).
+pub fn wheel_dir_is_up(dir: i32) -> bool {
+    dir > 0
+}
+
+/// New panel scroll offset after one wheel notch (`up` scrolls toward the top).
+pub fn wheel_scroll(scroll: i32, up: bool, max_scroll: i32) -> i32 {
+    let step = if up { -WHEEL_STEP } else { WHEEL_STEP };
+    (scroll.saturating_add(step)).clamp(0, max_scroll.max(0))
+}
+
+/// Whether the open panel should stay pinned to the newest (bottom) card when a new
+/// notification arrives: true when the reader was already scrolled to the bottom.
+pub fn follows_newest(scroll: i32, max_scroll: i32) -> bool {
+    scroll >= max_scroll
+}
+
 fn snooze_choices(now: f64) -> Vec<(&'static str, f64)> {
     let t = now as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -733,6 +781,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
     let wake_r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let wake_w = Arc::new(unsafe { OwnedFd::from_raw_fd(fds[1]) });
     let queue = Arc::new(SharedQueue::new(wake_w.as_raw_fd()));
+    let _signal_wake = SignalWakeGuard::arm(wake_w.as_raw_fd());
     let stop_flag = Arc::new(AtomicBool::new(false));
 
     let dbus_handle: Option<DbusHandle> = if env::var("NFUA_AC_NO_DBUS").as_deref() == Ok("1") {
@@ -1788,6 +1837,11 @@ fn run_daemon(show_immediately: bool) -> i32 {
                         &fill_toast_slots,
                     );
                     if panel_open {
+                        // The newest card lands at the bottom: keep following it when the
+                        // reader was already at the bottom instead of hiding it below the fold.
+                        if follows_newest(scroll, layout.max_scroll) {
+                            scroll = i32::MAX;
+                        }
                         need_panel_repaint = true;
                     }
                     publish_dbus(
@@ -2445,11 +2499,10 @@ fn run_daemon(show_immediately: bool) -> i32 {
 
                     // Wheel buttons 4/5
                     if let Some(dir) = WheelCoalescer::dir_from_button(e.detail) {
-                        let up = dir < 0;
+                        let up = wheel_dir_is_up(dir);
                         let h = layout.hit_test(lx, ly);
                         if layout.view_rect.contains(lx, ly) {
-                            let step = if up { -WHEEL_STEP } else { WHEEL_STEP };
-                            scroll = (scroll + step).clamp(0, layout.max_scroll);
+                            scroll = wheel_scroll(scroll, up, layout.max_scroll);
                             hover = layout.hit_test(lx, ly);
                             need_panel_repaint = true;
                         } else if wheel.accept(dir, e.time) {
@@ -4562,6 +4615,30 @@ fn __nfua_orig_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_up_scrolls_toward_older_cards_and_raises_levels() {
+        // X11 button 4 = wheel up, button 5 = wheel down.
+        let up = WheelCoalescer::dir_from_button(4).unwrap();
+        let down = WheelCoalescer::dir_from_button(5).unwrap();
+        assert!(wheel_dir_is_up(up), "button 4 must count as wheel up");
+        assert!(!wheel_dir_is_up(down), "button 5 must count as wheel down");
+        // From the bottom (newest), wheel up moves the view toward the top (older).
+        assert_eq!(wheel_scroll(500, wheel_dir_is_up(up), 500), 500 - WHEEL_STEP);
+        assert_eq!(wheel_scroll(0, wheel_dir_is_up(down), 500), WHEEL_STEP);
+        // Clamped at both ends, also with an empty list.
+        assert_eq!(wheel_scroll(0, true, 500), 0);
+        assert_eq!(wheel_scroll(500, false, 500), 500);
+        assert_eq!(wheel_scroll(0, false, 0), 0);
+        assert_eq!(wheel_scroll(i32::MAX, false, 10), 10);
+    }
+
+    #[test]
+    fn open_panel_follows_newest_only_when_reader_is_at_bottom() {
+        assert!(follows_newest(0, 0), "short list: stay bottom-anchored");
+        assert!(follows_newest(800, 800), "at the bottom: follow the new card");
+        assert!(!follows_newest(200, 800), "reading older cards: keep the position");
+    }
 
     #[test]
     fn test_palettes_match_look_py() {

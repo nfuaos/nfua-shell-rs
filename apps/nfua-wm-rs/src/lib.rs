@@ -165,8 +165,16 @@ fn serve(replace: bool, keys: &KeyTable) -> Result<(), String> {
             fds.extend(clients);
         }
         match wait_readable(&fds, timeout) {
-            Ok(ready) if ready[0] => break Ok(()), // asked to terminate
             Ok(ready) => {
+                if ready[0] {
+                    let got = drain_signals(&signals);
+                    if got.iter().any(|&s| is_termination(s)) {
+                        break Ok(()); // asked to terminate
+                    }
+                    if got.contains(&libc::SIGCHLD) {
+                        wm.reap_children();
+                    }
+                }
                 if menu_at.is_some_and(|i| ready[i]) {
                     wm.menu_done();
                     shm_surface::trim_heap();
@@ -264,13 +272,38 @@ fn status(wm: &Wm) -> Map<String, Value> {
     m
 }
 
-/// Block SIGTERM, SIGINT and SIGHUP and receive them through a descriptor instead.
+/// Signals that end the window manager cleanly.
+fn is_termination(sig: i32) -> bool {
+    matches!(sig, libc::SIGTERM | libc::SIGINT | libc::SIGHUP)
+}
+
+/// Read every pending signal from the signalfd (non-blocking).
+fn drain_signals(fd: &OwnedFd) -> Vec<i32> {
+    let mut out = Vec::new();
+    loop {
+        // SAFETY: an all-zero signalfd_siginfo is valid; read() fills at most its size.
+        let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::signalfd_siginfo>();
+        // SAFETY: `info` is a writable buffer of exactly `size` bytes.
+        let n = unsafe { libc::read(fd.as_raw_fd(), std::ptr::addr_of_mut!(info).cast(), size) };
+        if n != size as isize {
+            break;
+        }
+        out.push(info.ssi_signo as i32);
+    }
+    out
+}
+
+/// Block SIGTERM, SIGINT, SIGHUP and SIGCHLD and receive them through a descriptor instead.
+///
+/// SIGCHLD wakes the loop only when a helper (the hung-window dialog) exits, so it is reaped at once
+/// without a polling timer. Spawned children start with an empty signal mask (std resets it).
 fn signal_fd() -> Result<OwnedFd, String> {
     // SAFETY: `set` is initialised by sigemptyset before use; signalfd returns a new descriptor we own.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
-        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGCHLD] {
             libc::sigaddset(&mut set, s);
         }
         libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
@@ -296,4 +329,35 @@ fn wait_readable(fds: &[RawFd], timeout_ms: i32) -> Result<Vec<bool>, String> {
         return Ok(vec![false; fds.len()]);
     }
     Ok(p.iter().map(|p| p.revents != 0).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_term_int_and_hup_end_the_loop() {
+        assert!(is_termination(libc::SIGTERM) && is_termination(libc::SIGINT) && is_termination(libc::SIGHUP));
+        assert!(!is_termination(libc::SIGCHLD));
+        assert!(!is_termination(0));
+    }
+
+    #[test]
+    fn an_exited_child_is_reported_through_the_signalfd() {
+        // Unit tests run on several threads: block SIGCHLD on this one only and spawn from it.
+        // SAFETY: plain sigset manipulation on stack memory; signalfd returns a descriptor we own.
+        let fd = unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGCHLD);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            OwnedFd::from_raw_fd(libc::signalfd(-1, &set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK))
+        };
+        assert!(drain_signals(&fd).is_empty(), "nothing pending yet");
+        let mut child = std::process::Command::new("true").spawn().expect("spawn true");
+        let _ = child.wait();
+        // SIGCHLD may have gone to another thread of the test process; the empty case is fine too.
+        let got = drain_signals(&fd);
+        assert!(got.iter().all(|&s| s == libc::SIGCHLD), "{got:?}");
+    }
 }

@@ -55,6 +55,9 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 const TITLE: &str = "Task Scheduler";
 const XK_F5: u32 = 0xffc2;
+/// One wheel notch scrolls three 20 lpx lines (the shell's 3-lines-per-notch setting);
+/// one line per notch needed ~150 notches to get through a 44-task list.
+const WHEEL_STEP_LPX: i32 = 60;
 const XK_KP_ENTER: u32 = 0xff8d;
 
 #[derive(Debug, Clone)]
@@ -216,6 +219,27 @@ fn format_relative_next(next_run: Option<f64>) -> Option<String> {
     }
 }
 
+/// Header line of a History card: `Category · time (Info #102 c133b681)`; the
+/// parenthesised part only lists what is known and is left out when empty.
+fn history_meta(row: &HistoryRow) -> String {
+    let mut extra: Vec<String> = Vec::new();
+    if !row.op.is_empty() {
+        extra.push(row.op.clone());
+    }
+    if row.event_id > 0 {
+        extra.push(format!("#{}", row.event_id));
+    }
+    if !row.correlation.is_empty() {
+        extra.push(row.correlation.clone());
+    }
+    let when = sched::format_datetime(Some(row.time));
+    if extra.is_empty() {
+        format!("{} · {when}", row.category)
+    } else {
+        format!("{} · {when} ({})", row.category, extra.join(" "))
+    }
+}
+
 fn source_badge(t: &Task, pal: &TsPalette) -> (&'static str, Rgb, Rgb) {
     if t.owned {
         ("My Task", pal.accent_soft, pal.accent)
@@ -304,6 +328,8 @@ pub struct AppState {
     pub selected_task_id: Option<String>,
     pub inspector_tab: usize, // 0=Details, 1=History
     pub inspector_w: i32,
+    /// Height of the card list as last rendered (0 before the first frame).
+    pub list_view_h: i32,
     pub list_scroll_y: i32,
     pub inspector_scroll_y: i32,
     pub snap: Snapshot,
@@ -364,6 +390,7 @@ impl AppState {
             selected_task_id: None,
             inspector_tab: 0,
             inspector_w,
+            list_view_h: 0,
             list_scroll_y: 0,
             inspector_scroll_y: 0,
             snap,
@@ -606,14 +633,16 @@ impl AppState {
         let Some(idx) = list.iter().position(|t| &t.id == sel) else {
             return;
         };
-        let stride = theme_ts::px(70, self.scale);
-        let top = idx as i32 * stride;
-        let view_h = (self.height - theme_ts::px(140, self.scale)).max(stride);
-        if top < self.list_scroll_y {
-            self.list_scroll_y = top;
-        } else if top + stride > self.list_scroll_y + view_h {
-            self.list_scroll_y = (top + stride - view_h).max(0);
-        }
+        // Same geometry as `render_task_cards` (pad 12, card 62, gap 8 lpx).
+        let pad = theme_ts::px(12, self.scale);
+        let card_h = theme_ts::px(62, self.scale);
+        let stride = card_h + theme_ts::px(8, self.scale);
+        let view_h = if self.list_view_h > 0 {
+            self.list_view_h
+        } else {
+            (self.height - theme_ts::px(140, self.scale)).max(stride)
+        };
+        self.list_scroll_y = scroll_to_show(self.list_scroll_y, idx, pad, card_h, stride, view_h);
     }
 
     pub fn ensure_history_if_needed(&mut self) {
@@ -710,9 +739,37 @@ impl AppState {
     }
 }
 
+/// List scroll offset that shows card `idx` fully (with its outer padding), moving as
+/// little as possible. The old estimate ignored the top padding and guessed the list
+/// height from the window, so Down to the last card could leave it cut off.
+fn scroll_to_show(cur: i32, idx: usize, pad: i32, card_h: i32, stride: i32, view_h: i32) -> i32 {
+    let top = pad + idx as i32 * stride;
+    let bottom = top + card_h;
+    if top - pad < cur {
+        (top - pad).max(0)
+    } else if bottom + pad > cur + view_h {
+        (bottom + pad - view_h).max(0)
+    } else {
+        cur
+    }
+}
+
+/// Shortest gap between two automatic "a timer just elapsed" rescans. A full scan costs
+/// about a second on the UI thread, so a timer that fires every few seconds must not
+/// turn the idle window into a rescan loop; the D-Bus watcher still reports real changes.
+const MIN_AUTO_RESCAN_S: f64 = 15.0;
+
+fn next_wake_delay(next_epoch: f64, now_epoch: f64) -> f64 {
+    let d = next_epoch - now_epoch + 1.5;
+    if d.is_nan() {
+        return 86400.0;
+    }
+    d.clamp(MIN_AUTO_RESCAN_S, 86400.0)
+}
+
 fn compute_next_wake(snap: &Snapshot) -> Option<Instant> {
     let nw = snap.next_wake()?;
-    let delta = (nw - sched::now_epoch() + 1.5).clamp(1.0, 86400.0);
+    let delta = next_wake_delay(nw, sched::now_epoch());
     Some(Instant::now() + Duration::from_secs_f64(delta))
 }
 
@@ -1275,6 +1332,56 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
     hits
 }
 
+/// The part of `rect` that lies between `bounds`' top and bottom edges (None if nothing).
+fn clip_rows(rect: Rect, bounds: Rect) -> Option<Rect> {
+    let y0 = rect.y.max(bounds.y);
+    let y1 = (rect.y + rect.h).min(bounds.y + bounds.h);
+    (y1 > y0).then(|| Rect::new(rect.x, y0, rect.w, y1 - y0))
+}
+
+/// A saved horizontal band of surface pixels: (x, y, w, h, BGRA bytes row by row).
+type SavedBand = (i32, i32, i32, i32, Vec<u8>);
+
+fn save_band(surf: &ShmSurface, x: i32, w: i32, y0: i32, y1: i32) -> SavedBand {
+    let sw = surf.width() as i32;
+    let sh = surf.height() as i32;
+    let x0 = x.clamp(0, sw);
+    let x1 = (x + w).clamp(0, sw);
+    let (y0, y1) = (y0.clamp(0, sh), y1.clamp(0, sh));
+    if x1 <= x0 || y1 <= y0 {
+        return (0, 0, 0, 0, Vec::new());
+    }
+    let px = surf.pixels();
+    let row = (x1 - x0) as usize * 4;
+    let mut out = Vec::with_capacity(row * (y1 - y0) as usize);
+    for yy in y0..y1 {
+        let off = (yy as usize * sw as usize + x0 as usize) * 4;
+        if let Some(src) = px.get(off..off + row) {
+            out.extend_from_slice(src);
+        }
+    }
+    (x0, y0, x1 - x0, y1 - y0, out)
+}
+
+fn restore_band(surf: &mut ShmSurface, band: &SavedBand) {
+    let (x, y, w, h, ref data) = *band;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let sw = surf.width() as usize;
+    let row = w as usize * 4;
+    if data.len() != row * h as usize {
+        return;
+    }
+    let px = surf.pixels_mut();
+    for i in 0..h as usize {
+        let off = ((y as usize + i) * sw + x as usize) * 4;
+        if let Some(dst) = px.get_mut(off..off + row) {
+            dst.copy_from_slice(&data[i * row..(i + 1) * row]);
+        }
+    }
+}
+
 fn render_task_cards(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -1344,6 +1451,15 @@ fn render_task_cards(
     let lh_name = theme_ts::text_line_h(text, FontRole::UiBold, 13.0, s);
     let lh_sub = theme_ts::text_line_h(text, FontRole::UiRegular, 11.5, s);
 
+    // Cards cut by the top / bottom edge are drawn too (clipped), so scrolling moves the
+    // list smoothly instead of leaving card-sized gaps. The drawing helpers do not clip,
+    // so keep the pixels just outside the list (header, status bar) and put them back.
+    let guard_top = (r.y - card_h).max(0);
+    let guard_bot = (r.y + r.h + card_h).min(surf.height() as i32);
+    let saved_above = save_band(surf, r.x, r.w, guard_top, r.y);
+    let saved_below = save_band(surf, r.x, r.w, r.y + r.h, guard_bot);
+    let inside = |rect: Rect| rect.y >= r.y && rect.y + rect.h <= r.y + r.h;
+
     for (idx, t) in tasks.iter().enumerate() {
         let cy = r.y + pad_y + idx as i32 * stride - sy;
         if cy + card_h <= r.y {
@@ -1351,9 +1467,6 @@ fn render_task_cards(
         }
         if cy >= r.y + r.h {
             break;
-        }
-        if cy < r.y || cy + card_h > r.y + r.h {
-            continue;
         }
 
         let cr = Rect::new(r.x + pad_x, cy, card_w, card_h);
@@ -1420,7 +1533,9 @@ fn render_task_cards(
                 hover(tr),
                 pal,
             );
-            hits.card_toggle_btns.push((t.id.clone(), t.enabled, tr));
+            if inside(tr) {
+                hits.card_toggle_btns.push((t.id.clone(), t.enabled, tr));
+            }
             right_edge = tr.x - theme_ts::px(10, s);
         }
 
@@ -1473,7 +1588,9 @@ fn render_task_cards(
                 s,
                 bfg,
             );
-            hits.card_run_btns.push((t.id.clone(), t.running, br));
+            if inside(br) {
+                hits.card_run_btns.push((t.id.clone(), t.running, br));
+            }
             right_edge = br.x - theme_ts::px(10, s);
         }
 
@@ -1625,8 +1742,12 @@ fn render_task_cards(
             }
         }
 
-        hits.task_cards.push((t.id.clone(), cr));
+        if let Some(vis) = clip_rows(cr, r) {
+            hits.task_cards.push((t.id.clone(), vis));
+        }
     }
+    restore_band(surf, &saved_above);
+    restore_band(surf, &saved_below);
 
     // Slim rounded scrollbar thumb
     if max_scroll > 0 {
@@ -2100,6 +2221,8 @@ fn render_inspector(
                 theme_ts::stroke_rounded_rect(surf, hr.x, hr.y, hr.w, hr.h, theme_ts::px(8, s), bdr, pal.hairline);
                 let lvl_col = if row.level.eq_ignore_ascii_case("error") {
                     pal.crimson
+                } else if row.level.eq_ignore_ascii_case("warning") {
+                    pal.amber
                 } else {
                     pal.emerald
                 };
@@ -2111,22 +2234,7 @@ fn render_inspector(
                     Some(lvl_col),
                     None,
                 );
-                let meta = format!(
-                    "{} · {} ({}{}{})",
-                    row.category,
-                    sched::format_datetime(Some(row.time)),
-                    row.op,
-                    if row.event_id > 0 {
-                        format!(" #{}", row.event_id)
-                    } else {
-                        String::new()
-                    },
-                    if !row.correlation.is_empty() {
-                        format!(" {}", row.correlation)
-                    } else {
-                        String::new()
-                    }
-                );
+                let meta = history_meta(row);
                 dialogs::draw_clipped_text(
                     surf,
                     text,
@@ -2436,6 +2544,20 @@ fn confirm_delete(
     )
 }
 
+/// Start a helper program (file opener, NFUA Startup) and reap it in the background,
+/// so it does not stay behind as a zombie child for as long as Task Scheduler runs.
+/// Returns the child's pid.
+fn spawn_reaped(cmd: &mut Command) -> io::Result<u32> {
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let _ = std::thread::Builder::new()
+        .name("reap-helper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(pid)
+}
+
 fn open_unit_file_external(t: &Task) -> Result<(), String> {
     let path = t.paths.first().map(String::as_str).unwrap_or("");
     if path.is_empty() || !std::path::Path::new(path).exists() {
@@ -2455,7 +2577,7 @@ fn open_unit_file_external(t: &Task) -> Result<(), String> {
             cmd.env_remove(&k);
         }
     }
-    cmd.spawn()
+    spawn_reaped(&mut cmd)
         .map(|_| ())
         .map_err(|e| format!("The unit file could not be opened: {e}"))
 }
@@ -2472,7 +2594,7 @@ fn open_autoruns_external() -> Result<(), String> {
             cmd.env_remove(&k);
         }
     }
-    cmd.spawn()
+    spawn_reaped(&mut cmd)
         .map(|_| ())
         .map_err(|e| format!("NFUA Startup could not be started: {e}"))
 }
@@ -2898,11 +3020,13 @@ impl EmbedWire {
                             if tx.send(Some(l)).is_err() {
                                 break;
                             }
+                            crate::wake::notify();
                         }
                         Err(_) => break,
                     }
                 }
                 let _ = tx.send(None);
+                crate::wake::notify();
             });
         Ok(Self { out, rx })
     }
@@ -3167,7 +3291,15 @@ pub fn run_gui(opts: RunOptions) -> i32 {
 
     let dbus_dirty = Arc::new(AtomicBool::new(false));
     let dbus_stop = Arc::new(AtomicBool::new(false));
-    model::spawn_bus_watcher(Arc::clone(&dbus_dirty), Arc::clone(&dbus_stop));
+    let watched_units: model::SharedWatchedUnits = Arc::new(std::sync::RwLock::new(
+        model::WatchedUnits::from_snapshot(&app.snap),
+    ));
+    model::spawn_bus_watcher(
+        Arc::clone(&dbus_dirty),
+        Arc::clone(&dbus_stop),
+        Arc::clone(&watched_units),
+    );
+    let mut watched_scan = app.scans;
 
     let debounce_ms: u64 = env::var("NFUA_TASKSCHED_DEBOUNCE_MS")
         .ok()
@@ -3221,10 +3353,20 @@ pub fn run_gui(opts: RunOptions) -> i32 {
 
     let keys = build_keys();
 
+    crate::wake::install_signals();
+    let mut x_dead = false;
     while !app.quit {
         let mut dirty = false;
+        crate::wake::drain();
+        app.list_view_h = hits.list_rect.h;
+        if crate::wake::stop_requested() {
+            app.quit = true;
+            break;
+        }
 
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        // A lost X connection makes the socket readable forever: stop instead of
+        // spinning `poll` at 100 % CPU.
+        while let Some(ev) = next_x_event(&conn, &mut x_dead) {
             match ev {
                 Event::Expose(e) if e.window == win => {
                     let _ = surf.present(&conn, win, gc, depth);
@@ -3330,12 +3472,13 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                     let (mx, my) = (b.event_x as i32, b.event_y as i32);
                     // Wheel scrolling
                     if WheelCoalescer::dir_from_button(b.detail).is_some() {
-                        let step = theme_ts::px(20, scale);
+                        let step = theme_ts::px(WHEEL_STEP_LPX, scale);
                         let delta = if matches!(b.detail, 4 | 6) { -step } else { step };
                         if hits.list_rect.contains(mx, my) {
-                            let n = app.visible_tasks().len() as i32;
-                            let total_h = theme_ts::px(24, scale) + n * theme_ts::px(70, scale);
-                            let max_y = (total_h - hits.list_rect.h).max(0);
+                            // Same limit the renderer and the scrollbar use (the old local
+                            // estimate overshot by one card gap, so the first notch back up
+                            // after reaching the end did nothing).
+                            let max_y = hits.list_vscroll.map_or(0, |sb| sb.max_scroll.max(0));
                             app.list_scroll_y = (app.list_scroll_y + delta).clamp(0, max_y);
                         } else if hits.inspector_rect.contains(mx, my) {
                             let max_y = hits.inspector_vscroll.map_or(0, |sb| sb.max_scroll);
@@ -4091,6 +4234,13 @@ pub fn run_gui(opts: RunOptions) -> i32 {
             dirty = true;
         }
 
+        if app.scans != watched_scan {
+            watched_scan = app.scans;
+            if let Ok(mut w) = watched_units.write() {
+                *w = model::WatchedUnits::from_snapshot(&app.snap);
+            }
+        }
+
         if dirty && !app.quit {
             hits = render_window(&mut surf, &mut text, &app);
             let _ = surf.present(&conn, win, gc, depth);
@@ -4127,17 +4277,33 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                 revents: 0,
             });
         }
-        let mut timeout_ms: i32 = if opts.embed.is_some() { 50 } else { 500 };
+        if x_dead {
+            app.quit = true;
+        }
+        if crate::wake::read_fd() >= 0 {
+            pfds.push(libc::pollfd {
+                fd: crate::wake::read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        // Idle = no timeout (0 wakeups/s): X events, IPC, inotify, D-Bus and the embed
+        // wire all wake the loop through their fds / the wake pipe. Only a scheduled
+        // rescan sets a deadline. Without the wake pipe fall back to a slow tick.
+        let mut timeout_ms: i32 = if crate::wake::read_fd() >= 0 { -1 } else { 500 };
         if let Some(at) = app.pending_rescan_at {
             let rem = at.saturating_duration_since(Instant::now()).as_millis() as i32;
-            timeout_ms = timeout_ms.min(rem.max(5));
+            timeout_ms = min_timeout(timeout_ms, rem.max(5));
         }
         if let Some(nw) = app.next_wake {
             let rem = nw
                 .saturating_duration_since(Instant::now())
                 .as_millis()
                 .min(60_000) as i32;
-            timeout_ms = timeout_ms.min(rem.max(20));
+            timeout_ms = min_timeout(timeout_ms, rem.max(20));
+        }
+        if app.quit {
+            break;
         }
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
@@ -4162,7 +4328,131 @@ pub fn run_gui(opts: RunOptions) -> i32 {
     0
 }
 
+/// Next queued X event; marks `dead` (and returns `None`) when the connection is gone.
+fn next_x_event(conn: &RustConnection, dead: &mut bool) -> Option<Event> {
+    match conn.poll_for_event() {
+        Ok(ev) => ev,
+        Err(_) => {
+            *dead = true;
+            None
+        }
+    }
+}
+
+/// `min` for poll timeouts where a negative value means "no timeout".
+fn min_timeout(cur: i32, other: i32) -> i32 {
+    if cur < 0 {
+        other
+    } else {
+        cur.min(other)
+    }
+}
+
 #[allow(dead_code)]
 pub fn _touch_configure_aux() -> ConfigureWindowAux {
     ConfigureWindowAux::new()
+}
+
+#[cfg(test)]
+mod qa_tests {
+    use super::*;
+
+    fn row(op: &str, id: u32, corr: &str) -> HistoryRow {
+        HistoryRow {
+            level: "Information".to_string(),
+            time: 0.0,
+            event_id: id,
+            category: "Trigger".to_string(),
+            op: op.to_string(),
+            correlation: corr.to_string(),
+            message: String::new(),
+        }
+    }
+
+    #[test]
+    fn history_meta_has_no_stray_space_or_empty_parens() {
+        let m = history_meta(&row("", 0, "aa36d9e7"));
+        assert!(m.ends_with(" (aa36d9e7)"), "{m}");
+        assert!(!m.contains("( "), "{m}");
+        let m = history_meta(&row("Info", 102, "c133b681"));
+        assert!(m.ends_with(" (Info #102 c133b681)"), "{m}");
+        let m = history_meta(&row("", 0, ""));
+        assert!(!m.contains('('), "{m}");
+        assert!(m.starts_with("Trigger · "), "{m}");
+    }
+
+    #[test]
+    fn cards_cut_by_the_list_edge_stay_clickable_only_where_visible() {
+        let list = Rect::new(0, 100, 500, 300);
+        // Half above the top edge: only the visible lower part is clickable.
+        let r = clip_rows(Rect::new(10, 70, 480, 62), list).expect("partly visible");
+        assert_eq!((r.y, r.h), (100, 32));
+        // Cut by the bottom edge.
+        let r = clip_rows(Rect::new(10, 370, 480, 62), list).expect("partly visible");
+        assert_eq!((r.y, r.h), (370, 30));
+        // Fully outside.
+        assert!(clip_rows(Rect::new(10, 20, 480, 62), list).is_none());
+        assert!(clip_rows(Rect::new(10, 400, 480, 62), list).is_none());
+    }
+
+    #[test]
+    fn wheel_notch_moves_about_one_card() {
+        // A card plus its gap is 70 lpx: one notch must move most of a card, not a third.
+        assert!((50..=80).contains(&WHEEL_STEP_LPX));
+    }
+
+    #[test]
+    fn helper_programs_are_reaped_not_left_as_zombies() {
+        let pid = spawn_reaped(Command::new("true").stdin(Stdio::null())).expect("spawn true");
+        let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while proc_dir.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let state = std::fs::read_to_string(proc_dir.join("stat")).unwrap_or_default();
+        assert!(!proc_dir.exists(), "child {pid} was not reaped: {state}");
+    }
+
+    #[test]
+    fn auto_rescan_is_rate_limited_and_nan_safe() {
+        assert_eq!(next_wake_delay(100.0, 100.0), MIN_AUTO_RESCAN_S);
+        assert_eq!(next_wake_delay(90.0, 100.0), MIN_AUTO_RESCAN_S);
+        assert_eq!(next_wake_delay(1.0e12, 0.0), 86400.0);
+        assert_eq!(next_wake_delay(f64::INFINITY, 0.0), 86400.0);
+        assert_eq!(next_wake_delay(f64::NAN, 0.0), 86400.0);
+        assert!((next_wake_delay(160.0, 100.0) - 61.5).abs() < 1e-9);
+        // Must be accepted by Duration (panics on NaN / negative).
+        let _ = Duration::from_secs_f64(next_wake_delay(f64::NAN, f64::NAN));
+    }
+
+    #[test]
+    fn poll_timeout_min_treats_negative_as_infinite() {
+        assert_eq!(min_timeout(-1, 250), 250);
+        assert_eq!(min_timeout(500, 20), 20);
+        assert_eq!(min_timeout(20, 500), 20);
+    }
+
+    #[test]
+    fn idle_main_loop_has_no_periodic_timeout() {
+        let src = include_str!("ui.rs");
+        let old = concat!("if opts.embed.is_some() { 50 } else { ", "500 }");
+        assert!(!src.contains(old), "idle loop must sleep until an fd / the wake pipe fires");
+        let bare = concat!("while let Ok(Some(ev)) = conn.", "poll_for_event()");
+        assert!(!src.contains(bare), "X errors must end the loop (next_x_event)");
+    }
+
+    #[test]
+    fn keyboard_scroll_shows_the_whole_selected_card() {
+        let (pad, card, stride, view) = (24, 124, 140, 600);
+        // Already visible: no move.
+        assert_eq!(scroll_to_show(0, 1, pad, card, stride, view), 0);
+        // Below the fold: card bottom + pad lands exactly on the view bottom.
+        let sy = scroll_to_show(0, 5, pad, card, stride, view);
+        assert_eq!(pad + 5 * stride + card + pad - sy, view);
+        // Above: scroll up so the card top (with its padding) is visible.
+        assert_eq!(scroll_to_show(2000, 3, pad, card, stride, view), 3 * stride);
+        assert_eq!(scroll_to_show(50, 0, pad, card, stride, view), 0);
+        // Tiny view never goes negative.
+        assert!(scroll_to_show(0, 0, pad, card, stride, 1) >= 0);
+    }
 }

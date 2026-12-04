@@ -73,8 +73,67 @@ const XK_KP_ENTER: u32 = 0xff8d;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+/// Sorts one `poll_for_event()` result: `(event, lost)`. An `Err` means the X server is
+/// gone (logout, crash): its socket stays readable forever, so a loop that treated the
+/// error as "no events" would spin at 100% CPU in state R instead of exiting.
+fn sort_x_poll<E>(r: Result<Option<Event>, E>) -> (Option<Event>, bool) {
+    match r {
+        Ok(ev) => (ev, false),
+        Err(_) => (None, true),
+    }
+}
+
+/// Next queued X event; on a dead X connection raises `STOP`, which every window and
+/// dialog loop checks, so the app exits cleanly instead of spinning.
+fn next_x_event(conn: &RustConnection) -> Option<Event> {
+    let (ev, lost) = sort_x_poll(conn.poll_for_event());
+    if lost && !STOP.swap(true, Ordering::SeqCst) {
+        eprintln!("nfua-games: X connection lost, exiting");
+    }
+    ev
+}
+
+/// Write end of the signal self-pipe (`-1` until `run_window` creates it).
+static SIG_WAKE_WR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
 extern "C" fn on_sig(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+    // Async-signal-safe wakeup: the signal may land on a worker thread, so the main
+    // thread's blocking `poll(2)` is woken through the pipe, not by EINTR.
+    let fd = SIG_WAKE_WR.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let b = 1u8;
+        unsafe {
+            libc::write(fd, (&b as *const u8).cast(), 1);
+        }
+    }
+}
+
+/// Read end of the signal self-pipe (`-1` until `run_window` creates it).
+static SIG_WAKE_RD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Modal dialog wait: returns a queued event at once, otherwise blocks in `poll(2)` on the
+/// X11 fd (+ the signal pipe) with no timeout, so an idle dialog causes zero wakeups.
+fn wait_x_or_signal(conn: &RustConnection, xfd: i32) -> Option<Event> {
+    if let Some(ev) = next_x_event(conn) {
+        return Some(ev);
+    }
+    let mut pfds = [
+        libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: SIG_WAKE_RD.load(Ordering::SeqCst), events: libc::POLLIN, revents: 0 },
+    ];
+    // A negative fd is ignored by poll(2) (no signal pipe in --shot / tests).
+    unsafe {
+        libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1);
+    }
+    None
+}
+
+/// Non-blocking, close-on-exec self-pipe `(read, write)` for signal wakeups.
+fn sig_wake_pipe() -> Option<(i32, i32)> {
+    let mut fds = [-1i32; 2];
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    (rc == 0).then_some((fds[0], fds[1]))
 }
 
 #[derive(Debug, Clone)]
@@ -607,12 +666,15 @@ impl AppState {
             return;
         }
         if let Some(prog) = g.launch.first() {
-            let _ = Command::new(prog)
-                .args(&g.launch[1..])
+            let mut cmd = Command::new(prog);
+            cmd.args(&g.launch[1..])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+                .stderr(Stdio::null());
+            // Reaped by a waiter thread: an exited game never lingers as a zombie.
+            if let Err(e) = nfua_common_rs::paths::spawn_reaped(&mut cmd) {
+                self.say_toast(format!("Could not start {}: {e}", g.name), 6000, true);
+            }
         }
     }
 
@@ -636,12 +698,12 @@ impl AppState {
             );
             if env::var("NFUA_GAMES_DRYRUN").is_err() && env::var("NFUA_GAMES_FENCE").is_err() {
                 let uri = format!("steam://{which}/{}", g.appid);
-                let _ = Command::new("steam")
-                    .arg(uri)
+                let mut cmd = Command::new("steam");
+                cmd.arg(uri)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                    .stderr(Stdio::null());
+                let _ = nfua_common_rs::paths::spawn_reaped(&mut cmd);
             }
         } else {
             self.say_toast(format!("Uninstall for {} requires confirmation.", g.name), 4000, false);
@@ -668,12 +730,12 @@ impl AppState {
         }
         self.say_toast(format!("Opening {tool}: {target}"), 3500, false);
         if env::var("NFUA_GAMES_DRYRUN").is_err() && env::var("NFUA_GAMES_FENCE").is_err() {
-            let _ = Command::new("xdg-open")
-                .arg(&target)
+            let mut cmd = Command::new("xdg-open");
+            cmd.arg(&target)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+                .stderr(Stdio::null());
+            let _ = nfua_common_rs::paths::spawn_reaped(&mut cmd);
         }
     }
 
@@ -1302,22 +1364,7 @@ fn render_sidebar(
     let mut by = y + h - s(14);
 
     // Steam summary line
-    let steam_summary = if st.scan.steam.root.is_some() {
-        let libs = &st.scan.steam.libraries;
-        let off = libs.iter().filter(|l| !l.available).count();
-        let mut t = format!(
-            "Steam {} · {} librar{}",
-            if st.scan.steam.running { "running" } else { "not running" },
-            libs.len(),
-            if libs.len() == 1 { "y" } else { "ies" }
-        );
-        if off > 0 {
-            t.push_str(&format!(" ({off} not connected)"));
-        }
-        t
-    } else {
-        "Steam is not installed".into()
-    };
+    let steam_summary = crate::library::steam_summary_text(&st.scan.steam);
     let sum_lines = wrap_lines(text, &steam_summary, inner_w, 11.0, scale, FontRole::UiRegular, 3);
     let sum_h = (sum_lines.len() as i32) * (slh + s(2));
     by -= sum_h;
@@ -1893,10 +1940,7 @@ fn render_game_grid(
         } else if st.show_value == "not_installed" {
             "Every Steam game this PC knows is installed.".into()
         } else if st.view == "all" {
-            format!(
-                "No games found. Steam games appear here when Steam is installed; other games from {}, from game menu entries, or added here.",
-                st.scan.games_dir.to_string_lossy()
-            )
+            crate::library::empty_library_text(&st.scan.steam, &st.scan.games_dir)
         } else {
             format!("Nothing in {}.", store::view_title(&st.view))
         };
@@ -4084,10 +4128,11 @@ fn show_settings_dialog(
     let _ = conn.flush();
 
     let xfd = conn.stream().as_raw_fd();
+    let mut stash: Option<Event> = None;
     let mut open = true;
     while open && !STOP.load(Ordering::SeqCst) {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = stash.take().or_else(|| next_x_event(conn)) {
             match ev {
                 Event::Expose(ex) => {
                     if ex.window == win_h.window {
@@ -4143,14 +4188,7 @@ fn show_settings_dialog(
             let _ = surf.present(conn, win_h.window, win_h.gc, screen.root_depth);
             let _ = conn.flush();
         }
-        let mut pfd = libc::pollfd {
-            fd: xfd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        unsafe {
-            libc::poll(&mut pfd, 1, 50);
-        }
+        stash = wait_x_or_signal(conn, xfd);
     }
     surf.release(conn);
     let _ = conn.unmap_window(win_h.window);
@@ -4262,18 +4300,22 @@ fn show_installer_wizard_dialog(
     let tools = setup::discover_tools();
     let mut tool_idx: usize = 0;
 
+    // Set once the user types into the name field: from then on a path change keeps their name.
+    let mut name_user_set = false;
     let refresh_inspect = |p: &str,
                            facts: &mut Option<pe::InspectResult>,
                            name: &mut String,
-                           mode: &mut String| {
+                           mode: &mut String,
+                           user_named: bool| {
         if p.trim().is_empty() {
             *facts = None;
+            if !user_named {
+                name.clear();
+            }
             return;
         }
         let res = pe::inspect(std::path::Path::new(p.trim()));
-        if name.trim().is_empty() || name == "New Game" {
-            *name = res.suggested_name.clone();
-        }
+        *name = wizard_name_after_path(name, &res.suggested_name, user_named);
         if res.error.is_empty() {
             *mode = if res.is_setup {
                 "install".into()
@@ -4570,10 +4612,11 @@ fn show_installer_wizard_dialog(
     let _ = conn.flush();
 
     let xfd = conn.stream().as_raw_fd();
+    let mut stash: Option<Event> = None;
     let mut open = true;
     while open && !STOP.load(Ordering::SeqCst) {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = stash.take().or_else(|| next_x_event(conn)) {
             match ev {
                 Event::Expose(ex) => {
                     if ex.window == win_h.window {
@@ -4589,6 +4632,13 @@ fn show_installer_wizard_dialog(
                 }
                 Event::KeyPress(kp) => {
                     let sym = pkeys.group0_keysym(kp.detail);
+                    let mods: u16 = kp.state.into();
+                    let ctrl = mods & u16::from(KeyButMask::CONTROL) != 0;
+                    let typed: Option<String> = if ctrl && (sym == b'v' as u32 || sym == b'V' as u32) {
+                        paste_from_clipboard(conn, win_h.window)
+                    } else {
+                        typed_char(conn, kp.detail, mods).map(String::from)
+                    };
                     if sym == XK_ESCAPE {
                         open = false;
                     } else if sym == XK_TAB {
@@ -4597,17 +4647,19 @@ fn show_installer_wizard_dialog(
                     } else if sym == XK_BACKSPACE {
                         if focus_idx == 0 {
                             path_str.pop();
-                            refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode);
+                            refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode, name_user_set);
                         } else {
                             game_name.pop();
+                            name_user_set = !game_name.is_empty();
                         }
                         dirty = true;
-                    } else if let Some(ch) = keysym_to_ascii(sym) {
+                    } else if let Some(t) = typed {
                         if focus_idx == 0 {
-                            path_str.push(ch);
-                            refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode);
+                            path_str.push_str(&t);
+                            refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode, name_user_set);
                         } else {
-                            game_name.push(ch);
+                            game_name.push_str(&t);
+                            name_user_set = true;
                         }
                         dirty = true;
                     }
@@ -4641,8 +4693,7 @@ fn show_installer_wizard_dialog(
                                 Some("Programs & Setups|*.exe;*.msi;*.sh;*.AppImage"),
                             ) {
                                 path_str = picked.to_string_lossy().into_owned();
-                                game_name.clear();
-                                refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode);
+                                refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode, name_user_set);
                             }
                             dirty = true;
                         } else {
@@ -4726,14 +4777,7 @@ fn show_installer_wizard_dialog(
             let _ = surf.present(conn, win_h.window, win_h.gc, screen.root_depth);
             let _ = conn.flush();
         }
-        let mut pfd = libc::pollfd {
-            fd: xfd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        unsafe {
-            libc::poll(&mut pfd, 1, 50);
-        }
+        stash = wait_x_or_signal(conn, xfd);
     }
     surf.release(conn);
     let _ = conn.unmap_window(win_h.window);
@@ -4999,10 +5043,11 @@ fn show_connect_steam_dialog(
     let _ = conn.flush();
 
     let xfd = conn.stream().as_raw_fd();
+    let mut stash: Option<Event> = None;
     let mut open = true;
     while open && !STOP.load(Ordering::SeqCst) {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = stash.take().or_else(|| next_x_event(conn)) {
             match ev {
                 Event::Expose(ex) => {
                     if ex.window == win_h.window {
@@ -5018,6 +5063,13 @@ fn show_connect_steam_dialog(
                 }
                 Event::KeyPress(kp) => {
                     let sym = pkeys.group0_keysym(kp.detail);
+                    let mods: u16 = kp.state.into();
+                    let ctrl = mods & u16::from(KeyButMask::CONTROL) != 0;
+                    let typed: Option<String> = if ctrl && (sym == b'v' as u32 || sym == b'V' as u32) {
+                        paste_from_clipboard(conn, win_h.window)
+                    } else {
+                        typed_char(conn, kp.detail, mods).map(String::from)
+                    };
                     if sym == XK_ESCAPE {
                         open = false;
                     } else if sym == XK_TAB {
@@ -5030,11 +5082,11 @@ fn show_connect_steam_dialog(
                             api_key_str.pop();
                         }
                         dirty = true;
-                    } else if let Some(ch) = keysym_to_ascii(sym) {
+                    } else if let Some(t) = typed {
                         if focus_idx == 0 {
-                            account_str.push(ch);
-                        } else if api_key_str.len() < 40 {
-                            api_key_str.push(ch);
+                            account_str.push_str(&t);
+                        } else {
+                            api_key_str = api_key_field_append(&api_key_str, &t);
                         }
                         dirty = true;
                     }
@@ -5140,14 +5192,7 @@ fn show_connect_steam_dialog(
             let _ = surf.present(conn, win_h.window, win_h.gc, screen.root_depth);
             let _ = conn.flush();
         }
-        let mut pfd = libc::pollfd {
-            fd: xfd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        unsafe {
-            libc::poll(&mut pfd, 1, 50);
-        }
+        stash = wait_x_or_signal(conn, xfd);
     }
     surf.release(conn);
     let _ = conn.unmap_window(win_h.window);
@@ -5164,6 +5209,11 @@ fn show_connect_steam_dialog(
 pub fn run_window(opts: RunOptions) -> i32 {
     let t0 = Instant::now();
     shm_surface::configure_glibc_allocator();
+    let sig_pipe = sig_wake_pipe();
+    if let Some((rd, wr)) = sig_pipe {
+        SIG_WAKE_RD.store(rd, Ordering::SeqCst);
+        SIG_WAKE_WR.store(wr, Ordering::SeqCst);
+    }
     unsafe {
         libc::signal(libc::SIGTERM, on_sig as *const () as usize as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_sig as *const () as usize as libc::sighandler_t);
@@ -5199,7 +5249,10 @@ pub fn run_window(opts: RunOptions) -> i32 {
     let screen = &conn.setup().roots[screen_num];
     let scale = detect_scale_strict(Some(&conn), screen_num);
     let pkeys = PhysicalKeys::from_connection(&conn);
-    let mut text = TextEngine::new(None).expect("TextEngine");
+    let Some(mut text) = TextEngine::new(None) else {
+        eprintln!("{APP}: no usable font found");
+        return 1;
+    };
     text.set_mode(match theme::font_smoothing() {
         FontSmoothing::Off => TextMode::HardPixel,
         FontSmoothing::On => TextMode::Smooth,
@@ -5306,20 +5359,30 @@ pub fn run_window(opts: RunOptions) -> i32 {
     }
 
     let xfd = conn.stream().as_raw_fd();
+    let mut stash: Option<Event> = None;
     let cover_fd = covers.wake_fd();
     let mut running = true;
     let mut cur_w = ww;
     let mut cur_h = wh;
     let mut last_geom_save = Instant::now();
     let key_table = store::key_table();
+    // The links probe thread has no wakeup fd; poll for it only until it reports.
+    let mut links_pending = opts.shot.is_none();
 
     while running && !STOP.load(Ordering::SeqCst) {
         let mut dirty = false;
 
         // Background links snapshot ready?
-        if let Ok(snap) = links_rx.try_recv() {
-            st.links = snap;
-            dirty = true;
+        if links_pending {
+            match links_rx.try_recv() {
+                Ok(snap) => {
+                    st.links = snap;
+                    links_pending = false;
+                    dirty = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => links_pending = false,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
         // Background covers decoded?
         if covers.poll_completed() {
@@ -5390,7 +5453,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
         // Coalesce MotionNotify to eliminate uncomposited hover flicker
         let mut last_motion: Option<(i32, i32, u16)> = None;
 
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = stash.take().or_else(|| next_x_event(&conn)) {
             match ev {
                 Event::Expose(ex) if ex.window == win_h.window => {
                     dirty = true;
@@ -5550,7 +5613,6 @@ pub fn run_window(opts: RunOptions) -> i32 {
                     let sym = pkeys.group0_keysym(kp.detail);
                     let mods: u16 = kp.state.into();
                     let ctrl = (mods & u16::from(KeyButMask::CONTROL)) != 0;
-                    let shift = (mods & u16::from(KeyButMask::SHIFT)) != 0;
 
                     if sym == XK_F1 {
                         let light = !st.effective_dark();
@@ -5572,8 +5634,8 @@ pub fn run_window(opts: RunOptions) -> i32 {
                                 summary: "One launcher for Steam, Heroic, Lutris, and local games with per-game Game Mode, overlay, Proton, and 1-click Apply & Play.",
                                 bullets: &[
                                     "Native Steam VDF/ACF + appinfo + Heroic + Lutris scanner",
-                                    "What to play? weighted picker with R22 not-installed toggle",
-                                    "R23 1-Click Apply & Play for pending Steam launch options",
+                                    "What to play? weighted picker, optionally with not-installed games",
+                                    "1-click Apply & Play for pending Steam launch options",
                                     "200% HiDPI Esports look with async cover art loading",
                                 ],
                                 shortcuts: &[
@@ -5627,13 +5689,13 @@ pub fn run_window(opts: RunOptions) -> i32 {
                             } else if ctrl && (sym == b'v' as u32 || sym == b'V' as u32) {
                                 if let Some(ref mut clip) = clipboard {
                                     if let Some(pasted) = clip.read_text(&conn, win_h.window, false, Duration::from_millis(120)) {
-                                        st.search_text.push_str(pasted.trim());
+                                        st.search_text.push_str(&paste_line(&pasted));
                                         st.rebuild_visible();
                                         dirty = true;
                                     }
                                 }
                             } else if !ctrl {
-                                if let Some(ch) = keysym_to_ascii(pkeys.shifted_keysym(kp.detail, shift)) {
+                                if let Some(ch) = typed_char(&conn, kp.detail, mods) {
                                     st.search_text.push(ch);
                                     st.rebuild_visible();
                                     dirty = true;
@@ -5653,7 +5715,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
                                 st.env_edit_text.pop();
                                 dirty = true;
                             } else if !ctrl {
-                                if let Some(ch) = keysym_to_ascii(pkeys.shifted_keysym(kp.detail, shift)) {
+                                if let Some(ch) = typed_char(&conn, kp.detail, mods) {
                                     st.env_edit_text.push(ch);
                                     dirty = true;
                                 }
@@ -5763,6 +5825,13 @@ pub fn run_window(opts: RunOptions) -> i32 {
                 revents: 0,
             });
         }
+        if let Some((rd, _)) = sig_pipe {
+            pfds.push(libc::pollfd {
+                fd: rd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         if let Some(ref srv) = ipc_server {
             pfds.push(libc::pollfd {
                 fd: srv.listener_fd(),
@@ -5777,7 +5846,19 @@ pub fn run_window(opts: RunOptions) -> i32 {
                 });
             }
         }
-        let timeout_ms = if st.toast.is_some() { 100 } else { 250 };
+        // An event already queued inside x11rb (read while waiting for a reply) leaves the
+        // socket unreadable: take it now and skip the wait instead of sleeping on it.
+        stash = next_x_event(&conn);
+        if stash.is_some() {
+            continue;
+        }
+        let has_ipc_clients = ipc_server.as_ref().is_some_and(|srv| !srv.client_fds().is_empty());
+        let timeout_ms = main_loop_timeout_ms(
+            st.toast.as_ref().map(|t| t.until),
+            links_pending,
+            has_ipc_clients,
+            Instant::now(),
+        );
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
         }
@@ -5795,6 +5876,32 @@ pub fn run_window(opts: RunOptions) -> i32 {
     let _ = conn.destroy_window(win_h.window);
     let _ = conn.flush();
     0
+}
+
+/// `poll(2)` timeout for the main loop: block forever (`-1`, 0 idle wakeups) unless a
+/// toast must expire, the links probe is still running, or an IPC client is connected
+/// (the server drops idle clients on its own clock).
+fn main_loop_timeout_ms(
+    toast_until: Option<Instant>,
+    links_pending: bool,
+    has_ipc_clients: bool,
+    now: Instant,
+) -> i32 {
+    let mut t: i32 = -1;
+    let mut take = |ms: i32| {
+        t = if t < 0 { ms } else { t.min(ms) };
+    };
+    if let Some(until) = toast_until {
+        let left = until.saturating_duration_since(now).as_millis();
+        take((left.min(60_000) as i32).saturating_add(1));
+    }
+    if links_pending {
+        take(100);
+    }
+    if has_ipc_clients {
+        take(250);
+    }
+    t
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6596,10 +6703,248 @@ fn navigate_grid_key(st: &mut AppState, sym: u32) -> bool {
     false
 }
 
-fn keysym_to_ascii(sym: u32) -> Option<char> {
-    if (0x20..=0x7e).contains(&sym) {
-        Some(sym as u8 as char)
+// ---------------------------------------------------------------------------
+// Typed text: layout-aware key decoding (US + Ukrainian layouts, Shift, Caps Lock)
+// ---------------------------------------------------------------------------
+
+// The character an X11 keysym types (None for function / modifier keys). Shared with the
+// other shell apps: Latin-1, direct Unicode keysyms and the Ukrainian alphabet only.
+use nfua_common_rs::xkb::keysym_to_char;
+
+/// The character typed by a key whose core keymap row is `syms`, with modifier `state`.
+/// Honours the active layout group (state bits 13-14), Shift and Caps Lock; returns None
+/// while Ctrl or Alt is held, so shortcuts never type letters.
+fn char_from_keysyms(syms: &[u32], state: u16) -> Option<char> {
+    let shift = state & u16::from(KeyButMask::SHIFT) != 0;
+    let caps = state & u16::from(KeyButMask::LOCK) != 0;
+    if state & u16::from(KeyButMask::CONTROL) != 0 || state & u16::from(KeyButMask::MOD1) != 0 {
+        return None;
+    }
+    // Core keymap columns under XKB: G1L1 G1L2 G2L1 G2L2 ... (only groups 1-2 are laid out
+    // in a fixed place, which covers the US + Ukrainian setup). XKB-aware clients get the
+    // group in state bits 13-14; plain core clients like this one get the second layout as
+    // the group modifier (Mod5 under the server's default compat map; observed on Xvfb/Xorg).
+    let mut group = usize::from((state >> 13) & 0x3);
+    if group == 0 && state & u16::from(KeyButMask::MOD5) != 0 {
+        group = 1;
+    }
+    let base = if group <= 1 && syms.get(group * 2).is_some_and(|&s| s != 0) {
+        group * 2
     } else {
-        None
+        0
+    };
+    let lower = syms.get(base).copied().unwrap_or(0);
+    let upper = syms.get(base + 1).copied().filter(|&s| s != 0).unwrap_or(lower);
+    let ch = keysym_to_char(if shift { upper } else { lower })?;
+    if caps && ch.is_alphabetic() {
+        // Caps Lock flips the case Shift would give.
+        let flipped: Option<char> = if shift {
+            ch.to_lowercase().next()
+        } else {
+            ch.to_uppercase().next()
+        };
+        return flipped;
+    }
+    Some(ch)
+}
+
+/// The character a key press types in the user's current keyboard layout. Reads the key's
+/// row of the keymap at press time, so layout switches and keymap changes made while the
+/// window is open are always followed.
+fn typed_char(conn: &RustConnection, keycode: u8, state: u16) -> Option<char> {
+    if keycode < conn.setup().min_keycode {
+        return None;
+    }
+    let rep = conn.get_keyboard_mapping(keycode, 1).ok()?.reply().ok()?;
+    char_from_keysyms(&rep.keysyms, state)
+}
+
+/// Clipboard text for a one-line field: first line only, trimmed.
+fn paste_line(raw: &str) -> String {
+    raw.trim().lines().next().unwrap_or("").trim().to_string()
+}
+
+/// Read the clipboard into a dialog's one-line field (Ctrl+V).
+fn paste_from_clipboard(conn: &RustConnection, win: u32) -> Option<String> {
+    let clip = ClipboardManager::new(conn).ok()?;
+    clip.read_text(conn, win, false, Duration::from_millis(150))
+        .map(|t| paste_line(&t))
+        .filter(|t| !t.is_empty())
+}
+
+/// The Steam Web API key field after typing or pasting `added`: keys are 32 hex digits, so
+/// spaces, dashes and other stray characters from a pasted line are dropped (case is kept)
+/// and the field stops at 40 characters.
+fn api_key_field_append(current: &str, added: &str) -> String {
+    let mut out = current.to_string();
+    for ch in added.chars().filter(char::is_ascii_hexdigit) {
+        if out.chars().count() >= 40 {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// What the Add Game wizard's name field shows after the path changes: follows the path's
+/// suggested name until the user has typed a name of their own.
+fn wizard_name_after_path(current: &str, suggested: &str, user_named: bool) -> String {
+    if user_named && !current.trim().is_empty() {
+        current.to_string()
+    } else {
+        suggested.to_string()
+    }
+}
+
+#[cfg(test)]
+mod typed_text_tests {
+    use super::*;
+
+    #[test]
+    fn lost_x_connection_is_reported_not_swallowed() {
+        // An Err from poll_for_event() (X server gone) must be flagged as lost so the
+        // loops exit, instead of reading as "no events" and spinning on a dead socket.
+        let lost: Result<Option<Event>, x11rb::errors::ConnectionError> =
+            Err(x11rb::errors::ConnectionError::UnknownError);
+        assert!(matches!(sort_x_poll(lost), (None, true)));
+        let idle: Result<Option<Event>, ()> = Ok(None);
+        assert!(matches!(sort_x_poll(idle), (None, false)));
+    }
+
+    const SHIFT: u16 = 1;
+    const LOCK: u16 = 2;
+    const CTRL: u16 = 4;
+    const ALT: u16 = 8;
+    const GROUP2: u16 = 1 << 13;
+
+    // Core keymap rows (G1L1 G1L2 G2L1 G2L2) as an X server reports them for US + Ukrainian.
+    const KEY_E: [u32; 4] = [0x65, 0x45, 0x6d5, 0x6f5]; // e E / у У
+    const KEY_QUOTE: [u32; 4] = [0x27, 0x22, 0x6a4, 0x6b4]; // ' " / є Є
+    const KEY_RBRACKET: [u32; 4] = [0x5d, 0x7d, 0x6a7, 0x6b7]; // ] } / ї Ї
+    const KEY_SLASH: [u32; 4] = [0x2f, 0x3f, 0x2e, 0x2c]; // / ? / . ,
+
+    #[test]
+    fn latin_honours_shift_and_caps() {
+        assert_eq!(char_from_keysyms(&KEY_E, 0), Some('e'));
+        assert_eq!(char_from_keysyms(&KEY_E, SHIFT), Some('E'));
+        assert_eq!(char_from_keysyms(&KEY_E, LOCK), Some('E'));
+        assert_eq!(char_from_keysyms(&KEY_E, LOCK | SHIFT), Some('e'));
+        // Caps Lock never changes punctuation.
+        assert_eq!(char_from_keysyms(&KEY_SLASH, LOCK), Some('/'));
+        assert_eq!(char_from_keysyms(&KEY_SLASH, SHIFT), Some('?'));
+    }
+
+    #[test]
+    fn ukrainian_layout_group_types_cyrillic() {
+        assert_eq!(char_from_keysyms(&KEY_E, GROUP2), Some('у'));
+        assert_eq!(char_from_keysyms(&KEY_E, GROUP2 | SHIFT), Some('У'));
+        assert_eq!(char_from_keysyms(&KEY_QUOTE, GROUP2), Some('є'));
+        assert_eq!(char_from_keysyms(&KEY_QUOTE, GROUP2 | SHIFT), Some('Є'));
+        assert_eq!(char_from_keysyms(&KEY_RBRACKET, GROUP2), Some('ї'));
+        assert_eq!(char_from_keysyms(&KEY_RBRACKET, GROUP2 | LOCK), Some('Ї'));
+        assert_eq!(char_from_keysyms(&KEY_SLASH, GROUP2), Some('.'));
+    }
+
+    #[test]
+    fn core_client_group_modifier_selects_second_layout() {
+        // What the X server actually sends this (non-XKB) client with the Ukrainian
+        // layout active: state 0x80 (Mod5), 0x81 with Shift.
+        const MOD5: u16 = 0x80;
+        assert_eq!(char_from_keysyms(&KEY_E, MOD5), Some('у'));
+        assert_eq!(char_from_keysyms(&KEY_E, MOD5 | SHIFT), Some('У'));
+        assert_eq!(char_from_keysyms(&KEY_RBRACKET, MOD5), Some('ї'));
+        assert_eq!(char_from_keysyms(&KEY_E, 0), Some('e'));
+    }
+
+    #[test]
+    fn shortcuts_never_type_letters() {
+        assert_eq!(char_from_keysyms(&KEY_E, CTRL), None);
+        assert_eq!(char_from_keysyms(&KEY_E, ALT), None);
+        assert_eq!(char_from_keysyms(&KEY_E, CTRL | GROUP2), None);
+    }
+
+    #[test]
+    fn single_column_and_remapped_keys() {
+        // A key with only one keysym (no shifted column) still types it, also with Shift.
+        assert_eq!(char_from_keysyms(&[0x6c4], 0), Some('д'));
+        assert_eq!(char_from_keysyms(&[0x6c4], SHIFT), Some('д'));
+        // Group 2 requested on a key with no group-2 keysyms falls back to group 1.
+        assert_eq!(char_from_keysyms(&[0x31, 0x21, 0, 0], GROUP2), Some('1'));
+        // Direct Unicode keysym (as on-the-fly remapping tools install them).
+        assert_eq!(char_from_keysyms(&[0x0100_0491, 0x0100_0490], 0), Some('ґ'));
+        assert_eq!(char_from_keysyms(&[0x0100_0491, 0x0100_0490], SHIFT), Some('Ґ'));
+    }
+
+    #[test]
+    fn keysym_table_covers_ukrainian_alphabet() {
+        let lower = "абвгґдеєжзиіїйклмнопрстуфхцчшщьюя";
+        let mut typed = String::new();
+        for sym in 0x6a0u32..=0x6ff {
+            if let Some(c) = keysym_to_char(sym) {
+                typed.push(c);
+            }
+        }
+        for c in lower.chars() {
+            assert!(typed.contains(c), "keysym table misses '{c}'");
+            let up = c.to_uppercase().next().unwrap();
+            assert!(typed.contains(up), "keysym table misses '{up}'");
+        }
+        // Function keys and control characters type nothing.
+        assert_eq!(keysym_to_char(0xff0d), None); // Return
+        assert_eq!(keysym_to_char(0xff08), None); // BackSpace
+        assert_eq!(keysym_to_char(0x0100_0007), None); // U+0007 bell
+    }
+
+    #[test]
+    fn paste_takes_first_trimmed_line() {
+        assert_eq!(paste_line("  /home/user/Games/Setup.exe \n"), "/home/user/Games/Setup.exe");
+        assert_eq!(paste_line("\n first\nsecond"), "first");
+        assert_eq!(paste_line("   "), "");
+    }
+
+    #[test]
+    fn api_key_field_keeps_hex_and_case() {
+        let key = "ABCDEF0123456789ABCDEF0123456789";
+        assert_eq!(api_key_field_append("", &format!(" {key}\t")), key);
+        assert_eq!(api_key_field_append("AB", "cd-ef gh"), "ABcdef");
+        let long = "F".repeat(60);
+        assert_eq!(api_key_field_append("", &long).len(), 40);
+    }
+
+    #[test]
+    fn wizard_name_follows_path_until_user_types() {
+        // Typing a path letter by letter: the suggestion keeps up (it used to freeze at "t").
+        let mut name = String::new();
+        for suggested in ["t", "tm", "tmp", "Epsilon"] {
+            name = wizard_name_after_path(&name, suggested, false);
+        }
+        assert_eq!(name, "Epsilon");
+        // Once the user named the game, a new path keeps that name.
+        assert_eq!(wizard_name_after_path("My Game", "Setup", true), "My Game");
+        // ...unless they cleared the field again.
+        assert_eq!(wizard_name_after_path("", "Setup", true), "Setup");
+    }
+
+    #[test]
+    fn idle_main_loop_blocks_without_timeout() {
+        let now = Instant::now();
+        assert_eq!(main_loop_timeout_ms(None, false, false, now), -1);
+        assert_eq!(main_loop_timeout_ms(None, true, false, now), 100);
+        assert_eq!(main_loop_timeout_ms(None, false, true, now), 250);
+        // A toast wakes exactly when it expires (+1 ms), never in a busy loop.
+        let t = main_loop_timeout_ms(Some(now + Duration::from_millis(1500)), false, false, now);
+        assert_eq!(t, 1501);
+        assert_eq!(main_loop_timeout_ms(Some(now), false, false, now + Duration::from_secs(5)), 1);
+        assert_eq!(main_loop_timeout_ms(Some(now + Duration::from_secs(3)), true, true, now), 100);
+        assert_eq!(main_loop_timeout_ms(Some(now + Duration::from_secs(9999)), false, false, now), 60_001);
+    }
+
+    #[test]
+    fn letters_outside_the_ukrainian_alphabet_are_not_typed() {
+        // Legacy X11 Cyrillic keysyms 0x6d9 / 0x6dc / 0x6df and their capitals are not in
+        // the Ukrainian alphabet: the shared decoder never produces them.
+        for ks in [0x6d9u32, 0x6dc, 0x6df, 0x6f9, 0x6fc, 0x6ff] {
+            assert_eq!(char_from_keysyms(&[ks], 0), None, "{ks:#x}");
+        }
     }
 }

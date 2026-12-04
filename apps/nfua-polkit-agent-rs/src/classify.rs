@@ -2,7 +2,7 @@
 //!
 //! Direct 1:1 port of `nfua_polkit_agent/classify.py`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fs;
 use std::path::Path;
@@ -410,15 +410,65 @@ pub fn lookup_user(uid: u32) -> Option<(String, String)> {
     Some((name, gecos))
 }
 
-fn lookup_group(gid: u32) -> Option<String> {
-    let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
+/// `getgrgid_r` wrapper returning `(group_name, member_user_names)`. Retries with a bigger
+/// buffer on `ERANGE` (large groups), up to 1 MiB.
+fn lookup_group(gid: u32) -> Option<(String, Vec<String>)> {
+    let mut size = 4096usize;
+    loop {
+        let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
+        let mut buf = vec![0u8; size];
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: `getgrgid_r` writes into our stack `group` and heap `buf`.
+        let rc = unsafe {
+            libc::getgrgid_r(
+                gid,
+                grp.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && size < (1 << 20) {
+            size *= 4;
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        // SAFETY: `result` is non-null and initialized by `getgrgid_r`.
+        let g = unsafe { &*result };
+        if g.gr_name.is_null() {
+            return None;
+        }
+        // SAFETY: `gr_name` is a valid NUL-terminated C string inside `buf`.
+        let name = unsafe { CStr::from_ptr(g.gr_name) }.to_string_lossy().into_owned();
+        let mut members = Vec::new();
+        if !g.gr_mem.is_null() {
+            for i in 0..4096usize {
+                // SAFETY: `gr_mem` is a NULL-terminated array of C strings inside `buf`.
+                let p = unsafe { *g.gr_mem.add(i) };
+                if p.is_null() {
+                    break;
+                }
+                // SAFETY: Each entry is a valid NUL-terminated C string inside `buf`.
+                members.push(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned());
+            }
+        }
+        return Some((name, members));
+    }
+}
+
+/// `getpwnam_r` wrapper: uid of the account `name`.
+fn lookup_uid_by_name(name: &str) -> Option<u32> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut buf = vec![0u8; 4096];
-    let mut result: *mut libc::group = std::ptr::null_mut();
-    // SAFETY: `getgrgid_r` writes into our stack `group` and heap `buf`.
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `getpwnam_r` with a NUL-terminated name, our stack `passwd` and heap `buf`.
     let rc = unsafe {
-        libc::getgrgid_r(
-            gid,
-            grp.as_mut_ptr(),
+        libc::getpwnam_r(
+            cname.as_ptr(),
+            pwd.as_mut_ptr(),
             buf.as_mut_ptr().cast::<libc::c_char>(),
             buf.len(),
             &mut result,
@@ -427,14 +477,42 @@ fn lookup_group(gid: u32) -> Option<String> {
     if rc != 0 || result.is_null() {
         return None;
     }
-    // SAFETY: `result` is non-null and initialized by `getgrgid_r`.
-    let g = unsafe { &*result };
-    if g.gr_name.is_null() {
-        None
-    } else {
-        // SAFETY: `gr_name` is a valid NUL-terminated C string inside `buf`.
-        Some(unsafe { CStr::from_ptr(g.gr_name) }.to_string_lossy().into_owned())
+    // SAFETY: `result` is non-null and initialized by `getpwnam_r`.
+    Some(unsafe { (*result).pw_uid })
+}
+
+/// Expand polkit identities into the unix users that can actually authenticate. A
+/// `unix-group` identity becomes its member accounts (what polkitd itself and other agents do):
+/// the helper only takes a user name, so passing a group name would try to authenticate an
+/// account that does not exist or, worse, an unrelated account with the same name.
+pub fn expand_identities(
+    raw: &[RawIdentity],
+    group_members: impl Fn(u32) -> Vec<String>,
+    uid_of: impl Fn(&str) -> Option<u32>,
+) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for ident in raw {
+        match *ident {
+            RawIdentity::UnixUser(uid) => {
+                if !out.contains(&uid) {
+                    out.push(uid);
+                }
+            }
+            RawIdentity::UnixGroup(gid) => {
+                for name in group_members(gid).iter().take(256) {
+                    if let Some(uid) = uid_of(name) {
+                        if !out.contains(&uid) {
+                            out.push(uid);
+                        }
+                    }
+                }
+            }
+        }
+        if out.len() >= 256 {
+            break;
+        }
     }
+    out
 }
 
 pub fn current_uid() -> u32 {
@@ -446,43 +524,27 @@ pub fn current_uid() -> u32 {
 pub fn resolve_identities(raw: &[RawIdentity]) -> Vec<ResolvedIdentity> {
     let cur_uid = current_uid();
     let mut items = Vec::new();
-    let mut seen: HashSet<(&'static str, u32)> = HashSet::new();
+    let uids = expand_identities(
+        raw,
+        |gid| lookup_group(gid).map(|(_, m)| m).unwrap_or_default(),
+        lookup_uid_by_name,
+    );
 
-    for ident in raw {
-        match *ident {
-            RawIdentity::UnixUser(uid) => {
-                if !seen.insert(("user", uid)) {
-                    continue;
-                }
-                let (username, gecos) =
-                    lookup_user(uid).unwrap_or_else(|| (uid.to_string(), String::new()));
-                let display = if !gecos.is_empty() && gecos != username {
-                    format!("{gecos} ({username})")
-                } else {
-                    username.clone()
-                };
-                items.push(ResolvedIdentity {
-                    kind: "unix-user",
-                    id: uid,
-                    username,
-                    display,
-                    is_current: uid == cur_uid,
-                });
-            }
-            RawIdentity::UnixGroup(gid) => {
-                if !seen.insert(("group", gid)) {
-                    continue;
-                }
-                let gname = lookup_group(gid).unwrap_or_else(|| gid.to_string());
-                items.push(ResolvedIdentity {
-                    kind: "unix-group",
-                    id: gid,
-                    display: format!("Group: {gname}"),
-                    username: gname,
-                    is_current: false,
-                });
-            }
-        }
+    for uid in uids {
+        let (username, gecos) =
+            lookup_user(uid).unwrap_or_else(|| (uid.to_string(), String::new()));
+        let display = if !gecos.is_empty() && gecos != username {
+            format!("{gecos} ({username})")
+        } else {
+            username.clone()
+        };
+        items.push(ResolvedIdentity {
+            kind: "unix-user",
+            id: uid,
+            username,
+            display,
+            is_current: uid == cur_uid,
+        });
     }
 
     if items.is_empty() {
@@ -502,12 +564,7 @@ pub fn resolve_identities(raw: &[RawIdentity]) -> Vec<ResolvedIdentity> {
         });
     }
 
-    items.sort_by_key(|x| {
-        (
-            if x.is_current { 0u8 } else { 1u8 },
-            if x.kind == "unix-user" { 0u8 } else { 1u8 },
-        )
-    });
+    items.sort_by_key(|x| !x.is_current);
     items
 }
 
@@ -750,5 +807,40 @@ mod tests {
         );
         assert!(rows.contains(&("Device".to_string(), "/dev/nvme0n1p3".to_string())));
         assert!(rows.contains(&("Caller".to_string(), "app".to_string())));
+    }
+
+    #[test]
+    fn test_group_identities_expand_to_member_users_never_group_names() {
+        let members = |gid: u32| -> Vec<String> {
+            match gid {
+                27 => vec!["alice".into(), "bob".into(), "ghost".into()],
+                _ => Vec::new(),
+            }
+        };
+        let uid_of = |name: &str| -> Option<u32> {
+            match name {
+                "alice" => Some(1000),
+                "bob" => Some(1001),
+                _ => None,
+            }
+        };
+        let raw = [
+            RawIdentity::UnixUser(1001),
+            RawIdentity::UnixGroup(27),
+            RawIdentity::UnixGroup(9999),
+            RawIdentity::UnixUser(1001),
+        ];
+        // bob first (direct), alice from the group, the unknown member and empty group dropped.
+        assert_eq!(expand_identities(&raw, members, uid_of), vec![1001, 1000]);
+        assert!(expand_identities(&[RawIdentity::UnixGroup(9999)], members, uid_of).is_empty());
+    }
+
+    #[test]
+    fn test_resolve_identities_never_yields_group_entries() {
+        // gid 0 normally has no listed members: the result falls back to the current user and
+        // never offers a group name as an account to authenticate.
+        let ids = resolve_identities(&[RawIdentity::UnixGroup(0)]);
+        assert!(!ids.is_empty());
+        assert!(ids.iter().all(|i| i.kind == "unix-user"));
     }
 }

@@ -14,6 +14,7 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{self, MenuItem};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_LEFT, XK_RETURN, XK_RIGHT, XK_UP,
 };
@@ -89,7 +90,38 @@ fn badge_of(dev: &Device) -> Badge {
     }
 }
 
-fn wrap_lines(
+/// Timestamp column width: the widest timestamp plus padding, at least `min_w`,
+/// at most two thirds of the table so the description stays readable.
+fn events_ts_col_width(widest_ts: i32, min_w: i32, pad: i32, table_w: i32) -> i32 {
+    (widest_ts + pad).max(min_w).min(table_w * 2 / 3)
+}
+
+/// Next highlighted index in the open property list for Up / Down (clamped, no wrap).
+fn combo_step(hover: Option<usize>, current: usize, len: usize, down: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let from = hover.unwrap_or(current).min(len - 1);
+    if down {
+        (from + 1).min(len - 1)
+    } else {
+        from.saturating_sub(1)
+    }
+}
+
+/// Scroll offset that keeps `idx` inside a list window of `visible` rows.
+fn combo_scroll_for(idx: usize, scroll: usize, visible: usize) -> usize {
+    let visible = visible.max(1);
+    if idx < scroll {
+        idx
+    } else if idx >= scroll + visible {
+        idx + 1 - visible
+    } else {
+        scroll
+    }
+}
+
+pub(crate) fn wrap_lines(
     text: &mut TextEngine,
     s: &str,
     max_w: i32,
@@ -256,6 +288,7 @@ pub fn show_properties_dialog(
         combo_popup: Rect,
         combo_item_h: i32,
         combo_visible: usize,
+        combo_sb_w: i32,
         val_list: Rect,
         val_row_h: i32,
         evt_list: Rect,
@@ -675,6 +708,13 @@ pub fn show_properties_dialog(
                     surf.fill_rect(pr.x, pr.y, pr.w, pr.h, pal.list);
                     surf.stroke_rect(pr.x, pr.y, pr.w, pr.h, b1, pal.list_border);
                     let start = combo_scroll.min(detail_rows.len().saturating_sub(hits.combo_visible));
+                    // More properties than fit: show a scrollbar so the hidden ones are discoverable.
+                    let pop_sb_w = if detail_rows.len() > hits.combo_visible {
+                        px(14, scale)
+                    } else {
+                        0
+                    };
+                    hits.combo_sb_w = pop_sb_w;
                     for (vi, (k, _)) in detail_rows
                         .iter()
                         .skip(start)
@@ -685,18 +725,31 @@ pub fn show_properties_dialog(
                         let ry = pr.y + b1 + vi as i32 * ih;
                         let hi = combo_hover == Some(idx) || (combo_hover.is_none() && idx == prop_idx);
                         if hi {
-                            surf.fill_rect(pr.x + b1, ry, pr.w - 2 * b1, ih, pal.hover);
+                            surf.fill_rect(pr.x + b1, ry, pr.w - 2 * b1 - pop_sb_w, ih, pal.hover);
                         }
                         surf.draw_text(
                             text,
                             pr.x + px(5, scale),
                             ry + px(14, scale),
-                            pr.x + pr.w - px(5, scale),
+                            pr.x + pr.w - pop_sb_w - px(5, scale),
                             k,
                             lpx,
                             scale,
                             FontRole::UiRegular,
                             pal.text,
+                        );
+                    }
+                    if pop_sb_w > 0 {
+                        draw_vscroll(
+                            surf,
+                            pr.x + pr.w - pop_sb_w - b1,
+                            pr.y + b1,
+                            pop_sb_w,
+                            pr.h - 2 * b1,
+                            start,
+                            hits.combo_visible,
+                            detail_rows.len(),
+                            pal,
                         );
                     }
                 }
@@ -713,7 +766,13 @@ pub fn show_properties_dialog(
                 surf.fill_rect(tbl.x, tbl.y, tbl.w, tbl.h, pal.field);
                 surf.stroke_rect(tbl.x, tbl.y, tbl.w, tbl.h, b1, pal.border);
 
-                let c1_w = px(150, scale).min(tbl.w / 2);
+                // Size the timestamp column to the widest timestamp so it is never cut off.
+                let widest_ts = events
+                    .iter()
+                    .map(|(ts, _)| text.measure_width(ts, lpx, scale, FontRole::UiRegular))
+                    .max()
+                    .unwrap_or(0);
+                let c1_w = events_ts_col_width(widest_ts, px(150, scale), px(14, scale), tbl.w);
                 surf.fill_rect(tbl.x + b1, tbl.y + b1, tbl.w - 2 * b1, hdr_h, pal.dialog);
                 surf.fill_rect(tbl.x + b1, tbl.y + hdr_h, tbl.w - 2 * b1, b1, pal.line);
                 surf.fill_rect(tbl.x + c1_w, tbl.y + b1, b1, hdr_h, pal.header_line);
@@ -948,7 +1007,22 @@ pub fn show_properties_dialog(
                         dirty = true;
                     }
                 } else if bp.detail == 1 {
-                    if combo_open {
+                    if combo_open
+                        && hits.combo_sb_w > 0
+                        && hits.combo_popup.contains(x, y)
+                        && x >= hits.combo_popup.x + hits.combo_popup.w - hits.combo_sb_w - px(1, scale)
+                    {
+                        // Click on the list's scrollbar pages it; the list stays open.
+                        let vis = hits.combo_visible.max(1);
+                        let max_s = detail_rows.len().saturating_sub(vis);
+                        let mid = hits.combo_popup.y + hits.combo_popup.h / 2;
+                        combo_scroll = if y < mid {
+                            combo_scroll.saturating_sub(vis)
+                        } else {
+                            (combo_scroll + vis).min(max_s)
+                        };
+                        dirty = true;
+                    } else if combo_open {
                         if hits.combo_popup.contains(x, y) {
                             let rel = (y - hits.combo_popup.y - 1) / hits.combo_item_h.max(1);
                             let idx = combo_scroll + rel.max(0) as usize;
@@ -1002,7 +1076,10 @@ pub fn show_properties_dialog(
                         if hits.combo.contains(x, y) {
                             combo_open = !combo_open;
                             combo_hover = Some(prop_idx);
-                            if prop_idx < combo_scroll {
+                            if hits.combo_visible > 0 {
+                                combo_scroll =
+                                    combo_scroll_for(prop_idx, combo_scroll, hits.combo_visible);
+                            } else if prop_idx < combo_scroll {
                                 combo_scroll = prop_idx;
                             }
                             dirty = true;
@@ -1063,18 +1140,35 @@ pub fn show_properties_dialog(
                 let ctrl = (u16::from(kp.state) & 0x4) != 0;
                 if sym == XK_ESCAPE {
                     if combo_open {
+                        // Cancel: the property stays what it was before the list opened.
                         combo_open = false;
+                        combo_hover = None;
                         dirty = true;
                     } else {
                         break;
                     }
                 } else if sym == XK_RETURN || sym == XK_KP_ENTER {
                     if combo_open {
+                        if let Some(idx) = combo_hover.filter(|&i| i < detail_rows.len()) {
+                            if idx != prop_idx {
+                                prop_idx = idx;
+                                val_sel = Some(0);
+                                val_all_selected = false;
+                                val_scroll = 0;
+                            }
+                        }
                         combo_open = false;
+                        combo_hover = None;
                         dirty = true;
                     } else {
                         break;
                     }
+                } else if combo_open && (sym == XK_DOWN || sym == XK_UP) {
+                    // Keyboard moves the highlight inside the open list (committed by Enter).
+                    let idx = combo_step(combo_hover, prop_idx, detail_rows.len(), sym == XK_DOWN);
+                    combo_hover = Some(idx);
+                    combo_scroll = combo_scroll_for(idx, combo_scroll, hits.combo_visible);
+                    dirty = true;
                 } else if ctrl && sym == XK_C && tabs[cur_tab] == Tab::Details {
                     copy_selected_values(clip, prop_idx, val_sel, val_all_selected);
                 } else if ctrl && sym == XK_A && tabs[cur_tab] == Tab::Details {
@@ -1399,8 +1493,53 @@ fn draw_vscroll(
     if total <= vis || h <= 4 {
         return;
     }
-    let handle_h = ((h as f64 * vis as f64 / total as f64).round() as i32).clamp(24, h);
+    let handle_h = clamp_len((h as f64 * vis as f64 / total as f64).round() as i32, 24, h);
     let max_s = (total - vis).max(1) as f64;
     let ty = y + ((h - handle_h) as f64 * (scroll as f64 / max_s)).round() as i32;
     surf.fill_rect(x + 1, ty, (w - 2).max(2), handle_h, pal.scroll_handle);
 }
+
+#[cfg(test)]
+mod qa_tests {
+    use super::*;
+
+    #[test]
+    fn short_property_list_scrollbar_does_not_panic() {
+        let pal = Palette::for_mode(nfua_common_rs::theme::ThemeMode::Dark, "#0078d7");
+        let mut surf = ShmSurface::new_offscreen(40, 40);
+        // h = 10 < 24 px minimum thumb used to panic in `clamp(24, h)`.
+        for h in [5, 10, 23, 24, 30] {
+            draw_vscroll(&mut surf, 2, 2, 12, h, 3, 2, 40, &pal);
+        }
+    }
+
+    #[test]
+    fn combo_keyboard_moves_highlight_and_clamps() {
+        // First Down starts from the current property, not from a stale highlight.
+        assert_eq!(combo_step(None, 3, 19, true), 4);
+        assert_eq!(combo_step(Some(4), 3, 19, true), 5);
+        assert_eq!(combo_step(Some(18), 3, 19, true), 18);
+        assert_eq!(combo_step(Some(0), 3, 19, false), 0);
+        assert_eq!(combo_step(None, 3, 19, false), 2);
+        assert_eq!(combo_step(Some(40), 3, 19, false), 17);
+        assert_eq!(combo_step(None, 0, 0, true), 0);
+    }
+
+    #[test]
+    fn combo_scroll_keeps_highlight_visible() {
+        assert_eq!(combo_scroll_for(5, 0, 12), 0);
+        assert_eq!(combo_scroll_for(12, 0, 12), 1);
+        assert_eq!(combo_scroll_for(18, 0, 12), 7);
+        assert_eq!(combo_scroll_for(2, 7, 12), 2);
+        assert_eq!(combo_scroll_for(3, 0, 0), 3);
+    }
+
+    #[test]
+    fn events_timestamp_column_fits_the_widest_timestamp() {
+        // 2x scale: an ISO timestamp with offset is ~290 px, wider than the old fixed 300-28.
+        assert_eq!(events_ts_col_width(290, 300, 28, 1500), 318);
+        assert_eq!(events_ts_col_width(100, 300, 28, 1500), 300);
+        assert_eq!(events_ts_col_width(2000, 300, 28, 1500), 1000);
+    }
+}
+

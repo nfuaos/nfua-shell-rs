@@ -79,6 +79,26 @@ pub fn read_geometry() -> Option<TaskbarGeometry> {
     })
 }
 
+/// The panel's work area when no taskbar geometry file is live: `_NET_WORKAREA` spans the
+/// whole virtual desktop (every monitor), so clip it to the primary monitor; if the two do
+/// not overlap (stale or bogus hint), use the monitor itself.
+pub fn monitor_workarea(net_workarea: Rect, monitor: Rect) -> Rect {
+    let x0 = net_workarea.x.max(monitor.x);
+    let y0 = net_workarea.y.max(monitor.y);
+    let x1 = (net_workarea.x + net_workarea.width).min(monitor.x + monitor.width);
+    let y1 = (net_workarea.y + net_workarea.height).min(monitor.y + monitor.height);
+    if x1 > x0 && y1 > y0 {
+        Rect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        }
+    } else {
+        monitor
+    }
+}
+
 /// Place a panel of `(w, h)` at `pos` corner of `area` inset by `(mx, my)`.
 pub fn place(pos: &str, size: (i32, i32), area: Rect, margin: (i32, i32)) -> (i32, i32) {
     let (w, h) = size;
@@ -127,5 +147,37 @@ mod tests {
             place("bottom-right", (130, 280), area, (112, 120)),
             (3840 - 112 - 130, 2160 - 120 - 280)
         );
+    }
+
+    #[test]
+    fn test_fallback_workarea_is_clipped_to_the_primary_monitor() {
+        let r = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        // Two 4K monitors side by side, primary on the left, a 80 px bottom panel:
+        // _NET_WORKAREA spans both, so top-right must land on the primary's right edge.
+        let net = r(0, 0, 7680, 2080);
+        let primary = r(0, 0, 3840, 2160);
+        let area = monitor_workarea(net, primary);
+        assert_eq!(area, r(0, 0, 3840, 2080));
+        assert_eq!(
+            place("top-right", (130, 280), area, (112, 120)),
+            (3840 - 112 - 130, 120)
+        );
+        assert_eq!(
+            place("top-center", (130, 280), area, (112, 120)),
+            ((3840 - 130) / 2, 120)
+        );
+        // Primary on the right of a 1080p monitor: the panel stays on the primary.
+        let area = monitor_workarea(r(0, 0, 5760, 2160), r(1920, 0, 3840, 2160));
+        assert_eq!(area, r(1920, 0, 3840, 2160));
+        assert_eq!(place("top-left", (130, 280), area, (112, 120)), (1920 + 112, 120));
+        // Single monitor: unchanged.
+        assert_eq!(monitor_workarea(r(0, 0, 3840, 2080), primary), r(0, 0, 3840, 2080));
+        // No overlap (bogus hint): the monitor itself.
+        assert_eq!(monitor_workarea(r(9000, 0, 10, 10), primary), primary);
     }
 }

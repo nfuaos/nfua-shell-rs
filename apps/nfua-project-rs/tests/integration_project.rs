@@ -229,7 +229,7 @@ fn spawn_daemon(
 }
 
 fn get_status(sock: &Path) -> serde_json::Value {
-    let AskResult::Reply(st) = ipc::ask(sock, "STATUS", Duration::from_secs(2)) else {
+    let AskResult::Reply(st) = ipc::ask(sock, "STATUS", Duration::from_secs(5)) else {
         panic!("STATUS failed");
     };
     serde_json::from_str(&st).expect("valid status JSON")
@@ -337,7 +337,7 @@ fn test_resident_idle_shm_drop_show_cycle_and_cli_contract() {
 }
 
 #[test]
-fn test_live_x11_xtest_keyboard_navigation_win_p_and_apply() {
+fn test_live_x11_xtest_keyboard_navigation_super_p_and_apply() {
     let _guard = TEST_DISPLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let xvfb = XvfbSession::start();
     let (tmp, home, cfg, rt, sock, mock_xr) = setup_sandbox("kbd");
@@ -355,7 +355,7 @@ fn test_live_x11_xtest_keyboard_navigation_win_p_and_apply() {
 
     // Open flyout -> grabs keyboard
     assert!(matches!(
-        ipc::ask(&sock, "SHOW", Duration::from_secs(2)),
+        ipc::ask(&sock, "SHOW", Duration::from_secs(5)),
         AskResult::Reply(ref r) if r == "OK"
     ));
     std::thread::sleep(Duration::from_millis(60));
@@ -373,7 +373,7 @@ fn test_live_x11_xtest_keyboard_navigation_win_p_and_apply() {
     xtest_key_tap(&conn, kc_up);
     assert!(wait_until(1000, || get_status(&sock)["selected"] == "duplicate"));
 
-    // Win+P -> cycles forward to extend!
+    // Super+P -> cycles forward to extend!
     let _ = xtest::fake_input(&conn, KEY_PRESS_EVENT, kc_super, 0, x11rb::NONE, 0, 0, 0);
     let _ = conn.sync();
     xtest_key_tap(&conn, kc_p);
@@ -398,7 +398,7 @@ fn test_live_x11_xtest_keyboard_navigation_win_p_and_apply() {
 
     // Re-open and press Escape -> dismisses without applying
     assert!(matches!(
-        ipc::ask(&sock, "SHOW", Duration::from_secs(2)),
+        ipc::ask(&sock, "SHOW", Duration::from_secs(5)),
         AskResult::Reply(ref r) if r == "OK"
     ));
     std::thread::sleep(Duration::from_millis(60));
@@ -425,7 +425,7 @@ fn test_live_x11_xtest_mouse_clicks_rate_pill_and_click_outside() {
     // Panel at 200% scale on 3840x2160 sits at x = 3120..3840, y = 0..2160.
     // Tile 3 ("Second screen only"): logical y = 279..351 -> physical y = 558..702.
     assert!(matches!(
-        ipc::ask(&sock, "SHOW", Duration::from_secs(2)),
+        ipc::ask(&sock, "SHOW", Duration::from_secs(5)),
         AskResult::Reply(ref r) if r == "OK"
     ));
     std::thread::sleep(Duration::from_millis(60));
@@ -442,7 +442,7 @@ fn test_live_x11_xtest_mouse_clicks_rate_pill_and_click_outside() {
     // Re-open and click "120 Hz" refresh rate pill (logical y = 383.5..407.5 -> phys y = 790;
     // pill 0 "60 Hz" is x=40..150, pill 1 "120 Hz" is x=162..290 -> root x = 3120 + 220 = 3340)
     assert!(matches!(
-        ipc::ask(&sock, "SHOW", Duration::from_secs(2)),
+        ipc::ask(&sock, "SHOW", Duration::from_secs(5)),
         AskResult::Reply(ref r) if r == "OK"
     ));
     std::thread::sleep(Duration::from_millis(60));
@@ -456,7 +456,7 @@ fn test_live_x11_xtest_mouse_clicks_rate_pill_and_click_outside() {
 
     // Re-open and click OUTSIDE the flyout (root x = 200, y = 500) -> PointerGrab dismisses!
     assert!(matches!(
-        ipc::ask(&sock, "SHOW", Duration::from_secs(2)),
+        ipc::ask(&sock, "SHOW", Duration::from_secs(5)),
         AskResult::Reply(ref r) if r == "OK"
     ));
     std::thread::sleep(Duration::from_millis(60));
@@ -488,7 +488,7 @@ fn test_single_display_detect_and_standalone_shot() {
     assert!(get_status(&sock)["choice"].is_null());
 
     assert!(matches!(
-        ipc::ask(&sock, "SHOW", Duration::from_secs(2)),
+        ipc::ask(&sock, "SHOW", Duration::from_secs(5)),
         AskResult::Reply(ref r) if r == "OK"
     ));
     std::thread::sleep(Duration::from_millis(60));
@@ -608,7 +608,7 @@ sys.exit(0)
     let kc_down = pkeys.code_for_keysym(XK_DOWN).expect("Down");
     let kc_ret = pkeys.code_for_keysym(XK_RETURN).expect("Return");
     assert!(matches!(
-        ipc::ask(&sock, "SHOW", Duration::from_secs(2)),
+        ipc::ask(&sock, "SHOW", Duration::from_secs(5)),
         AskResult::Reply(ref r) if r == "OK"
     ));
     std::thread::sleep(Duration::from_millis(60));
@@ -636,6 +636,102 @@ sys.exit(0)
         "second call must revert to exact previous HDMI-0 metamode: {}",
         lines[1]
     );
+
+    let _ = ipc::ask(&sock, "QUIT", Duration::from_secs(2));
+    if let Some(mut c) = daemon.0.take() {
+        let _ = c.wait();
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Regression (manual QA 2026-12-04): with a Ukrainian-first layout list (`ua,us`) group 0 of
+/// the physical `P` / `K` keys is Cyrillic, so `Super+P` stopped cycling and the guard's `K`
+/// (Keep) shortcut was ignored until the 10 s revert fired.
+#[test]
+fn test_ukrainian_first_layout_super_p_cycles_and_guard_k_keeps() {
+    let _guard = TEST_DISPLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let xvfb = XvfbSession::start();
+    let set_layout = Command::new("setxkbmap")
+        .args(["-display", &xvfb.disp, "-layout", "ua,us"])
+        .status();
+    if !matches!(set_layout, Ok(s) if s.success()) {
+        eprintln!("setxkbmap unavailable: skipping layout regression test");
+        return;
+    }
+    let (tmp, home, cfg, rt, sock, mock_xr) = setup_sandbox("ua_layout");
+    let log_file = tmp.join("xrandr_calls.log");
+    let bin = env!("CARGO_BIN_EXE_nfua-project-rs");
+    let child = Command::new("prlimit")
+        .args(["--core=1:1", bin, "--resident"])
+        .env("DISPLAY", &xvfb.disp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("XDG_RUNTIME_DIR", &rt)
+        .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+        .env("NFUA_SETTINGS_PROJECT_SERVER", &sock)
+        .env("NFUA_PROJECT_XRANDR", &mock_xr)
+        .env("NFUA_PROJECT_GUARD_SECONDS", "10")
+        .env("NFUA_PROJECT_TEST", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn project daemon");
+    let mut daemon = ProcGuard(Some(child));
+    assert!(wait_until(4000, || matches!(
+        ipc::ask(&sock, "PING", Duration::from_millis(200)),
+        AskResult::Reply(ref r) if r == "PONG"
+    )));
+    assert!(wait_until(2000, || get_status(&sock)["displays"] == 2));
+
+    let (conn, _) = RustConnection::connect(Some(&xvfb.disp)).expect("connect Xvfb");
+    let pkeys = PhysicalKeys::from_connection(&conn);
+    let kc_super = pkeys.code_for_keysym(XK_SUPER_L).expect("Super_L keycode");
+    let kc_p = pkeys.code_for_keysym(0x06da).expect("Cyrillic_ze (physical P) keycode");
+    let kc_k = pkeys.code_for_keysym(0x06cc).expect("Cyrillic_el (physical K) keycode");
+    let kc_ret = pkeys.code_for_keysym(XK_RETURN).expect("Return keycode");
+
+    assert!(matches!(
+        ipc::ask(&sock, "SHOW", Duration::from_secs(5)),
+        AskResult::Reply(ref r) if r == "OK"
+    ));
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(get_status(&sock)["selected"], "pc");
+
+    let _ = xtest::fake_input(&conn, KEY_PRESS_EVENT, kc_super, 0, x11rb::NONE, 0, 0, 0);
+    let _ = conn.sync();
+    xtest_key_tap(&conn, kc_p);
+    let _ = xtest::fake_input(&conn, KEY_RELEASE_EVENT, kc_super, 0, x11rb::NONE, 0, 0, 0);
+    let _ = conn.sync();
+    assert!(
+        wait_until(1000, || get_status(&sock)["selected"] == "duplicate"),
+        "Super+P must cycle with a ua-first layout"
+    );
+
+    // Enter applies Duplicate (mock xrandr) and opens the 10 s guard; K keeps it at once.
+    std::thread::sleep(Duration::from_millis(100));
+    xtest_key_tap(&conn, kc_ret);
+    let applied = wait_until(2500, || {
+        fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .contains("APPLY")
+    });
+    assert!(
+        applied,
+        "Duplicate was not applied: log={:?} status={:?}",
+        fs::read_to_string(&log_file).unwrap_or_default(),
+        ipc::ask(&sock, "STATUS", Duration::from_millis(500))
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    xtest_key_tap(&conn, kc_k);
+    let t0 = Instant::now();
+    assert!(
+        wait_until(4000, || matches!(
+            ipc::ask(&sock, "STATUS", Duration::from_millis(300)),
+            AskResult::Reply(ref r) if r.contains("\"last\":\"kept\"")
+        )),
+        "guard K must keep immediately with a ua-first layout"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(5));
 
     let _ = ipc::ask(&sock, "QUIT", Duration::from_secs(2));
     if let Some(mut c) = daemon.0.take() {

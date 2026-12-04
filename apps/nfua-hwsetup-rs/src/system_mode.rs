@@ -744,12 +744,13 @@ pub fn install(
         for f in &p.files {
             let cur = root.read(&f.dest);
             let entry = rec.files.get(&f.dest).cloned();
-            if cur.as_deref() == Some(f.data.as_slice()) {
+            if let Some(now) = cur.as_deref().filter(|c| plan::same_as_planned(c, &f.data)) {
                 out(&format!("  {} is current", f.dest));
                 rec.files.insert(
                     f.dest.clone(),
                     FileRec {
-                        sha: sha256::sha256_hex(&f.data),
+                        // The bytes on disk: --undo and --status compare against them.
+                        sha: sha256::sha256_hex(now),
                         part: p.id.clone(),
                         mode: f.mode,
                         backup: entry.and_then(|e| e.backup),
@@ -1184,7 +1185,11 @@ pub fn status(env: &EnvMap) -> Value {
             }
             (Some(_), Some(m)) => {
                 let older = match want {
-                    Some(w) => sha256::sha256_hex(w) != m.sha,
+                    Some(w) => {
+                        sha256::sha256_hex(w) != m.sha
+                            && plan::legacy_text(w)
+                                .is_none_or(|old| sha256::sha256_hex(&old) != m.sha)
+                    }
                     None => false,
                 };
                 if older {

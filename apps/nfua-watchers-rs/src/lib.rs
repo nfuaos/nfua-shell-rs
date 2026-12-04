@@ -9,6 +9,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zbus::blocking::Connection;
 use zbus::zvariant::Value;
@@ -204,6 +206,111 @@ pub fn connect_system_safe(override_env: Option<&str>) -> Result<Connection, Str
         );
     }
     Connection::system().map_err(|e| format!("system bus unavailable: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// Narrow D-Bus signal subscriptions (zero idle wakeups from unrelated bus traffic)
+// ---------------------------------------------------------------------------
+
+/// Build a signal match rule for one `interface.member` (optionally pinned to a sender,
+/// object path and string `arg0`). A bare `type='signal'` rule would make the bus wake the
+/// daemon for every broadcast signal on the bus, so every watcher subscribes this way instead.
+pub fn signal_rule(
+    sender: Option<&str>,
+    iface: &str,
+    member: &str,
+    path: Option<&str>,
+    arg0: Option<&str>,
+) -> Option<zbus::MatchRule<'static>> {
+    let mut b = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal);
+    if let Some(s) = sender {
+        b = b.sender(s).ok()?;
+    }
+    b = b.interface(iface).ok()?.member(member).ok()?;
+    if let Some(p) = path {
+        b = b.path(p).ok()?;
+    }
+    if let Some(a) = arg0 {
+        b = b.arg(0, a).ok()?;
+    }
+    Some(b.build().into_owned())
+}
+
+/// `NameOwnerChanged` for exactly one bus name (`arg0` filtered on the bus side).
+pub fn name_owner_rule(name: &str) -> Option<zbus::MatchRule<'static>> {
+    signal_rule(
+        Some("org.freedesktop.DBus"),
+        "org.freedesktop.DBus",
+        "NameOwnerChanged",
+        None,
+        Some(name),
+    )
+}
+
+/// Subscribe to every rule (synchronously, so no signal is missed after this returns) and
+/// merge the matching messages into one channel. Each rule gets a thread that blocks on the
+/// bus socket; the channel closes once every subscription ends (bus gone).
+/// Returns `None` if not a single rule could be subscribed.
+pub fn spawn_signal_fanin(
+    conn: &Connection,
+    rules: Vec<Option<zbus::MatchRule<'static>>>,
+    label: &str,
+) -> Option<mpsc::Receiver<zbus::Message>> {
+    let (tx, rx) = mpsc::channel();
+    let mut any = false;
+    for rule in rules.into_iter().flatten() {
+        let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, conn, None) else {
+            continue;
+        };
+        let tx = tx.clone();
+        let spawned = thread::Builder::new()
+            .name(format!("{label}-signals"))
+            .spawn(move || {
+                for item in iter {
+                    let Ok(msg) = item else { break };
+                    if tx.send(msg).is_err() {
+                        break;
+                    }
+                }
+            });
+        any |= spawned.is_ok();
+    }
+    any.then_some(rx)
+}
+
+// ---------------------------------------------------------------------------
+// Automation (CLAUDE* / NFUA_AUTOMATION) write gate for IPC peers
+// ---------------------------------------------------------------------------
+
+/// True if a `NUL`-separated environment block marks an automation session
+/// (`CLAUDE*` or `NFUA_AUTOMATION` set non-empty) without `NFUA_ALLOW_AUTOMATION_WRITE=1`.
+pub fn environ_is_automation(environ: &[u8]) -> bool {
+    let mut marked = false;
+    for entry in environ.split(|&b| b == 0) {
+        let Some(eq) = entry.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let (k, v) = (&entry[..eq], &entry[eq + 1..]);
+        if k == b"NFUA_ALLOW_AUTOMATION_WRITE" && v == b"1" {
+            return false;
+        }
+        if !v.is_empty() && (k.starts_with(b"CLAUDE") || k == b"NFUA_AUTOMATION") {
+            marked = true;
+        }
+    }
+    marked
+}
+
+/// True if the IPC peer `pid` runs inside an automation session. Fails closed: a peer whose
+/// environment cannot be read (gone, other user) counts as automation.
+pub fn peer_is_automation(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    match fs::read(format!("/proc/{pid}/environ")) {
+        Ok(raw) => environ_is_automation(&raw),
+        Err(_) => true,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -929,9 +1036,62 @@ mod tests {
 
     #[test]
     fn test_percent_encode_component() {
-        assert_eq!(percent_encode_component("Office LaserJet"), "Office%20LaserJet");
-        assert_eq!(percent_encode_component("HP_Pro-400.1~"), "HP_Pro-400.1~");
+        assert_eq!(percent_encode_component("Office Laser"), "Office%20Laser");
+        assert_eq!(percent_encode_component("Lab_Pro-400.1~"), "Lab_Pro-400.1~");
+        assert_eq!(percent_encode_component(""), "");
+        assert_eq!(percent_encode_component("ü"), "%C3%BC");
         assert_eq!(percent_encode_component("a/b?c#d"), "a%2Fb%3Fc%23d");
+    }
+
+    #[test]
+    fn test_percent_decode_malformed_never_panics() {
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%2"), "%2");
+        assert_eq!(percent_decode("a%zzb"), "a%zzb");
+        assert_eq!(percent_decode("%20"), " ");
+        // Invalid UTF-8 after decoding is replaced, never a panic
+        assert_eq!(percent_decode("%FF%FE"), "\u{FFFD}\u{FFFD}");
+        assert_eq!(local_path_from_uri("file://"), None);
+        assert_eq!(local_path_from_uri("file:"), None);
+        assert_eq!(local_path_from_uri("file://otherhost/etc"), None);
+    }
+
+    #[test]
+    fn test_environ_is_automation_gate() {
+        assert!(!environ_is_automation(b""));
+        assert!(!environ_is_automation(b"HOME=/tmp\0PATH=/bin\0"));
+        assert!(environ_is_automation(b"HOME=/tmp\0CLAUDECODE=1\0"));
+        assert!(environ_is_automation(b"NFUA_AUTOMATION=yes\0"));
+        // Empty values do not mark a session
+        assert!(!environ_is_automation(b"CLAUDECODE=\0"));
+        // Explicit opt-in overrides the gate, in any order
+        assert!(!environ_is_automation(b"CLAUDECODE=1\0NFUA_ALLOW_AUTOMATION_WRITE=1\0"));
+        assert!(!environ_is_automation(b"NFUA_ALLOW_AUTOMATION_WRITE=1\0CLAUDECODE=1"));
+        // Garbage without '=' is ignored
+        assert!(!environ_is_automation(b"\xff\xfe\0==\0"));
+        // Fail closed on unknown pids
+        assert!(peer_is_automation(0));
+        assert!(peer_is_automation(999_999_999));
+    }
+
+    #[test]
+    fn test_signal_rules_build() {
+        let r = signal_rule(
+            None,
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            Some("/org/freedesktop/login1"),
+            None,
+        )
+        .expect("rule");
+        let txt = r.to_string();
+        assert!(txt.contains("type='signal'"));
+        assert!(txt.contains("member='PrepareForSleep'"));
+        let n = name_owner_rule("org.freedesktop.Avahi").expect("rule");
+        assert!(n.to_string().contains("arg0='org.freedesktop.Avahi'"));
+        // Invalid names are refused instead of panicking
+        assert!(signal_rule(None, "not an iface", "X", None, None).is_none());
+        assert!(signal_rule(None, "a.b", "M", Some("relative/path"), None).is_none());
     }
 
     #[test]

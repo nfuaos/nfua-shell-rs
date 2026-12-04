@@ -76,6 +76,7 @@ pub enum ViewMode {
     Home,
     Page(&'static str),
     ClassicSystem,
+    MouseProperties(crate::mouseprops::MouseTab),
 }
 
 pub struct Palette {
@@ -208,6 +209,10 @@ pub struct RenderView<'a> {
     pub open_dropdown: Option<&'a OpenDropdown>,
     pub focused_text_key: Option<&'a str>,
     pub focused_text_buf: &'a str,
+    /// Ctrl+A selected the whole focused text field.
+    pub focused_text_all: bool,
+    /// Ctrl+A selected the whole search query.
+    pub search_all: bool,
     pub hw: &'a HardwareInfo,
     pub bench: &'a BenchElo,
     pub drives: &'a [StorageDrive],
@@ -346,6 +351,7 @@ pub fn render_frame(
         ViewMode::ClassicSystem => render_classic_system(surf, text, assets, view, scale),
         ViewMode::Home => render_home(surf, text, assets, view, scale),
         ViewMode::Page(pid) => render_category_page(surf, text, assets, view, pid, scale),
+        ViewMode::MouseProperties(_) => render_category_page(surf, text, assets, view, "mouse", scale),
     };
     if let Some(secs) = view.display_secs {
         draw_display_question(surf, text, &mut layout.hits, view, secs, scale);
@@ -574,6 +580,65 @@ fn render_home(
     }
 }
 
+/// Width of the left navigation pane: the full `NAV_W` while the content column still gets
+/// its 260 px minimum; on narrower windows the pane gives way (down to 180 px) so page
+/// text is not cut off at the right edge.
+pub fn responsive_nav_w(pw: i32, scale: f32) -> i32 {
+    let full = sc(NAV_W, scale);
+    let content_min = sc(260 + 48, scale);
+    if pw >= full + content_min {
+        full
+    } else {
+        (pw - content_min).clamp(sc(180, scale), full)
+    }
+}
+
+/// Height of the pinned status toast at the bottom of the content pane.
+pub fn status_toast_height(text: &mut TextEngine, scale: f32) -> i32 {
+    let (_, _, lh) = text.line_metrics(13.0, scale, FontRole::UiRegular);
+    lh + sc(20, scale)
+}
+
+/// Whether a status message reports a failure (drawn with the error stripe).
+pub fn status_is_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    ["could not", "couldn't", "failed", "not saved", "error", "invalid", "refused", "not a valid"]
+        .iter()
+        .any(|k| m.contains(k))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_status_toast(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    hits: &mut Vec<HitRect>,
+    pal: &Palette,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    msg: &str,
+    scale: f32,
+) {
+    let s = |v: i32| sc(v, scale);
+    let stripe = if status_is_error(msg) { pal.err } else { pal.ok };
+    surf.fill_rect(x, y, w, h, pal.popup);
+    surf.stroke_rect(x, y, w, h, s(1).max(1), pal.popup_border);
+    surf.fill_rect(x, y, s(4).max(3), h, stripe);
+    let (a, _, lh) = text.line_metrics(13.0, scale, FontRole::UiRegular);
+    let close_w = s(28);
+    surf.draw_text(text, x + s(14), y + (h - lh) / 2 + a, x + w - close_w - s(4), msg, 13.0, scale, FontRole::UiRegular, pal.text);
+    // Small "x" to dismiss.
+    let cx = x + w - close_w / 2 - s(4);
+    let cy = y + h / 2;
+    let r = s(4);
+    for i in -r..=r {
+        surf.fill_rect(cx + i, cy + i, s(1).max(2), s(1).max(2), pal.dim);
+        surf.fill_rect(cx + i, cy - i, s(1).max(2), s(1).max(2), pal.dim);
+    }
+    hits.push(HitRect { id: "toast:dismiss".into(), x, y, w, h, cursor: CursorKind::Pointer });
+}
+
 fn draw_search_box(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -606,12 +671,18 @@ fn draw_search_box(
     } else {
         view.search_text
     };
-    let ink = if view.search_text.is_empty() { pal.dim } else { pal.text };
+    let mut ink = if view.search_text.is_empty() { pal.dim } else { pal.text };
     let text_x = x + s(10);
     let text_y = y + (h - lh) / 2 + a;
+    let all_sel = view.search_focused && view.search_all && !view.search_text.is_empty();
+    if all_sel {
+        let tw = text.measure_width(view.search_text, 14.5, scale, FontRole::UiRegular);
+        surf.fill_rect(text_x - s(1), y + s(6), (tw + s(2)).min(w - s(44)), h - s(12), pal.accent);
+        ink = (0xff, 0xff, 0xff);
+    }
     surf.draw_text(text, text_x, text_y, x + w - s(34), shown, 14.5, scale, FontRole::UiRegular, ink);
 
-    if view.search_focused {
+    if view.search_focused && !all_sel {
         let cur_w = if view.search_text.is_empty() {
             0
         } else {
@@ -694,7 +765,7 @@ fn render_category_page(
     let s = |v: i32| sc(v, scale);
     let pw = surf.width() as i32;
     let ph = surf.height() as i32;
-    let nav_w = s(NAV_W);
+    let nav_w = responsive_nav_w(pw, scale);
 
     surf.clear(pal.bg);
     let mut hits = Vec::new();
@@ -738,13 +809,12 @@ fn render_category_page(
         );
     }
 
-    // Status message toast at bottom if present
-    if !view.status_banner.is_empty() {
-        let (ma, _, mlh) = text.line_metrics(13.0, scale, FontRole::UiRegular);
-        if y + mlh > 0 && y < ph {
-            surf.draw_text(text, content_x, y + ma, content_x + content_w, view.status_banner, 13.0, scale, FontRole::UiRegular, pal.ok);
-        }
-        y += mlh + s(10);
+    // Status message: a toast pinned to the bottom of the visible pane (drawn after the
+    // scrollbar below), so it is seen on long pages too. Reserve room so the last row can
+    // still scroll clear of it.
+    let toast_h = if view.status_banner.is_empty() { 0 } else { status_toast_height(text, scale) };
+    if toast_h > 0 {
+        y += toast_h + s(12);
     }
 
     let total_content_h = (y + view.scroll_y) + s(32);
@@ -784,6 +854,14 @@ fn render_category_page(
     } else {
         None
     };
+
+    if toast_h > 0 {
+        let sb_w = if scrollbar.is_some() { s(12) } else { 0 };
+        let tx = nav_w + s(12);
+        let tw = (content_w + s(24)).min(pw - tx - sb_w - s(12)).max(s(120));
+        let ty = ph - toast_h - s(12);
+        draw_status_toast(surf, text, &mut hits, &pal, tx, ty, tw, toast_h, view.status_banner, scale);
+    }
 
     // ---- Left Navigation Pane (320px logical, scrollable sub-page list) ----
     surf.fill_rect(0, 0, nav_w, ph, pal.nav);
@@ -1115,7 +1193,14 @@ fn render_page_item(
                 .find(|(k, _)| *k == cur)
                 .map(|(_, l)| l.as_str())
                 .unwrap_or(&cur);
-            let cw = s(260).min(w);
+            // Grow past the standard width when an option would otherwise be cut off
+            // (label + padding + chevron), but never past the content column.
+            let longest = options
+                .iter()
+                .map(|(_, l)| text.measure_width(l, 14.0, scale, FontRole::UiRegular))
+                .max()
+                .unwrap_or(0);
+            let cw = s(260).max(longest + s(52)).min(w);
             let ch = s(32);
             let hid = format!("choice:{}", item.key);
             if vis(y, ch) {
@@ -1219,9 +1304,20 @@ fn render_page_item(
                 surf.fill_rect(x, y, tw, th, pal.field);
                 surf.stroke_rect(x, y, tw, th, s(2).max(2), if focused { pal.accent } else { pal.field_border });
                 let shown = if val.is_empty() { *placeholder } else { &val };
-                let ink = if val.is_empty() { pal.dim } else { pal.text };
+                let mut ink = if val.is_empty() { pal.dim } else { pal.text };
                 let (va, _, vlh) = text.line_metrics(14.0, scale, FontRole::UiRegular);
-                surf.draw_text(text, x + s(8), y + (th - vlh) / 2 + va, x + tw - s(8), shown, 14.0, scale, FontRole::UiRegular, ink);
+                let tx = x + s(8);
+                let val_w = if val.is_empty() { 0 } else { text.measure_width(&val, 14.0, scale, FontRole::UiRegular) };
+                if focused && view.focused_text_all && !val.is_empty() {
+                    // Whole value selected (Ctrl+A): accent highlight, the next key replaces it.
+                    surf.fill_rect(tx - s(1), y + s(6), (val_w + s(2)).min(tw - s(14)), th - s(12), pal.accent);
+                    ink = (0xff, 0xff, 0xff);
+                }
+                surf.draw_text(text, tx, y + (th - vlh) / 2 + va, x + tw - s(8), shown, 14.0, scale, FontRole::UiRegular, ink);
+                if focused && !view.focused_text_all {
+                    let cx = (tx + val_w + s(1)).min(x + tw - s(8));
+                    surf.fill_rect(cx, y + s(7), s(1).max(2), th - s(14), pal.text);
+                }
                 hits.push(HitRect { id: hid, x, y, w: tw, h: th, cursor: CursorKind::Text });
             }
             y += th + s(6);

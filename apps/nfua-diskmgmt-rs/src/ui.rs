@@ -184,6 +184,12 @@ pub struct UiState {
     pub map_scroll_y: i32,
     pub status_msg: String,
     pub show_focus_rect: bool,
+    /// Selection last scrolled into view; a different `selected` makes every pane
+    /// scroll its matching row into view on the next frame.
+    pub last_revealed: Option<String>,
+    /// Pane the selecting click came from: it is not scrolled, so a double-click
+    /// always lands on the row the first click picked.
+    pub reveal_skip_pane: Option<FocusPane>,
 }
 
 impl Default for UiState {
@@ -219,6 +225,8 @@ impl Default for UiState {
             map_scroll_y: 0,
             status_msg: String::new(),
             show_focus_rect: false,
+            last_revealed: None,
+            reveal_skip_pane: None,
         }
     }
 }
@@ -682,6 +690,24 @@ fn draw_badge_pill(
     pw
 }
 
+/// Scroll offset that shows the item at content offset `top` (height `h`) inside a
+/// viewport of `view_h`, moving as little as possible from `cur`.
+pub fn reveal_scroll(cur: i32, top: i32, h: i32, view_h: i32, max_scroll: i32) -> i32 {
+    let mut s = cur;
+    if top < s || h >= view_h {
+        s = top;
+    } else if top + h > s + view_h {
+        s = top + h - view_h;
+    }
+    s.clamp(0, max_scroll.max(0))
+}
+
+pub(crate) fn wants_reveal(ui: &UiState, pane_slot: FocusPane) -> bool {
+    ui.selected.is_some()
+        && ui.selected != ui.last_revealed
+        && ui.reveal_skip_pane != Some(pane_slot)
+}
+
 pub fn sorted_volumes<'a>(lay: &'a Layout, col: usize, asc: bool) -> Vec<&'a Volume> {
     let mut vols: Vec<&'a Volume> = lay.volumes.iter().collect();
     vols.sort_by(|a, b| {
@@ -735,6 +761,16 @@ pub fn sorted_volumes<'a>(lay: &'a Layout, col: usize, asc: bool) -> Vec<&'a Vol
         }
     });
     vols
+}
+
+/// Row of the disk that holds item `id` (the disk itself, one of its volumes, or a gap).
+pub fn disk_index_of(lay: &Layout, disks: &[&Disk], id: &str) -> Option<usize> {
+    let disk_id = match lay.item(id)? {
+        ItemRef::Disk(d) => d.id.clone(),
+        ItemRef::Volume(v) => v.disk_id.clone(),
+        ItemRef::Gap(_, d) => d.id.clone(),
+    };
+    disks.iter().position(|d| d.id == disk_id)
 }
 
 pub fn sorted_disks<'a>(lay: &'a Layout, col: usize, asc: bool) -> Vec<&'a Disk> {
@@ -1545,6 +1581,9 @@ pub fn render_main_window(
         }
     }
 
+    ui.last_revealed = ui.selected.clone();
+    ui.reveal_skip_pane = None;
+
     hits
 }
 
@@ -1657,6 +1696,13 @@ fn render_volume_list(
 
     let max_scroll = (content_h - body_h).max(0);
     ui.vol_scroll_y = ui.vol_scroll_y.clamp(0, max_scroll);
+    if wants_reveal(ui, pane_slot) {
+        let sel = ui.selected.as_deref();
+        if let Some(ri) = vols.iter().position(|v| Some(v.id.as_str()) == sel) {
+            ui.vol_scroll_y =
+                reveal_scroll(ui.vol_scroll_y, ri as i32 * row_h, row_h, body_h, max_scroll);
+        }
+    }
     hits.vol_max_scroll = max_scroll;
 
     // Header row
@@ -1933,6 +1979,16 @@ fn render_disk_list(
 
     let max_scroll = (content_h - body_h).max(0);
     ui.disk_scroll_y = ui.disk_scroll_y.clamp(0, max_scroll);
+    if wants_reveal(ui, pane_slot) {
+        if let Some(ri) = ui
+            .selected
+            .as_deref()
+            .and_then(|id| disk_index_of(lay, &disks, id))
+        {
+            ui.disk_scroll_y =
+                reveal_scroll(ui.disk_scroll_y, ri as i32 * row_h, row_h, body_h, max_scroll);
+        }
+    }
     hits.disk_max_scroll = max_scroll;
 
     surf.fill_rect(rect.x, rect.y, rect.w, hdr_h, pal.table_header_bg);
@@ -2162,15 +2218,13 @@ pub fn compute_segment_widths(sizes: &[u64], avail: i32, min_w: i32, sep: i32) -
     let n = sizes.len();
     let gaps = sep * (n as i32 - 1);
     let room = (avail - gaps).max(n as i32);
-    if min_w * n as i32 >= room {
-        let each = (room / n as i32).max(1);
-        let mut out = vec![each; n];
-        let rem = room - each * n as i32;
-        if let Some(last) = out.last_mut() {
-            *last += rem;
-        }
-        return out;
-    }
+    // Too many segments for the full minimum: shrink the minimum to two thirds of an
+    // equal share so the last third still shows which partitions are big.
+    let min_w = if min_w * n as i32 >= room {
+        (room * 2 / (3 * n as i32)).max(1)
+    } else {
+        min_w
+    };
     let rest = (room - min_w * n as i32) as f64;
     let total: u128 = sizes.iter().map(|&s| (s.max(1)) as u128).sum::<u128>().max(1);
     let mut out: Vec<i32> = sizes
@@ -2191,7 +2245,7 @@ fn render_disk_map(
     lay: &Layout,
     ui: &mut UiState,
     rect: Rect,
-    _pane_slot: FocusPane,
+    pane_slot: FocusPane,
     scale: f32,
     pal: &Palette,
     hits: &mut FrameHits,
@@ -2220,6 +2274,16 @@ fn render_disk_map(
 
     let max_scroll = (content_h - rect.h).max(0);
     ui.map_scroll_y = ui.map_scroll_y.clamp(0, max_scroll);
+    if wants_reveal(ui, pane_slot) {
+        if let Some(ri) = ui
+            .selected
+            .as_deref()
+            .and_then(|id| disk_index_of(lay, &all, id))
+        {
+            let top = margin + ri as i32 * (row_h + row_gap);
+            ui.map_scroll_y = reveal_scroll(ui.map_scroll_y, top, row_h, rect.h, max_scroll);
+        }
+    }
     hits.map_max_scroll = max_scroll;
 
     let lm = text.layout_line("Disk 0", font_lpx, scale, FontRole::UiBold);

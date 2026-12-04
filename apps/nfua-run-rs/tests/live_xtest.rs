@@ -19,6 +19,9 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
+/// Tests in this binary run in parallel: each takes its own display number so two of them never
+/// race for the same free `:N` (the loser's Xvfb dies while it still sees the winner's socket).
+static NEXT_DISPLAY: AtomicU64 = AtomicU64::new(231);
 
 fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nfua-run-rs"))
@@ -31,7 +34,11 @@ struct XvfbGuard {
 
 impl XvfbGuard {
     fn start() -> Self {
-        for d in 231..=234 {
+        loop {
+            let d = NEXT_DISPLAY.fetch_add(1, Ordering::SeqCst);
+            if d > 234 {
+                break;
+            }
             if Path::new(&format!("/tmp/.X{d}-lock")).exists()
                 || Path::new(&format!("/tmp/.X11-unix/X{d}")).exists()
             {
@@ -54,6 +61,10 @@ impl XvfbGuard {
                 let dl = Instant::now() + Duration::from_secs(3);
                 while Instant::now() < dl {
                     if Path::new(&format!("/tmp/.X11-unix/X{d}")).exists() {
+                        std::thread::sleep(Duration::from_millis(50));
+                        if ch.try_wait().ok().flatten().is_some() {
+                            break; // another server owns :d
+                        }
                         return Self {
                             disp: format!(":{d}"),
                             child: ch,
@@ -421,4 +432,143 @@ fn test_live_xtest_typing_dropdown_esc_and_position_restore() {
     assert_eq!(st4["win_x"], json!(420), "Restored win_x mismatch: {st4}");
     assert_eq!(st4["win_y"], json!(310), "Restored win_y mismatch: {st4}");
     let _ = ask_sock(&sock2, "QUIT");
+}
+
+fn state(sock: &Path) -> Value {
+    serde_json::from_str(&ask_sock(sock, "STATE").unwrap()).unwrap()
+}
+
+fn xtest_wheel(conn: &RustConnection, root: Window, x: i16, y: i16, button: u8) {
+    conn.xtest_fake_input(6, 0, 0, root, x, y, 0).unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+    conn.xtest_fake_input(4, button, 0, root, 0, 0, 0).unwrap();
+    conn.xtest_fake_input(5, button, 0, root, 0, 0, 0).unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+}
+
+/// Regressions found by the manual QA sweep on a 4K 200% display (2026-12-03):
+/// the first Down did nothing, a wheel scroll left the hover on a row away from the pointer,
+/// keyboard + hover showed two highlighted rows, the drop-down stayed open after focus moved
+/// to another window, and the error box went off the screen edge.
+#[test]
+fn test_live_manual_qa_regressions() {
+    let xvfb = XvfbGuard::start();
+    let env = TempEnv::new("qa");
+    let items: Vec<String> = (0..15).map(|i| format!("item-{i:02}")).collect();
+    fs::write(env.cfg.join("nfua/run/history.json"), json!({ "items": items }).to_string()).unwrap();
+    let sock = env.rt.join("run-qa.sock");
+    let ch = env
+        .cmd(Some(&xvfb.disp))
+        .args(["--standalone", "--dry-run", "--test-sock", sock.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _guard = ChildGuard(Some(ch));
+    wait_sock(&sock);
+    let (conn, screen_num) = RustConnection::connect(Some(&xvfb.disp)).unwrap();
+    let screen = conn.setup().roots[screen_num].clone();
+    let root = screen.root;
+    let run_win = find_run_window(&conn, root);
+
+    // 1. The box opens on item-00; the first Down must show item-01, Up goes back.
+    assert_eq!(state(&sock)["text"], json!("item-00"));
+    xtest_key(&conn, 0xff54); // Down
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(state(&sock)["text"], json!("item-01"), "first Down must move past the shown item");
+    xtest_key(&conn, 0xff52); // Up
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(state(&sock)["text"], json!("item-00"));
+
+    // 2. Open the drop-down, hover row 4, scroll one notch: the row under the pointer is item 5.
+    let st = state(&sock);
+    let wx = st["win_x"].as_i64().unwrap() as i16;
+    let wy = st["win_y"].as_i64().unwrap() as i16;
+    xtest_click(&conn, root, wx + 754, wy + 141);
+    std::thread::sleep(Duration::from_millis(80));
+    let st = state(&sock);
+    assert_eq!(st["dropdown_open"], json!(true), "{st}");
+    let r: Vec<i64> = st["dd_rect"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+    let (dx, dy) = (r[0] as i16, r[1] as i16);
+    let row_y = dy + 2 + 4 * 40 + 20;
+    xtest_wheel(&conn, root, dx + 150, row_y, 5);
+    let st = state(&sock);
+    assert_eq!(st["dd_hover"], json!(5), "hover must follow the pointer after a wheel scroll: {st}");
+    assert_eq!(st["dd_selected"], json!(5), "{st}");
+
+    // 3. Down continues from the hovered row and leaves a single highlight.
+    xtest_key(&conn, 0xff54);
+    std::thread::sleep(Duration::from_millis(60));
+    let st = state(&sock);
+    assert_eq!(st["dd_selected"], json!(6), "{st}");
+    assert_eq!(st["dd_hover"], Value::Null, "{st}");
+
+    // 4. Focus moves to another window: the drop-down closes.
+    let other = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        other,
+        root,
+        1800,
+        200,
+        200,
+        200,
+        0,
+        x11rb::protocol::xproto::WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &x11rb::protocol::xproto::CreateWindowAux::new(),
+    )
+    .unwrap();
+    conn.map_window(other).unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+    conn.set_input_focus(x11rb::protocol::xproto::InputFocus::PARENT, other, x11rb::CURRENT_TIME)
+        .unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    let st = state(&sock);
+    assert_eq!(st["dropdown_open"], json!(false), "drop-down must close on focus loss: {st}");
+
+    // 5. Run box in the bottom-right corner: the (wider) error box must stay on the screen.
+    let (sw, sh) = (i32::from(screen.width_in_pixels), i32::from(screen.height_in_pixels));
+    let geo = conn.get_geometry(run_win).unwrap().reply().unwrap();
+    conn.configure_window(
+        run_win,
+        &ConfigureWindowAux::new()
+            .x(sw - i32::from(geo.width))
+            .y(sh - i32::from(geo.height)),
+    )
+    .unwrap();
+    conn.set_input_focus(x11rb::protocol::xproto::InputFocus::PARENT, run_win, x11rb::CURRENT_TIME)
+        .unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    let missing = "zzqx-no-such-program";
+    assert_eq!(ask_sock(&sock, &format!("SET_TEXT {missing}")).unwrap(), "OK");
+    xtest_key(&conn, 0xff0d); // Return
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(state(&sock)["error_open"], json!(true));
+    let tree = conn.query_tree(root).unwrap().reply().unwrap();
+    let err_win = tree
+        .children
+        .into_iter()
+        .find(|&w| {
+            conn.get_property(false, w, x11rb::protocol::xproto::AtomEnum::WM_NAME, x11rb::protocol::xproto::AtomEnum::STRING, 0, 64)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|rep| rep.value == missing.as_bytes())
+        })
+        .expect("error box window");
+    let eg = conn.get_geometry(err_win).unwrap().reply().unwrap();
+    let (ex, ey) = (i32::from(eg.x), i32::from(eg.y));
+    assert!(ex >= 0 && ey >= 0, "error box off the top-left: {eg:?}");
+    assert!(ex + i32::from(eg.width) <= sw, "error box off the right edge: {eg:?}");
+    assert!(ey + i32::from(eg.height) <= sh, "error box off the bottom edge: {eg:?}");
+    xtest_key(&conn, 0xff1b); // Escape closes the error box only
+    std::thread::sleep(Duration::from_millis(80));
+    let st = state(&sock);
+    assert_eq!(st["error_open"], json!(false), "{st}");
+    let _ = ask_sock(&sock, "QUIT");
 }

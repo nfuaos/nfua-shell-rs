@@ -89,7 +89,7 @@ pub struct CadLook {
 
 pub fn parse_hex(hex: &str) -> (u8, u8, u8) {
     let h = hex.trim().trim_start_matches('#');
-    if h.len() == 6 {
+    if h.len() == 6 && h.is_ascii() {
         if let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&h[0..2], 16),
             u8::from_str_radix(&h[2..4], 16),
@@ -1483,4 +1483,20 @@ pub fn render_banner(
         false,
         m.s,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_hex_malformed_never_panics() {
+        assert_eq!(parse_hex("#0078d7"), (0x00, 0x78, 0xd7));
+        assert_eq!(parse_hex("  ff8800 "), (0xff, 0x88, 0x00));
+        let fallback = parse_hex("");
+        // 6 bytes, but byte 2 is inside a char: slicing used to panic.
+        for bad in ["a\u{e9}\u{20ac}", "\u{457}\u{457}\u{457}", "#zzzzzz", "#12345", "#1234567", "#"] {
+            assert_eq!(parse_hex(bad), fallback, "input {bad:?}");
+        }
+    }
 }

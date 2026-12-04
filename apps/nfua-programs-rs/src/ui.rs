@@ -5,10 +5,14 @@ use crate::icons::ProgramIcons;
 use crate::inventory::{fmt_date, fmt_num, fmt_size, EnvCtx, Inventory, Program};
 use crate::theme::Palette;
 use crate::uninstall;
+use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
+
+/// Text colour on the accent-coloured selection of an edit field.
+const SELECTED_TEXT: (u8, u8, u8) = (255, 255, 255);
 
 pub const DEFAULT_W_LOGICAL: u32 = 1010;
 pub const DEFAULT_H_LOGICAL: u32 = 640;
@@ -229,7 +233,11 @@ pub struct AppUi {
     pub max_also_removed: usize,
     pub source_filter: SourceFilter,
     pub search_text: String,
+    /// Ctrl+A in the search box: the whole text is selected and the next key replaces it.
+    pub search_all_selected: bool,
     pub address_text: String,
+    /// The address bar enters edit mode with its whole path selected (typing replaces it).
+    pub address_all_selected: bool,
     pub forced_keys: HashSet<String>,
 
     // Columns & sorting
@@ -283,7 +291,9 @@ impl AppUi {
             max_also_removed,
             source_filter: SourceFilter::All,
             search_text: String::new(),
+            search_all_selected: false,
             address_text: String::new(),
+            address_all_selected: false,
             forced_keys: HashSet::new(),
             prog_widths_dp: PROG_DEFAULT_WIDTHS.to_vec(),
             upd_widths_dp: UPD_DEFAULT_WIDTHS.to_vec(),
@@ -316,6 +326,7 @@ impl AppUi {
         if self.view != view {
             self.view = view;
             self.search_text.clear();
+            self.search_all_selected = false;
             self.scroll_px = 0;
             self.focus = FocusArea::List;
             self.rebuild_filtered(inv);
@@ -411,9 +422,7 @@ impl AppUi {
                     .unwrap_or(0)
                     .cmp(&b.shown_size().unwrap_or(0))
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-                4 => a
-                    .version
-                    .cmp(&b.version)
+                4 => natural_cmp(&a.version, &b.version)
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
                 5 => a
                     .source_short()
@@ -460,8 +469,8 @@ impl AppUi {
             let b = &inv.updates[bi];
             let ord = match ucol {
                 0 => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                1 => a.version.cmp(&b.version),
-                2 => a.previous.cmp(&b.previous),
+                1 => natural_cmp(&a.version, &b.version),
+                2 => natural_cmp(&a.previous, &b.previous),
                 3 => a.when.unwrap_or(0).cmp(&b.when.unwrap_or(0)),
                 4 => a.installed_by.to_lowercase().cmp(&b.installed_by.to_lowercase()),
                 _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
@@ -493,6 +502,23 @@ impl AppUi {
         }
     }
 
+    /// Text shown in an empty list (None when rows are shown).
+    pub fn empty_list_message(&self, inv: &Inventory) -> Option<&'static str> {
+        if self.row_count() > 0 {
+            return None;
+        }
+        let searching = !self.search_text.trim().is_empty();
+        Some(match self.view {
+            _ if searching => "No items match your search.",
+            ViewKind::Programs if self.source_filter != SourceFilter::All => {
+                "No programs from this source are installed."
+            }
+            ViewKind::Programs if inv.programs.is_empty() => "No programs are installed.",
+            ViewKind::Programs => "No programs to show. Organize > Show system components lists more.",
+            ViewKind::Updates => "No updates are recorded in the package history.",
+        })
+    }
+
     pub fn row_count(&self) -> usize {
         match self.view {
             ViewKind::Programs => self.filtered_prog_indices.len(),
@@ -501,12 +527,15 @@ impl AppUi {
     }
 
     pub fn max_scroll_px(&self) -> i32 {
-        let total = (self.row_count() as i32) * self.layout.row_h.max(1);
-        (total - self.layout.table_body.h).max(0)
+        max_scroll_for(self.row_count(), self.layout.row_h, self.layout.table_body.h)
     }
 
+    /// Keep the scroll offset in range and on a whole row, so the top row is never cut
+    /// (a cut top row used to paint as an empty band while dragging the scrollbar).
     pub fn clamp_scroll(&mut self) {
-        self.scroll_px = self.scroll_px.clamp(0, self.max_scroll_px());
+        let rh = self.layout.row_h.max(1);
+        let snapped = (self.scroll_px.max(0) + rh / 2) / rh * rh;
+        self.scroll_px = snapped.clamp(0, self.max_scroll_px());
     }
 
     pub fn ensure_row_visible(&mut self, row_idx: usize) {
@@ -516,7 +545,9 @@ impl AppUi {
         if top < self.scroll_px {
             self.scroll_px = top;
         } else if bot > self.scroll_px + self.layout.table_body.h {
-            self.scroll_px = (bot - self.layout.table_body.h).max(0);
+            // Round up to a whole row so the row ends up fully visible.
+            let need = (bot - self.layout.table_body.h).max(0);
+            self.scroll_px = (need + rh - 1) / rh * rh;
         }
         self.clamp_scroll();
     }
@@ -594,7 +625,7 @@ impl AppUi {
         if !fresh {
             self.type_ahead.clear();
         }
-        self.type_ahead.push(ch.to_ascii_lowercase());
+        self.type_ahead.extend(ch.to_lowercase());
         self.type_ahead_at = Some(now);
 
         let count = self.row_count();
@@ -602,17 +633,20 @@ impl AppUi {
             return;
         }
         let cur = self.selected_row_index(inv).map(|i| i as i32).unwrap_or(-1);
-        let all_same = self.type_ahead.len() > 1
+        // Char-based (not byte-based): Cyrillic letters are two bytes in UTF-8.
+        let first_len = self.type_ahead.chars().next().map_or(0, char::len_utf8);
+        let single = self.type_ahead.len() == first_len;
+        let all_same = !single
             && self
                 .type_ahead
                 .chars()
-                .all(|c| c == self.type_ahead.chars().next().unwrap_or(' '));
+                .all(|c| self.type_ahead.starts_with(c));
         let needle = if all_same {
-            &self.type_ahead[..1]
+            &self.type_ahead[..first_len]
         } else {
             self.type_ahead.as_str()
         };
-        let start = if self.type_ahead.len() == 1 || all_same {
+        let start = if single || all_same {
             (cur + 1) as usize % count
         } else {
             cur.max(0) as usize
@@ -631,8 +665,74 @@ impl AppUi {
         }
     }
 
+    /// Type one character into the search box (replacing a Ctrl+A selection).
+    pub fn search_type(&mut self, ch: char, inv: &Inventory) {
+        if self.search_all_selected {
+            self.search_text.clear();
+            self.search_all_selected = false;
+        }
+        self.search_text.push(ch);
+        self.rebuild_filtered(inv);
+    }
+
+    /// Backspace in the search box: clears a Ctrl+A selection, Ctrl+Backspace drops a word.
+    pub fn search_backspace(&mut self, word: bool, inv: &Inventory) {
+        if self.search_all_selected {
+            self.search_text.clear();
+            self.search_all_selected = false;
+        } else if word {
+            pop_word(&mut self.search_text);
+        } else {
+            self.search_text.pop();
+        }
+        self.rebuild_filtered(inv);
+    }
+
+    /// Ctrl+A in the search box.
+    pub fn search_select_all(&mut self) {
+        self.search_all_selected = !self.search_text.is_empty();
+        self.dirty = true;
+    }
+
+    /// Type one character into the address bar (replacing the selected path).
+    pub fn address_type(&mut self, ch: char) {
+        if self.address_all_selected {
+            self.address_text.clear();
+            self.address_all_selected = false;
+        }
+        self.address_text.push(ch);
+        self.dirty = true;
+    }
+
+    /// Backspace in the address bar.
+    pub fn address_backspace(&mut self, word: bool) {
+        if self.address_all_selected {
+            self.address_text.clear();
+            self.address_all_selected = false;
+        } else if word {
+            pop_word(&mut self.address_text);
+        } else {
+            self.address_text.pop();
+        }
+        self.dirty = true;
+    }
+
+    /// Move keyboard focus, dropping any text selection of the field being left.
+    pub fn set_focus(&mut self, f: FocusArea) {
+        if f != FocusArea::Search {
+            self.search_all_selected = false;
+        }
+        if f != FocusArea::Address {
+            self.address_all_selected = false;
+        }
+        self.focus = f;
+        self.dirty = true;
+    }
+
     pub fn start_address_edit(&mut self) {
         self.focus = FocusArea::Address;
+        self.search_all_selected = false;
+        self.address_all_selected = true;
         self.address_text = match self.view {
             ViewKind::Programs => "Control Panel\\Programs\\Uninstall a program".to_string(),
             ViewKind::Updates => {
@@ -851,10 +951,10 @@ impl AppUi {
         if need_scroll {
             lo.scroll_track = Rect::new(rx + content_w, tb_y, sb_w, tb_h);
             let total_h = (self.row_count() as i32 * lo.row_h).max(1);
-            let max_scroll = (total_h - tb_h).max(1);
+            let max_scroll = max_scroll_for(self.row_count(), lo.row_h, tb_h).max(1);
             let min_thumb = px(24);
-            let thumb_h = ((tb_h as i64 * tb_h as i64 / total_h as i64) as i32)
-                .clamp(min_thumb, tb_h);
+            // clamp_len: a track shorter than the minimum thumb can never panic.
+            let thumb_h = clamp_len((tb_h as i64 * tb_h as i64 / total_h as i64) as i32, min_thumb, tb_h);
             let travel = (tb_h - thumb_h).max(0);
             let clamped = self.scroll_px.clamp(0, max_scroll);
             let thumb_y = tb_y + ((clamped as i64 * travel as i64) / max_scroll as i64) as i32;
@@ -1079,6 +1179,13 @@ impl AppUi {
             let tx = lo.address.x + px(26);
             let max_x = lo.address.x + lo.address.w - px(4);
             let by = baseline_in(lo.address);
+            let sel = self.address_all_selected && !self.address_text.is_empty();
+            if sel {
+                let sw = text
+                    .measure_width(&self.address_text, 12.0, scale, FontRole::UiRegular)
+                    .min(max_x - tx);
+                surf.fill_rect(tx, lo.address.y + px(4), sw, lo.address.h - px(8), pal.accent);
+            }
             let drawn_w = surf.draw_text(
                 text,
                 tx,
@@ -1088,10 +1195,12 @@ impl AppUi {
                 12.0,
                 scale,
                 FontRole::UiRegular,
-                pal.text,
+                if sel { SELECTED_TEXT } else { pal.text },
             );
-            let caret_x = (tx + drawn_w + b1).min(max_x - b1);
-            surf.fill_rect(caret_x, lo.address.y + px(4), b1, lo.address.h - px(8), pal.text);
+            if !sel {
+                let caret_x = (tx + drawn_w + b1).min(max_x - b1);
+                surf.fill_rect(caret_x, lo.address.y + px(4), b1, lo.address.h - px(8), pal.text);
+            }
         } else {
             for (r, place, usable) in &lo.address_crumbs {
                 let hovered = self.hover == HitTarget::AddressCrumb(place.clone()) && *usable;
@@ -1204,6 +1313,13 @@ impl AppUi {
                 pal.glyph_faint,
             );
         } else {
+            let sel = self.search_all_selected && self.focus == FocusArea::Search;
+            if sel {
+                let sw = text
+                    .measure_width(&self.search_text, 12.0, scale, FontRole::UiRegular)
+                    .min(s_max_x - stx);
+                surf.fill_rect(stx, lo.search.y + px(4), sw, lo.search.h - px(8), pal.accent);
+            }
             let dw = surf.draw_text(
                 text,
                 stx,
@@ -1213,9 +1329,9 @@ impl AppUi {
                 12.0,
                 scale,
                 FontRole::UiRegular,
-                pal.text,
+                if sel { SELECTED_TEXT } else { pal.text },
             );
-            if self.focus == FocusArea::Search {
+            if self.focus == FocusArea::Search && !sel {
                 let cx = (stx + dw + b1).min(s_max_x - b1);
                 surf.fill_rect(cx, lo.search.y + px(4), b1, lo.search.h - px(8), pal.text);
             }
@@ -1551,7 +1667,9 @@ impl AppUi {
                     surf,
                     if sort_asc { "sort_asc" } else { "sort_desc" },
                     r.x + (r.w - ssz) / 2,
-                    r.y + px(1),
+                    // Glyph box top above the header edge: the arrow ink sits in the top margin
+                    // and no longer touches tall letters of the label (e.g. "Installed On").
+                    r.y - px(1),
                     ssz,
                     pal.arrow,
                 );
@@ -1604,8 +1722,10 @@ impl AppUi {
             if row_bg != pal.list_bg {
                 surf.fill_rect(lo.table_body.x, draw_y0, lo.table_body.w, draw_h, row_bg);
             }
-            // Skip text/icon if row is partially clipped off bottom/top
-            if ry < lo.table_body.y || ry + rh > lo.table_body.y + lo.table_body.h {
+            // A row cut at the top is skipped (scrolling is row-snapped, so this is rare). A row
+            // cut at the bottom is drawn whole: the details bar painted afterwards hides the rest,
+            // instead of leaving an empty band at the bottom of the list.
+            if ry < lo.table_body.y {
                 continue;
             }
             let row_fg = if is_sel { pal.row_selected_text } else { pal.text };
@@ -1747,6 +1867,22 @@ impl AppUi {
             }
         }
 
+        // Empty list: say why instead of showing a blank pane.
+        if let Some(msg) = self.empty_list_message(inv) {
+            let mw = text.measure_width(msg, 12.0, scale, FontRole::UiRegular);
+            surf.draw_text(
+                text,
+                lo.table_body.x + ((lo.table_body.w - mw) / 2).max(px(8)),
+                lo.table_body.y + px(14) + asc12,
+                lo.table_body.x + lo.table_body.w - px(4),
+                msg,
+                12.0,
+                scale,
+                FontRole::UiRegular,
+                pal.text_dim,
+            );
+        }
+
         // Scrollbar
         if lo.scroll_track.w > 0 {
             surf.fill_rect(
@@ -1851,11 +1987,7 @@ impl AppUi {
                                 ));
                             }
                         }
-                        let mut what = p.kind_label();
-                        if p.kind == "deb" && !p.packages.is_empty() {
-                            what.push_str(&format!(": package {}", p.packages.join(", ")));
-                        }
-                        facts.push(what);
+                        facts.push(package_fact(p));
                         facts.join("     ")
                     };
                     let l2 = text.elide_right(&line2, det_w, 12.0, scale, FontRole::UiRegular);
@@ -1961,5 +2093,243 @@ impl AppUi {
         }
 
         self.dirty = false;
+    }
+}
+
+/// Ctrl+Backspace: drop trailing spaces, then the last word.
+fn pop_word(s: &mut String) {
+    while s.ends_with(char::is_whitespace) {
+        s.pop();
+    }
+    while s.chars().last().is_some_and(|c| !c.is_whitespace()) {
+        s.pop();
+    }
+}
+
+/// Natural ("logical") comparison: runs of digits compare by value, the rest case-insensitively.
+/// `9.0` sorts before `10.0`, `157.0.8103` after `18.19841`, like the file manager's name order.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let mut na = String::new();
+                while let Some(c) = ai.peek().copied().filter(char::is_ascii_digit) {
+                    na.push(c);
+                    ai.next();
+                }
+                let mut nb = String::new();
+                while let Some(c) = bi.peek().copied().filter(char::is_ascii_digit) {
+                    nb.push(c);
+                    bi.next();
+                }
+                let ta = na.trim_start_matches('0');
+                let tb = nb.trim_start_matches('0');
+                let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(x), Some(y)) => {
+                let ord = x.to_lowercase().cmp(y.to_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                ai.next();
+                bi.next();
+            }
+        }
+    }
+}
+
+/// Largest scroll offset for `rows` rows of `row_h` in a body `body_h` tall, rounded up to a whole
+/// row so the last row can be scrolled fully into view.
+pub fn max_scroll_for(rows: usize, row_h: i32, body_h: i32) -> i32 {
+    let rh = row_h.max(1);
+    let over = rows as i32 * rh - body_h;
+    if over <= 0 {
+        0
+    } else {
+        (over + rh - 1) / rh * rh
+    }
+}
+
+/// Details-bar fact naming the package(s): "Package: xterm", "System component: package libfoo".
+pub fn package_fact(p: &Program) -> String {
+    let mut what = p.kind_label();
+    if p.kind == "deb" && !p.packages.is_empty() {
+        let names = p.packages.join(", ");
+        if what == "Package" {
+            let plural = if p.packages.len() == 1 { "" } else { "s" };
+            what = format!("Package{plural}: {names}");
+        } else {
+            what.push_str(&format!(": package {names}"));
+        }
+    }
+    what
+}
+
+#[cfg(test)]
+mod qa_regression_tests {
+    use super::*;
+    use crate::inventory::Inventory;
+    use std::cmp::Ordering;
+
+    fn inv_with(names: &[(&str, &str)]) -> Inventory {
+        let mut inv = Inventory::new();
+        for (i, (name, ver)) in names.iter().enumerate() {
+            let mut p = Program::new(format!("deb:p{i}"), "deb", *name);
+            p.version = ver.to_string();
+            p.packages = vec![format!("p{i}")];
+            inv.add(p);
+        }
+        inv
+    }
+
+    fn ui_for(inv: &Inventory, body_rows: i32) -> AppUi {
+        let mut ui = AppUi::new(false, false, 30, false);
+        ui.layout.row_h = 42;
+        ui.layout.table_body = Rect::new(0, 0, 800, 42 * body_rows + 20);
+        ui.rebuild_filtered(inv);
+        ui
+    }
+
+    fn shown_names(ui: &AppUi, inv: &Inventory) -> Vec<String> {
+        ui.filtered_prog_indices.iter().map(|&i| inv.programs[i].name.clone()).collect()
+    }
+
+    #[test]
+    fn version_column_sorts_numerically_not_as_text() {
+        assert_eq!(natural_cmp("9.0", "10.0"), Ordering::Less);
+        assert_eq!(natural_cmp("18.19841.1", "157.0.8103.78-1"), Ordering::Less);
+        assert_eq!(natural_cmp("1.2.10", "1.2.9"), Ordering::Greater);
+        assert_eq!(natural_cmp("2.0", "2.0"), Ordering::Equal);
+        assert_eq!(natural_cmp("", "0.1"), Ordering::Less);
+        assert_eq!(natural_cmp("App 007", "app 7"), natural_cmp("App 007", "app 7")); // total, no panic
+        let inv = inv_with(&[("A", "157.0.8103.78-1"), ("B", "18.19841.1"), ("C", "9.1"), ("D", "")]);
+        let mut ui = ui_for(&inv, 10);
+        ui.prog_sort_col = 4;
+        ui.prog_sort_asc = true;
+        ui.rebuild_filtered(&inv);
+        assert_eq!(shown_names(&ui, &inv), ["D", "C", "B", "A"]);
+    }
+
+    #[test]
+    fn scrolling_is_row_snapped_and_last_row_reachable() {
+        // 30 rows of 42 px in a body of 10 rows + 20 px.
+        assert_eq!(max_scroll_for(30, 42, 42 * 10 + 20), 20 * 42);
+        assert_eq!(max_scroll_for(5, 42, 42 * 10), 0);
+        let names: Vec<(String, String)> = (0..30).map(|i| (format!("Prog {i:02}"), String::new())).collect();
+        let refs: Vec<(&str, &str)> = names.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let inv = inv_with(&refs);
+        let mut ui = ui_for(&inv, 10);
+        // Scrollbar drag lands between rows: snapped to a whole row.
+        for raw in [1, 20, 22, 63, 400, 841, 5000] {
+            ui.scroll_px = raw;
+            ui.clamp_scroll();
+            assert_eq!(ui.scroll_px % 42, 0, "raw {raw} -> {}", ui.scroll_px);
+            assert!(ui.scroll_px <= ui.max_scroll_px());
+        }
+        // End: the last row is fully visible and the offset is still whole rows.
+        ui.select_row(29, &inv);
+        assert_eq!(ui.scroll_px % 42, 0);
+        let bottom = 30 * 42 - ui.scroll_px;
+        assert!(bottom <= ui.layout.table_body.h, "last row cut: {bottom}");
+        // Top row hit-test matches the row drawn at the top edge.
+        ui.layout.table_header = Rect::new(0, -50, 0, 0);
+        assert_eq!(ui.hit_test(5, 1, 2.0), HitTarget::Row((ui.scroll_px / 42) as usize));
+    }
+
+    #[test]
+    fn type_ahead_with_cyrillic_letters_does_not_panic() {
+        let inv = inv_with(&[("Яблуко", ""), ("Ялинка", ""), ("Їжак", ""), ("Zeta", "")]);
+        let mut ui = ui_for(&inv, 10);
+        // Same letter twice cycles (this sliced a 2-byte letter at byte 1 and panicked).
+        ui.handle_type_ahead('я', &inv);
+        ui.handle_type_ahead('я', &inv);
+        assert!(ui.selected_key.is_some());
+        // Upper-case Cyrillic input matches lower-cased names.
+        ui.type_ahead_at = None;
+        ui.handle_type_ahead('Ї', &inv);
+        assert_eq!(ui.selected_program(&inv).map(|p| p.name.as_str()), Some("Їжак"));
+    }
+
+    #[test]
+    fn ctrl_a_in_search_replaces_text_on_next_key() {
+        let inv = inv_with(&[("Google Chrome", ""), ("Htop", "")]);
+        let mut ui = ui_for(&inv, 10);
+        ui.set_focus(FocusArea::Search);
+        for ch in "chrome".chars() {
+            ui.search_type(ch, &inv);
+        }
+        assert_eq!(ui.row_count(), 1);
+        ui.search_select_all();
+        assert!(ui.search_all_selected);
+        for ch in "htop".chars() {
+            ui.search_type(ch, &inv);
+        }
+        assert_eq!(ui.search_text, "htop");
+        assert_eq!(shown_names(&ui, &inv), ["Htop"]);
+        // Ctrl+A then Backspace clears everything.
+        ui.search_select_all();
+        ui.search_backspace(false, &inv);
+        assert_eq!(ui.search_text, "");
+        assert_eq!(ui.row_count(), 2);
+        // Ctrl+A on an empty box selects nothing; leaving the box drops the selection.
+        ui.search_select_all();
+        assert!(!ui.search_all_selected);
+        ui.search_type('g', &inv);
+        ui.search_select_all();
+        ui.set_focus(FocusArea::List);
+        assert!(!ui.search_all_selected);
+        // Ctrl+Backspace removes the last word.
+        ui.search_text = "google chr".into();
+        ui.search_backspace(true, &inv);
+        assert_eq!(ui.search_text, "google ");
+    }
+
+    #[test]
+    fn typing_into_address_bar_replaces_the_path() {
+        let inv = inv_with(&[("A", "")]);
+        let mut ui = ui_for(&inv, 10);
+        ui.start_address_edit();
+        assert!(ui.address_all_selected);
+        for ch in "appwiz.cpl".chars() {
+            ui.address_type(ch);
+        }
+        assert_eq!(ui.address_text, "appwiz.cpl");
+        assert_eq!(ui.resolve_address(&ui.address_text), Some("programs"));
+        ui.start_address_edit();
+        ui.address_backspace(false);
+        assert_eq!(ui.address_text, "");
+    }
+
+    #[test]
+    fn empty_search_says_no_items_match() {
+        let inv = inv_with(&[("Htop", "")]);
+        let mut ui = ui_for(&inv, 10);
+        assert_eq!(ui.empty_list_message(&inv), None);
+        ui.search_text = "zzz".into();
+        ui.rebuild_filtered(&inv);
+        assert_eq!(ui.empty_list_message(&inv), Some("No items match your search."));
+        ui.search_text.clear();
+        ui.source_filter = SourceFilter::Snap;
+        ui.rebuild_filtered(&inv);
+        assert!(ui.empty_list_message(&inv).is_some());
+    }
+
+    #[test]
+    fn details_package_fact_has_no_doubled_word() {
+        let inv = inv_with(&[("xterm", "")]);
+        assert_eq!(package_fact(&inv.programs[0]), "Package: p0");
+        let mut p = inv.programs[0].clone();
+        p.packages.push("p9".into());
+        assert_eq!(package_fact(&p), "Packages: p0, p9");
+        p.system = true;
+        assert_eq!(package_fact(&p), "System component: package p0, p9");
     }
 }

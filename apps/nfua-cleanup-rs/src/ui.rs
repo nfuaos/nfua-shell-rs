@@ -20,6 +20,7 @@
 //! - Responsive scaling across 100%, 150%, and 200%+ HiDPI displays.
 
 use std::collections::{HashMap, HashSet};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -29,13 +30,14 @@ use std::time::{Duration, Instant};
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, AboutInfo};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{self, PhysicalKeys, ShmSurface};
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
-use nfua_common_rs::theme::ThemeCache;
+use nfua_common_rs::theme::{self as common_theme, ThemeCache};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
@@ -62,7 +64,7 @@ const DEFAULT_LOGICAL_H: f32 = 620.0;
 const MIN_LOGICAL_W: f32 = 540.0;
 const MIN_LOGICAL_H: f32 = 480.0;
 const FONT_BODY_LPX: f32 = 12.0;
-const FONT_SMALL_LPX: f32 = 11.0;
+pub(crate) const FONT_SMALL_LPX: f32 = 11.0;
 const FONT_TINY_LPX: f32 = 10.0;
 const FONT_TITLE_LPX: f32 = 15.0;
 const FONT_HERO_LPX: f32 = 25.0;
@@ -99,7 +101,7 @@ enum ButtonKind {
 }
 
 #[inline]
-fn s(logical: f32, scale: f32) -> i32 {
+pub(crate) fn s(logical: f32, scale: f32) -> i32 {
     (logical * scale).round() as i32
 }
 
@@ -222,6 +224,30 @@ fn draw_toggle_disabled(
     fill_rounded_rect(surf, kx, y + pad, knob, knob, knob / 2, knob_col);
 }
 
+/// Label weight of an enabled Secondary pill. It must not depend on hover / press:
+/// callers size these pills from the regular-weight label width, so a bolder label
+/// while pressed got elided ("Clean up system fi…") and shifted on every click.
+pub(crate) fn secondary_label_role(default_ring: bool) -> FontRole {
+    if default_ring {
+        FontRole::UiBold
+    } else {
+        FontRole::UiRegular
+    }
+}
+
+/// Room left for the label inside a pill of physical width `w` (padding + optional icon).
+pub(crate) fn pill_text_room(w: i32, has_icon: bool, font_lpx: f32, scale: f32) -> i32 {
+    let ic_sz = s(font_lpx + 2.5, scale).max(12);
+    let gap = s(5.0, scale);
+    (w - s(16.0, scale) - if has_icon { ic_sz + gap } else { 0 }).max(16)
+}
+
+/// Enter mirrors the "Clean selected files" button: with nothing ticked the button is
+/// disabled, so Enter must do nothing instead of closing the window.
+pub(crate) fn return_key_cleans(selected_count: usize) -> bool {
+    selected_count > 0
+}
+
 /// Draw a Code C full-pill button (`Primary`, `Secondary`, `Danger`, or `Ghost`).
 #[allow(clippy::too_many_arguments)]
 fn draw_pill_button(
@@ -284,7 +310,7 @@ fn draw_pill_button(
                     Some(pal.border_strong),
                     bw,
                     pal.text,
-                    FontRole::UiBold,
+                    secondary_label_role(default_ring),
                 )
             } else if hovered {
                 (
@@ -292,11 +318,7 @@ fn draw_pill_button(
                     Some(pal.border_strong),
                     bw,
                     pal.text,
-                    if default_ring {
-                        FontRole::UiBold
-                    } else {
-                        FontRole::UiRegular
-                    },
+                    secondary_label_role(default_ring),
                 )
             } else {
                 (
@@ -304,11 +326,7 @@ fn draw_pill_button(
                     Some(if default_ring { pal.accent } else { pal.border }),
                     if default_ring { (bw * 2).max(2) } else { bw },
                     pal.text,
-                    if default_ring {
-                        FontRole::UiBold
-                    } else {
-                        FontRole::UiRegular
-                    },
+                    secondary_label_role(default_ring),
                 )
             }
         }
@@ -356,7 +374,7 @@ fn draw_pill_button(
 
     let ic_sz = s(font_lpx + 2.5, scale).max(12) as u32;
     let gap = s(5.0, scale);
-    let max_text_w = (r.w - s(16.0, scale) - if icon.is_some() { ic_sz as i32 + gap } else { 0 }).max(16);
+    let max_text_w = pill_text_room(r.w, icon.is_some(), font_lpx, scale);
     let shown = text.elide_right(label, max_text_w, font_lpx, scale, role);
     let tw = text.measure_width(&shown, font_lpx, scale, role);
     let total_w = if icon.is_some() {
@@ -497,12 +515,40 @@ fn launch_detached(argv: &[&str]) {
     if argv.is_empty() {
         return;
     }
-    let _ = Command::new(argv[0])
+    if let Ok(mut child) = Command::new(argv[0])
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        // Reap on a tiny thread so the launched helper never lingers as a zombie.
+        let _ = std::thread::Builder::new()
+            .name("reap-launch".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+}
+
+/// Fallback theme re-check period when inotify is unavailable.
+const THEME_POLL_MS: u64 = 400;
+
+/// Block until the X socket (or the optional extra fd) is readable, a signal
+/// arrives, or `timeout_ms` passes (`-1` = no timeout). Returns `true` when
+/// the X socket hung up, so the caller stops instead of spinning.
+pub(crate) fn wait_readable(xfd: i32, extra: Option<i32>, timeout_ms: i32) -> bool {
+    let mut pfds = [
+        libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: extra.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+    ];
+    // SAFETY: `pfds` is a valid array of 2 pollfd structs; a negative fd is ignored by poll(2).
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+    rc > 0 && x_fd_hung_up(pfds[0].revents)
+}
+
+fn x_fd_hung_up(revents: libc::c_short) -> bool {
+    revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }
 
 // --------------------------------------------------------------------------- Main UI Orchestrator
@@ -3933,11 +3979,19 @@ impl MainDialog {
         let _ = conn.flush();
         let _ = self.surf.present(conn, self.win.window, self.win.gc, self.win.depth);
 
+        // Live theme / font changes: inotify-driven (zero idle wakeups); a timed
+        // re-check only when inotify is unavailable.
+        let mut theme_watch = FileWatcher::new(&[common_theme::theme_file(), common_theme::fonts_file()]).ok();
+        let xfd = conn.stream().as_raw_fd();
         let mut last_theme_poll = Instant::now();
         let mut quit = false;
 
         while !quit {
-            if last_theme_poll.elapsed() >= Duration::from_millis(400) {
+            let theme_due = match theme_watch.as_mut() {
+                Some(w) => !w.drain_changes().is_empty(),
+                None => last_theme_poll.elapsed() >= Duration::from_millis(THEME_POLL_MS),
+            };
+            if theme_due {
                 last_theme_poll = Instant::now();
                 if self.theme_cache.refresh() {
                     self.pal = Palette::from_snapshot(
@@ -3949,9 +4003,17 @@ impl MainDialog {
                 }
             }
 
-            let mut did_event = false;
-            while let Ok(Some(ev)) = conn.poll_for_event() {
-                did_event = true;
+            loop {
+                let ev = match conn.poll_for_event() {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => break,
+                    Err(e) => {
+                        // X server gone: stop instead of spinning on a dead socket forever.
+                        eprintln!("{APP}: X11 connection lost: {e}");
+                        quit = true;
+                        break;
+                    }
+                };
                 match ev {
                     Event::Expose(e) if e.count == 0 => {
                         let _ = self.surf.present(conn, self.win.window, self.win.gc, self.win.depth);
@@ -4174,7 +4236,7 @@ impl MainDialog {
                                     break;
                                 }
                                 Hit::CleanBtn => {
-                                    if self.has_selected_cleanable()
+                                    if return_key_cleans(self.selected_count())
                                         && self.on_ok(conn, screen_num, text, icons)
                                     {
                                         quit = true;
@@ -4241,8 +4303,20 @@ impl MainDialog {
                     _ => {}
                 }
             }
-            if !did_event {
-                thread::sleep(Duration::from_millis(12));
+            if quit {
+                break;
+            }
+            // Idle: block in poll(2) until X input or a theme-file change
+            // (0 wakeups/s instead of the old 12 ms sleep loop = ~83/s).
+            let theme_fd = theme_watch.as_ref().map(FileWatcher::as_raw_fd);
+            let timeout_ms = if theme_fd.is_some() {
+                -1
+            } else {
+                THEME_POLL_MS.saturating_sub(last_theme_poll.elapsed().as_millis() as u64) as i32
+            };
+            if wait_readable(xfd, theme_fd, timeout_ms) {
+                eprintln!("{APP}: X11 connection hung up");
+                break;
             }
         }
     }
@@ -4314,6 +4388,9 @@ impl MainDialog {
             return true;
         }
         if self.keys.is_keycode(keycode, shm_surface::XK_RETURN) {
+            if !return_key_cleans(self.selected_count()) {
+                return false;
+            }
             return self.on_ok(conn, screen_num, text, icons);
         }
         if self.keys.is_keycode(keycode, shm_surface::XK_TAB) && self.report.system {

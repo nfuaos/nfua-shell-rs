@@ -7,7 +7,7 @@ use crate::guard::{self, GuardAtoms};
 use crate::model::{self, MacroRule, MacroStep, Rule, Scope, SnippetRule};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
@@ -75,17 +75,98 @@ impl LocalNow {
     }
 }
 
-pub fn safe_clipboard_get() -> String {
-    let Ok(out) = Command::new("xclip")
-        .args(["-o", "-selection", "clipboard"])
+/// Result of [`run_bounded`].
+#[derive(Debug)]
+pub(crate) struct BoundedOutput {
+    /// Exit code (`None` = killed by a signal).
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Failure of [`run_bounded`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedError {
+    Spawn(String),
+    TimedOut,
+}
+
+/// Read up to `max` bytes from `r`, then keep draining (and dropping) the rest so the child can
+/// never block on a full pipe.
+fn drain_capped<R: Read>(mut r: R, max: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = max.saturating_sub(out.len());
+                out.extend_from_slice(&buf[..n.min(room)]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Run `cmd` with stdin closed, capture at most `max_bytes` of stdout/stderr each, and kill +
+/// reap it after `timeout`. Both pipes are drained on their own threads while waiting, so a
+/// chatty child (more than one 64 KiB pipe buffer) can't deadlock until the timeout. The child
+/// is always reaped (no zombies), also on timeout and on `try_wait` errors.
+pub(crate) fn run_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<BoundedOutput, BoundedError> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    else {
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| BoundedError::Spawn(e.to_string()))?;
+    let out_t = child
+        .stdout
+        .take()
+        .map(|o| std::thread::spawn(move || drain_capped(o, max_bytes)));
+    let err_t = child
+        .stderr
+        .take()
+        .map(|e| std::thread::spawn(move || drain_capped(e, max_bytes)));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    // A grandchild that inherited the pipes could keep them open: only join the readers when
+    // the child exited normally (on timeout they finish on their own once the pipes close).
+    let Some(status) = status else {
+        return Err(BoundedError::TimedOut);
+    };
+    let stdout = out_t.and_then(|t| t.join().ok()).unwrap_or_default();
+    let stderr = err_t.and_then(|t| t.join().ok()).unwrap_or_default();
+    Ok(BoundedOutput {
+        code: status.code(),
+        stdout,
+        stderr,
+    })
+}
+
+pub fn safe_clipboard_get() -> String {
+    // Bounded: an unresponsive clipboard owner must never hang the expansion daemon.
+    let mut cmd = Command::new("xclip");
+    cmd.args(["-o", "-selection", "clipboard"]);
+    let Ok(out) = run_bounded(&mut cmd, Duration::from_secs(2), MAX_CLIPBOARD_LEN * 4) else {
         return String::new();
     };
-    if !out.status.success() {
+    if out.code != Some(0) {
         return String::new();
     }
     let s = String::from_utf8_lossy(&out.stdout);
@@ -1061,36 +1142,20 @@ impl ExecBackend for X11ExecBackend {
         let Some((prog, args)) = argv.split_first() else {
             return (1, String::new());
         };
-        let Ok(mut child) = Command::new(prog)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        else {
-            return (1, String::new());
+        let mut cmd = Command::new(prog);
+        cmd.args(args);
+        let secs = if timeout_s.is_finite() {
+            timeout_s.clamp(0.5, 30.0)
+        } else {
+            5.0
         };
-        let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.clamp(0.5, 30.0));
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return (124, String::new());
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => return (1, String::new()),
-            }
-        }
-        match child.wait_with_output() {
+        match run_bounded(&mut cmd, Duration::from_secs_f64(secs), MAX_CLIPBOARD_LEN * 4) {
             Ok(out) => (
-                out.status.code().unwrap_or(0),
+                out.code.unwrap_or(1),
                 String::from_utf8_lossy(&out.stdout).into_owned(),
             ),
-            Err(_) => (1, String::new()),
+            Err(BoundedError::TimedOut) => (124, String::new()),
+            Err(BoundedError::Spawn(_)) => (1, String::new()),
         }
     }
 
@@ -1098,5 +1163,55 @@ impl ExecBackend for X11ExecBackend {
         if let Some(cb) = self.on_rotate_cb.as_mut() {
             cb(rule_id, next_index);
         }
+    }
+}
+
+#[cfg(test)]
+mod bounded_run_tests {
+    use super::*;
+
+    #[test]
+    fn chatty_child_does_not_deadlock_on_a_full_pipe() {
+        // Regression: stdout was only read after exit, so >64 KiB of output blocked the child
+        // until the timeout killed it and every byte was lost.
+        let mut cmd = Command::new("head");
+        cmd.args(["-c", "300000", "/dev/zero"]);
+        let t0 = Instant::now();
+        let out = run_bounded(&mut cmd, Duration::from_secs(10), 1000).expect("head runs");
+        assert_eq!(out.code, Some(0));
+        assert_eq!(out.stdout.len(), 1000, "output is capped");
+        assert!(t0.elapsed() < Duration::from_secs(5), "no pipe deadlock");
+    }
+
+    #[test]
+    fn hung_child_is_killed_and_reaped_at_the_deadline() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let t0 = Instant::now();
+        let res = run_bounded(&mut cmd, Duration::from_millis(150), 1024);
+        assert_eq!(res.unwrap_err(), BoundedError::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn missing_program_is_a_spawn_error_not_a_panic() {
+        let mut cmd = Command::new("/nonexistent/nfua-macros-test-binary");
+        assert!(matches!(
+            run_bounded(&mut cmd, Duration::from_secs(1), 16),
+            Err(BoundedError::Spawn(_))
+        ));
+    }
+
+    #[test]
+    fn run_step_survives_non_finite_timeouts_and_bad_commands() {
+        let mut be = X11ExecBackend::new(None, None);
+        // NaN / infinite timeouts used to reach Duration::from_secs_f64 (panic on NaN).
+        assert_eq!(be.run_command("true", f64::NAN).0, 0);
+        assert_eq!(be.run_command("true", f64::INFINITY).0, 0);
+        let (rc, out) = be.run_command("echo hi", 2.0);
+        assert_eq!((rc, out.as_str()), (0, "hi\n"));
+        assert_eq!(be.run_command("", 1.0).0, 1);
+        assert_eq!(be.run_command("'unterminated", 1.0).0, 1);
+        assert_eq!(be.run_command("/nonexistent/prog", 1.0).0, 1);
     }
 }

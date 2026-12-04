@@ -98,6 +98,20 @@ fn is_secret_name(name: &str) -> bool {
     if contains_word_bound_underscore(&up, "KEY") || contains_word_bound_underscore(&up, "UUID") {
         return true;
     }
+    // Short credential words that are only safe to match as whole `_`-separated words:
+    // DB_PASS, SMTP_PASS, GITHUB_PAT, SSH_KEYS, MYSQL_PWD.
+    for word in ["PASS", "PAT", "KEYS"] {
+        if contains_word_bound_underscore(&up, word) {
+            return true;
+        }
+    }
+    if up.contains("PASSPHRASE") || up.contains("PASSCODE") {
+        return true;
+    }
+    // `PWD` / `OLDPWD` are the working folder; `MYSQL_PWD`-style names are passwords.
+    if up != "PWD" && contains_word_bound_underscore(&up, "PWD") {
+        return true;
+    }
     for prefix in ["TRACE", "SPAN", "REQUEST", "INVOCATION"] {
         let with_us = format!("{prefix}_ID");
         let without_us = format!("{prefix}ID");
@@ -143,6 +157,62 @@ fn has_secret_hint(value: &str) -> bool {
         }
     }
     false
+}
+
+/// Passwords embedded in URLs inside the value, e.g. `postgres://user:pw@host/db`,
+/// `redis://:pw@host`, `http://user:pw@proxy:3128`.
+fn url_passwords(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while let Some(pos) = value[start..].find("://") {
+        let auth_start = start + pos + 3;
+        let rest = &value[auth_start..];
+        let auth_end = rest.find(['/', '?', '#', ' ', '\t']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            if let Some((_, pw)) = authority[..at].split_once(':') {
+                if !pw.is_empty() {
+                    out.push(pw.to_string());
+                }
+            }
+        }
+        start = auth_start;
+    }
+    out
+}
+
+/// Well-known token prefixes of hosted services (short tokens slip past the length rule).
+const TOKEN_PREFIXES: &[&str] = &[
+    "sk_live_", "sk_test_", "rk_live_", "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+    "github_pat_", "glpat-", "xapp-", "AKIA", "ASIA", "AIza",
+];
+
+fn has_token_prefix(value: &str) -> bool {
+    let v = value.trim();
+    let vb = v.as_bytes();
+    let is_xox = vb.len() >= 13
+        && vb.starts_with(b"xox")
+        && matches!(vb[3], b'a' | b'b' | b'p' | b'r' | b's')
+        && vb[4] == b'-';
+    is_xox
+        || TOKEN_PREFIXES
+            .iter()
+            .any(|p| v.len() >= p.len() + 8 && v.starts_with(p))
+}
+
+/// Strings to cut out of neighbouring values when `name=value` is hidden: the whole value
+/// and any URL password inside it (both only when at least `EMBED_MIN` bytes long).
+fn embedded_parts(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if value.len() >= EMBED_MIN {
+        out.push(value.to_string());
+    }
+    for pw in url_passwords(value) {
+        if pw.len() >= EMBED_MIN {
+            out.push(pw);
+        }
+    }
+    out
 }
 
 fn is_email_local(b: u8) -> bool {
@@ -217,7 +287,11 @@ pub fn is_secret(name: &str, value: &str) -> bool {
     if is_secret_name(name) {
         return true;
     }
-    if has_secret_hint(value) || contains_email(value) {
+    if has_secret_hint(value)
+        || !url_passwords(value).is_empty()
+        || has_token_prefix(value)
+        || contains_email(value)
+    {
         return true;
     }
     is_long_secret_value(value)
@@ -319,9 +393,7 @@ pub fn hide_secrets(env: &BTreeMap<String, String>) -> BTreeMap<String, String> 
     for (k, v) in env {
         if is_secret(k, v) {
             hidden.insert(k.clone());
-            if v.len() >= EMBED_MIN {
-                part_set.insert(v.clone());
-            }
+            part_set.extend(embedded_parts(v));
         }
     }
     let mut parts: Vec<String> = part_set.into_iter().collect();
@@ -349,8 +421,8 @@ pub fn hide_secrets(env: &BTreeMap<String, String>) -> BTreeMap<String, String> 
 pub fn hidden_parts(env: &BTreeMap<String, String>) -> Vec<String> {
     let mut set = BTreeSet::new();
     for (k, v) in env {
-        if is_secret(k, v) && v.len() >= EMBED_MIN {
-            set.insert(v.clone());
+        if is_secret(k, v) {
+            set.extend(embedded_parts(v));
         }
         if session_var(k) {
             for u in find_uuids(v) {
@@ -375,4 +447,70 @@ pub fn scrub(text: &str, parts: &[String]) -> String {
         }
     }
     scrub_paths(&s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn short_credential_names_are_hidden() {
+        for name in [
+            "DB_PASS", "SMTP_PASS", "PASS", "GITHUB_PAT", "GH_PAT", "SSH_KEYS", "MYSQL_PWD",
+            "APP_PASSPHRASE", "VAULT_PASSCODE",
+        ] {
+            assert!(is_secret(name, "plainvalue1"), "{name} must be hidden");
+        }
+    }
+
+    #[test]
+    fn ordinary_names_stay_visible() {
+        for (name, value) in [
+            ("PWD", "/home/tester"),
+            ("OLDPWD", "/tmp"),
+            ("PATH", "/usr/bin:/bin"),
+            ("COREPACK_ENABLE_AUTO_PIN", "0"),
+            ("XKB_DEFAULT_LAYOUT", "us"),
+            ("PATCH_LEVEL", "3"),
+            ("COMPASS_DIR", "north"),
+            ("BYPASS_CACHE", "1"),
+            ("HOMEPAGE", "https://example.org/a"),
+            ("NO_PROXY", "localhost,127.0.0.1"),
+        ] {
+            assert!(!is_secret(name, value), "{name}={value} must stay visible");
+        }
+    }
+
+    #[test]
+    fn url_credentials_are_hidden_and_cut_out_of_neighbours() {
+        let env = map(&[
+            ("DATABASE_URL", "postgres://admin:s3cr3tPw@localhost:5432/app"),
+            ("REDIS_URL", "redis://:redisPw555@cache:6379/0"),
+            ("http_proxy", "http://proxyuser:proxyPw77@proxy:3128"),
+            ("REF_TO", "uses-redisPw555-inside"),
+            ("PLAIN_URL", "https://example.org:8443/x?a=b"),
+        ]);
+        let shown = hide_secrets(&env);
+        assert_eq!(shown["DATABASE_URL"], HIDDEN);
+        assert_eq!(shown["REDIS_URL"], HIDDEN);
+        assert_eq!(shown["http_proxy"], HIDDEN);
+        assert_eq!(shown["REF_TO"], "uses-(hidden)-inside");
+        assert_eq!(shown["PLAIN_URL"], "https://example.org:8443/x?a=b");
+        let parts = hidden_parts(&env);
+        assert!(parts.contains(&"redisPw555".to_string()));
+        assert_eq!(scrub("conn redisPw555 open", &parts), "conn (hidden) open");
+    }
+
+    #[test]
+    fn short_service_tokens_are_hidden_by_prefix() {
+        assert!(is_secret("STRIPE_SK", "sk_live_shortish123"));
+        assert!(is_secret("SOME_VAR", "ghp_abcdefghij12"));
+        assert!(is_secret("SOME_VAR", "glpat-abcdefghij"));
+        assert!(!is_secret("SOME_VAR", "sk-"));
+        assert!(!is_secret("LANG", "en_US.UTF-8"));
+    }
 }

@@ -9,10 +9,11 @@ mod file_jobs;
 mod fs_data;
 mod portal;
 mod ui;
+mod wake;
 
 use std::env;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,25 +25,6 @@ use nfua_common_rs::cli;
 use nfua_common_rs::ipc::{self, AskResult};
 use serde_json::json;
 use ui::{run_chooser_ui, RunOptions};
-
-static STOP: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_sig(_: libc::c_int) {
-    STOP.store(true, Ordering::SeqCst);
-}
-
-fn install_signals() {
-    unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            on_sig as *const () as usize as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGINT,
-            on_sig as *const () as usize as libc::sighandler_t,
-        );
-    }
-}
 
 fn print_help() {
     println!(
@@ -74,7 +56,7 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 fn __nfua_orig_main() {
-    install_signals();
+    wake::install_signals();
     let args: Vec<String> = env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -86,7 +68,8 @@ fn __nfua_orig_main() {
         return;
     }
 
-    let sock = ipc::socket_path(APP_NAME, false);
+    // Bus-scoped: a CLI call on a private test bus talks to that bus's instance only.
+    let sock = fdcore::scoped_socket_path();
     let cfg = config_file();
     let keys = key_table();
 
@@ -120,7 +103,7 @@ fn __nfua_orig_main() {
             m.insert("version".into(), json!(fdcore::PORTAL_VERSION));
             m
         },
-        || ipc::lock_pid(APP_NAME),
+        || ipc::lock_pid_at(&fdcore::scoped_lock_path()),
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     ) {
@@ -139,13 +122,6 @@ fn __nfua_orig_main() {
     // Portal backend mode (--serve matches Python run.py 1:1; --portal kept for compat)
     if args.iter().any(|a| a == "--serve" || a == "--portal") {
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_watch = stop.clone();
-        std::thread::spawn(move || {
-            while !STOP.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            stop_watch.store(true, Ordering::SeqCst);
-        });
         std::process::exit(portal::run_portal_daemon(stop));
     }
 
@@ -233,15 +209,7 @@ fn __nfua_orig_main() {
 
     // Default "All Files" filter in Open/Save standalone if user passed none?
     // Match chooser.py: Open with no filters hides the inline filter combo; Save shows disabled "All files (*.*)".
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let sw = stop_flag.clone();
-    std::thread::spawn(move || {
-        while !STOP.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        sw.store(true, Ordering::SeqCst);
-    });
-
+    // SIGTERM / SIGINT reach the dialog loop through `wake::signal_fd()` (no watcher thread).
     let res = run_chooser_ui(
         req,
         RunOptions {
@@ -249,7 +217,8 @@ fn __nfua_orig_main() {
             shot: shot.clone(),
             test_sock,
             cancel_flag: None,
-            stop_flag: Some(stop_flag),
+            stop_flag: None,
+            cancel_wake: None,
         },
     );
 

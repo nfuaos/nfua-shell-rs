@@ -163,6 +163,16 @@ pub fn ordered_layouts(layouts: &[(String, String)]) -> Vec<(String, String)> {
     pop
 }
 
+/// NFUA OS ships no Russian (user rule): Russian-language layouts / variants are not offered
+/// in the picker. Other languages that XKB files under `ru` (Tatar, Bashkir, ...) are not
+/// Russian, but they become unreachable with the hidden `ru` base layout, which is accepted.
+pub fn is_russian_language(name: &str) -> bool {
+    name.trim_start()
+        .get(..7)
+        .map(|w| w.eq_ignore_ascii_case("russian"))
+        .unwrap_or(false)
+}
+
 pub fn catalog(path_override: Option<&Path>) -> XkbCatalog {
     let mut out = XkbCatalog::default();
     let p = path_override
@@ -191,7 +201,10 @@ pub fn catalog(path_override: Option<&Path>) -> XkbCatalog {
         }
         match sect.as_str() {
             "layout" => {
-                if key == "custom" || text.to_ascii_lowercase().contains("user-defined custom") {
+                if key == "custom"
+                    || text.to_ascii_lowercase().contains("user-defined custom")
+                    || is_russian_language(text)
+                {
                     continue;
                 }
                 out.layouts.push((key.to_string(), text.to_string()));
@@ -200,7 +213,10 @@ pub fn catalog(path_override: Option<&Path>) -> XkbCatalog {
                 if let Some((lay_raw, name_raw)) = text.split_once(':') {
                     let lay = lay_raw.trim();
                     let name = name_raw.trim();
-                    if lay == "custom" || name.to_ascii_lowercase().contains("user-defined custom") {
+                    if lay == "custom"
+                        || name.to_ascii_lowercase().contains("user-defined custom")
+                        || is_russian_language(name)
+                    {
                         continue;
                     }
                     out.variants
@@ -746,7 +762,16 @@ pub fn plan(choice: &KeyboardChoice, state_opt: Option<&KeyboardState>) -> Resul
         args: None,
     });
     steps.push(PlanStep {
-        what: "Layout variants".to_string(),
+        what: if c.variants.iter().all(|v| v.is_empty()) {
+            "Layout variants: the standard ones".to_string()
+        } else {
+            let shown: Vec<&str> = c
+                .variants
+                .iter()
+                .map(|v| if v.is_empty() { "standard" } else { v.as_str() })
+                .collect();
+            format!("Layout variants: {}", shown.join(", "))
+        },
         argv: xset(P_VARIANT, "string", &var),
         dbus: None,
         args: None,

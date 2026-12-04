@@ -218,9 +218,29 @@ impl HScrollbar {
     }
 }
 
+/// Panic-free `v.clamp(min, max)` for lengths on tiny windows: `max` is floored at 1 and
+/// `min` is capped to it, so `min > max` (e.g. a 24 px minimum thumb in a 10 px track) can
+/// never panic. Result is always in `1..=max.max(1)` when `min >= 1`.
+#[inline]
+pub fn clamp_len(v: i32, min: i32, max: i32) -> i32 {
+    let hi = max.max(1);
+    v.clamp(min.min(hi), hi)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_clamp_len_never_panics_on_tiny_tracks() {
+        assert_eq!(clamp_len(50, 24, 200), 50);
+        assert_eq!(clamp_len(5, 24, 200), 24);
+        assert_eq!(clamp_len(500, 24, 200), 200);
+        // min > max: capped instead of panicking
+        assert_eq!(clamp_len(3, 48, 10), 10);
+        assert_eq!(clamp_len(3, 48, 0), 1);
+        assert_eq!(clamp_len(3, 48, -7), 1);
+    }
 
     #[test]
     fn test_vscrollbar_thumb_and_track_drag() {

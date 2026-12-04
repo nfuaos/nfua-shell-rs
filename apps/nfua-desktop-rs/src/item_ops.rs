@@ -444,6 +444,53 @@ pub fn unique_path(dir: &Path, base_name: &str) -> PathBuf {
     dir.join(format!("{stem}_{}{ext}", std::process::id()))
 }
 
+/// Outcome of checking a typed new name for an item in `dir` (inline F2 rename, Properties).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenamePlan {
+    /// Empty or identical to the current name: nothing to do.
+    Unchanged,
+    /// Not a usable single file name; the text explains why.
+    Invalid(String),
+    /// Another item already uses `name`; `suggested` is the next free `name (N).ext`.
+    Conflict { name: String, suggested: String },
+    /// Safe to rename to this path.
+    Rename(PathBuf),
+}
+
+/// Decide what a rename of `old_name` in `dir` to the typed `raw` name should do. Never
+/// renames over an existing item (a plain `exists()` check misses dangling symlinks, which
+/// `rename(2)` would silently replace), but a case-only change on a case-insensitive drive
+/// (the "existing" item is the very same file) is allowed.
+pub fn plan_rename(dir: &Path, old_name: &str, raw: &str) -> RenamePlan {
+    let name = raw.trim();
+    if name.is_empty() || name == old_name {
+        return RenamePlan::Unchanged;
+    }
+    if name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return RenamePlan::Invalid(format!("'{name}' is not a valid file name."));
+    }
+    if name.len() > 255 {
+        return RenamePlan::Invalid("The file name is too long.".into());
+    }
+    let dst = dir.join(name);
+    if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
+        let same_file = fs::symlink_metadata(dir.join(old_name))
+            .is_ok_and(|m| m.dev() == dst_meta.dev() && m.ino() == dst_meta.ino());
+        if !same_file {
+            let suggested = unique_path(dir, name)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(name)
+                .to_string();
+            return RenamePlan::Conflict {
+                name: name.to_string(),
+                suggested,
+            };
+        }
+    }
+    RenamePlan::Rename(dst)
+}
+
 /// Compute a unique duplicate destination path: `"name (copy).ext"`, `"name (copy 2).ext"`, etc.
 pub fn unique_duplicate_path(src: &Path) -> PathBuf {
     let dir = src.parent().unwrap_or(Path::new("."));
@@ -1642,6 +1689,7 @@ pub fn clean_installer_search_query(filename: &str) -> String {
 }
 
 /// Normalize a cleaned search query into an App Installer `--entry` lookup slug.
+#[allow(dead_code)]
 pub fn installer_entry_slug(query: &str) -> String {
     query
         .trim()
@@ -1873,6 +1921,55 @@ pub fn smart_extract_here_dest(archive: &Path, target_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rename_fixture(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nfua-desk-rename-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("readme.txt"), "a").unwrap();
+        fs::write(d.join("big.bin"), "b").unwrap();
+        d
+    }
+
+    #[test]
+    fn plan_rename_refuses_existing_name_and_suggests_free_one() {
+        let d = rename_fixture("conflict");
+        assert_eq!(
+            plan_rename(&d, "readme.txt", "big.bin"),
+            RenamePlan::Conflict {
+                name: "big.bin".into(),
+                suggested: "big (2).bin".into()
+            }
+        );
+        fs::write(d.join("big (2).bin"), "c").unwrap();
+        assert_eq!(
+            plan_rename(&d, "readme.txt", " big.bin "),
+            RenamePlan::Conflict {
+                name: "big.bin".into(),
+                suggested: "big (3).bin".into()
+            }
+        );
+        // A dangling symlink still occupies the name (rename(2) would replace it).
+        std::os::unix::fs::symlink(d.join("gone"), d.join("link")).unwrap();
+        assert!(matches!(plan_rename(&d, "readme.txt", "link"), RenamePlan::Conflict { .. }));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn plan_rename_plain_unchanged_and_invalid_cases() {
+        let d = rename_fixture("plain");
+        assert_eq!(plan_rename(&d, "readme.txt", "Звіт.txt"), RenamePlan::Rename(d.join("Звіт.txt")));
+        assert_eq!(plan_rename(&d, "readme.txt", "readme.txt"), RenamePlan::Unchanged);
+        assert_eq!(plan_rename(&d, "readme.txt", "   "), RenamePlan::Unchanged);
+        for bad in ["..", ".", "a/b"] {
+            assert!(matches!(plan_rename(&d, "readme.txt", bad), RenamePlan::Invalid(_)), "{bad}");
+        }
+        assert!(matches!(plan_rename(&d, "readme.txt", &"x".repeat(300)), RenamePlan::Invalid(_)));
+        // Hard link = same inode: treated like a case-only rename on a case-insensitive drive.
+        fs::hard_link(d.join("readme.txt"), d.join("README.TXT")).unwrap();
+        assert_eq!(plan_rename(&d, "readme.txt", "README.TXT"), RenamePlan::Rename(d.join("README.TXT")));
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn test_classify_file_open_and_appimage_plan() {

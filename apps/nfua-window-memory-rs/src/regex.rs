@@ -74,9 +74,18 @@ enum Ast {
     },
 }
 
+/// Deepest `(` group nesting accepted (keeps the recursive parser/compiler far from stack limits).
+const MAX_GROUP_DEPTH: usize = 64;
+/// Largest compiled program accepted (`(a{1000}){1000}` would otherwise expand to millions of
+/// instructions and exhaust memory).
+const MAX_PROGRAM_INSTS: usize = 20_000;
+/// Longest pattern accepted, in characters.
+const MAX_PATTERN_CHARS: usize = 4096;
+
 struct Parser<'a> {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
     _src: &'a str,
 }
 
@@ -85,6 +94,7 @@ impl<'a> Parser<'a> {
         Self {
             chars: src.chars().collect(),
             pos: 0,
+            depth: 0,
             _src: src,
         }
     }
@@ -128,63 +138,65 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_quantified(&mut self) -> Result<Ast, String> {
-        let mut atom = self.parse_atom()?;
-        loop {
-            match self.peek() {
-                Some('*') => {
-                    self.next();
-                    if self.peek() == Some('?') {
-                        self.next();
-                    }
-                    atom = Ast::Repeat {
-                        inner: Box::new(atom),
-                        min: 0,
-                        max: None,
-                    };
-                }
-                Some('+') => {
-                    self.next();
-                    if self.peek() == Some('?') {
-                        self.next();
-                    }
-                    atom = Ast::Repeat {
-                        inner: Box::new(atom),
-                        min: 1,
-                        max: None,
-                    };
-                }
-                Some('?') => {
-                    self.next();
-                    if self.peek() == Some('?') {
-                        self.next();
-                    }
-                    atom = Ast::Repeat {
-                        inner: Box::new(atom),
-                        min: 0,
-                        max: Some(1),
-                    };
-                }
-                Some('{') => {
-                    if let Some((min, max)) = self.try_parse_braces() {
-                        if self.peek() == Some('?') {
-                            self.next();
-                        }
-                        atom = Ast::Repeat {
-                            inner: Box::new(atom),
-                            min,
-                            max,
-                        };
-                    } else {
-                        break;
-                    }
-                }
-                _ => break,
+        let atom = self.parse_atom()?;
+        let (min, max) = match self.peek() {
+            Some('*') => {
+                self.next();
+                (0, None)
             }
+            Some('+') => {
+                self.next();
+                (1, None)
+            }
+            Some('?') => {
+                self.next();
+                (0, Some(1))
+            }
+            Some('{') => match self.try_parse_braces() {
+                Some(q) => q,
+                None => return Ok(atom),
+            },
+            _ => return Ok(atom),
+        };
+        // Lazy (`*?`) and possessive (`*+`, Python 3.11+) suffixes do not change whether a
+        // `search` finds a match on this NFA, so both are accepted and treated as greedy.
+        if matches!(self.peek(), Some('?' | '+')) {
+            self.next();
         }
-        Ok(atom)
+        // Like Python's `re`: one more quantifier on the same atom (`a***`, `a{2}{3}`) is a
+        // "multiple repeat" error; it would also nest Repeat nodes without bound.
+        let saved = self.pos;
+        let another = match self.peek() {
+            Some('*' | '+' | '?') => true,
+            Some('{') => {
+                let q = self.try_parse_braces().is_some();
+                self.pos = saved;
+                q
+            }
+            _ => false,
+        };
+        if another {
+            return Err(format!("multiple repeat at position {}", self.pos));
+        }
+        Ok(Ast::Repeat {
+            inner: Box::new(atom),
+            min,
+            max,
+        })
     }
 
+    /// Parse `{n}`, `{n,}`, `{n,m}`; on anything else restore the position so `{` stays a literal
+    /// (Python: `a{x` matches the text "a{x").
     fn try_parse_braces(&mut self) -> Option<(usize, Option<usize>)> {
+        let saved = self.pos;
+        let q = self.parse_braces_inner();
+        if q.is_none() {
+            self.pos = saved;
+        }
+        q
+    }
+
+    fn parse_braces_inner(&mut self) -> Option<(usize, Option<usize>)> {
         let saved = self.pos;
         if self.next() != Some('{') {
             self.pos = saved;
@@ -273,7 +285,12 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
+                self.depth += 1;
+                if self.depth > MAX_GROUP_DEPTH {
+                    return Err(format!("groups nested deeper than {MAX_GROUP_DEPTH}"));
+                }
                 let inner = self.parse_alt()?;
+                self.depth -= 1;
                 if self.next() != Some(')') {
                     return Err("unclosed group '('".to_string());
                 }
@@ -474,15 +491,43 @@ impl Compiler {
     }
 }
 
+/// Number of instructions `ast` compiles to (saturating), computed without allocating.
+fn program_size(ast: &Ast) -> usize {
+    match ast {
+        Ast::Empty => 0,
+        Ast::AnchorStart | Ast::AnchorEnd | Ast::AnyChar | Ast::Literal(_) | Ast::Class { .. } => 1,
+        Ast::Concat(seq) => seq.iter().fold(0usize, |acc, n| acc.saturating_add(program_size(n))),
+        Ast::Alt(branches) => branches.iter().fold(0usize, |acc, n| {
+            acc.saturating_add(program_size(n)).saturating_add(2)
+        }),
+        Ast::Repeat { inner, min, max } => {
+            let body = program_size(inner);
+            let copies = match max {
+                Some(m) => (*m).max(*min),
+                None => min.saturating_add(1),
+            };
+            body.saturating_add(1).saturating_mul(copies).saturating_add(1)
+        }
+    }
+}
+
 impl Regex {
     /// Compile a case-insensitive regular expression pattern.
     pub fn new(pattern: &str) -> Result<Self, String> {
+        if pattern.chars().count() > MAX_PATTERN_CHARS {
+            return Err(format!("pattern longer than {MAX_PATTERN_CHARS} characters"));
+        }
         let mut parser = Parser::new(pattern);
         let ast = parser.parse_alt()?;
         if parser.pos != parser.chars.len() {
             return Err(format!(
                 "unexpected token '{}' at position {}",
                 parser.chars[parser.pos], parser.pos
+            ));
+        }
+        if program_size(&ast) > MAX_PROGRAM_INSTS {
+            return Err(format!(
+                "pattern too complex (more than {MAX_PROGRAM_INSTS} instructions)"
             ));
         }
         let mut comp = Compiler::new();
@@ -638,5 +683,49 @@ mod tests {
         assert!(Regex::new("[unclosed").is_err());
         assert!(Regex::new("*bad").is_err());
         assert!(Regex::new("trail\\").is_err());
+    }
+
+    #[test]
+    fn test_hostile_patterns_are_rejected_not_fatal() {
+        // Deep nesting would overflow the recursive parser's stack.
+        let deep = format!("{}a{}", "(".repeat(100_000), ")".repeat(100_000));
+        assert!(Regex::new(&deep).is_err());
+        let ok_depth = format!("{}a{}", "(".repeat(64), ")".repeat(64));
+        assert!(Regex::new(&ok_depth).unwrap().is_match("A"));
+        // Exponential expansion would exhaust memory.
+        assert!(Regex::new("((a{1000}){1000}){1000}").is_err());
+        assert!(Regex::new("(a{1000}){1000}").is_err());
+        assert!(Regex::new("a{1000}").is_ok());
+        // Unbounded quantifier stacking.
+        assert!(Regex::new(&format!("a{}", "*".repeat(100_000))).is_err());
+        assert!(Regex::new("a**").is_err());
+        assert!(Regex::new("a{2}{3}").is_err());
+        assert!(Regex::new("a*?*").is_err());
+        // Oversized pattern.
+        assert!(Regex::new(&"a".repeat(5000)).is_err());
+        // Unclosed / stray parens.
+        assert!(Regex::new(")").is_err());
+        assert!(Regex::new("a)").is_err());
+        assert!(Regex::new("(?").is_err());
+        assert!(Regex::new("[").is_err());
+        assert!(Regex::new("[\\").is_err());
+        assert!(Regex::new("[a-").is_err());
+    }
+
+    #[test]
+    fn test_lazy_possessive_and_literal_braces() {
+        assert!(Regex::new("^ab*?c$").unwrap().is_match("abbc"));
+        assert!(Regex::new("^ab*+c$").unwrap().is_match("abbc"));
+        assert!(Regex::new("^ab{1,2}?c$").unwrap().is_match("abc"));
+        // `{` that is not a valid quantifier is a literal, as in Python.
+        let r = Regex::new("a{x").unwrap();
+        assert!(r.is_match("A{X"));
+        assert!(!r.is_match("ax"));
+        assert!(Regex::new("a{,").unwrap().is_match("a{,"));
+        assert!(Regex::new("a{2,1}").unwrap().is_match("a{2,1}"));
+        assert!(Regex::new("a{99999999999999999999999}").unwrap().is_match("a{99999999999999999999999}"));
+        // Non-ASCII / Ukrainian WM_CLASS instances fold case.
+        assert!(Regex::new("^ПРИВІТ$").unwrap().is_match("привіт"));
+        assert!(Regex::new("").unwrap().is_match(""));
     }
 }

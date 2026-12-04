@@ -9,6 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedValue, Value};
 
@@ -53,20 +54,31 @@ pub fn stub_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// A hung MPRIS player must not freeze the single-threaded OSD: every call times out.
+const METHOD_TIMEOUT: Duration = Duration::from_millis(1500);
+
+fn session_conn() -> Option<Connection> {
+    zbus::blocking::connection::Builder::session()
+        .ok()?
+        .method_timeout(METHOD_TIMEOUT)
+        .build()
+        .ok()
+}
+
 fn with_session_conn<T, F>(mut f: F) -> Option<T>
 where
     F: FnMut(&Connection) -> zbus::Result<T>,
 {
     let mut guard = SESSION_CONN.lock().ok()?;
     if guard.is_none() {
-        *guard = Connection::session().ok();
+        *guard = session_conn();
     }
     let conn = guard.as_ref()?;
     match f(conn) {
         Ok(val) => Some(val),
         Err(_) => {
             // Reconnect once if bus dropped.
-            *guard = Connection::session().ok();
+            *guard = session_conn();
             let conn2 = guard.as_ref()?;
             f(conn2).ok()
         }

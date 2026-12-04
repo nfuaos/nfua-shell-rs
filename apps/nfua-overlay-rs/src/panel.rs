@@ -633,7 +633,8 @@ impl PanelState {
         }
         match key {
             "replay_install" => PanelAction::InstallRecorder,
-            "settings" => PanelAction::OpenSettings(None),
+            // The tile is labelled "Keys": open the Hotkeys page, not the first (Capture) page.
+            "settings" => PanelAction::OpenSettings(Some("hotkeys".to_string())),
             "record_settings" => PanelAction::OpenSettings(Some("recording".to_string())),
             "hud_customise" => PanelAction::OpenSettings(Some("perf".to_string())),
             "hud_preview" => PanelAction::OpenHudPreview,

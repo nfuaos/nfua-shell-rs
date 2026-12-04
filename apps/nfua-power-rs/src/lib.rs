@@ -572,6 +572,16 @@ mod tests {
     }
 
     #[test]
+    fn test_real_ppd_set_never_runs_from_automation_or_tests() {
+        // Regression: choosing a plan in the window from an automation session ran the real
+        // `powerprofilesctl set` and changed the host's system-wide power profile.
+        assert!(!power::may_run_ppd_set(true, false, false));
+        assert!(!power::may_run_ppd_set(false, true, false));
+        assert!(power::may_run_ppd_set(true, true, true));
+        assert!(power::may_run_ppd_set(false, false, false));
+    }
+
+    #[test]
     fn test_split_plan_timeout_key() {
         assert_eq!(
             split_plan_timeout_key("balanced.display_off"),
@@ -796,5 +806,62 @@ mod tests {
             Some(v) => env::set_var("NFUA_POWER_SOCKET", v),
             None => env::remove_var("NFUA_POWER_SOCKET"),
         }
+    }
+
+    #[test]
+    fn test_hostile_config_values_never_panic_and_fall_back() {
+        // Wrong types, negatives, huge numbers, oversized strings and nested junk in config.json.
+        let big = "x".repeat(1 << 20);
+        let raw: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "plan": 42,
+            "plan_timeouts": {"balanced": [1, 2], "power-saver": "junk", "performance": {"display_off": -7}},
+            "display_off": big,
+            "sleep_after": 1e300,
+            "hdd_spindown": {"nested": true},
+            "lock_on_idle": "maybe",
+            "theme": null,
+        }))
+        .unwrap();
+        assert_eq!(power::saved_plan(Some(&raw)), None);
+        for plan in ["balanced", "power-saver", "performance", "max-performance", "../../etc", ""] {
+            let t = power::timeouts_for_plan(Some(plan), Some(&raw));
+            assert_eq!(t.len(), 4, "{plan}");
+            let s = power::settings(Some(plan), Some(&raw));
+            assert!(!s.is_empty(), "{plan}");
+        }
+        assert_eq!(power::all_plan_timeouts(Some(&raw)).len(), 4);
+        for bad in [json!(null), json!([]), json!({}), json!(-1), json!("abc"), json!(1e300), json!("9".repeat(400))] {
+            let _ = power::parse_setting_value("display_off", &bad);
+            let _ = power::parse_setting_value("hdd_spindown", &bad);
+            let _ = power::parse_setting_value("no_such_key", &bad);
+        }
+    }
+
+    #[test]
+    fn test_corrupt_or_missing_config_file_reads_as_defaults() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let root = make_temp_dir("corrupt-cfg");
+        let prev = env::var_os("XDG_CONFIG_HOME");
+        env::set_var("XDG_CONFIG_HOME", &root);
+        let cfg = power::config_file();
+        assert!(cfg.starts_with(&root), "config must follow XDG_CONFIG_HOME");
+        let _ = fs::create_dir_all(cfg.parent().unwrap());
+        let cases: [&[u8]; 6] = [b"", b"{", b"{\"plan\": \"balanced\"", b"[1,2,3]", b"\xff\xfe\x00garbage", b"null"];
+        for bytes in cases {
+            fs::write(&cfg, bytes).unwrap();
+            assert_eq!(power::saved_plan(None), None, "{bytes:?}");
+            assert_eq!(power::timeouts_for_plan(Some("balanced"), None).len(), 4);
+            assert!(!power::settings(Some("power-saver"), None).is_empty());
+        }
+        // A directory where the file should be, and a missing file.
+        fs::remove_file(&cfg).unwrap();
+        assert_eq!(power::saved_plan(None), None);
+        fs::create_dir_all(&cfg).unwrap();
+        assert_eq!(power::saved_plan(None), None);
+        match prev {
+            Some(v) => env::set_var("XDG_CONFIG_HOME", v),
+            None => env::remove_var("XDG_CONFIG_HOME"),
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

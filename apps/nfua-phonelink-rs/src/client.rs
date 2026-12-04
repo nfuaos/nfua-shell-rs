@@ -13,6 +13,27 @@ use serde_json::{json, Value};
 
 use crate::model::{self, StatusSnapshot, BUS_NAME, OBJ_PATH};
 
+/// User-facing text for a D-Bus failure: drops the machine error name
+/// (`org.freedesktop.DBus.Error.Failed: `) that zbus puts in front of the daemon's message,
+/// so the error toast reads "address not on local network: 8.8.8.8".
+pub fn clean_error_text(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some((name, rest)) = t.split_once(": ") {
+        let looks_like_error_name = name.contains('.')
+            && !name.contains(char::is_whitespace)
+            && name.split('.').count() >= 3
+            && name.split('.').all(|p| !p.is_empty());
+        if looks_like_error_name && !rest.trim().is_empty() {
+            return rest.trim().to_string();
+        }
+    }
+    t.to_string()
+}
+
+fn dbus_err<E: std::fmt::Display>(e: E) -> String {
+    clean_error_text(&e.to_string())
+}
+
 pub struct DaemonClient {
     sock: PathBuf,
     timeout: Duration,
@@ -77,21 +98,21 @@ impl DaemonClient {
                 .unwrap_or("")
                 .to_string());
         }
-        let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+        let conn = zbus::blocking::Connection::session().map_err(dbus_err)?;
         let reply = conn
             .call_method(Some(BUS_NAME), OBJ_PATH, Some(BUS_NAME), "Pair", &(device,))
-            .map_err(|e| e.to_string())?;
+            .map_err(dbus_err)?;
         reply
             .body()
             .deserialize::<String>()
-            .map_err(|e| e.to_string())
+            .map_err(dbus_err)
     }
 
     pub fn accept_pair(&self, device: &str) -> Result<(), String> {
         if self.send_cmd(json!({"op": "accept_pair", "device": device})).is_ok() {
             return Ok(());
         }
-        let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+        let conn = zbus::blocking::Connection::session().map_err(dbus_err)?;
         conn.call_method(
             Some(BUS_NAME),
             OBJ_PATH,
@@ -99,7 +120,7 @@ impl DaemonClient {
             "AcceptPair",
             &(device,),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(dbus_err)?;
         Ok(())
     }
 
@@ -107,7 +128,7 @@ impl DaemonClient {
         if self.send_cmd(json!({"op": "refuse_pair", "device": device})).is_ok() {
             return Ok(());
         }
-        let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+        let conn = zbus::blocking::Connection::session().map_err(dbus_err)?;
         conn.call_method(
             Some(BUS_NAME),
             OBJ_PATH,
@@ -115,7 +136,7 @@ impl DaemonClient {
             "RefusePair",
             &(device,),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(dbus_err)?;
         Ok(())
     }
 
@@ -123,7 +144,7 @@ impl DaemonClient {
         if self.send_cmd(json!({"op": "unpair", "device": device})).is_ok() {
             return Ok(());
         }
-        let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+        let conn = zbus::blocking::Connection::session().map_err(dbus_err)?;
         conn.call_method(
             Some(BUS_NAME),
             OBJ_PATH,
@@ -131,7 +152,7 @@ impl DaemonClient {
             "Unpair",
             &(device,),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(dbus_err)?;
         Ok(())
     }
 
@@ -139,9 +160,9 @@ impl DaemonClient {
         if self.send_cmd(json!({"op": "ring", "device": device})).is_ok() {
             return Ok(());
         }
-        let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+        let conn = zbus::blocking::Connection::session().map_err(dbus_err)?;
         conn.call_method(Some(BUS_NAME), OBJ_PATH, Some(BUS_NAME), "Ring", &(device,))
-            .map_err(|e| e.to_string())?;
+            .map_err(dbus_err)?;
         Ok(())
     }
 
@@ -155,7 +176,7 @@ impl DaemonClient {
         {
             return Ok(());
         }
-        let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+        let conn = zbus::blocking::Connection::session().map_err(dbus_err)?;
         conn.call_method(
             Some(BUS_NAME),
             OBJ_PATH,
@@ -163,7 +184,7 @@ impl DaemonClient {
             "SendText",
             &(device, text),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(dbus_err)?;
         Ok(())
     }
 
@@ -183,8 +204,8 @@ impl DaemonClient {
                     "SendFiles",
                     &(device, paths),
                 )
-                .map_err(|e| e.to_string())?;
-            return reply.body().deserialize::<u32>().map_err(|e| e.to_string());
+                .map_err(dbus_err)?;
+            return reply.body().deserialize::<u32>().map_err(dbus_err);
         }
         Err("Phone Link is not running".into())
     }
@@ -201,7 +222,7 @@ impl DaemonClient {
         {
             return Ok(());
         }
-        let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+        let conn = zbus::blocking::Connection::session().map_err(dbus_err)?;
         conn.call_method(
             Some(BUS_NAME),
             OBJ_PATH,
@@ -209,7 +230,7 @@ impl DaemonClient {
             "Reply",
             &(device, reply_id, message),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(dbus_err)?;
         Ok(())
     }
 
@@ -222,8 +243,8 @@ impl DaemonClient {
         if let Ok(conn) = zbus::blocking::Connection::session() {
             let reply = conn
                 .call_method(Some(BUS_NAME), OBJ_PATH, Some(BUS_NAME), "Refresh", &())
-                .map_err(|e| e.to_string())?;
-            return reply.body().deserialize::<u32>().map_err(|e| e.to_string());
+                .map_err(dbus_err)?;
+            return reply.body().deserialize::<u32>().map_err(dbus_err);
         }
         Err("Phone Link is not running".into())
     }
@@ -236,7 +257,7 @@ impl DaemonClient {
                 .unwrap_or(name)
                 .to_string());
         }
-        let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+        let conn = zbus::blocking::Connection::session().map_err(dbus_err)?;
         let reply = conn
             .call_method(
                 Some(BUS_NAME),
@@ -245,11 +266,11 @@ impl DaemonClient {
                 "SetName",
                 &(name,),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(dbus_err)?;
         reply
             .body()
             .deserialize::<String>()
-            .map_err(|e| e.to_string())
+            .map_err(dbus_err)
     }
 
     pub fn set_option(&self, key: &str, value: Value) -> Result<(), String> {
@@ -265,7 +286,7 @@ impl DaemonClient {
             } else if let Some(s) = value.as_str() {
                 zbus::zvariant::Value::from(s)
                     .try_to_owned()
-                    .map_err(|e| e.to_string())?
+                    .map_err(dbus_err)?
             } else if let Some(i) = value.as_i64() {
                 i.into()
             } else {
@@ -278,7 +299,7 @@ impl DaemonClient {
                 "SetOption",
                 &(key, zv),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(dbus_err)?;
             return Ok(());
         }
         Err("Phone Link is not running".into())
@@ -297,8 +318,8 @@ impl DaemonClient {
                     "AddAddress",
                     &(address,),
                 )
-                .map_err(|e| e.to_string())?;
-            return reply.body().deserialize::<u32>().map_err(|e| e.to_string());
+                .map_err(dbus_err)?;
+            return reply.body().deserialize::<u32>().map_err(dbus_err);
         }
         Err("Phone Link is not running".into())
     }
@@ -317,5 +338,34 @@ impl DaemonClient {
         nfua_common_rs::paths::spawn_reaped(&mut cmd)
             .map_err(|e| format!("failed to start daemon: {e}"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_error_text;
+
+    /// Regression: the address field error toast showed
+    /// "org.freedesktop.DBus.Error.Failed: address not on local network: 8.8.8.8".
+    #[test]
+    fn dbus_error_name_is_stripped() {
+        assert_eq!(
+            clean_error_text("org.freedesktop.DBus.Error.Failed: address not on local network: 8.8.8.8"),
+            "address not on local network: 8.8.8.8"
+        );
+        assert_eq!(
+            clean_error_text("io.github.nfuaos.PhoneLink1.Error: no device 'x'"),
+            "no device 'x'"
+        );
+    }
+
+    #[test]
+    fn plain_messages_are_kept() {
+        assert_eq!(clean_error_text("Phone Link is not running"), "Phone Link is not running");
+        assert_eq!(
+            clean_error_text("address not on local network: 8.8.8.8"),
+            "address not on local network: 8.8.8.8"
+        );
+        assert_eq!(clean_error_text("Not sent: timeout"), "Not sent: timeout");
     }
 }

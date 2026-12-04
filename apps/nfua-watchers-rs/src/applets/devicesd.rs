@@ -16,7 +16,8 @@ use nfua_common_rs::ipc::{self, AskResult, LineServer};
 use nfua_common_rs::paths;
 use crate::{
     app_dir_path, connect_session, connect_system_safe, ensure_parent, in_hidden_test,
-    percent_encode_component, push_server_fds, send_notification_on, which_exe, SignalPipe,
+    name_owner_rule, percent_encode_component, push_server_fds, send_notification_on,
+    signal_rule, spawn_signal_fanin, which_exe, SignalPipe,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -394,7 +395,7 @@ fn run_once() -> i32 {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline && done.len() < bpaths.len() {
         let rem = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(rem.min(Duration::from_millis(100))) {
+        match rx.recv_timeout(rem) {
             Ok((path, member, payload)) => {
                 if let Some((iface, proto, sname, stype, domain)) = payload {
                     if let Some(entry) = resolve_service(&conn, iface, proto, &sname, &stype, &domain) {
@@ -502,10 +503,9 @@ fn run_watch() -> i32 {
         }
     };
 
-    let initial_bpaths = start_avahi_browsers(&sys_conn);
     let state = Arc::new(WatcherState {
         started: Instant::now(),
-        browsers_active: AtomicUsize::new(initial_bpaths.len()),
+        browsers_active: AtomicUsize::new(0),
         printers_seen: AtomicU64::new(0),
         notifications_sent: AtomicU64::new(0),
         last_printer: Mutex::new(None),
@@ -517,19 +517,26 @@ fn run_watch() -> i32 {
     // Background Avahi signal + NameOwnerChanged listener thread (zero polling!)
     let st_avahi = Arc::clone(&state);
     let conn_avahi = sys_conn.clone();
+    // Only Avahi browser hits and Avahi restarts: a bare `type='signal'` rule would wake the
+    // watcher for every broadcast on the system bus.
+    let rules = vec![
+        signal_rule(None, AVAHI_BROWSER, "ItemNew", None, None),
+        name_owner_rule(AVAHI_DEST),
+    ];
+    let Some(signals) = spawn_signal_fanin(&sys_conn, rules, "nfua-devicesd") else {
+        eprintln!("{APP} --watch: Avahi signal subscribe failed");
+        return 1;
+    };
+    // Start browsers only after subscribing, so their first ItemNew signals are never lost.
+    let initial_bpaths = start_avahi_browsers(&sys_conn);
+    state
+        .browsers_active
+        .store(initial_bpaths.len(), Ordering::Relaxed);
     thread::spawn(move || {
-        let rule = zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .build();
-        let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &conn_avahi, None)
-        else {
-            return;
-        };
         let sess = connect_session().ok();
         let mut bpaths = initial_bpaths;
         let mut known_in_proc: HashSet<(String, String)> = HashSet::new();
-        for item in iter {
-            let Ok(msg) = item else { break };
+        for msg in signals {
             let hdr = msg.header();
             let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
             let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
@@ -717,7 +724,7 @@ mod tests {
     #[test]
     fn test_printer_entry_dnssd_encoding_and_usb() {
         let net = build_printer_entry(
-            "Office LaserJet",
+            "Office Laser",
             "_ipps._tcp",
             "192.0.2.50",
             631,
@@ -728,11 +735,11 @@ mod tests {
         assert_eq!(net.id, "abc-123");
         assert_eq!(
             net.uri,
-            "dnssd://Office%20LaserJet._ipps._tcp.local/?uuid=abc-123"
+            "dnssd://Office%20Laser._ipps._tcp.local/?uuid=abc-123"
         );
 
         let usb = build_printer_entry(
-            "DeskJet USB",
+            "Desk Inkjet USB",
             "_ipp._tcp",
             "127.0.0.1",
             60000,
@@ -773,6 +780,48 @@ mod tests {
         let p = build_printer_entry("P1", "_ipps._tcp", "192.0.2.1", 631, &[b"uuid=id1".to_vec()]);
         assert_eq!(mark_first_time_at(&seen, &[p.clone()]).len(), 1);
         assert_eq!(mark_first_time_at(&seen, &[p]).len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_malformed_avahi_input_never_panics() {
+        let txt = parse_txt_records(&[
+            Vec::new(),
+            b"=novalue".to_vec(),
+            b"noequals".to_vec(),
+            vec![0xff, 0xfe, b'=', 0x80],
+            b"RP=".to_vec(),
+            b"UUID=MiXeD".to_vec(),
+        ]);
+        assert_eq!(txt.get("uuid").map(String::as_str), Some("MiXeD"));
+        assert_eq!(txt.get("rp").map(String::as_str), Some(""));
+        // Empty name, empty rp, odd characters: still a valid entry with a safe URI
+        let e = build_printer_entry("", "_ipp._tcp", "", 0, &[b"rp=///".to_vec()]);
+        assert_eq!(e.uri, "dnssd://._ipp._tcp.local/");
+        let e = build_printer_entry("a/b?c#d e", "_ipps._tcp", "::1", 631, &[]);
+        assert!(e.usb);
+        assert_eq!(e.uri, "ipp://localhost:631/ipp/print");
+        let e = build_printer_entry("a/b?c", "_ipps._tcp", "192.0.2.9", 631, &[]);
+        assert_eq!(e.uri, "dnssd://a%2Fb%3Fc._ipps._tcp.local/");
+        assert!(merge_printers(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn test_mark_first_time_corrupt_seen_file() {
+        let dir = PathBuf::from(format!("/tmp/nfua-rust-lab-dev-chaos-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let seen = dir.join("printers-seen.json");
+        let p = build_printer_entry("P1", "_ipps._tcp", "192.0.2.1", 631, &[b"uuid=id1".to_vec()]);
+        for junk in [&b"{trunc"[..], &b"[1,2,3]"[..], &[0xff, 0x00][..], &b""[..]] {
+            fs::write(&seen, junk).unwrap();
+            assert_eq!(mark_first_time_at(&seen, std::slice::from_ref(&p)).len(), 1);
+            // The rewritten file is valid again
+            assert_eq!(mark_first_time_at(&seen, std::slice::from_ref(&p)).len(), 0);
+        }
+        // Missing parent folder is created
+        let nested = dir.join("a/b/printers-seen.json");
+        assert_eq!(mark_first_time_at(&nested, &[p]).len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

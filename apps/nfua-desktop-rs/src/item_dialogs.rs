@@ -33,6 +33,7 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::icons::{blit_icon_centered_alpha, load_desktop_icon};
 use crate::item_ops::{self, ChecksumJob, DesktopEntryFields};
+use crate::keytext::TextKeymap;
 use crate::snapshots::{self, LayoutSnapshot};
 
 const XK_BACKSPACE: u32 = 0xff08;
@@ -275,6 +276,73 @@ fn draw_input_field(
     focused: bool,
     scale: f32,
 ) {
+    draw_input_field_sel(surf, text, pal, r, value, focused, false, scale);
+}
+
+/// Result of feeding one key press to a single-line dialog text field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldKey {
+    /// Text or selection changed: repaint.
+    Edited,
+    /// Not a text-editing key; the caller may handle it (Enter, Escape, Tab, ...).
+    Ignored,
+}
+
+/// Edit `buf` for one key press: Ctrl+A selects everything (the next typed key or Backspace
+/// replaces it), Backspace deletes, and printable keys insert the character of the ACTIVE
+/// layout (Ukrainian included). Ctrl / Alt combos never insert letters. `forbid` lists
+/// characters the field refuses (e.g. `/` in a file name).
+pub(crate) fn edit_field_key(
+    buf: &mut String,
+    all_selected: &mut bool,
+    keymap: &TextKeymap,
+    detail: u8,
+    state: u16,
+    forbid: &[char],
+) -> FieldKey {
+    const CONTROL: u16 = 1 << 2;
+    let sym = keymap.keysym(detail, state & !(1 << 13 | 1 << 14));
+    if state & CONTROL != 0 {
+        if sym == u32::from(b'a') || sym == u32::from(b'A') {
+            *all_selected = !buf.is_empty();
+            return FieldKey::Edited;
+        }
+        return FieldKey::Ignored;
+    }
+    if sym == XK_BACKSPACE {
+        if std::mem::take(all_selected) {
+            buf.clear();
+        } else {
+            buf.pop();
+        }
+        return FieldKey::Edited;
+    }
+    match keymap.typed_char(detail, state) {
+        Some(ch) if !ch.is_control() => {
+            if forbid.contains(&ch) {
+                return FieldKey::Ignored;
+            }
+            if std::mem::take(all_selected) {
+                buf.clear();
+            }
+            buf.push(ch);
+            FieldKey::Edited
+        }
+        _ => FieldKey::Ignored,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_input_field_sel(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    pal: &DlgPalette,
+    r: (i32, i32, i32, i32),
+    value: &str,
+    focused: bool,
+    all_selected: bool,
+    scale: f32,
+) {
     let t1 = sp(1, scale).max(1);
     surf.fill_rect(r.0, r.1, r.2, r.3, pal.field);
     surf.stroke_rect(
@@ -288,6 +356,17 @@ fn draw_input_field(
     let disp = text.elide_right(value, (r.2 - sp(12, scale)).max(16), 12.0, scale, FontRole::UiRegular);
     let (asc, desc, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
     let by = r.1 + (r.3 + asc - desc) / 2;
+    let selected = focused && all_selected && !disp.is_empty();
+    if selected {
+        let lw = text.measure_width(&disp, 12.0, scale, FontRole::UiRegular);
+        surf.fill_rect(
+            r.0 + sp(5, scale),
+            r.1 + sp(4, scale),
+            lw + sp(2, scale),
+            r.3 - sp(8, scale),
+            pal.accent,
+        );
+    }
     surf.draw_text(
         text,
         r.0 + sp(6, scale),
@@ -297,7 +376,7 @@ fn draw_input_field(
         12.0,
         scale,
         FontRole::UiRegular,
-        pal.text,
+        if selected { (255, 255, 255) } else { pal.text },
     );
     if focused {
         let lw = text.measure_width(&disp, 12.0, scale, FontRole::UiRegular);
@@ -592,6 +671,7 @@ pub fn show_file_properties_dialog(
         return outcome;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
+    let text_keys = TextKeymap::from_connection(conn);
 
     let mut active_tab: usize = 0;
     let mut name_text = orig_name.clone();
@@ -615,6 +695,8 @@ pub fn show_file_properties_dialog(
     let mut status_note = String::new();
     // Focus IDs: 0=none, 1=General name, 10=sc_name, 11=sc_exec/url, 12=sc_path, 13=sc_comment, 14=sc_icon, 15=symlink_target
     let mut focus_id: u8 = 0;
+    // Ctrl+A in the focused field: the next typed key / Backspace replaces all of it.
+    let mut field_all_selected = false;
     let mut hover_id: u8 = 0;
     let mut need_draw = true;
     let mut mapped = false;
@@ -692,7 +774,7 @@ pub fn show_file_properties_dialog(
                         blit_icon_centered_alpha(&mut dlg.surf, px, y, sp(32, scale), pix, 255);
                     }
                     let inp_r = (px + sp(44, scale), y + sp(4, scale), pw - sp(44, scale), sp(24, scale));
-                    draw_input_field(&mut dlg.surf, text, &pal, inp_r, &name_text, focus_id == 1, scale);
+                    draw_input_field_sel(&mut dlg.surf, text, &pal, inp_r, &name_text, focus_id == 1, field_all_selected, scale);
                     name_rect = inp_r;
 
                     y += sp(42, scale);
@@ -831,7 +913,7 @@ pub fn show_file_properties_dialog(
                         for (fid, lbl, val) in fields_rows {
                             draw_text_top(&mut dlg.surf, text, lbl, px, y + sp(4, scale), val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                             let r = (val_x, y, inp_w, inp_h);
-                            draw_input_field(&mut dlg.surf, text, &pal, r, val, focus_id == fid, scale);
+                            draw_input_field_sel(&mut dlg.surf, text, &pal, r, val, focus_id == fid, field_all_selected, scale);
                             sc_rects.push((fid, r));
                             y += sp(34, scale);
                         }
@@ -846,7 +928,7 @@ pub fn show_file_properties_dialog(
                     } else if is_symlink {
                         draw_text_top(&mut dlg.surf, text, "Target:", px, y + sp(4, scale), val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                         let r = (val_x, y, inp_w, inp_h);
-                        draw_input_field(&mut dlg.surf, text, &pal, r, &link_target_text, focus_id == 15, scale);
+                        draw_input_field_sel(&mut dlg.surf, text, &pal, r, &link_target_text, focus_id == 15, field_all_selected, scale);
                         sc_rects.push((15, r));
                         y += sp(36, scale);
                         let start_in = Path::new(&link_target_text)
@@ -968,9 +1050,9 @@ pub fn show_file_properties_dialog(
                              perm_bits: u32,
                              sc_fields: &DesktopEntryFields,
                              link_target_text: &str|
-         -> String {
+         -> (String, bool) {
             if !single || !allow_mutate {
-                return String::new();
+                return (String::new(), false);
             }
             let mut note = String::new();
             if can_chmod && perm_bits != *orig_mode {
@@ -1006,19 +1088,35 @@ pub fn show_file_properties_dialog(
                     }
                 }
             }
+            // A refused name keeps the dialog open with the reason (it used to close silently
+            // with the old name, losing what was typed).
+            let mut rename_failed = false;
             let desired = name_text.trim();
-            if !desired.is_empty() && desired != orig_name.as_str() && !desired.contains('/') {
-                if let Some(par) = current_path.parent() {
-                    let dst = par.join(desired);
-                    if !dst.exists() && fs::rename(&*current_path, &dst).is_ok() {
-                        outcome.renamed = Some((current_path.clone(), dst.clone()));
-                        *current_path = dst;
-                        *orig_name = desired.to_string();
-                        note = "Renamed.".into();
+            if let Some(par) = current_path.parent().map(Path::to_path_buf) {
+                match item_ops::plan_rename(&par, orig_name.as_str(), desired) {
+                    item_ops::RenamePlan::Rename(dst) => {
+                        if fs::rename(&*current_path, &dst).is_ok() {
+                            outcome.renamed = Some((current_path.clone(), dst.clone()));
+                            *current_path = dst;
+                            *orig_name = desired.to_string();
+                            note = "Renamed.".into();
+                        } else {
+                            note = format!("Could not rename to '{desired}'.");
+                            rename_failed = true;
+                        }
                     }
+                    item_ops::RenamePlan::Conflict { name, .. } => {
+                        note = format!("'{name}' is already in use. Choose another name.");
+                        rename_failed = true;
+                    }
+                    item_ops::RenamePlan::Invalid(why) => {
+                        note = why;
+                        rename_failed = true;
+                    }
+                    item_ops::RenamePlan::Unchanged => {}
                 }
             }
-            note
+            (note, rename_failed)
         };
 
         let mut need_parent = false;
@@ -1048,7 +1146,7 @@ pub fn show_file_properties_dialog(
                             return outcome;
                         }
                     } else if ks == XK_RETURN {
-                        let _ = apply_changes(
+                        let (note, failed) = apply_changes(
                             &mut outcome,
                             &mut current_path,
                             &mut orig_name,
@@ -1060,10 +1158,16 @@ pub fn show_file_properties_dialog(
                             &sc_fields,
                             &link_target_text,
                         );
+                        if failed {
+                            status_note = note;
+                            need_draw = true;
+                            continue;
+                        }
                         drop(dlg);
                         repaint_parent();
                         return outcome;
                     } else if ks == XK_TAB && is_desktop && tabs.get(active_tab) == Some(&"Shortcut") {
+                        field_all_selected = false;
                         focus_id = match focus_id {
                             10 => 11,
                             11 => 12,
@@ -1084,19 +1188,11 @@ pub fn show_file_properties_dialog(
                             _ => None,
                         };
                         if let Some(buf) = target_buf {
-                            if ks == XK_BACKSPACE {
-                                buf.pop();
+                            let forbid: &[char] = if focus_id == 1 { &['/'] } else { &[] };
+                            if edit_field_key(buf, &mut field_all_selected, &text_keys, kp.detail, u16::from(kp.state), forbid)
+                                == FieldKey::Edited
+                            {
                                 need_draw = true;
-                            } else {
-                                let shift = (u16::from(kp.state) & 1) != 0;
-                                let sym = pkeys.shifted_keysym(kp.detail, shift);
-                                if (0x20..=0x7e).contains(&sym) {
-                                    let ch = sym as u8 as char;
-                                    if !(focus_id == 1 && ch == '/') {
-                                        buf.push(ch);
-                                        need_draw = true;
-                                    }
-                                }
                             }
                         }
                     }
@@ -1128,12 +1224,13 @@ pub fn show_file_properties_dialog(
                 Event::ButtonPress(bp) if bp.event == dlg.win && bp.detail == 1 => {
                     let (mx, my) = (bp.event_x as i32, bp.event_y as i32);
                     focus_id = 0;
+                    field_all_selected = false;
                     if hit_rect(mx, my, cancel_r) {
                         drop(dlg);
                         repaint_parent();
                         return outcome;
                     } else if hit_rect(mx, my, ok_r) {
-                        let _ = apply_changes(
+                        let (note, failed) = apply_changes(
                             &mut outcome,
                             &mut current_path,
                             &mut orig_name,
@@ -1145,11 +1242,16 @@ pub fn show_file_properties_dialog(
                             &sc_fields,
                             &link_target_text,
                         );
+                        if failed {
+                            status_note = note;
+                            need_draw = true;
+                            continue;
+                        }
                         drop(dlg);
                         repaint_parent();
                         return outcome;
                     } else if hit_rect(mx, my, apply_r) && is_dirty {
-                        status_note = apply_changes(
+                        (status_note, _) = apply_changes(
                             &mut outcome,
                             &mut current_path,
                             &mut orig_name,
@@ -2249,7 +2351,9 @@ pub fn show_path_prompt_dialog(
         return None;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
+    let text_keys = TextKeymap::from_connection(conn);
     let mut value = initial_value.to_string();
+    let mut all_selected = false;
     let mut hover_id: u8 = 0;
     let mut need_draw = true;
     let mut mapped = false;
@@ -2269,7 +2373,7 @@ pub fn show_path_prompt_dialog(
             need_draw = false;
             dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
             draw_text_top(&mut dlg.surf, text, prompt_label, pad, pad, w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
-            draw_input_field(&mut dlg.surf, text, &pal, inp_r, &value, true, scale);
+            draw_input_field_sel(&mut dlg.surf, text, &pal, inp_r, &value, true, all_selected, scale);
             dlg.surf.fill_rect(pad, btn_y - sp(12, scale), w - pad * 2, t1, pal.rule);
             draw_button(&mut dlg.surf, text, &pal, ok_r, ok_label, hover_id == 1, true, !value.trim().is_empty(), scale);
             draw_button(&mut dlg.surf, text, &pal, cancel_r, "Cancel", hover_id == 2, false, true, scale);
@@ -2306,16 +2410,10 @@ pub fn show_path_prompt_dialog(
                         drop(dlg);
                         repaint_parent();
                         return if out.is_empty() { None } else { Some(out) };
-                    } else if ks == XK_BACKSPACE {
-                        value.pop();
+                    } else if edit_field_key(&mut value, &mut all_selected, &text_keys, kp.detail, u16::from(kp.state), &[])
+                        == FieldKey::Edited
+                    {
                         need_draw = true;
-                    } else {
-                        let shift = (u16::from(kp.state) & 1) != 0;
-                        let sym = pkeys.shifted_keysym(kp.detail, shift);
-                        if (0x20..=0x7e).contains(&sym) {
-                            value.push(sym as u8 as char);
-                            need_draw = true;
-                        }
                     }
                 }
                 Event::MotionNotify(m) if m.event == dlg.win => {
@@ -3049,6 +3147,63 @@ pub fn show_exe_installer_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // `us,ua` keymap rows starting at keycode 38: a/A/Cyrillic_ef, g/G/Cyrillic_ghe,
+    // slash (keycode 40), BackSpace (keycode 41).
+    fn field_keymap() -> TextKeymap {
+        TextKeymap::from_table(
+            38,
+            4,
+            vec![
+                0x61, 0x41, 0x06c6, 0x06e6, //
+                0x67, 0x47, 0x06c7, 0x06e7, //
+                0x2f, 0x3f, 0x2e, 0x2c, //
+                XK_BACKSPACE, XK_BACKSPACE, 0, 0,
+            ],
+        )
+    }
+
+    #[test]
+    fn field_ctrl_a_selects_all_instead_of_typing_a() {
+        let km = field_keymap();
+        let mut buf = String::from("big.bin");
+        let mut all = false;
+        assert_eq!(edit_field_key(&mut buf, &mut all, &km, 38, 1 << 2, &[]), FieldKey::Edited);
+        assert!(all);
+        assert_eq!(buf, "big.bin", "Ctrl+A must not insert a letter");
+        // The next typed key replaces the whole selection.
+        assert_eq!(edit_field_key(&mut buf, &mut all, &km, 39, 0, &[]), FieldKey::Edited);
+        assert_eq!(buf, "g");
+        assert!(!all);
+        // Other Ctrl combos are ignored, never typed.
+        assert_eq!(edit_field_key(&mut buf, &mut all, &km, 39, 1 << 2, &[]), FieldKey::Ignored);
+        assert_eq!(buf, "g");
+        // Ctrl+A then Backspace clears.
+        edit_field_key(&mut buf, &mut all, &km, 38, 1 << 2, &[]);
+        edit_field_key(&mut buf, &mut all, &km, 41, 0, &[]);
+        assert_eq!(buf, "");
+    }
+
+    #[test]
+    fn field_types_active_layout_and_honours_forbidden_chars() {
+        let km = field_keymap();
+        let mut buf = String::new();
+        let mut all = false;
+        for (kc, st) in [(39, 1 << 13), (38, 1 << 13), (39, 0)] {
+            edit_field_key(&mut buf, &mut all, &km, kc, st, &['/']);
+        }
+        assert_eq!(buf, "гфg");
+        assert_eq!(edit_field_key(&mut buf, &mut all, &km, 40, 0, &['/']), FieldKey::Ignored);
+        assert_eq!(buf, "гфg");
+        // Ctrl+A also works while the Ukrainian layout is active.
+        assert_eq!(edit_field_key(&mut buf, &mut all, &km, 38, (1 << 13) | (1 << 2), &[]), FieldKey::Edited);
+        assert!(all);
+        edit_field_key(&mut buf, &mut all, &km, 41, 0, &[]);
+        assert_eq!(buf, "");
+        // Ctrl+A on an empty field selects nothing.
+        edit_field_key(&mut buf, &mut all, &km, 38, 1 << 2, &[]);
+        assert!(!all);
+    }
 
     #[test]
     fn test_recycle_bin_policy_roundtrip_preserves_sibling_keys() {

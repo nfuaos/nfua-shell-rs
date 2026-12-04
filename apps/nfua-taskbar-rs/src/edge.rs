@@ -19,6 +19,7 @@ use x11rb::protocol::xproto::{
     Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt, EventMask, Window,
 };
 use x11rb::rust_connection::RustConnection;
+use nfua_common_rs::scrollbar::clamp_len;
 
 use crate::config::BarEdge;
 
@@ -707,7 +708,8 @@ impl HardEdgeGuard {
                                 // Exact pointer row where the window's bottom meets the taskbar (+1
                                 // so pointer stops at y - 1 with 0 px overlap — glued flush!).
                                 // Keep the smallest "down" reading, or take exact when pointer stood still.
-                                let target_y = (vpy - over + 1).clamp(v_mon_top + 1, v_top + 1);
+                                // clamp_len: a stale bar rect above the monitor top (hot-unplug) must never panic.
+                                let target_y = clamp_len(vpy - over + 1, v_mon_top + 1, v_top + 1);
                                 let last = d.last_py;
                                 d.last_py = Some(vpy);
                                 let cur_ptr = conn
@@ -744,7 +746,7 @@ impl HardEdgeGuard {
                                 }
                                 // Top/opposite screen edge barrier (catches fast upward flicks on CSD Chrome!)
                                 if d.moves && edge == BarEdge::Bottom {
-                                    let ty = (vpy + under).clamp(v_mon_top, v_top);
+                                    let ty = clamp_len(vpy + under, v_mon_top, v_top);
                                     if d.ty != Some(ty) {
                                         if let Some(old_tb) = d.tbarrier.take() {
                                             old_tb.destroy(conn);

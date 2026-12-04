@@ -980,8 +980,11 @@ fn run_step_streaming(
     let _ = tx.send(ExecEvent::OutputLine(format!("$ {}", argv.join(" "))));
     combined_log.push_str(&format!("$ {}\n", argv.join(" ")));
 
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
+    let Some((exe, rest)) = argv.split_first() else {
+        return Err("Failed to start command: empty command line".to_string());
+    };
+    let mut child = Command::new(exe)
+        .args(rest)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1106,13 +1109,15 @@ pub fn execute_plan_streaming(
         if let Some((exe, args)) = handoff.split_first() {
             let _ = tx.send(ExecEvent::StepStarted(format!("Starting {}...", pl.title)));
             let _ = tx.send(ExecEvent::OutputLine(format!("$ {}", handoff.join(" "))));
-            match Command::new(exe)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
+            // The hand-off uninstaller outlives this step: reap it on a helper thread so it
+            // never lingers as a zombie of the app.
+            match nfua_common_rs::paths::spawn_reaped(
+                Command::new(exe)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null()),
+            ) {
                 Ok(_) => {
                     let _ = tx.send(ExecEvent::Finished(
                         true,
@@ -1406,6 +1411,15 @@ pub fn check_leftovers(ctx: &EnvCtx, kind: &str, flatpak_inst: &str) -> Option<L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_command_line_is_an_error_not_a_panic() {
+        let (tx, _rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut log = String::new();
+        let r = run_step_streaming(&[], &cancel, &tx, &mut log);
+        assert!(r.is_err());
+    }
 
     fn dummy_plan(kind: &str, main: Vec<&str>) -> Plan {
         Plan {

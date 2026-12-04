@@ -392,7 +392,27 @@ pub fn write_atomic_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
 /// Write a new snip file `<prefix>_YYYYMMDD_HHMMSS_N.png` into `dir`, where `N` counts up
 /// monotonically through the day (matching Python `write_new_file` 1:1) using exclusive
 /// creation so concurrent snips never collide or leave truncated files.
+/// Make a `file_prefix` setting safe as a single file-name part: path separators, NUL,
+/// control characters and a leading dot (hidden file / `..` traversal) are replaced so a
+/// snip can never be written outside `save_dir`. Empty -> `Snip`.
+pub fn sanitize_file_prefix(prefix: &str) -> String {
+    let mut out: String = prefix
+        .chars()
+        .map(|c| if c == '/' || c == '\\' || c.is_control() { '_' } else { c })
+        .collect();
+    while out.starts_with('.') {
+        out.replace_range(..1, "_");
+    }
+    if out.trim().is_empty() {
+        "Snip".into()
+    } else {
+        out
+    }
+}
+
 pub fn write_new_snip_file(dir: &Path, prefix: &str, png: &[u8]) -> Result<PathBuf, String> {
+    let prefix = sanitize_file_prefix(prefix);
+    let prefix = prefix.as_str();
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -634,15 +654,17 @@ pub fn do_full_shot(
 
 /// Strip agent/harness variables before spawning desktop helper applications (`nfua-paint`, file manager).
 pub fn clean_launch_env() -> Vec<(String, String)> {
-    env::vars()
-        .filter(|(k, _)| {
-            !k.starts_with("CLAUDE")
-                && !k.starts_with("ANTIGRAVITY_")
-                && !k.starts_with("AGY_")
-                && !k.starts_with("SNIP_READY_FILE")
-                && !k.starts_with("SNIP_LAUNCHER")
-        })
-        .collect()
+    env::vars().filter(|(k, _)| !is_agent_env_key(k)).collect()
+}
+
+/// Variables that must never leak from an agent/harness session or a launcher into the
+/// daemon or the apps it starts (same built-in prefixes as `paths::in_automation`).
+pub fn is_agent_env_key(k: &str) -> bool {
+    k.starts_with("CLAUDE")
+        || k.starts_with("ANTIGRAVITY_")
+        || k.starts_with("AGY_")
+        || k == "SNIP_READY_FILE"
+        || k == "SNIP_LAUNCHER"
 }
 
 /// Find a command on `$PATH`.
@@ -867,19 +889,28 @@ pub fn run_ocr(bgra: &[u8], w: u32, h: u32, langs_setting: &str) -> OcrOutcome {
         Err(e) => return OcrOutcome::Failed(e.to_string()),
     };
 
+    // Drain stdout on its own thread: a screen full of text can exceed the 64 KiB pipe
+    // buffer, and tesseract would then block on write forever while we wait for it to exit
+    // (the OCR would always end as "timed out" with the text lost).
+    let reader = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(&png_bytes);
     }
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut reader = reader;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
-                let mut stdout = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    use std::io::Read;
-                    let _ = out.read_to_string(&mut stdout);
-                }
+                let raw = reader.take().and_then(|h| h.join().ok()).unwrap_or_default();
+                let stdout = String::from_utf8_lossy(&raw);
                 let mut lines: Vec<&str> = stdout.lines().map(|l| l.trim_end()).collect();
                 while lines.last().is_some_and(|l| l.is_empty()) {
                     lines.pop();
@@ -894,6 +925,9 @@ pub fn run_ocr(bgra: &[u8], w: u32, h: u32, langs_setting: &str) -> OcrOutcome {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = reader.take() {
+                        let _ = h.join(); // pipe closed by the kill: returns at once
+                    }
                     return OcrOutcome::TimedOut;
                 }
                 std::thread::sleep(Duration::from_millis(15));
@@ -901,6 +935,9 @@ pub fn run_ocr(bgra: &[u8], w: u32, h: u32, langs_setting: &str) -> OcrOutcome {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = reader.take() {
+                    let _ = h.join();
+                }
                 return OcrOutcome::Failed(e.to_string());
             }
         }

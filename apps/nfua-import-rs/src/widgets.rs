@@ -814,7 +814,7 @@ impl TextInput {
         );
 
         if focused && !self.select_all {
-            let cx = (r.x + pad_x + caret_px - scroll_x).clamp(r.x + pad_x, clip_x);
+            let cx = caret_x(r.x + pad_x, caret_px - scroll_x, clip_x);
             let cy = r.y + (r.h - lh) / 2;
             surf.fill_rect(
                 cx,
@@ -827,28 +827,8 @@ impl TextInput {
     }
 }
 
-pub fn keysym_to_char(ks: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&ks) {
-        return char::from_u32(ks);
-    }
-    if (0x00a0..=0x00ff).contains(&ks) {
-        return char::from_u32(ks);
-    }
-    // Unicode keysym encoding (0x01000000 | codepoint)
-    if (ks & 0xff00_0000) == 0x0100_0000 {
-        let cp = ks & 0x00ff_ffff;
-        if cp >= 0x20 {
-            return char::from_u32(cp);
-        }
-    }
-    // Numpad digits / symbols
-    match ks {
-        0xffb0..=0xffb9 => char::from_u32(b'0' as u32 + (ks - 0xffb0)),
-        0xffae => Some('.'),
-        0xffab => Some('+'),
-        0xffad => Some('-'),
-        0xffaa => Some('*'),
-        0xffaf => Some('/'),
-        _ => None,
-    }
+/// Caret x inside a text field whose text starts at `left` and is clipped at `clip_x`.
+/// On a field narrower than its padding `clip_x < left`; plain `clamp` would panic there.
+pub(crate) fn caret_x(left: i32, caret_offset: i32, clip_x: i32) -> i32 {
+    (left + caret_offset).clamp(left, clip_x.max(left))
 }

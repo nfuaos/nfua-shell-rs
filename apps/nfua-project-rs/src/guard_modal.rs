@@ -7,7 +7,10 @@
 //!   previous NVIDIA MetaMode or `xrandr` layout snapshot.
 
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use nfua_common_rs::ipc::LineServer;
 
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
@@ -29,6 +32,7 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::CURRENT_TIME;
 
+use crate::keymap::LayoutKeys;
 use crate::render::HitRect;
 use crate::topology::{revert_display, RevertPayload};
 
@@ -36,9 +40,7 @@ const MODAL_W: i32 = 456;
 const MODAL_H: i32 = 204;
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_LOWER_K: u32 = 0x006b;
-const XK_UPPER_K: u32 = 0x004b;
 const XK_LOWER_R: u32 = 0x0072;
-const XK_UPPER_R: u32 = 0x0052;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardDecision {
@@ -262,6 +264,37 @@ pub fn render_guard_modal(
     }
 }
 
+/// Reply to an IPC line while the modal owns the event loop: answer at once instead of
+/// letting `--status` / `--show` callers hit their 2 s timeout during the countdown.
+pub fn busy_ipc_reply(line: &str) -> String {
+    let verb = line.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+    match verb.as_str() {
+        "PING" => "PONG".into(),
+        "STATUS" => serde_json::json!({
+            "running": true,
+            "pid": std::process::id(),
+            "visible": false,
+            "busy": true,
+            "guard": true,
+            "last": "guard",
+        })
+        .to_string(),
+        _ => "ERR busy: confirming a display change".into(),
+    }
+}
+
+/// Milliseconds until the countdown's shown second changes (at most 1 s, at least 1 ms), so
+/// the modal wakes once per second instead of ten times.
+pub fn ms_to_next_tick(rem: Duration) -> i32 {
+    if rem.is_zero() {
+        return 1;
+    }
+    // The label shows `ceil(rem)`; it changes right after `rem` crosses a whole second.
+    let ns = rem.subsec_nanos();
+    let ms = if ns == 0 { 1000 } else { ns / 1_000_000 + 1 };
+    ms.clamp(1, 1000) as i32
+}
+
 fn center_modal_rect(conn: &RustConnection, screen_num: usize, scale: f32) -> (i32, i32, u32, u32) {
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
@@ -326,12 +359,15 @@ pub fn run_keep_or_revert_modal(
     screen_num: usize,
     scale: f32,
     pkeys: &PhysicalKeys,
+    lkeys: &LayoutKeys,
     text_engine: &mut Option<TextEngine>,
     cursors: &mut CursorManager,
     theme: &ThemeSnapshot,
     summary: &str,
     revert: &RevertPayload,
     timeout_secs: u64,
+    stop: &AtomicBool,
+    mut server: Option<&mut LineServer>,
 ) -> (GuardDecision, Option<String>) {
     let total_secs = timeout_secs.max(1);
     let total_dur = Duration::from_secs(total_secs);
@@ -415,6 +451,11 @@ pub fn run_keep_or_revert_modal(
 
     while decision.is_none() {
         let now = Instant::now();
+        if stop.load(Ordering::SeqCst) {
+            // SIGTERM / SIGINT during the countdown: restore the old layout before exiting.
+            decision = Some(GuardDecision::Reverted);
+            break;
+        }
         if now >= deadline {
             decision = Some(GuardDecision::TimedOut);
             break;
@@ -505,9 +546,9 @@ pub fn run_keep_or_revert_modal(
                 }
                 Event::KeyPress(e) => {
                     let ks = pkeys.group0_keysym(e.detail);
-                    if ks == XK_ESCAPE || ks == XK_LOWER_R || ks == XK_UPPER_R {
+                    if ks == XK_ESCAPE || lkeys.is_letter(e.detail, XK_LOWER_R) {
                         decision = Some(GuardDecision::Reverted);
-                    } else if ks == XK_LOWER_K || ks == XK_UPPER_K {
+                    } else if lkeys.is_letter(e.detail, XK_LOWER_K) {
                         decision = Some(GuardDecision::Kept);
                     } else if ks == XK_TAB || ks == XK_LEFT || ks == XK_RIGHT {
                         focused = match focused {
@@ -530,13 +571,30 @@ pub fn run_keep_or_revert_modal(
             break;
         }
 
-        let mut pfd = libc::pollfd {
+        if let Some(srv) = server.as_deref_mut() {
+            let _ = srv.poll_once(|line, _| Some(busy_ipc_reply(line.trim())));
+        }
+
+        let mut pfds = vec![libc::pollfd {
             fd: xfd,
             events: libc::POLLIN,
             revents: 0,
-        };
+        }];
+        if let Some(srv) = server.as_deref() {
+            pfds.push(libc::pollfd {
+                fd: srv.listener_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            pfds.extend(srv.client_fds().into_iter().map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }));
+        }
+        let tick = ms_to_next_tick(deadline.saturating_duration_since(Instant::now()));
         unsafe {
-            libc::poll(&mut pfd, 1, 100);
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, tick);
         }
     }
 
@@ -594,6 +652,41 @@ mod tests {
         assert_eq!(
             hits.hit_test(hits.revert_btn.x + 10, hits.revert_btn.y + 10),
             Some(GuardButton::Revert)
+        );
+    }
+
+    #[test]
+    fn busy_ipc_reply_answers_ping_status_and_refuses_the_rest() {
+        assert_eq!(busy_ipc_reply("PING"), "PONG");
+        let st: serde_json::Value = serde_json::from_str(&busy_ipc_reply("STATUS")).unwrap();
+        assert_eq!(st["busy"], true);
+        assert_eq!(st["guard"], true);
+        assert!(busy_ipc_reply("SHOW").starts_with("ERR busy"));
+        assert!(busy_ipc_reply("").starts_with("ERR busy"));
+        assert!(busy_ipc_reply("\u{0}\u{ffff} garbage").starts_with("ERR busy"));
+    }
+
+    #[test]
+    fn countdown_wakes_once_per_second() {
+        assert_eq!(ms_to_next_tick(Duration::from_millis(14_250)), 251);
+        assert_eq!(ms_to_next_tick(Duration::from_secs(3)), 1000);
+        assert_eq!(ms_to_next_tick(Duration::ZERO), 1);
+        assert_eq!(ms_to_next_tick(Duration::from_micros(10)), 1);
+        assert_eq!(ms_to_next_tick(Duration::from_nanos(999_999_999)), 1000);
+    }
+
+    #[test]
+    fn guard_modal_renders_on_a_tiny_surface_without_panicking() {
+        let mut surf = ShmSurface::new_offscreen(8, 8);
+        let mut eng = TextEngine::new(None).expect("text engine");
+        let th = ThemeSnapshot {
+            apps_mode: ThemeMode::Light,
+            shell_mode: ThemeMode::Light,
+            accent: "not-a-colour".into(),
+            font_smoothing: FontSmoothing::Off,
+        };
+        let _ = render_guard_modal(
+            &mut surf, &mut eng, "", 1, 0, f32::NAN, GuardButton::Keep, None, &th, 1.0,
         );
     }
 }

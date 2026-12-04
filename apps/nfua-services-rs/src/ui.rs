@@ -19,8 +19,8 @@ use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 
 use crate::draw::{
-    draw_ellipsized, fill_circle, fill_round_rect, mix_rgb, scale_px as s, stroke_round_rect,
-    wrap_text,
+    clamp_lines, draw_ellipsized, fill_circle, fill_round_rect, mix_rgb, restore_band, save_band,
+    scale_px as s, stroke_round_rect, wrap_text,
 };
 use crate::icons::{Glyph, IconCache};
 use crate::model::Service;
@@ -385,21 +385,26 @@ pub fn visible_services<'a>(all: &'a [Service], ui: &UiState) -> Vec<&'a Service
                 .to_ascii_lowercase()
                 .cmp(&b.startup_base().to_ascii_lowercase()),
         };
-        let ord = if ord == std::cmp::Ordering::Equal {
+        // Only the clicked column flips with the sort direction; ties always fall back to
+        // display name A→Z (then unit name), so a descending Status sort still lists the
+        // running services alphabetically instead of Z→A.
+        let ord = if ui.sort_asc { ord } else { ord.reverse() };
+        ord.then_with(|| {
             a.display
                 .to_ascii_lowercase()
                 .cmp(&b.display.to_ascii_lowercase())
                 .then_with(|| a.name.cmp(&b.name))
-        } else {
-            ord
-        };
-        if ui.sort_asc {
-            ord
-        } else {
-            ord.reverse()
-        }
+        })
     });
     rows
+}
+
+/// The selected service, but only while it is visible under the current filters / search.
+/// A selection hidden by a filter must not drive the inspector, Enter, Ctrl+C or the action
+/// buttons: they would act on a row the user cannot see.
+pub fn visible_selection<'a>(all: &'a [Service], ui: &UiState) -> Option<&'a Service> {
+    let id = ui.selected_id.as_deref()?;
+    visible_services(all, ui).into_iter().find(|sv| sv.id() == id)
 }
 
 fn status_visuals(svc: &Service, pal: &Palette) -> (&'static str, (u8, u8, u8), (u8, u8, u8), (u8, u8, u8)) {
@@ -528,12 +533,7 @@ pub fn render_main_window(
     let selected_svc: Option<&Service> = ui
         .selected_id
         .as_deref()
-        .and_then(|id| {
-            rows.iter()
-                .copied()
-                .find(|sv| sv.id() == id)
-                .or_else(|| services.iter().find(|sv| sv.id() == id))
-        });
+        .and_then(|id| rows.iter().copied().find(|sv| sv.id() == id));
 
     let pad = s(14, scale);
     let top_bar_h = if ui.embedded { s(44, scale) } else { s(92, scale) };
@@ -1240,6 +1240,11 @@ pub fn render_main_window(
         let vis_rows = (vp_h / row_h + 2) as usize;
         let accent_bar_w = s(3, scale).max(3);
         let ico12 = s(12, scale);
+        // Rows cut by the viewport edge are painted whole, then the header above and the
+        // card edge below are put back, so a half-scrolled row shows clipped content instead
+        // of an empty strip.
+        let band_above = save_band(surf, tbl_x, vp_y - row_h, tbl_w, row_h);
+        let band_below = save_band(surf, tbl_x, vp_y + vp_h, tbl_w, row_h);
 
         for idx in first_row..(first_row + vis_rows).min(rows.len()) {
             let sv = rows[idx];
@@ -1265,11 +1270,6 @@ pub fn render_main_window(
             // Bottom subtle row hairline
             if ry + row_h - b1 >= vp_y && ry + row_h <= vp_y + vp_h {
                 surf.fill_rect(vp_x + s(10, scale), ry + row_h - b1, vp_w - s(20, scale), b1, row_sep);
-            }
-
-            // Only paint row contents if the row's center is inside the viewport
-            if ry < vp_y - s(6, scale) || ry + row_h > vp_y + vp_h + s(6, scale) {
-                continue;
             }
 
             let mut rx = vp_x;
@@ -1388,6 +1388,12 @@ pub fn render_main_window(
                 );
             }
         }
+        if let Some(b) = band_above {
+            restore_band(surf, &b);
+        }
+        if let Some(b) = band_below {
+            restore_band(surf, &b);
+        }
     }
 
     // Slim rounded vertical scrollbar
@@ -1450,8 +1456,11 @@ pub fn render_main_window(
             let al = sv.allowed();
 
             // 1. Service Display Title (bold 14.5 lpx, max 2 lines)
-            let title_lines = wrap_text(text, &sv.display, iw, 14.5, scale, FontRole::UiBold);
-            for line in title_lines.iter().take(2) {
+            let title_lines = clamp_lines(
+                wrap_text(text, &sv.display, iw, 14.5, scale, FontRole::UiBold),
+                2,
+            );
+            for line in title_lines.iter() {
                 if iy + s(18, scale) > max_y {
                     break;
                 }
@@ -1658,8 +1667,14 @@ pub fn render_main_window(
                 } else {
                     format!("Caution: {}.", sv.protected.as_deref().unwrap_or(""))
                 };
-                let blines = wrap_text(text, &banner_txt, iw - s(30, scale), 10.5, scale, FontRole::UiRegular);
-                let show_b = blines.len().min(2).max(1);
+                // Up to 3 lines when the drawer has room (the full reason of a protected
+                // service used to be cut after 2 lines), else 2 with "…".
+                let max_b = if iy + s(3 * 14 + 12 + 120, scale) < max_y { 3 } else { 2 };
+                let blines = clamp_lines(
+                    wrap_text(text, &banner_txt, iw - s(34, scale), 10.5, scale, FontRole::UiRegular),
+                    max_b,
+                );
+                let show_b = blines.len().clamp(1, max_b);
                 let bh = show_b as i32 * s(14, scale) + s(12, scale);
                 let (bg, bdr, fg, glyph) = if is_blocked {
                     (pal.crimson_bg, pal.crimson_border, pal.crimson, Glyph::Blocked)
@@ -2127,4 +2142,164 @@ pub fn render_main_window(
     }
 
     layout
+}
+
+#[cfg(test)]
+mod qa_regression_tests {
+    use super::*;
+    use crate::icons::IconCache;
+
+    fn svc(scope: Scope, name: &str, display: &str, running: bool) -> Service {
+        let mut s = Service::new(scope, name.to_string());
+        s.display = display.to_string();
+        s.load = "loaded".into();
+        if running {
+            s.active = "active".into();
+            s.sub = "running".into();
+        }
+        s
+    }
+
+    fn names(rows: &[&Service]) -> Vec<String> {
+        rows.iter().map(|s| s.display.clone()).collect()
+    }
+
+    #[test]
+    fn status_sort_descending_keeps_name_tiebreak_ascending() {
+        let all = vec![
+            svc(Scope::System, "b.service", "Bravo", false),
+            svc(Scope::System, "a.service", "Alpha", false),
+            svc(Scope::System, "d.service", "Delta", true),
+            svc(Scope::System, "c.service", "Charlie", true),
+        ];
+        let mut ui = UiState::new(ViewMode::Extended, true, false);
+        ui.sort_col = 0;
+        ui.sort_asc = true;
+        assert_eq!(
+            names(&visible_services(&all, &ui)),
+            ["Charlie", "Delta", "Alpha", "Bravo"]
+        );
+        ui.sort_asc = false;
+        // Stopped first now, but each status group still reads A→Z.
+        assert_eq!(
+            names(&visible_services(&all, &ui)),
+            ["Alpha", "Bravo", "Charlie", "Delta"]
+        );
+        // The name column itself still reverses.
+        ui.sort_col = 1;
+        assert_eq!(
+            names(&visible_services(&all, &ui)),
+            ["Delta", "Charlie", "Bravo", "Alpha"]
+        );
+    }
+
+    #[test]
+    fn selection_hidden_by_filter_or_search_is_not_actionable() {
+        let all = vec![
+            svc(Scope::User, "notes.service", "Notes", true),
+            svc(Scope::System, "cups.service", "CUPS Scheduler", true),
+        ];
+        let mut ui = UiState::new(ViewMode::Extended, true, false);
+        ui.selected_id = Some("user:notes.service".into());
+        assert_eq!(
+            visible_selection(&all, &ui).map(|s| s.name.as_str()),
+            Some("notes.service")
+        );
+        ui.search_query = "cups".into();
+        assert!(visible_selection(&all, &ui).is_none());
+        ui.search_query.clear();
+        ui.scope_filter = ScopeFilter::System;
+        assert!(visible_selection(&all, &ui).is_none());
+        ui.scope_filter = ScopeFilter::All;
+        assert!(visible_selection(&all, &ui).is_some());
+    }
+
+    #[test]
+    fn half_scrolled_rows_are_painted_and_header_is_kept() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return; // no fonts in this environment
+        };
+        let mut icons = IconCache::new();
+        let pal = Palette::for_mode(false, "#0078d7");
+        let all: Vec<Service> = (0..40)
+            .map(|i| svc(Scope::System, &format!("u{i:02}.service"), &format!("Unit {i:02}"), i % 2 == 0))
+            .collect();
+        let mut ui = UiState::new(ViewMode::Extended, false, false);
+        let mut surf = ShmSurface::new_offscreen(1200, 700);
+        let lay0 = render_main_window(&mut surf, &mut text, &mut icons, &pal, 1.0, &mut ui, &all, None);
+        let vp = lay0.table_body_rect;
+        assert!(vp.h > 0);
+        let header_band = |surf: &ShmSurface| {
+            let st = surf.width() as usize * 4;
+            let y0 = (vp.y - ROW_H_LOGICAL).max(0) as usize;
+            surf.pixels()[y0 * st..vp.y as usize * st].to_vec()
+        };
+        let head0 = header_band(&surf);
+
+        // Scroll by half a row: row 0 is cut in half at the top edge.
+        ui.scroll_y = ROW_H_LOGICAL / 2;
+        let lay = render_main_window(&mut surf, &mut text, &mut icons, &pal, 1.0, &mut ui, &all, None);
+        assert_eq!(header_band(&surf), head0, "header must not be overdrawn by the cut row");
+        let (_, r0) = lay.row_rects.iter().find(|(i, _)| *i == 0).copied().expect("row 0 visible");
+        assert!(r0.h > 0 && r0.h < ROW_H_LOGICAL);
+        // The visible half of row 0 must carry content (pill / text), not a blank strip.
+        let st = surf.width() as usize * 4;
+        let mut colors = std::collections::HashSet::new();
+        for y in r0.y..r0.y + r0.h {
+            for x in r0.x..r0.x + r0.w {
+                let o = y as usize * st + x as usize * 4;
+                colors.insert((surf.pixels()[o], surf.pixels()[o + 1], surf.pixels()[o + 2]));
+            }
+        }
+        assert!(colors.len() > 4, "cut row painted blank ({} colors)", colors.len());
+    }
+
+    /// Chaos: tiny / huge-ratio window sizes, empty lists, hostile strings, extreme scroll and
+    /// splitter values must render in Dark and Light at 100 % and 200 % without panicking.
+    #[test]
+    fn chaos_render_never_panics_on_tiny_windows_or_hostile_data() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return; // no fonts in this environment
+        };
+        let mut icons = IconCache::new();
+        let long = "x".repeat(800);
+        let mut hostile = svc(Scope::System, "\u{202e}evil\u{0}.service", &long, true);
+        hostile.description = "tab\there\nnewline\r\n".repeat(50);
+        hostile.protected = Some(format!("{long}/{long}"));
+        hostile.blocks.insert("stop".into(), long.clone());
+        let mut user = svc(Scope::User, "", "", false);
+        user.sub = "\u{fffd}".into();
+        let many: Vec<Service> = (0..300)
+            .map(|i| svc(Scope::System, &format!("u{i}.service"), &format!("Unit {i}"), i % 3 == 0))
+            .collect();
+        let data_sets: [Vec<Service>; 3] = [Vec::new(), vec![hostile, user], many];
+        let sizes = [(1u32, 1u32), (2, 2), (40, 30), (300, 120), (3840, 60), (90, 2160), (1600, 900)];
+        for light in [false, true] {
+            let pal = Palette::for_mode(light, "#0078d7");
+            for scale in [1.0f32, 2.0] {
+                for data in &data_sets {
+                    for (w, h) in sizes {
+                        let mut ui = UiState::new(ViewMode::Extended, true, false);
+                        ui.selected_id = data.first().map(|s| s.id());
+                        ui.scroll_y = i32::MAX / 2;
+                        ui.inspector_w_logical = i32::MAX / 4;
+                        ui.journal.lines = vec![long.clone(); 50];
+                        ui.journal.scroll = i32::MAX / 2;
+                        let mut surf = ShmSurface::new_offscreen(w, h);
+                        let err = Some("Cannot reach the user service manager");
+                        let _ = render_main_window(
+                            &mut surf, &mut text, &mut icons, &pal, scale, &mut ui, data, err,
+                        );
+                        assert!(ui.scroll_y >= 0);
+                        ui.scroll_y = -50;
+                        ui.inspector_w_logical = -10;
+                        let _ = render_main_window(
+                            &mut surf, &mut text, &mut icons, &pal, scale, &mut ui, data, None,
+                        );
+                        assert!(ui.scroll_y >= 0);
+                    }
+                }
+            }
+        }
+    }
 }

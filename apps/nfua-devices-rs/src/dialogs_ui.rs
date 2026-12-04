@@ -31,7 +31,6 @@ use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom;
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
-use std::os::fd::AsRawFd;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -572,39 +571,42 @@ pub fn wrap_lines(
     lines
 }
 
-fn wait_x11_event(conn: &RustConnection, timeout_ms: i32) {
-    let mut pfd = libc::pollfd {
-        fd: conn.stream().as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: valid pollfd slice of length 1.
-    unsafe {
-        libc::poll(&mut pfd, 1, timeout_ms);
+/// Sleep until X input, a quit signal or `timeout_ms` (-1 = no timeout). Returns `true`
+/// when the modal loop must end: SIGTERM / SIGINT / SIGHUP arrived or the X connection
+/// is gone (a dead connection would otherwise spin the loop at full speed).
+#[must_use]
+fn wait_x11_event(conn: &RustConnection, timeout_ms: i32) -> bool {
+    if crate::ui::quit_requested() {
+        return true;
+    }
+    !crate::ui::wait_for_input(conn, &[], timeout_ms) || crate::ui::quit_requested()
+}
+
+/// Non-blocking receive that turns a worker which died without answering into an error,
+/// so the dialog never waits (and polls) forever.
+fn try_recv_or_lost<T>(rx: &mpsc::Receiver<Result<T, String>>) -> Option<Result<T, String>> {
+    match rx.try_recv() {
+        Ok(res) => Some(res),
+        Err(mpsc::TryRecvError::Empty) => None,
+        Err(mpsc::TryRecvError::Disconnected) => Some(Err("The background read stopped unexpectedly.".to_string())),
     }
 }
 
+/// Remaining wait until the next periodic Bluetooth poll (never 0, never negative).
+fn ms_until(period: Duration, elapsed: Duration) -> i32 {
+    (period.saturating_sub(elapsed).as_millis().min(i32::MAX as u128) as i32).max(1)
+}
+
+/// Character for the Add a printer wizard's address / name fields: decoded in the active
+/// layout group (so a Ukrainian layout no longer types the Latin letter of the same key),
+/// then kept only when it is printable ASCII, the only text a print queue address or name
+/// can hold.
 fn keycode_to_ascii(conn: &RustConnection, keycode: u8, state: KeyButMask) -> Option<char> {
-    let setup = conn.setup();
-    let min_kc = setup.min_keycode;
-    let count = setup.max_keycode.saturating_sub(min_kc).saturating_add(1);
-    let reply = conn.get_keyboard_mapping(min_kc, count).ok()?.reply().ok()?;
-    let per = reply.keysyms_per_keycode as usize;
-    if per == 0 || keycode < min_kc {
-        return None;
-    }
-    let base = (keycode - min_kc) as usize * per;
-    let shift = state.contains(KeyButMask::SHIFT);
-    let ks = if shift && per > 1 && reply.keysyms.get(base + 1).copied().unwrap_or(0) != 0 {
-        reply.keysyms[base + 1]
-    } else {
-        *reply.keysyms.get(base)?
-    };
-    if (0x20..=0x7e).contains(&ks) {
-        Some(ks as u8 as char)
-    } else {
-        None
-    }
+    crate::ui::keycode_to_char(conn, keycode, state).filter(ascii_field_char)
+}
+
+fn ascii_field_char(ch: &char) -> bool {
+    ch.is_ascii_graphic() || *ch == ' '
 }
 
 fn spawn_transient_dialog(
@@ -939,8 +941,8 @@ pub fn show_properties_modal(
                 _ => {}
             }
         }
-        if !done {
-            wait_x11_event(conn, 25);
+        if !done && wait_x11_event(conn, -1) {
+            done = true;
         }
     }
 
@@ -1121,8 +1123,8 @@ pub fn show_troubleshoot(
                 _ => {}
             }
         }
-        if !done {
-            wait_x11_event(conn, 25);
+        if !done && wait_x11_event(conn, -1) {
+            done = true;
         }
     }
 
@@ -1539,8 +1541,8 @@ pub fn show_queue(
                 _ => {}
             }
         }
-        if !done {
-            wait_x11_event(conn, 25);
+        if !done && wait_x11_event(conn, -1) {
+            done = true;
         }
     }
 
@@ -1672,7 +1674,7 @@ pub fn show_prefs(
     let mut done = false;
     while !done {
         if !loaded {
-            if let Ok(res) = rx.try_recv() {
+            if let Some(res) = try_recv_or_lost(&rx) {
                 loaded = true;
                 match res {
                     Ok(v) if !v.is_empty() => {
@@ -1785,8 +1787,8 @@ pub fn show_prefs(
                 _ => {}
             }
         }
-        if !done {
-            wait_x11_event(conn, 25);
+        if !done && wait_x11_event(conn, if loaded { -1 } else { 25 }) {
+            done = true;
         }
     }
 
@@ -2079,8 +2081,14 @@ pub fn show_add_device(
                 _ => {}
             }
         }
-        if !done {
-            wait_x11_event(conn, 40);
+        // Sleep until the next 1 s Bluetooth poll only while it runs; otherwise until input.
+        let t = if bt_state_code == "on" && !working {
+            ms_until(Duration::from_secs(1), last_poll.elapsed())
+        } else {
+            -1
+        };
+        if !done && wait_x11_event(conn, t) {
+            done = true;
         }
     }
 
@@ -2344,7 +2352,7 @@ pub fn show_add_printer(
     let mut done = false;
     while !done {
         if !loaded {
-            if let Ok(res) = rx.try_recv() {
+            if let Some(res) = try_recv_or_lost(&rx) {
                 loaded = true;
                 match res {
                     Ok(raw) => {
@@ -2493,8 +2501,8 @@ pub fn show_add_printer(
                 _ => {}
             }
         }
-        if !done {
-            wait_x11_event(conn, 25);
+        if !done && wait_x11_event(conn, if loaded { -1 } else { 25 }) {
+            done = true;
         }
     }
 
@@ -2504,4 +2512,41 @@ pub fn show_add_printer(
     let _ = conn.flush();
     repaint_parent();
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ms_until, try_recv_or_lost};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn dead_worker_ends_the_wait_instead_of_polling_forever() {
+        let (tx, rx) = mpsc::channel::<Result<u8, String>>();
+        assert!(try_recv_or_lost(&rx).is_none());
+        tx.send(Ok(7)).unwrap();
+        assert_eq!(try_recv_or_lost(&rx), Some(Ok(7)));
+        drop(tx);
+        assert!(matches!(try_recv_or_lost(&rx), Some(Err(_))));
+    }
+
+    #[test]
+    fn bt_poll_wait_is_never_zero_or_negative() {
+        let sec = Duration::from_secs(1);
+        assert_eq!(ms_until(sec, Duration::ZERO), 1000);
+        assert_eq!(ms_until(sec, Duration::from_millis(400)), 600);
+        assert_eq!(ms_until(sec, Duration::from_secs(5)), 1);
+    }
+
+    use super::*;
+
+    #[test]
+    fn printer_fields_keep_ascii_and_drop_cyrillic() {
+        for ch in ['a', 'Z', '0', ':', '/', '.', '_', '-', ' '] {
+            assert!(ascii_field_char(&ch), "{ch:?}");
+        }
+        for ch in ['в', 'ї', 'Ґ', '№', '\t'] {
+            assert!(!ascii_field_char(&ch), "{ch:?}");
+        }
+    }
 }

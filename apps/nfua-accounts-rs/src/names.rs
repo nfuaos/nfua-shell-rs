@@ -86,16 +86,14 @@ fn ua_map(ch: char, word_start: bool) -> Option<&'static str> {
         'щ' => "shch",
         'ю' => "iu",
         'я' => "ia",
-        'ь' | '\'' | '’' | 'ʼ' | 'ъ' => "",
-        'ё' => "e",
-        'ы' => "y",
-        'э' => "e",
+        'ь' | '\'' | '’' | 'ʼ' => "",
         _ => return None,
     };
     Some(mapped)
 }
 
-/// Ukrainian national transliteration (2010 table) with extra Cyrillic letters.
+/// Ukrainian national transliteration (2010 table). Only the Ukrainian alphabet is mapped;
+/// any other letter passes through and is then dropped by [`login_from`]'s ASCII filter.
 pub fn transliterate(text: &str) -> String {
     let chars: Vec<char> = text.to_lowercase().chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -250,6 +248,38 @@ mod tests {
         assert_eq!(login_from("Олена Петренко", &[]), "olena");
         assert_eq!(login_from("Олена", &["olena".into()]), "olena2");
         assert_eq!(login_from("Admin", &[]), "admin1");
+    }
+
+    #[test]
+    fn test_only_the_ukrainian_alphabet_is_mapped() {
+        for ch in ['\u{451}', '\u{44b}', '\u{44d}', '\u{44a}'] {
+            assert_eq!(ua_map(ch, false), None, "{ch}");
+            assert_eq!(ua_map(ch, true), None, "{ch}");
+        }
+        // Unmapped letters never leak into a sign-in name; an all-unmapped name falls back.
+        assert_eq!(login_from("\u{44d}\u{44a}", &[]), "user");
+        assert_eq!(login_from("", &[]), "user");
+        assert_eq!(login_from("   ", &[]), "user");
+        assert_eq!(login_from("Ґанна", &[]), "ganna");
+    }
+
+    #[test]
+    fn test_login_from_never_panics_on_long_or_odd_input() {
+        let long = "Я".repeat(10_000);
+        let base = login_from(&long, &[]);
+        assert_eq!(base.len(), MAX_LEN);
+        let mut taken = vec![base.clone()];
+        for _ in 0..12 {
+            let next = login_from(&long, &taken);
+            assert!(!taken.contains(&next));
+            taken.push(next);
+        }
+        let name = login_from(&long, &taken);
+        assert!(name.len() <= MAX_LEN, "{name}");
+        assert!(is_valid_unix_name(&name), "{name}");
+        assert!(!taken.contains(&name));
+        let odd = login_from("\u{0}\u{202e}<script>/../..", &[]);
+        assert!(is_valid_unix_name(&odd), "{odd}");
     }
 
     #[test]

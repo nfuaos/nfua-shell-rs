@@ -488,6 +488,39 @@ impl Drop for PopupMenuGuard<'_> {
     }
 }
 
+/// `true` when `ev` is the release of `button` (the trailing half of a click).
+pub fn is_release_of(ev: &Event, button: u8) -> bool {
+    matches!(ev, Event::ButtonRelease(r) if r.detail == button)
+}
+
+/// Drain events until the `ButtonRelease` of `button` arrives (or `timeout` passes), while the
+/// caller still holds its pointer grab. Returns `true` if the release was swallowed.
+/// Call right before ungrabbing / unmapping a popup that closed on a `ButtonPress`.
+pub fn swallow_button_release(conn: &RustConnection, button: u8, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let fd = conn.stream().as_raw_fd();
+    loop {
+        match conn.poll_for_event() {
+            Ok(Some(ev)) => {
+                if is_release_of(&ev, button) {
+                    return true;
+                }
+            }
+            Ok(None) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                unsafe {
+                    libc::poll(&mut pfd, 1, (left.as_millis() as i32).clamp(1, 50));
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Show a modal X11 override-redirect context menu at root `(root_x, root_y)` with RAII grab
 /// guards (unconditionally ungrabbed on Esc, click-outside, selection, timeout, or Drop!).
 /// Returns `Some(action_id)` if an item was chosen, `None` if dismissed.
@@ -868,6 +901,7 @@ pub fn show_menubar_menu_with_tick<'a>(
     let tick_interval = Duration::from_millis(100);
     let mut last_tick = Instant::now();
     let x11_fd = conn.stream().as_raw_fd();
+    let mut pending_release: Option<u8> = None;
 
     'modal: loop {
         if let Some(limit) = max_wait {
@@ -953,6 +987,8 @@ pub fn show_menubar_menu_with_tick<'a>(
                 Event::ButtonPress(e) => {
                     let rx = e.root_x as i32;
                     let ry = e.root_y as i32;
+                    // Whatever this press does (pick / dismiss), its release must stay ours.
+                    pending_release = Some(e.detail);
                     if let Some((_, _, ref sitems, ref sgeom, sx, sy, _)) = sub_popup {
                         if rx >= sx && rx < sx + sgeom.width as i32 && ry >= sy && ry < sy + sgeom.height as i32 {
                             if let Some(i) = hit_row(ry - sy, sgeom) {
@@ -1116,6 +1152,15 @@ pub fn show_menubar_menu_with_tick<'a>(
         }
     }
 
+    // Click-through guard: if the menu closed on a ButtonPress (item picked or outside click),
+    // eat its trailing ButtonRelease while the pointer grab is still ours, so it never reaches
+    // (and activates) the control under the pointer in the parent window.
+    if let (Some(button), true) = (pending_release, _ptr_grab.is_some()) {
+        swallow_button_release(conn, button, Duration::from_millis(400));
+    }
+    drop(_ptr_grab);
+    drop(_kbd_grab);
+
     // Explicitly tear down submenu + main popup BEFORE returning and immediately restore host window!
     drop(sub_popup);
     drop(popup);
@@ -1135,6 +1180,18 @@ pub fn show_menubar_menu_with_tick<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_trailing_release_detection() {
+        use x11rb::protocol::xproto::{ButtonPressEvent, ButtonReleaseEvent};
+        let rel1 = Event::ButtonRelease(ButtonReleaseEvent { detail: 1, ..Default::default() });
+        let rel3 = Event::ButtonRelease(ButtonReleaseEvent { detail: 3, ..Default::default() });
+        let press1 = Event::ButtonPress(ButtonPressEvent { detail: 1, ..Default::default() });
+        assert!(is_release_of(&rel1, 1));
+        assert!(!is_release_of(&rel3, 1), "other button's release is not the trailing one");
+        assert!(!is_release_of(&press1, 1), "a press is never the trailing release");
+        assert!(is_release_of(&rel3, 3));
+    }
 
     #[test]
     fn test_menu_builder_and_selectability() {

@@ -166,13 +166,31 @@ pub fn launch_external(argv: &[&str]) -> bool {
     let Some(exe) = find_in_path(argv[0]) else {
         return false;
     };
-    Command::new(exe)
+    match Command::new(exe)
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .is_ok()
+    {
+        Ok(child) => {
+            reap_in_background(child);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Wait for a detached child on a short-lived thread so it never lingers as a zombie while
+/// the Fonts folder keeps running.
+fn reap_in_background(mut child: std::process::Child) {
+    let spawned = std::thread::Builder::new()
+        .name("reap-child".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    // Thread creation failed: the child is reaped by init once this process exits.
+    let _ = spawned;
 }
 
 pub fn run_external_cmd(argv: &[&str]) -> Option<(i32, String, String)> {
@@ -364,5 +382,49 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A launched helper (Character Map, …) is reaped once it exits instead of staying a zombie.
+    #[test]
+    fn launched_child_is_reaped() {
+        let child = Command::new("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn true");
+        let pid = child.id();
+        reap_in_background(child);
+        let stat = format!("/proc/{pid}/stat");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            // Gone, or reused by an unrelated live process: either way no zombie of ours.
+            let zombie = fs::read_to_string(&stat)
+                .ok()
+                .and_then(|s| s.rsplit_once(") ").map(|(_, r)| r.starts_with('Z')))
+                .unwrap_or(false);
+            if !zombie && !Path::new(&stat).exists() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "child {pid} left as a zombie");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn decode_file_uri_survives_malformed_input() {
+        for raw in ["file://", "file://%", "file:///%4", "file:///%zz", "file://host", "file:///a%2", "%%%"] {
+            let _ = decode_file_uri(raw);
+        }
+        assert_eq!(decode_file_uri("file:///a%2"), PathBuf::from("/a%2"));
+        assert_eq!(decode_file_uri("file:///%zz"), PathBuf::from("/%zz"));
+        // Invalid UTF-8 bytes stay raw path bytes instead of panicking.
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(decode_file_uri("file:///f%ff.ttf").as_os_str().as_bytes(), b"/f\xff.ttf");
     }
 }

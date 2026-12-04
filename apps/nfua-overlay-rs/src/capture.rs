@@ -14,6 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +27,56 @@ use crate::replay::{self, RecorderProcess, ReplayConfig};
 use crate::settings::{self, BenchSettings, OverlaySettings};
 
 pub const MIC_NODE: &str = "nfua-overlay-mic";
+
+/// Longest game folder / file-name prefix in chars (a file name must stay under 255 bytes).
+const GAME_NAME_MAX: usize = 64;
+
+/// Turn a window class (or any caller-given game name) into one safe path component:
+/// separators, control and reserved characters become `_`, leading dots are dropped so
+/// `.` / `..` can never climb out of the clips folder, and the length is capped.
+pub fn safe_game_name(raw: &str) -> String {
+    let mapped: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = mapped.trim().trim_start_matches('.').trim();
+    let capped: String = trimmed.chars().take(GAME_NAME_MAX).collect();
+    let capped = capped.trim_end();
+    if capped.is_empty() {
+        "Desktop".to_string()
+    } else {
+        capped.to_string()
+    }
+}
+
+/// A duration in seconds from an env test hook; garbage, `nan` and `inf` fall back to
+/// `default` (`Duration::from_secs_f64` panics on NaN, and `NaN.clamp()` stays NaN).
+fn env_secs(name: &str, default: f64, lo: f64, hi: f64) -> f64 {
+    secs_or(env::var(name).ok().as_deref(), default, lo, hi)
+}
+
+fn secs_or(raw: Option<&str>, default: f64, lo: f64, hi: f64) -> f64 {
+    raw.and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+        .clamp(lo, hi)
+}
+
+struct InflightGuard(Arc<AtomicUsize>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Events emitted asynchronously by background capture/screenshot threads for the UI loop.
 #[derive(Debug, Clone)]
@@ -551,11 +602,7 @@ impl GsrBackend {
         } else {
             1.5f64
         };
-        let settle_secs = env::var("NFUA_OVERLAY_GSR_SETTLE")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(default_settle)
-            .clamp(0.05, 5.0);
+        let settle_secs = env_secs("NFUA_OVERLAY_GSR_SETTLE", default_settle, 0.05, 5.0);
         let proc = RecorderProcess::spawn(
             exe,
             &argv,
@@ -587,11 +634,7 @@ impl GsrBackend {
         if !self.proc.signal(libc::SIGRTMIN()) {
             return false;
         }
-        let confirm_secs = env::var("NFUA_OVERLAY_GSR_CONFIRM")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(3.0)
-            .clamp(0.3, 15.0);
+        let confirm_secs = env_secs("NFUA_OVERLAY_GSR_CONFIRM", 3.0, 0.3, 15.0);
         self.proc
             .wait_recording(want, Duration::from_secs_f64(confirm_secs))
     }
@@ -746,6 +789,9 @@ pub struct CaptureController {
     stop_when_idle: bool,
     seq: i64,
     events: Arc<Mutex<VecDeque<CaptureEvent>>>,
+    /// Screenshot worker threads still running. They report through `events`, which has no
+    /// wake-up fd, so the daemon loop must keep a finite poll timeout until they are done.
+    shots_inflight: Arc<AtomicUsize>,
 }
 
 impl CaptureController {
@@ -766,14 +812,28 @@ impl CaptureController {
             stop_when_idle: false,
             seq: 0,
             events: Arc::new(Mutex::new(VecDeque::new())),
+            shots_inflight: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     pub fn is_busy(&self) -> bool {
-        self.recording || self.replay_on || self.backend.is_some() || !self.pending.is_empty()
+        self.recording
+            || self.replay_on
+            || self.backend.is_some()
+            || !self.pending.is_empty()
+            || self.has_async_work()
+    }
+
+    /// A screenshot thread is still running or left an event for the UI loop. The thread
+    /// pushes its event before it drops its in-flight count, so checking both never misses one.
+    pub fn has_async_work(&self) -> bool {
+        self.shots_inflight.load(Ordering::Acquire) > 0
+            || self.events.lock().map(|q| !q.is_empty()).unwrap_or(false)
     }
 
     fn clip_path(cfg: &OverlaySettings, game: &str, kind: &str) -> PathBuf {
+        let game = safe_game_name(game);
+        let game = game.as_str();
         let stamp = local_stamp();
         if kind == "replay" {
             let name = format!("{game} {stamp} replay.{}", cfg.replay.container);
@@ -1176,14 +1236,18 @@ impl CaptureController {
         let Some(cmd) = snip_binary() else {
             return Err("Snip is not installed".to_string());
         };
-        let game_name = if game.is_empty() { "Desktop" } else { game }.to_string();
+        let game_name = safe_game_name(game);
         let folder = settings::clips_root(cfg)
             .join(&game_name)
             .join("Screenshots");
         let out_path = unique_path(&folder.join(format!("{game_name} {}.png", local_stamp())));
         let events = Arc::clone(&self.events);
+        let inflight = Arc::clone(&self.shots_inflight);
+        inflight.fetch_add(1, Ordering::AcqRel);
 
         thread::spawn(move || {
+            // Dropped after the event is queued, also on every early return.
+            let _inflight = InflightGuard(inflight);
             // Wait 150ms so the overlay panel is completely unmapped before capture.
             thread::sleep(Duration::from_millis(150));
             let supports_full = Command::new(&cmd)
@@ -1551,5 +1615,73 @@ pub fn toggle_bench_state(bench_cfg: &BenchSettings, game: &str) -> (bool, Strin
         }
         let _ = fs::write(&p, st.to_string());
         (true, label)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_safe_game_name_never_leaves_the_clips_folder() {
+        for bad in ["..", ".", "...", " .. ", "../..", "/", "", "   ", "\n\t"] {
+            let n = safe_game_name(bad);
+            assert!(!n.contains('/') && !n.starts_with('.'), "{bad:?} -> {n:?}");
+            assert!(n != ".." && n != ".", "{bad:?} -> {n:?}");
+            let joined = Path::new("/clips").join(&n);
+            assert_eq!(joined.parent(), Some(Path::new("/clips")), "{bad:?} -> {n:?}");
+        }
+        assert_eq!(safe_game_name(""), "Desktop");
+        assert_eq!(safe_game_name(".."), "Desktop");
+        assert_eq!(safe_game_name("../etc"), "_etc");
+        assert_eq!(safe_game_name(".hidden"), "hidden");
+        assert_eq!(safe_game_name("a/b\\c:d"), "a_b_c_d");
+        assert_eq!(safe_game_name("line\nbreak"), "line_break");
+        assert_eq!(safe_game_name("  Steam  "), "Steam");
+        assert_eq!(safe_game_name("Гра 2"), "Гра 2");
+    }
+
+    #[test]
+    fn test_safe_game_name_caps_length_on_char_boundary() {
+        let long = "ї".repeat(500);
+        let n = safe_game_name(&long);
+        assert_eq!(n.chars().count(), GAME_NAME_MAX);
+        // `<name> <stamp> replay.mkv` must stay a valid file name (< 255 bytes).
+        assert!(n.len() + 40 < 255);
+    }
+
+    #[test]
+    fn test_env_secs_rejects_nan_inf_and_garbage() {
+        assert_eq!(secs_or(Some("nan"), 1.5, 0.05, 5.0), 1.5);
+        assert_eq!(secs_or(Some("NaN"), 3.0, 0.3, 15.0), 3.0);
+        assert_eq!(secs_or(Some("inf"), 1.5, 0.05, 5.0), 1.5);
+        assert_eq!(secs_or(Some("-inf"), 1.5, 0.05, 5.0), 1.5);
+        assert_eq!(secs_or(Some("abc"), 1.5, 0.05, 5.0), 1.5);
+        assert_eq!(secs_or(None, 1.5, 0.05, 5.0), 1.5);
+        assert_eq!(secs_or(Some(" 99 "), 1.5, 0.05, 5.0), 5.0);
+        assert_eq!(secs_or(Some("-1"), 1.5, 0.05, 5.0), 0.05);
+        // Every result is safe for `Duration::from_secs_f64`.
+        for raw in ["nan", "inf", "1e308", "-0", ""] {
+            let _ = Duration::from_secs_f64(secs_or(Some(raw), 1.0, 0.05, 5.0));
+        }
+    }
+
+    #[test]
+    fn test_pending_screenshot_event_keeps_loop_busy() {
+        let ctl = CaptureController::new();
+        assert!(!ctl.has_async_work());
+        ctl.shots_inflight.fetch_add(1, Ordering::AcqRel);
+        assert!(ctl.is_busy(), "a running screenshot thread needs a finite poll timeout");
+        {
+            let _g = InflightGuard(Arc::clone(&ctl.shots_inflight));
+            ctl.events
+                .lock()
+                .unwrap()
+                .push_back(CaptureEvent::ScreenshotSaved { path: "x.png".into() });
+        }
+        assert_eq!(ctl.shots_inflight.load(Ordering::Acquire), 0);
+        assert!(ctl.is_busy(), "a queued event must still wake the loop");
+        ctl.events.lock().unwrap().clear();
+        assert!(!ctl.has_async_work());
     }
 }

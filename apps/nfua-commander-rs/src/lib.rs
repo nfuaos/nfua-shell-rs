@@ -15,6 +15,7 @@ mod dialogs_tools;
 mod fonts;
 mod fs_model;
 mod icons;
+mod keytext;
 mod menus;
 mod settings;
 mod tools;
@@ -26,7 +27,7 @@ use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
-use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering as AtomicOrdering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,7 @@ use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem, MenuOutcome,
 };
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, LineServer};
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN,
@@ -77,6 +79,89 @@ const XK_KP_ENTER: u32 = 0xff8d;
 const XK_KP_MULTIPLY: u32 = 0xffaa;
 const XK_KP_ADD: u32 = 0xffab;
 const XK_KP_SUBTRACT: u32 = 0xffad;
+
+/// Re-read interval of the theme / smoothing / region files when inotify is unavailable.
+const LOOK_POLL_FALLBACK: Duration = Duration::from_millis(1200);
+/// Progress / busy-cursor refresh while a file operation or a slow folder load runs.
+const BUSY_POLL_MS: i32 = 25;
+
+/// Set by SIGTERM / SIGINT while the main loop sleeps in `poll(2)`.
+static QUIT_SIGNAL: AtomicBool = AtomicBool::new(false);
+/// True only while the main loop sleeps; a signal outside it (a modal dialog is open, or a
+/// frame is being drawn) keeps the default "terminate now" behaviour.
+static IN_IDLE_WAIT: AtomicBool = AtomicBool::new(false);
+static SIG_WAKE_RX: AtomicI32 = AtomicI32::new(-1);
+static SIG_WAKE_TX: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_quit_signal(sig: libc::c_int) {
+    if !IN_IDLE_WAIT.load(AtomicOrdering::SeqCst) {
+        // SAFETY: signal(2) and raise(3) are async-signal-safe.
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+        return;
+    }
+    QUIT_SIGNAL.store(true, AtomicOrdering::SeqCst);
+    let fd = SIG_WAKE_TX.load(AtomicOrdering::SeqCst);
+    if fd >= 0 {
+        let b = 1u8;
+        // SAFETY: write(2) is async-signal-safe; a full non-blocking pipe just drops the byte.
+        unsafe {
+            libc::write(fd, (&b as *const u8).cast(), 1);
+        }
+    }
+}
+
+/// SIGTERM / SIGINT while idle end the main loop cleanly (window geometry + settings saved).
+fn install_quit_signals() {
+    let mut fds = [-1i32; 2];
+    // SAFETY: `fds` is a valid 2-element array; the handler only touches atomics + write(2).
+    unsafe {
+        if libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) == 0 {
+            SIG_WAKE_RX.store(fds[0], AtomicOrdering::SeqCst);
+            SIG_WAKE_TX.store(fds[1], AtomicOrdering::SeqCst);
+        }
+        let h = on_quit_signal as *const () as usize as libc::sighandler_t;
+        libc::signal(libc::SIGTERM, h);
+        libc::signal(libc::SIGINT, h);
+    }
+}
+
+fn quit_signal_fd() -> i32 {
+    SIG_WAKE_RX.load(AtomicOrdering::SeqCst)
+}
+
+fn stop_requested() -> bool {
+    QUIT_SIGNAL.load(AtomicOrdering::SeqCst)
+}
+
+/// Files whose changes restyle the window: shell theme, shell fonts, region, user fontconfig.
+fn look_watch_paths() -> Vec<PathBuf> {
+    vec![
+        nfua_common_rs::theme::theme_file(),
+        nfua_common_rs::theme::fonts_file(),
+        RegionFormat::config_file(),
+        nfua_common_rs::paths::xdg_base(nfua_common_rs::paths::XdgKind::Config)
+            .join("fontconfig")
+            .join("fonts.conf"),
+    ]
+}
+
+/// `poll(2)` timeout of the main loop: 0 with a buffered X event, a short tick while work runs
+/// in the background, the time left until the fallback re-read without inotify, else forever.
+fn idle_timeout_ms(event_buffered: bool, busy: bool, fallback_left: Option<Duration>) -> i32 {
+    if event_buffered {
+        return 0;
+    }
+    if busy {
+        return BUSY_POLL_MS;
+    }
+    match fallback_left {
+        Some(left) => (left.as_millis().min(i32::MAX as u128) as i32).max(1),
+        None => -1,
+    }
+}
 const XK_KP_DIVIDE: u32 = 0xffaf;
 const XK_F1: u32 = 0xffbe;
 const XK_F2: u32 = 0xffbf;
@@ -745,6 +830,89 @@ impl CommanderApp {
         }
     }
 
+    /// Unpack (Alt+F9): extract the whole archive into `dest` the same way F5 copies out
+    /// of a browsed archive, so existing files raise the File Exists dialog instead of
+    /// being replaced, and errors are shown.
+    #[allow(clippy::too_many_arguments)]
+    fn unpack_archive(
+        &mut self,
+        archive: &Path,
+        dest: PathBuf,
+        conn: &RustConnection,
+        screen_num: usize,
+        win: Window,
+        fonts: &mut RenderFonts,
+        repaint: &mut dyn FnMut(),
+    ) {
+        let arc_name = archive
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| archive.display().to_string());
+        let fail = |app: &mut Self, fonts: &mut RenderFonts, repaint: &mut dyn FnMut(), msg: String| {
+            dialogs::show_message_dialog(
+                conn,
+                screen_num,
+                win,
+                &mut fonts.ui,
+                app.scale,
+                app.light,
+                APP_NAME,
+                &msg,
+                repaint,
+            );
+        };
+        if !is_browsable_archive(&arc_name) {
+            fail(self, fonts, repaint, format!("\"{arc_name}\" is not an archive type this app can unpack."));
+            return;
+        }
+        let top: Vec<String> = loop {
+            match self.archive_cache.load(archive) {
+                Ok(idx) => break archive_top_level(idx),
+                Err(ArchiveError::NeedPassword { wrong }) => {
+                    let Some(pw) = dialogs_tools::show_password_dialog(
+                        conn,
+                        screen_num,
+                        win,
+                        &mut fonts.ui,
+                        self.scale,
+                        self.light,
+                        &arc_name,
+                        wrong,
+                        repaint,
+                    ) else {
+                        return;
+                    };
+                    self.archive_cache.set_password(archive, pw);
+                }
+                Err(ArchiveError::Message(msg)) => {
+                    fail(self, fonts, repaint, format!("Cannot open archive \"{arc_name}\":\n{msg}"));
+                    return;
+                }
+            }
+        };
+        if top.is_empty() {
+            fail(self, fonts, repaint, format!("\"{arc_name}\" is empty."));
+            return;
+        }
+        // "Unpack multi-item archives into subfolder": loose files of a multi-item archive
+        // land in `<target>/<archive name>/` instead of being spread over the target.
+        let dest = if self.settings.unpack_subfolder && top.len() > 1 {
+            dest.join(unpack_subfolder_name(&arc_name))
+        } else {
+            dest
+        };
+        if let Err(e) = fs::create_dir_all(&dest) {
+            fail(self, fonts, repaint, format!("Cannot create folder:\n{}\n\n{e}", dest.display()));
+            return;
+        }
+        if let Some((tmp_root, staged)) =
+            self.stage_members_with_pw(archive, &top, "", conn, screen_num, win, fonts, repaint)
+        {
+            let op = spawn_file_op_interactive(FileOpKind::Copy, staged, Some(dest), None, false, Some(tmp_root));
+            self.run_file_op_modal(op, conn, screen_num, win, fonts, repaint);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn extract_member_with_pw(
         &mut self,
@@ -1163,12 +1331,14 @@ impl CommanderApp {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        for (k, _) in env::vars() {
+        for (k, _) in env::vars_os() {
+            let k = k.to_string_lossy();
             if k.starts_with("TWINCMD_") || k.starts_with("TW_") {
-                cmd.env_remove(k);
+                cmd.env_remove(k.as_ref());
             }
         }
-        let _ = cmd.spawn();
+        // A reaper thread waits for the child, so finished programs never stay zombies.
+        let _ = nfua_common_rs::paths::spawn_reaped(&mut cmd);
     }
 
     fn open_terminal(&self, argv: Option<&[String]>) {
@@ -1301,7 +1471,7 @@ impl CommanderApp {
             return false;
         }
         let kind = if cut { FileOpKind::Move } else { FileOpKind::Copy };
-        self.active_op = Some(spawn_file_op(kind, srcs, Some(dest_dir), None, same_dir && !cut));
+        self.active_op = Some(spawn_transfer_op(kind, srcs, dest_dir, same_dir && !cut));
         if cut {
             self.clipboard_paths.clear();
             self.clipboard_cut = false;
@@ -2217,26 +2387,61 @@ impl CommanderApp {
                     if !t.is_empty() {
                         let cwd = self.active_panel().path.clone();
                         let names: Vec<String> = ents.into_iter().map(|e| e.name).collect();
-                        let low = t.to_ascii_lowercase();
-                        let mut cmd = if low.ends_with(".zip") {
-                            let mut v = vec!["zip".into(), "-r".into(), "-y".into(), t.into(), "--".into()];
-                            v.extend(names);
-                            v
-                        } else if low.ends_with(".7z") {
-                            let mut v = vec!["7z".into(), "a".into(), "-y".into(), t.into(), "--".into()];
-                            v.extend(names);
-                            v
-                        } else {
-                            let mut v = vec!["tar".into(), "-caf".into(), t.into(), "--".into()];
-                            v.extend(names);
-                            v
-                        };
-                        let _ = Command::new(&cmd.remove(0))
+                        let expanded = expand_tilde(t);
+                        let abs = normalize_path(&if expanded.is_absolute() { expanded } else { cwd.join(expanded) });
+                        let abs_s = abs.display().to_string();
+                        let (mut cmd, appends) = pack_command(&abs_s, names);
+                        // zip / 7z add to an existing archive; tar would replace it.
+                        if !appends
+                            && fs::symlink_metadata(&abs).is_ok()
+                            && !dialogs::show_replace_confirm(
+                                conn,
+                                screen_num,
+                                win,
+                                &mut fonts.ui,
+                                self.scale,
+                                self.light,
+                                &abs_s,
+                                &mut repaint,
+                            )
+                        {
+                            return;
+                        }
+                        let prog = cmd.remove(0);
+                        let failure = match Command::new(&prog)
                             .args(&cmd)
                             .current_dir(&cwd)
-                            .status();
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::piped())
+                            .output()
+                        {
+                            Ok(out) if out.status.success() => None,
+                            Ok(out) => {
+                                // The archiver's first lines carry the reason; the path is shown above.
+                                let short = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                let err = String::from_utf8_lossy(&out.stderr).replace(&abs_s, &short);
+                                let tail: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).take(2).collect();
+                                let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into());
+                                Some(format!("Packing failed (exit code {code}):\n{abs_s}\n\n{}", tail.join("\n")))
+                            }
+                            Err(e) => Some(format!("Cannot run \"{prog}\" to create:\n{abs_s}\n\n{e}")),
+                        };
                         self.reload_panel(Side::Left, None);
                         self.reload_panel(Side::Right, None);
+                        if let Some(msg) = failure {
+                            dialogs::show_message_dialog(
+                                conn,
+                                screen_num,
+                                win,
+                                &mut fonts.ui,
+                                self.scale,
+                                self.light,
+                                APP_NAME,
+                                msg.trim_end(),
+                                &mut repaint,
+                            );
+                        }
                     }
                 }
             }
@@ -2261,23 +2466,10 @@ impl CommanderApp {
                     ) {
                         let t = target.trim();
                         if !t.is_empty() {
-                            let _ = fs::create_dir_all(t);
-                            let low = e.name.to_ascii_lowercase();
-                            if low.ends_with(".zip") {
-                                let _ = Command::new("unzip")
-                                    .args(["-o", &e.path.display().to_string(), "-d", t])
-                                    .status();
-                            } else if low.contains(".tar") || low.ends_with(".tgz") {
-                                let _ = Command::new("tar")
-                                    .args(["-xf", &e.path.display().to_string(), "-C", t])
-                                    .status();
-                            } else {
-                                let _ = Command::new("7z")
-                                    .args(["x", "-y", &format!("-o{t}"), &e.path.display().to_string()])
-                                    .status();
-                            }
-                            self.reload_panel(Side::Left, None);
-                            self.reload_panel(Side::Right, None);
+                            let expanded = expand_tilde(t);
+                            let cwd = self.active_panel().path.clone();
+                            let dest = normalize_path(&if expanded.is_absolute() { expanded } else { cwd.join(expanded) });
+                            self.unpack_archive(&e.path, dest, conn, screen_num, win, fonts, &mut repaint);
                         }
                     }
                 }
@@ -2856,38 +3048,42 @@ impl CommanderApp {
         let Some(e) = self.panel(side).current_entry().filter(|x| !x.up).cloned() else {
             return;
         };
-        let len = e.name.chars().count();
-        self.panel_mut(side).inline_rename = Some(InlineEdit {
-            text: e.name.clone(),
-            cursor: len,
-            sel_all: true,
-            original: e.name,
-            entry_path: e.path,
-        });
+        self.panel_mut(side).inline_rename = Some(InlineEdit::new(&e.name, e.is_dir, e.path));
         self.dirty = true;
     }
 
-    fn commit_inline_rename(&mut self, side: Side, save: bool) {
-        let Some(ren) = self.panel_mut(side).inline_rename.take() else {
-            return;
-        };
+    /// Finish the in-panel rename. Returns a message for the user when the rename was
+    /// refused or failed (never replaces an existing file or folder).
+    fn commit_inline_rename(&mut self, side: Side, save: bool) -> Option<String> {
+        let ren = self.panel_mut(side).inline_rename.take()?;
         self.dirty = true;
         if !save {
-            return;
+            return None;
         }
         let new = ren.text.trim();
-        if new.is_empty() || new == ren.original || new.contains('/') || new == "." || new == ".." {
-            return;
+        if new.is_empty() || new == ren.original {
+            return None;
+        }
+        if new.contains('/') || new == "." || new == ".." {
+            return Some(format!("\"{new}\" is not a valid name."));
         }
         let dst = ren
             .entry_path
             .parent()
             .unwrap_or_else(|| Path::new("/"))
             .join(new);
-        if fs::rename(&ren.entry_path, &dst).is_ok() {
-            self.reload_panel(Side::Left, if side == Side::Left { Some(new.to_string()) } else { None });
-            self.reload_panel(Side::Right, if side == Side::Right { Some(new.to_string()) } else { None });
+        if crate::fs_model::rename_would_replace(&ren.entry_path, &dst) {
+            return Some(format!(
+                "Cannot rename \"{}\": \"{new}\" already exists in this folder.",
+                ren.original
+            ));
         }
+        if let Err(e) = fs::rename(&ren.entry_path, &dst) {
+            return Some(format!("Cannot rename \"{}\" to \"{new}\":\n{e}", ren.original));
+        }
+        self.reload_panel(Side::Left, if side == Side::Left { Some(new.to_string()) } else { None });
+        self.reload_panel(Side::Right, if side == Side::Right { Some(new.to_string()) } else { None });
+        None
     }
 
     fn win_origin(conn: &RustConnection, root: Window, win: Window) -> (i32, i32) {
@@ -3222,6 +3418,7 @@ impl CommanderApp {
         detail: u8,
         state: KeyButMask,
         pkeys: &PhysicalKeys,
+        tkeys: &keytext::TextKeymap,
         conn: &RustConnection,
         screen_num: usize,
         win: Window,
@@ -3236,66 +3433,60 @@ impl CommanderApp {
         let shift = state.contains(KeyButMask::SHIFT);
         let alt = state.contains(KeyButMask::MOD1);
         let ks = pkeys.group0_keysym(detail);
-        let ch = decode_char(pkeys, detail, state);
+        let ch = tkeys.char_for(Some(conn), detail, state);
         let side = self.active_side();
         let vis = self.visible_rows(side);
 
         // 1. Inline rename active?
         if self.panel(side).inline_rename.is_some() {
+            let mut notice = None;
             match ks {
-                XK_ESCAPE => self.commit_inline_rename(side, false),
-                XK_RETURN | XK_KP_ENTER => self.commit_inline_rename(side, true),
+                XK_ESCAPE => notice = self.commit_inline_rename(side, false),
+                XK_RETURN | XK_KP_ENTER => notice = self.commit_inline_rename(side, true),
                 XK_UP => {
-                    self.commit_inline_rename(side, true);
+                    notice = self.commit_inline_rename(side, true);
                     self.panel_mut(side).move_cursor(-1, vis);
                 }
                 XK_DOWN => {
-                    self.commit_inline_rename(side, true);
+                    notice = self.commit_inline_rename(side, true);
                     self.panel_mut(side).move_cursor(1, vis);
                 }
-                XK_BACKSPACE => {
-                    if let Some(ref mut ren) = self.panel_mut(side).inline_rename {
-                        if ren.sel_all {
-                            ren.text.clear();
-                            ren.cursor = 0;
-                            ren.sel_all = false;
-                        } else if ren.cursor > 0 {
-                            let mut chs: Vec<char> = ren.text.chars().collect();
-                            chs.remove(ren.cursor - 1);
-                            ren.text = chs.into_iter().collect();
-                            ren.cursor -= 1;
-                        }
-                    }
-                }
-                XK_LEFT => {
-                    if let Some(ref mut ren) = self.panel_mut(side).inline_rename {
-                        ren.sel_all = false;
-                        ren.cursor = ren.cursor.saturating_sub(1);
-                    }
-                }
-                XK_RIGHT => {
-                    if let Some(ref mut ren) = self.panel_mut(side).inline_rename {
-                        ren.sel_all = false;
-                        ren.cursor = (ren.cursor + 1).min(ren.text.chars().count());
-                    }
-                }
-                _ if !ctrl && !alt => {
-                    if let Some(c) = ch {
-                        if let Some(ref mut ren) = self.panel_mut(side).inline_rename {
-                            if ren.sel_all {
-                                ren.text.clear();
-                                ren.cursor = 0;
-                                ren.sel_all = false;
+                _ => {
+                    if let Some(ren) = self.panel_mut(side).inline_rename.as_mut() {
+                        match ks {
+                            XK_BACKSPACE => ren.backspace(),
+                            XK_DELETE => ren.delete(),
+                            XK_LEFT => ren.left(),
+                            XK_RIGHT => ren.right(),
+                            XK_HOME => ren.home(),
+                            XK_END => ren.end(),
+                            _ if !ctrl && !alt => {
+                                if let Some(c) = ch {
+                                    ren.insert_char(c);
+                                }
                             }
-                            let mut chs: Vec<char> = ren.text.chars().collect();
-                            let pos = ren.cursor.min(chs.len());
-                            chs.insert(pos, c);
-                            ren.text = chs.into_iter().collect();
-                            ren.cursor = pos + 1;
+                            _ => {}
                         }
                     }
                 }
-                _ => {}
+            }
+            if let Some(msg) = notice {
+                self.dirty = true;
+                self.render_and_present(conn, win, gc, depth, surf, &mut fonts.panel, icons);
+                let mut repaint = || {
+                    let _ = surf.present(conn, win, gc, depth);
+                };
+                dialogs::show_message_dialog(
+                    conn,
+                    screen_num,
+                    win,
+                    &mut fonts.ui,
+                    self.scale,
+                    self.light,
+                    APP_NAME,
+                    &msg,
+                    &mut repaint,
+                );
             }
             self.dirty = true;
             return;
@@ -3915,17 +4106,6 @@ impl CommanderApp {
     }
 }
 
-fn decode_char(pkeys: &PhysicalKeys, detail: u8, state: KeyButMask) -> Option<char> {
-    let shift = state.contains(KeyButMask::SHIFT);
-    let ks = pkeys.shifted_keysym(detail, shift);
-    if (0x20..=0x7e).contains(&ks) {
-        return char::from_u32(ks);
-    }
-    if (0x0100_0000..=0x0110_ffff).contains(&ks) {
-        return char::from_u32(ks - 0x0100_0000);
-    }
-    None
-}
 
 fn cursor_for_hit(hit: HitTarget) -> CursorKind {
     match hit {
@@ -3946,6 +4126,59 @@ fn cursor_for_hit(hit: HitTarget) -> CursorKind {
         | HitTarget::CmdDropBtn => CursorKind::Pointer,
         _ => CursorKind::Arrow,
     }
+}
+
+/// Inner paths of everything at the archive root (hidden names included): what
+/// Unpack extracts.
+/// Folder name for unpacking `arc_name` into a subfolder: the name without its archive
+/// extension (`photos.tar.gz` → `photos`); never empty, `.` or `..`.
+fn unpack_subfolder_name(arc_name: &str) -> String {
+    const EXTS: [&str; 16] = [
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz", ".tar.lzma", ".tgz", ".tbz2", ".tbz",
+        ".txz", ".tar", ".zip", ".7z", ".rar", ".deb", ".iso",
+    ];
+    let low = arc_name.to_lowercase();
+    let stem = EXTS
+        .iter()
+        .find(|e| low.ends_with(*e) && arc_name.to_ascii_lowercase().ends_with(*e))
+        .and_then(|e| arc_name.get(..arc_name.len() - e.len()))
+        .unwrap_or(arc_name);
+    let stem = stem.trim();
+    if stem.is_empty() || stem == "." || stem == ".." || stem.contains('/') {
+        "archive".to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+fn archive_top_level(idx: &crate::archive::ArchiveIndex) -> Vec<String> {
+    idx.list_entries("", true).into_iter().filter_map(|m| m.archive_inner).collect()
+}
+
+/// Archiver command line for Pack (Alt+F5) and whether it adds to an existing
+/// archive (zip, 7z) instead of replacing it (tar formats).
+fn pack_command(target: &str, names: Vec<String>) -> (Vec<String>, bool) {
+    let low = target.to_ascii_lowercase();
+    let (mut v, appends): (Vec<String>, bool) = if low.ends_with(".zip") {
+        (vec!["zip".into(), "-r".into(), "-y".into(), target.into(), "--".into()], true)
+    } else if low.ends_with(".7z") {
+        (vec!["7z".into(), "a".into(), "-y".into(), target.into(), "--".into()], true)
+    } else {
+        (vec!["tar".into(), "-caf".into(), target.into(), "--".into()], false)
+    };
+    v.extend(names);
+    (v, appends)
+}
+
+/// Copy / move for paste (Ctrl+V) and drag-and-drop drops: like F5 / F6 it asks
+/// before replacing an existing file (the main loop serves the conflict prompt).
+fn spawn_transfer_op(
+    kind: FileOpKind,
+    sources: Vec<PathBuf>,
+    dest_dir: PathBuf,
+    duplicate_on_same_dir: bool,
+) -> Arc<FileOpProgress> {
+    spawn_file_op_interactive(kind, sources, Some(dest_dir), None, duplicate_on_same_dir, None)
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
@@ -4149,16 +4382,26 @@ fn __nfua_orig_main() {
         None
     };
 
-    let pkeys = PhysicalKeys::from_connection(&conn);
+    let mut pkeys = PhysicalKeys::from_connection(&conn);
+    let mut tkeys = keytext::TextKeymap::from_connection(&conn);
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut clip = ClipboardManager::new(&conn).expect("clipboard atoms");
     let mut xdnd = XdndTarget::new(&conn).expect("xdnd atoms");
     let _ = xdnd.advertise(&conn, win.window);
 
     let x11_fd = conn.stream().as_raw_fd();
+    let wake_fd = fs_model::init_main_loop_wake();
+    install_quit_signals();
+    // Theme / font smoothing / region files are watched through inotify, so an idle window
+    // sleeps in poll(2) without a timeout; the 1.2 s re-read is only the no-inotify fallback.
+    let mut look_watch = FileWatcher::new(&look_watch_paths()).ok();
+
+    // An event x11rb buffered while rendering (reply requests read the socket) never makes the
+    // fd readable again: it is fetched before sleeping and handled first in the next round.
+    let mut pending_ev: Option<Event> = None;
 
     // Main poll() event loop
-    while !app.quit {
+    while !app.quit && !stop_requested() {
         app.poll_background();
         if let Some(op) = app.active_op.clone() {
             if let Some((prompt, reply_tx)) = op.take_pending_conflict() {
@@ -4181,8 +4424,12 @@ fn __nfua_orig_main() {
             }
         }
 
-        // Periodic live shell theme/smoothing reload (every 1.2s)
-        if app.last_theme_check.elapsed() >= Duration::from_millis(1200) {
+        // Live shell theme / smoothing / region reload (inotify, or every 1.2 s as a fallback)
+        let look_changed = match look_watch.as_mut() {
+            Some(w) => !w.drain_changes().is_empty(),
+            None => app.last_theme_check.elapsed() >= LOOK_POLL_FALLBACK,
+        };
+        if look_changed {
             app.last_theme_check = Instant::now();
             if app.settings.theme_mode == "follow" && app.theme_override.is_none() {
                 let want_light = app.settings.is_light(None);
@@ -4211,30 +4458,53 @@ fn __nfua_orig_main() {
             app.render_and_present(&conn, win.window, win.gc, win.depth, &mut surf, &mut fonts.panel, &mut icons);
         }
 
-        // Poll X11 fd + optional IPC fd
-        let mut fds = [
+        if pending_ev.is_none() {
+            match conn.poll_for_event() {
+                Ok(Some(ev)) => pending_ev = Some(ev),
+                Ok(None) => {}
+                Err(_) => break, // X connection lost: save and leave instead of spinning
+            }
+        }
+
+        // Sleep until X11 / IPC / a worker result / a quit signal / a watched look file.
+        // Unused slots carry fd -1, which poll(2) ignores.
+        let mut fds = vec![
+            libc::pollfd { fd: x11_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: quit_signal_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd {
-                fd: x11_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: server.as_ref().map(|s| s.listener_fd()).unwrap_or(-1),
+                fd: look_watch.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1),
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
-        let timeout_ms = if app.active_op.is_some()
-            || app.left.loading_path.is_some()
-            || app.right.loading_path.is_some()
-        {
-            25
-        } else {
-            150
-        };
-        let nfds = if fds[1].fd >= 0 { 2 } else { 1 };
-        unsafe {
-            libc::poll(fds.as_mut_ptr(), nfds, timeout_ms);
+        if let Some(ref srv) = server {
+            fds.push(libc::pollfd { fd: srv.listener_fd(), events: libc::POLLIN, revents: 0 });
+            for cfd in srv.client_fds() {
+                fds.push(libc::pollfd { fd: cfd, events: libc::POLLIN, revents: 0 });
+            }
+        }
+        let timeout_ms = idle_timeout_ms(
+            pending_ev.is_some(),
+            app.active_op.is_some() || app.left.loading_path.is_some() || app.right.loading_path.is_some(),
+            look_watch.is_none().then(|| LOOK_POLL_FALLBACK.saturating_sub(app.last_theme_check.elapsed())),
+        );
+        IN_IDLE_WAIT.store(true, AtomicOrdering::SeqCst);
+        if !stop_requested() {
+            // SAFETY: `fds` is a valid array of pollfd structs.
+            unsafe {
+                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
+            }
+        }
+        IN_IDLE_WAIT.store(false, AtomicOrdering::SeqCst);
+        if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 && pending_ev.is_none() {
+            break; // X server gone
+        }
+        if fds[1].revents != 0 {
+            fs_model::drain_main_loop_wake();
+        }
+        if stop_requested() {
+            break;
         }
 
         // Service IPC clients
@@ -4254,7 +4524,7 @@ fn __nfua_orig_main() {
 
         // Drain all queued X11 events (coalescing MotionNotify to eliminate flicker!)
         let mut last_motion: Option<(i32, i32)> = None;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = pending_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
             match ev {
                 Event::MotionNotify(m) if m.event == win.window => {
                     last_motion = Some((m.event_x as i32, m.event_y as i32));
@@ -4314,16 +4584,15 @@ fn __nfua_orig_main() {
                         app.right.drop_hover_row = None;
                         if !paths.is_empty() {
                             let target = app.active_panel().path.clone();
-                            app.active_op = Some(spawn_file_op(
-                                FileOpKind::Copy,
-                                paths,
-                                Some(target),
-                                None,
-                                false,
-                            ));
+                            app.active_op = Some(spawn_transfer_op(FileOpKind::Copy, paths, target, false));
                             app.dirty = true;
                         }
                     }
+                }
+                Event::MappingNotify(_) => {
+                    // Layout / keymap changed after launch (setxkbmap, layout switcher).
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    tkeys = keytext::TextKeymap::from_connection(&conn);
                 }
                 Event::LeaveNotify(_) => {
                     if app.hover != HitTarget::None {
@@ -4336,6 +4605,7 @@ fn __nfua_orig_main() {
                         kp.detail,
                         kp.state,
                         &pkeys,
+                        &tkeys,
                         &conn,
                         screen_num,
                         win.window,
@@ -4489,11 +4759,30 @@ fn __nfua_orig_main() {
                     app.last_click = if is_dbl { None } else { Some((Instant::now(), hit)) };
 
                     // Clicking outside commits inline editors
+                    let mut rename_notice = None;
                     if app.left.inline_rename.is_some() {
-                        app.commit_inline_rename(Side::Left, true);
+                        rename_notice = app.commit_inline_rename(Side::Left, true);
                     }
                     if app.right.inline_rename.is_some() {
-                        app.commit_inline_rename(Side::Right, true);
+                        rename_notice = rename_notice.or(app.commit_inline_rename(Side::Right, true));
+                    }
+                    if let Some(msg) = rename_notice {
+                        app.render_and_present(&conn, win.window, win.gc, win.depth, &mut surf, &mut fonts.panel, &mut icons);
+                        let mut repaint = || {
+                            let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                        };
+                        dialogs::show_message_dialog(
+                            &conn,
+                            screen_num,
+                            win.window,
+                            &mut fonts.ui,
+                            app.scale,
+                            app.light,
+                            APP_NAME,
+                            &msg,
+                            &mut repaint,
+                        );
+                        continue;
                     }
                     if !matches!(hit, HitTarget::PathLabel(_)) {
                         app.left.path_editing = None;
@@ -4929,6 +5218,48 @@ mod tests {
     }
 
     #[test]
+    fn paste_and_drop_ask_before_replacing_existing_file() {
+        let root = mk_temp_dir("paste-conflict");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(src_dir.join("a.txt"), b"NEW").unwrap();
+        fs::write(dst_dir.join("a.txt"), b"OLD").unwrap();
+
+        let op = super::spawn_transfer_op(FileOpKind::Copy, vec![src_dir.join("a.txt")], dst_dir.clone(), false);
+        let dl = Instant::now() + Duration::from_secs(3);
+        let mut asked = None;
+        while asked.is_none() && Instant::now() < dl {
+            asked = op.take_pending_conflict();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (_prompt, reply) = asked.expect("existing file must trigger a conflict prompt");
+        assert_eq!(fs::read(dst_dir.join("a.txt")).unwrap(), b"OLD");
+        reply.send(crate::fs_model::ConflictResolution::Skip).unwrap();
+        while !op.done.load(AtomicOrdering::Acquire) && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(op.done.load(AtomicOrdering::Acquire));
+        assert_eq!(fs::read(dst_dir.join("a.txt")).unwrap(), b"OLD", "Skip keeps the existing file");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pack_command_knows_which_formats_replace() {
+        let (cmd, appends) = super::pack_command("/t/a.tar.gz", vec!["x".into()]);
+        assert_eq!(cmd[0], "tar");
+        assert!(!appends, "tar replaces an existing archive, so Pack must ask first");
+        assert_eq!(cmd.last().unwrap(), "x");
+        let (cmd, appends) = super::pack_command("/t/A.ZIP", vec!["-dash".into()]);
+        assert_eq!(cmd[0], "zip");
+        assert!(appends);
+        assert_eq!(&cmd[cmd.len() - 2..], ["--", "-dash"], "names after -- so they are never options");
+        let (cmd, appends) = super::pack_command("/t/a.7z", vec![]);
+        assert_eq!((cmd[0].as_str(), appends), ("7z", true));
+    }
+
+    #[test]
     fn settings_get_set_and_formatters() {
         let mut s = CommanderSettings::default();
         assert_eq!(s.get_key("theme_mode"), Some(json!("follow")));
@@ -5162,6 +5493,48 @@ mod tests {
     }
 
     #[test]
+    fn unpack_asks_before_replacing_existing_files() {
+        let tmp = mk_temp_dir("unpack_conflict");
+        let src_dir = tmp.join("src");
+        fs::create_dir_all(src_dir.join("arc")).unwrap();
+        fs::write(src_dir.join("arc/one.txt"), "from-archive").unwrap();
+        fs::write(src_dir.join(".hidden"), "h").unwrap();
+        let zip_path = tmp.join("pack.zip");
+        let st = Command::new("zip")
+            .args(["-r", "-q"])
+            .arg(&zip_path)
+            .args(["arc", ".hidden"])
+            .current_dir(&src_dir)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let dest = tmp.join("dest");
+        fs::create_dir_all(dest.join("arc")).unwrap();
+        fs::write(dest.join("arc/one.txt"), "MINE").unwrap();
+
+        let mut cache = ArchiveCache::default();
+        let mut top = super::archive_top_level(cache.load(&zip_path).unwrap());
+        top.sort();
+        assert_eq!(top, vec![".hidden".to_string(), "arc".to_string()]);
+        let (tmp_root, staged) = stage_members_for_copy(&zip_path, &top, "", None).unwrap();
+        let op = spawn_file_op_interactive(FileOpKind::Copy, staged, Some(dest.clone()), None, false, Some(tmp_root));
+        let dl = Instant::now() + Duration::from_secs(5);
+        let mut asked = None;
+        while asked.is_none() && !op.done.load(AtomicOrdering::Acquire) && Instant::now() < dl {
+            asked = op.take_pending_conflict();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (_prompt, reply) = asked.expect("existing arc/one.txt must raise the File Exists prompt");
+        reply.send(crate::fs_model::ConflictResolution::Skip).unwrap();
+        while !op.done.load(AtomicOrdering::Acquire) && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fs::read_to_string(dest.join("arc/one.txt")).unwrap(), "MINE");
+        assert_eq!(fs::read_to_string(dest.join(".hidden")).unwrap(), "h");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn panel_archive_vfs_navigation_header_and_exit() {
         let tmp = mk_temp_dir("panel_vfs");
         let src_dir = tmp.join("src");
@@ -5193,5 +5566,104 @@ mod tests {
         assert!(p.entries.iter().any(|e| e.name == "doc.txt" && !e.is_dir));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn w2_idle_loop_sleeps_without_timeout_when_nothing_is_pending() {
+        // Idle with inotify: no wakeups at all.
+        assert_eq!(idle_timeout_ms(false, false, None), -1);
+        // A buffered X event must be handled before sleeping.
+        assert_eq!(idle_timeout_ms(true, false, None), 0);
+        assert_eq!(idle_timeout_ms(true, true, Some(Duration::from_secs(1))), 0);
+        // Background work (copy progress, slow folder load) ticks.
+        assert_eq!(idle_timeout_ms(false, true, None), BUSY_POLL_MS);
+        // No inotify: sleep only until the fallback re-read is due, never 0 / negative.
+        assert_eq!(idle_timeout_ms(false, false, Some(Duration::from_millis(700))), 700);
+        assert_eq!(idle_timeout_ms(false, false, Some(Duration::ZERO)), 1);
+        let paths = look_watch_paths();
+        assert!(paths.contains(&nfua_common_rs::theme::theme_file()));
+        assert!(paths.contains(&nfua_common_rs::theme::fonts_file()));
+        assert!(paths.contains(&RegionFormat::config_file()));
+    }
+
+    #[test]
+    fn w2_worker_threads_wake_the_main_loop() {
+        let rx = fs_model::init_main_loop_wake();
+        assert!(rx >= 0);
+        assert_eq!(fs_model::init_main_loop_wake(), rx, "one pipe per process");
+        let readable = || {
+            let mut p = [libc::pollfd { fd: rx, events: libc::POLLIN, revents: 0 }];
+            // SAFETY: valid single pollfd, zero timeout.
+            unsafe { libc::poll(p.as_mut_ptr(), 1, 0) > 0 }
+        };
+        fs_model::wake_main_loop();
+        assert!(readable());
+        fs_model::drain_main_loop_wake();
+        // Another test may wake concurrently; draining twice must still leave it empty or
+        // readable only because of a fresh wake, never block.
+        fs_model::drain_main_loop_wake();
+    }
+
+    #[test]
+    fn w2_tiny_window_scrollbar_thumb_stays_inside_track() {
+        let Some(mut text) = CommanderFontEngine::new(None, None, TextMode::HardPixel) else {
+            return;
+        };
+        let mut left = PanelState::new(Side::Left, false, true, true);
+        let right = PanelState::new(Side::Right, false, true, true);
+        left.all_entries = (0..500)
+            .map(|i| {
+                Entry::new(
+                    format!("f{i:03}.txt"),
+                    PathBuf::from(format!("/tmp/f{i:03}.txt")),
+                    false, false, 1, 0, false, false, false,
+                )
+            })
+            .collect();
+        left.rebuild();
+        for (w, h, lpx) in [(200, 160, 12.0), (240, 170, 8.0), (200, 160, 8.0), (400, 220, 8.0)] {
+            let lay = compute_layout(w, h, 2.0, lpx, true, 0.5, &left, &right, &mut text);
+            let sb = lay.left.scrollbar;
+            let th = lay.left.scrollbar_thumb;
+            if sb.h > 0 {
+                assert!(th.h <= sb.h, "{w}x{h}: thumb {} taller than track {}", th.h, sb.h);
+                assert!(th.y >= sb.y && th.y + th.h <= sb.y + sb.h, "{w}x{h}: thumb outside track");
+            }
+        }
+    }
+
+    #[test]
+    fn w2_settings_survive_one_mistyped_key() {
+        // One wrong type no longer discards every other setting (the next save would overwrite them).
+        let raw = r#"{"show_hidden": "yes", "font_family": "Liberation Mono", "theme_mode": "light",
+                      "left_col_widths": [-50, 99999, 80], "split_ratio": 0.6}"#;
+        let s = CommanderSettings::from_json_str(raw).expect("lenient parse");
+        assert_eq!(s.font_family, "Liberation Mono");
+        assert_eq!(s.theme_mode, "light");
+        assert!((s.split_ratio - 0.6).abs() < 1e-6);
+        assert!(!s.show_hidden, "mistyped key falls back to its default");
+        assert_eq!(s.left_col_widths, Some([36, 400, 80]), "column widths clamped like a header drag");
+        // Garbage documents are still errors (load() then uses the defaults).
+        for bad in ["", "{", "[1,2]", "null", "42", "\"x\"", "{\"a\":"] {
+            assert!(CommanderSettings::from_json_str(bad).is_err(), "{bad:?}");
+        }
+        // Unknown keys and an empty object are fine.
+        assert!(CommanderSettings::from_json_str(r#"{"future_key": {"x": 1}}"#).is_ok());
+        assert!(CommanderSettings::from_json_str("{}").is_ok());
+        // Clean naming: no third-party product names in the default start menu.
+        for line in settings::default_start_menu() {
+            assert!(!line.to_ascii_lowercase().contains("notepad="), "{line}");
+        }
+    }
+
+    #[test]
+    fn w2_unpack_subfolder_name_strips_archive_extensions() {
+        assert_eq!(unpack_subfolder_name("photos.tar.gz"), "photos");
+        assert_eq!(unpack_subfolder_name("Документи.ZIP"), "Документи");
+        assert_eq!(unpack_subfolder_name("backup.2026.7z"), "backup.2026");
+        assert_eq!(unpack_subfolder_name("plain"), "plain");
+        assert_eq!(unpack_subfolder_name(".zip"), "archive");
+        assert_eq!(unpack_subfolder_name("...zip"), "archive");
+        assert_eq!(unpack_subfolder_name(" .tar"), "archive");
     }
 }

@@ -3667,9 +3667,12 @@ fn basename(p: &str) -> &str {
     p.trim_end_matches('/').rsplit('/').next().unwrap_or("")
 }
 
-fn suffix_n(s: &str, n: usize) -> &str {
-    if s.len() > n {
-        &s[s.len() - n..]
+/// Last `n` characters of `s` (char-safe: a non-ASCII uevent value never panics).
+pub(crate) fn suffix_n(s: &str, n: usize) -> &str {
+    let count = s.chars().count();
+    if count > n {
+        let start = s.char_indices().nth(count - n).map_or(0, |(i, _)| i);
+        &s[start..]
     } else {
         s
     }

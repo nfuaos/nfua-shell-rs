@@ -153,7 +153,9 @@ pub fn launch_detached(prog: &Path, args: &[String]) -> Result<(), String> {
             cmd.env_remove(&k);
         }
     }
-    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    crate::idle::reap_in_background(child);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -319,8 +321,8 @@ pub fn swaps() -> SwapInfo {
         }
         let name = f[0].to_string();
         let raw_kind = f[1];
-        let size = f[2].parse::<u64>().unwrap_or(0) * 1024;
-        let used = f[3].parse::<u64>().unwrap_or(0) * 1024;
+        let size = f[2].parse::<u64>().unwrap_or(0).saturating_mul(1024);
+        let used = f[3].parse::<u64>().unwrap_or(0).saturating_mul(1024);
         let priority = f[4].parse::<i32>().unwrap_or(0);
         let (kind, label, detail) = if name.starts_with("/dev/zram") {
             let dev = Path::new(&name)
@@ -372,7 +374,7 @@ pub fn swaps() -> SwapInfo {
     for line in rules::read_text(Path::new("/proc/meminfo")).lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
             if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
-                ram = kb * 1024;
+                ram = kb.saturating_mul(1024);
             }
             break;
         }
@@ -879,6 +881,32 @@ pub fn sunshine_autostart_path() -> PathBuf {
         .join(SUNSHINE_AUTOSTART)
 }
 
+/// Quote one argument for a desktop-entry `Exec=` line. Desktop Entry spec: reserved characters
+/// go inside double quotes with `"`, `` ` ``, `$` and `\\` backslash-escaped, a literal `%` is
+/// doubled, and the string-value rule then doubles every backslash once more.
+pub fn desktop_exec_arg(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ',' | ':' | '='));
+    if plain {
+        return arg.to_string();
+    }
+    let mut quoted = String::from("\"");
+    for c in arg.chars() {
+        match c {
+            '"' | '`' | '$' | '\\' => {
+                quoted.push('\\');
+                quoted.push(c);
+            }
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted.replace('\\', "\\\\")
+}
+
 pub fn set_sunshine_autostart_desktop(enabled: bool, exec_line: &str) -> Result<(), String> {
     let p = sunshine_autostart_path();
     if !enabled {
@@ -886,6 +914,10 @@ pub fn set_sunshine_autostart_desktop(enabled: bool, exec_line: &str) -> Result<
             fs::remove_file(&p).map_err(|e| e.to_string())?;
         }
         return Ok(());
+    }
+    // A line break would start a new key in the desktop entry (e.g. a second Exec=).
+    if exec_line.trim().is_empty() || exec_line.contains(['\n', '\r', '\0']) {
+        return Err("The start command is empty or contains a line break.".into());
     }
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -917,7 +949,7 @@ fn unit_state(sd: &SystemdClient, names: &[&str]) -> (String, bool, String, Stri
             Err(_) => continue,
         }
     }
-    (names[0].to_string(), false, String::new(), String::new())
+    (names.first().copied().unwrap_or_default().to_string(), false, String::new(), String::new())
 }
 
 fn sys_bin_exists(path: &str) -> bool {
@@ -1157,7 +1189,11 @@ pub fn build_listing(include_values: bool, import_all: bool) -> Value {
         m.insert("editable".into(), json!(r.editable));
         m.insert("why".into(), if r.why.is_empty() { Value::Null } else { json!(r.why) });
         if include_values {
-            m.insert("value".into(), json!(r.template));
+            let shown = rules::display_value(&r.name, &r.template);
+            if shown != r.template {
+                m.insert("hidden".into(), json!(true));
+            }
+            m.insert("value".into(), json!(shown));
         }
         Value::Object(m)
     };
@@ -1438,5 +1474,21 @@ mod tests {
         assert_eq!(set_drag_contents(false, with(old)), Ok(()));
         assert_eq!(spawned.borrow().len(), 4);
         assert!(spawned.borrow()[3].ends_with("/general/box_resize -s true"));
+    }
+
+    #[test]
+    fn autostart_exec_arguments_are_quoted_and_line_breaks_refused() {
+        assert_eq!(desktop_exec_arg("/usr/bin/streamhost"), "/usr/bin/streamhost");
+        assert_eq!(desktop_exec_arg("/opt/my host/bin"), "\"/opt/my host/bin\"");
+        assert_eq!(desktop_exec_arg("/opt/100%/x"), "\"/opt/100%%/x\"");
+        // `"` / `$` / backquote / backslash: quote-level escape, then the string-level doubling.
+        assert_eq!(desktop_exec_arg("/a\"b"), "\"/a\\\\\"b\"");
+        assert_eq!(desktop_exec_arg("/a$b"), "\"/a\\\\$b\"");
+        assert_eq!(desktop_exec_arg("/a\\b"), "\"/a\\\\\\\\b\"");
+        assert_eq!(desktop_exec_arg(""), "\"\"");
+        // Refused before anything is written.
+        for bad in ["/usr/bin/x\nExec=/tmp/evil", "x\r", "", "   ", "a\0b"] {
+            assert!(set_sunshine_autostart_desktop(true, bad).is_err(), "{bad:?}");
+        }
     }
 }

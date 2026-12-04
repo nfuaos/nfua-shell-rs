@@ -27,11 +27,12 @@ use nfua_common_rs::shm_surface::{
 use nfua_common_rs::text::{TextEngine, TextMode};
 use nfua_common_rs::theme::{self as shell_theme, FontSmoothing, ThemeMode};
 use nfua_common_rs::xdnd::XdndTarget;
+use nfua_common_rs::xkb;
 use serde_json::json;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, BackPixmap, ClientMessageEvent, ConfigureWindowAux, ConnectionExt, CreateGCAux,
-    CreateWindowAux, EventMask, Gravity, KeyButMask, PropMode, Window, WindowClass,
+    CreateWindowAux, EventMask, Gravity, KeyButMask, Mapping, PropMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -47,7 +48,7 @@ use crate::ui::{
     build_menubar_dropdown, build_recent_dropdown, build_rotate_dropdown, build_zoom_dropdown,
     render_frame, resolve_shape_endpoints, snap_zoom_preset, ActiveModal, CanvasSizeModal,
     ColorPickerModal, CropState, CropTarget, HitAction, OpenMenu, PaintScrollDrag, PendingAction,
-    QualityModal, RenderState, ResizeModal, SelectDragMode, SelectState, ShapeDrag, TextEditState,
+    LassoShape, QualityModal, RenderState, ResizeModal, SelectDragMode, SelectState, ShapeDrag, TextEditState,
     Viewport, WheelCoalescer, WheelKind, MENU_TITLES,
 };
 
@@ -180,6 +181,7 @@ impl AppState {
                 free_pts: Vec::new(),
                 floating: None,
                 drag_mode: None,
+                lasso: None,
             },
             modal: None,
             spin_editing: None,
@@ -214,6 +216,17 @@ impl AppState {
             st.activate_crop();
         }
         st
+    }
+
+    /// Image pixel under window point `(px, py)`, or `None` when it lies outside the picture.
+    fn image_pixel_at(&self, px: i32, py: i32) -> Option<(i32, i32)> {
+        let (ix, iy) = self.view.win_to_img(px as f32, py as f32);
+        let (cx, cy) = (ix.floor() as i32, iy.floor() as i32);
+        if cx >= 0 && cy >= 0 && cx < self.canvas.w as i32 && cy < self.canvas.h as i32 {
+            Some((cx, cy))
+        } else {
+            None
+        }
     }
 
     fn push_recent(&mut self, path: &Path) {
@@ -368,6 +381,7 @@ impl AppState {
         if !keep_sel {
             self.select.rect = None;
             self.select.free_pts.clear();
+            self.select.lasso = None;
         }
         if self.active_tool != ToolKind::Picker && self.active_tool != ToolKind::Crop {
             self.prev_tool = self.active_tool;
@@ -580,7 +594,11 @@ impl AppState {
             (fp.w, fp.h, fp.rgba.clone(), "the selection")
         } else if let Some(r) = self.select.rect {
             if !r.is_empty() {
-                (r.width() as u32, r.height() as u32, self.canvas.copy_rect(r), "the selection")
+                let mut px = self.canvas.copy_rect(r);
+                if let Some(l) = self.select.active_lasso() {
+                    crate::canvas::apply_mask_alpha(&mut px, &l.mask);
+                }
+                (r.width() as u32, r.height() as u32, px, "the selection")
             } else {
                 self.commit_pending(text_eng);
                 (self.canvas.w, self.canvas.h, self.canvas.rgba.clone(), "the whole picture")
@@ -661,6 +679,41 @@ impl AppState {
         self.title_dirty = true;
     }
 
+    /// Lift the current selection into a floating piece (`keep_original`: Ctrl+drag copies).
+    /// A free-form selection lifts and clears only the pixels inside its outline.
+    fn lift_selection(&mut self, keep_original: bool) {
+        if let Some(r) = self.select.rect {
+            let before_snapshot = self.canvas.snapshot();
+            let mut piece = self.canvas.copy_active_layer_rect(r);
+            let mask = self.select.active_lasso().map(|l| l.mask.clone());
+            if let Some(ref m) = mask {
+                crate::canvas::apply_mask_alpha(&mut piece, m);
+            }
+            if !keep_original {
+                let clear_c = if self.canvas.active_layer > 0 { [0, 0, 0, 0] } else { [255, 255, 255, 255] };
+                for py in r.y0..r.y1 {
+                    for px in r.x0..r.x1 {
+                        if mask.as_ref().is_some_and(|m| !crate::canvas::mask_at(m, r, px, py)) {
+                            continue;
+                        }
+                        self.canvas.set_layer_rgba_raw(px, py, clear_c);
+                    }
+                }
+                self.canvas.recomposite_rect(r);
+            }
+            self.select.floating = Some(FloatingPiece {
+                x: r.x0,
+                y: r.y0,
+                w: r.width() as u32,
+                h: r.height() as u32,
+                rgba: piece,
+                before_snapshot,
+                label: "Move selection".into(),
+                is_pasted: false,
+            });
+        }
+    }
+
     fn delete_selection(&mut self) {
         if let Some(fp) = self.select.floating.take() {
             let after = self.canvas.snapshot();
@@ -673,8 +726,11 @@ impl AppState {
             self.title_dirty = true;
             return;
         }
-        if let Some(r) = self.select.rect.take() {
-            self.canvas.clear_rect(r, [255, 255, 255, 255], "Delete");
+        if let Some(r) = self.select.rect {
+            let mask = self.select.active_lasso().map(|l| l.mask.clone());
+            self.select.rect = None;
+            self.select.lasso = None;
+            self.canvas.clear_rect_masked(r, mask.as_deref(), [255, 255, 255, 255], "Delete");
             self.title_dirty = true;
         }
     }
@@ -905,6 +961,7 @@ impl AppState {
                 self.commit_pending(text_eng);
                 self.select.rect = None;
                 self.select.free_pts.clear();
+                self.select.lasso = None;
             }
             "crop_sel" => {
                 if self.select.floating.is_some() {
@@ -1171,29 +1228,7 @@ impl AppState {
                 };
                 if inside {
                     if self.select.floating.is_none() {
-                        if let Some(r) = self.select.rect {
-                            let before_snapshot = self.canvas.snapshot();
-                            let piece = self.canvas.copy_active_layer_rect(r);
-                            if !ctrl {
-                                let clear_c = if self.canvas.active_layer > 0 { [0, 0, 0, 0] } else { [255, 255, 255, 255] };
-                                for py in r.y0..r.y1 {
-                                    for px in r.x0..r.x1 {
-                                        self.canvas.set_layer_rgba_raw(px, py, clear_c);
-                                    }
-                                }
-                                self.canvas.recomposite_rect(r);
-                            }
-                            self.select.floating = Some(FloatingPiece {
-                                x: r.x0,
-                                y: r.y0,
-                                w: r.width() as u32,
-                                h: r.height() as u32,
-                                rgba: piece,
-                                before_snapshot,
-                                label: "Move selection".into(),
-                                is_pasted: false,
-                            });
-                        }
+                        self.lift_selection(ctrl);
                     }
                     if let Some(ref fp) = self.select.floating {
                         self.select.drag_mode = Some(SelectDragMode::MoveFloat {
@@ -1208,6 +1243,7 @@ impl AppState {
                 self.commit_pending(text_eng);
                 self.select.rect = None;
                 self.select.free_pts.clear();
+                self.select.lasso = None;
                 if self.active_tool == ToolKind::Select {
                     self.select.drag_mode = Some(SelectDragMode::NewRect { sx: ix, sy: iy });
                 } else {
@@ -1469,8 +1505,15 @@ impl AppState {
                 }
                 let r = IRect::new(min_x.floor() as i32, min_y.floor() as i32, max_x.ceil() as i32, max_y.ceil() as i32)
                     .clamp(self.canvas.w as i32, self.canvas.h as i32);
-                self.select.rect = if r.is_empty() { None } else { Some(r) };
-                self.select.free_pts.clear();
+                let pts = std::mem::take(&mut self.select.free_pts);
+                let mask = crate::canvas::polygon_mask(&pts, r);
+                if r.is_empty() || !mask.contains(&true) {
+                    self.select.rect = None;
+                    self.select.lasso = None;
+                } else {
+                    self.select.rect = Some(r);
+                    self.select.lasso = Some(LassoShape { rect: r, mask, pts });
+                }
             }
             changed = true;
         }
@@ -1675,13 +1718,53 @@ fn run_file_dialog(save: bool) -> Option<PathBuf> {
     if s.is_empty() { None } else { Some(PathBuf::from(s)) }
 }
 
-fn keysym_to_char(ks: u32) -> Option<char> {
-    if (0x20..=0x7e).contains(&ks) {
-        char::from_u32(ks)
-    } else {
-        None
+/// Printable character a key press types into a text field: the active XKB group (Ukrainian),
+/// AltGr levels and Caps Lock through the shared keymap. Ctrl / Alt chords type nothing.
+fn typed_text_char(keys: &xkb::CoreKeymap, level3_mask: u16, keycode: u8, state: u16, chord: bool) -> Option<char> {
+    if chord {
+        return None;
     }
+    xkb::keysym_to_char(keys.lookup_with_level3(keycode, state, level3_mask)).filter(|c| !c.is_control())
 }
+
+/// `caret` moved down to the nearest UTF-8 char boundary (and into `0..=len`).
+fn snap_char_boundary(s: &str, caret: usize) -> usize {
+    let mut c = caret.min(s.len());
+    while c > 0 && !s.is_char_boundary(c) {
+        c -= 1;
+    }
+    c
+}
+
+fn prev_char_boundary(s: &str, caret: usize) -> usize {
+    let c = snap_char_boundary(s, caret);
+    s[..c].char_indices().next_back().map(|(i, _)| i).unwrap_or(0)
+}
+
+fn next_char_boundary(s: &str, caret: usize) -> usize {
+    let c = snap_char_boundary(s, caret);
+    s[c..].chars().next().map(|ch| c + ch.len_utf8()).unwrap_or(c)
+}
+
+/// Backspace: removes the whole character before the caret (multi-byte safe).
+fn text_backspace(s: &mut String, caret: &mut usize) {
+    let c = snap_char_boundary(s, *caret);
+    let p = prev_char_boundary(s, c);
+    s.replace_range(p..c, "");
+    *caret = p;
+}
+
+/// Delete: removes the whole character after the caret (multi-byte safe).
+fn text_delete(s: &mut String, caret: &mut usize) {
+    let c = snap_char_boundary(s, *caret);
+    let n = next_char_boundary(s, c);
+    s.replace_range(c..n, "");
+    *caret = c;
+}
+
+/// Idle wait between X11 events. Paint has no timers or animations, so this only bounds
+/// the SIGTERM race window; it used to be a 25 ms busy poll (40 wakeups/s while idle).
+const IDLE_POLL_MS: i32 = 5_000;
 
 fn run_paint(opts: LaunchOpts) -> i32 {
     let t0 = Instant::now();
@@ -1703,7 +1786,12 @@ fn run_paint(opts: LaunchOpts) -> i32 {
     let scr_w = screen.width_in_pixels as i32;
     let scr_h = screen.height_in_pixels as i32;
     let scale = detect_scale_strict(Some(&conn), screen_num);
-    let pkeys = PhysicalKeys::from_connection(&conn);
+    let mut pkeys = PhysicalKeys::from_connection(&conn);
+    // XKB-aware connection: the active layout group arrives in key states, and keymap
+    // changes (layout switch / setxkbmap) arrive as XKB notify events.
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
+    let mut text_keys = xkb::CoreKeymap::from_connection(&conn);
+    let mut level3 = xkb::level3_mask(&conn, &text_keys);
 
     let mut text = match TextEngine::new(None) {
         Some(t) => t,
@@ -1743,8 +1831,13 @@ fn run_paint(opts: LaunchOpts) -> i32 {
     pw = pw.max(640);
     ph = ph.max(420);
 
-    let win = conn.generate_id().unwrap();
-    let gc = conn.generate_id().unwrap();
+    let (win, gc) = match (conn.generate_id(), conn.generate_id()) {
+        (Ok(w), Ok(g)) => (w, g),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("nfua-paint-rs: X11 id allocation failed: {e}");
+            return 1;
+        }
+    };
     let aux = CreateWindowAux::new()
         .background_pixmap(BackPixmap::NONE)
         .bit_gravity(Gravity::NORTH_WEST)
@@ -1885,14 +1978,40 @@ fn run_paint(opts: LaunchOpts) -> i32 {
     let xfd = conn.stream().as_raw_fd();
     let mut last_present = Instant::now();
     let frame_min = Duration::from_micros(6_000);
+    // An event x11rb already read into its buffer (while waiting for a reply) never wakes
+    // poll() on the socket, so it is pulled out before sleeping and handled first next turn.
+    let mut carried_event: Option<Event> = None;
 
     while app.running && !STOP.load(Ordering::SeqCst) {
         let mut need = false;
         let mut pending_hover: Option<(i32, i32)> = None;
         let mut pending_drag_motion: Option<(i32, i32, bool, bool, bool)> = None;
 
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match carried_event.take() {
+                Some(ev) => ev,
+                None => match conn.poll_for_event() {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => break,
+                    Err(e) => {
+                        // X server gone: leave the loop instead of spinning on a dead socket.
+                        eprintln!("nfua-paint-rs: X11 connection lost: {e}");
+                        app.running = false;
+                        break;
+                    }
+                },
+            };
             match ev {
+                Event::MappingNotify(m) if m.request != Mapping::POINTER => {
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    text_keys = xkb::CoreKeymap::from_connection(&conn);
+                    level3 = xkb::level3_mask(&conn, &text_keys);
+                }
+                Event::Unknown(ref raw) if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) => {
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    text_keys = xkb::CoreKeymap::from_connection(&conn);
+                    level3 = xkb::level3_mask(&conn, &text_keys);
+                }
                 Event::Expose(ex) => {
                     if ex.count == 0 {
                         need = true;
@@ -2468,12 +2587,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                     if app.canvas.active_stroke.is_some() {
                         let (ix, iy) = app.view.win_to_img(px as f32, py as f32);
                         app.canvas.continue_stroke(ix, iy, shift);
-                        let (cx, cy) = (ix.floor() as i32, iy.floor() as i32);
-                        app.cursor_img = if cx >= 0 && cy >= 0 && cx < app.canvas.w as i32 && cy < app.canvas.h as i32 {
-                            Some((cx, cy))
-                        } else {
-                            None
-                        };
+                        app.cursor_img = app.image_pixel_at(px, py);
                         need = true;
                     } else if app.sb_drag.is_some()
                         || app.pan_drag.is_some()
@@ -2486,6 +2600,12 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                         || app.text_edit.as_ref().is_some_and(|t| t.dragging.is_some())
                     {
                         pending_drag_motion = Some((px, py, shift, ctrl, alt));
+                        // Keep the status-bar position live while dragging shapes, selections, crop handles...
+                        let cimg = app.image_pixel_at(px, py);
+                        if cimg != app.cursor_img {
+                            app.cursor_img = cimg;
+                            need = true;
+                        }
                     } else {
                         pending_hover = Some((px, py));
                     }
@@ -2511,7 +2631,8 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                     let ctrl = kp.state.contains(KeyButMask::CONTROL);
                     let alt = kp.state.contains(KeyButMask::MOD1);
                     let ks0 = pkeys.group0_keysym(kp.detail);
-                    let ks = pkeys.shifted_keysym(kp.detail, shift);
+                    // Printable character in the active layout (Ukrainian, AltGr, Caps Lock).
+                    let typed_char = typed_text_char(&text_keys, level3, kp.detail, u16::from(kp.state), ctrl || alt);
 
                     // 0. Active Modal keyboard handling
                     if let Some(ref mut modal) = app.modal {
@@ -2595,7 +2716,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                                     if ks0 == XK_BACKSPACE {
                                         buf.pop();
                                         edited = true;
-                                    } else if let Some(ch) = keysym_to_char(ks) {
+                                    } else if let Some(ch) = typed_char {
                                         let ok = ch.is_ascii_digit() || (fld >= 2 && ch == '-' && buf.is_empty());
                                         if ok && buf.len() < 6 {
                                             buf.push(ch);
@@ -2621,7 +2742,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                                     if ks0 == XK_BACKSPACE {
                                         buf.pop();
                                         need = true;
-                                    } else if let Some(ch) = keysym_to_char(ks) {
+                                    } else if let Some(ch) = typed_char {
                                         if ch.is_ascii_digit() && buf.len() < 6 {
                                             buf.push(ch);
                                             need = true;
@@ -2657,7 +2778,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                             buf.pop();
                             need = true;
                             continue;
-                        } else if let Some(ch) = keysym_to_char(ks) {
+                        } else if let Some(ch) = typed_char {
                             if ch.is_ascii_digit() && buf.len() < 4 {
                                 buf.push(ch);
                                 need = true;
@@ -2685,24 +2806,19 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                                 need = true;
                                 continue;
                             } else if ks0 == XK_BACKSPACE {
-                                if te.caret > 0 {
-                                    te.caret -= 1;
-                                    te.text.remove(te.caret);
-                                }
+                                text_backspace(&mut te.text, &mut te.caret);
                                 need = true;
                                 continue;
                             } else if ks0 == XK_DELETE_KEY {
-                                if te.caret < te.text.len() {
-                                    te.text.remove(te.caret);
-                                }
+                                text_delete(&mut te.text, &mut te.caret);
                                 need = true;
                                 continue;
                             } else if ks0 == XK_LEFT {
-                                te.caret = te.caret.saturating_sub(1);
+                                te.caret = prev_char_boundary(&te.text, te.caret);
                                 need = true;
                                 continue;
                             } else if ks0 == XK_RIGHT {
-                                te.caret = (te.caret + 1).min(te.text.len());
+                                te.caret = next_char_boundary(&te.text, te.caret);
                                 need = true;
                                 continue;
                             } else if ks0 == XK_HOME {
@@ -2716,7 +2832,8 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                                 need = true;
                                 continue;
                             } else if !ctrl && !alt {
-                                if let Some(ch) = keysym_to_char(ks) {
+                                if let Some(ch) = typed_char {
+                                    te.caret = snap_char_boundary(&te.text, te.caret);
                                     te.text.insert(te.caret, ch);
                                     te.caret += ch.len_utf8();
                                     need = true;
@@ -2964,13 +3081,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                 }
             }
             let new_cimg = if app.view.contains_win(px, py) && app.open_menu.is_none() && app.modal.is_none() {
-                let (ix, iy) = app.view.win_to_img(px as f32, py as f32);
-                let (cx, cy) = (ix.floor() as i32, iy.floor() as i32);
-                if cx >= 0 && cy >= 0 && cx < app.canvas.w as i32 && cy < app.canvas.h as i32 {
-                    Some((cx, cy))
-                } else {
-                    None
-                }
+                app.image_pixel_at(px, py)
             } else {
                 None
             };
@@ -3014,13 +3125,32 @@ fn run_paint(opts: LaunchOpts) -> i32 {
             last_present = Instant::now();
         }
 
+        if !app.running || STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        match conn.poll_for_event() {
+            Ok(Some(ev)) => {
+                carried_event = Some(ev);
+                continue;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("nfua-paint-rs: X11 connection lost: {e}");
+                break;
+            }
+        }
         let mut pfd = libc::pollfd {
             fd: xfd,
             events: libc::POLLIN,
             revents: 0,
         };
-        unsafe {
-            libc::poll(&mut pfd, 1, 25);
+        // Nothing runs on a timer: sleep until X11 input arrives. SIGTERM / SIGINT interrupt
+        // poll() (EINTR); the long timeout only covers a signal landing between the STOP
+        // check above and poll().
+        let r = unsafe { libc::poll(&mut pfd, 1, IDLE_POLL_MS) };
+        if r > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 && pfd.revents & libc::POLLIN == 0 {
+            eprintln!("nfua-paint-rs: X11 connection closed");
+            break;
         }
     }
 
@@ -3458,5 +3588,270 @@ mod tests {
         let sz_hi = c.save_file_with_quality(&hi, 98, 90).unwrap();
         assert!(sz_hi > sz_lo, "high quality ({sz_hi}) should exceed low quality ({sz_lo})");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_app(w: u32, h: u32) -> AppState {
+        let opts = LaunchOpts {
+            open_path: None,
+            save_path: None,
+            shot_path: None,
+            shot_demo: None,
+            want_clipboard: false,
+            want_crop: false,
+            geometry_override: None,
+        };
+        let mut st = AppState::new(&opts, 1.0, 1280, 760);
+        st.canvas = Canvas::new(w, h);
+        st.view.fit_or_actual(w, h, 1.0, Some(1.0));
+        st
+    }
+
+    fn fill_background(c: &mut Canvas, px: [u8; 4]) {
+        for p in c.layers[0].rgba.chunks_exact_mut(4) {
+            p.copy_from_slice(&px);
+        }
+        c.recomposite_all();
+    }
+
+    /// Drive a free-form selection drag through the real press/motion/release handlers' state.
+    fn lasso(st: &mut AppState, pts: &[(f32, f32)]) {
+        st.active_tool = ToolKind::Free;
+        st.select.free_pts = vec![pts[0]];
+        st.select.drag_mode = Some(SelectDragMode::NewFree);
+        for &(ix, iy) in &pts[1..] {
+            let (wx, wy) = st.view.img_to_win(ix, iy);
+            st.handle_canvas_motion(wx.round() as i32, wy.round() as i32, false, false, false);
+        }
+        st.handle_release();
+    }
+
+    #[test]
+    fn test_polygon_mask_uses_pixel_centres_even_odd() {
+        // Right triangle (0,0)-(10,0)-(0,10): pixel (x,y) is inside when x+y+1 < 10.
+        let r = IRect::new(0, 0, 10, 10);
+        let m = crate::canvas::polygon_mask(&[(0.0, 0.0), (10.0, 0.0), (0.0, 10.0)], r);
+        assert_eq!(m.len(), 100);
+        for y in 0..10 {
+            for x in 0..10 {
+                assert_eq!(m[y * 10 + x], x + y + 1 < 10, "pixel ({x},{y})");
+            }
+        }
+        // A rect offset from the origin maps local indices correctly.
+        let r2 = IRect::new(5, 5, 9, 9);
+        let sq = crate::canvas::polygon_mask(&[(6.0, 6.0), (8.0, 6.0), (8.0, 8.0), (6.0, 8.0)], r2);
+        assert!(crate::canvas::mask_at(&sq, r2, 6, 6) && crate::canvas::mask_at(&sq, r2, 7, 7));
+        assert!(!crate::canvas::mask_at(&sq, r2, 5, 5) && !crate::canvas::mask_at(&sq, r2, 8, 8));
+        assert!(!crate::canvas::mask_at(&sq, r2, 100, 100));
+        // Degenerate input never panics and selects nothing.
+        assert!(!crate::canvas::polygon_mask(&[(1.0, 1.0), (3.0, 3.0)], r).contains(&true));
+    }
+
+    #[test]
+    fn test_free_form_selection_delete_and_move_respect_the_outline() {
+        let mut st = test_app(200, 200);
+        fill_background(&mut st.canvas, [200, 0, 0, 255]);
+        // Triangle with its right angle at the top-left; (170,170) is inside the bbox only.
+        lasso(&mut st, &[(10.0, 10.0), (100.0, 10.0), (190.0, 10.0), (100.0, 100.0), (10.0, 190.0), (10.0, 10.0)]);
+        let r = st.select.rect.expect("free-form selection must leave a selection");
+        assert_eq!((r.x0, r.y0, r.x1, r.y1), (10, 10, 190, 190));
+        assert!(st.select.active_lasso().is_some(), "the free-form outline must be kept");
+
+        // Delete clears only the inside of the outline.
+        st.delete_selection();
+        assert_eq!(st.canvas.get_rgb(30, 30), (255, 255, 255));
+        assert_eq!(st.canvas.get_rgb(170, 170), (200, 0, 0), "outside the outline must survive Delete");
+        assert_eq!(st.canvas.get_rgb(5, 5), (200, 0, 0));
+        st.do_undo();
+        assert_eq!(st.canvas.get_rgb(30, 30), (200, 0, 0), "Undo restores the deleted pixels");
+
+        // Lifting (start of a drag-move) takes only the inside; the bbox corner stays on the canvas.
+        lasso(&mut st, &[(10.0, 10.0), (190.0, 10.0), (10.0, 190.0), (10.0, 10.0)]);
+        st.lift_selection(false);
+        let fp = st.select.floating.as_ref().expect("lift creates a floating piece");
+        let at = |x: i32, y: i32| ((y - fp.y) as usize * fp.w as usize + (x - fp.x) as usize) * 4;
+        assert_eq!(fp.rgba[at(30, 30) + 3], 255);
+        assert_eq!(fp.rgba[at(170, 170) + 3], 0, "pixels outside the outline are not lifted");
+        assert_eq!(st.canvas.get_rgb(30, 30), (255, 255, 255));
+        assert_eq!(st.canvas.get_rgb(170, 170), (200, 0, 0), "outside the outline is not cleared");
+    }
+
+    #[test]
+    fn test_rect_selection_still_clears_whole_rect_and_stale_lasso_is_ignored() {
+        let mut st = test_app(100, 100);
+        fill_background(&mut st.canvas, [0, 0, 200, 255]);
+        lasso(&mut st, &[(10.0, 10.0), (90.0, 10.0), (10.0, 90.0), (10.0, 10.0)]);
+        // A different (rectangular) selection must not reuse the old free-form mask.
+        st.select.rect = Some(IRect::new(20, 20, 80, 80));
+        assert!(st.select.active_lasso().is_none());
+        st.delete_selection();
+        assert_eq!(st.canvas.get_rgb(75, 75), (255, 255, 255));
+        assert_eq!(st.canvas.get_rgb(85, 85), (0, 0, 200));
+    }
+
+    #[test]
+    fn test_image_pixel_at_maps_window_points_and_rejects_outside() {
+        let st = test_app(300, 200);
+        let (wx, wy) = st.view.img_to_win(120.5, 80.5);
+        assert_eq!(st.image_pixel_at(wx as i32, wy as i32), Some((120, 80)));
+        let (ox, oy) = st.view.img_to_win(-5.0, 10.0);
+        assert_eq!(st.image_pixel_at(ox as i32, oy as i32), None);
+        let (ex, ey) = st.view.img_to_win(300.5, 10.0);
+        assert_eq!(st.image_pixel_at(ex as i32, ey as i32), None);
+    }
+
+    #[test]
+    fn test_text_toolbar_hint_names_no_font_family() {
+        // Fonts are chosen by role, so the hint is only about placing the text (it used to
+        // start with a hard-coded font family name).
+        let src = include_str!("ui.rs");
+        assert!(
+            src.contains("draw_dim(surf, text, &mut x, \"Ctrl+Enter or click outside places the text.\");"),
+            "the Text toolbar hint must not name a font family; fonts are chosen by role"
+        );
+    }
+
+    // ---- Wave 2 Diamond pass ----
+
+    /// us,ua keymap: keycode 10 = a/A | ф/Ф, keycode 11 = s/S | і/І, keycode 12 = 1/!.
+    fn us_ua_keymap() -> xkb::CoreKeymap {
+        xkb::CoreKeymap::from_parts(
+            10,
+            4,
+            vec![
+                0x0061, 0x0041, 0x06c6, 0x06e6, //
+                0x0073, 0x0053, 0x06a6, 0x06b6, //
+                0x0031, 0x0021, 0x0031, 0x0022, //
+            ],
+        )
+    }
+
+    #[test]
+    fn test_text_fields_type_ukrainian_through_the_shared_keymap() {
+        let km = us_ua_keymap();
+        let l3 = xkb::DEFAULT_LEVEL3_MASK;
+        const G2: u16 = 1 << 13;
+        assert_eq!(typed_text_char(&km, l3, 10, 0, false), Some('a'));
+        assert_eq!(typed_text_char(&km, l3, 10, xkb::STATE_SHIFT, false), Some('A'));
+        assert_eq!(typed_text_char(&km, l3, 10, G2, false), Some('ф'));
+        assert_eq!(typed_text_char(&km, l3, 10, G2 | xkb::STATE_SHIFT, false), Some('Ф'));
+        assert_eq!(typed_text_char(&km, l3, 11, G2 | xkb::STATE_LOCK, false), Some('І'));
+        // Digits still type in both groups (numeric dialog fields keep working)
+        assert_eq!(typed_text_char(&km, l3, 12, G2, false), Some('1'));
+        // Ctrl / Alt chords, unknown keycodes and an empty keymap type nothing
+        assert_eq!(typed_text_char(&km, l3, 10, G2, true), None);
+        assert_eq!(typed_text_char(&km, l3, 99, 0, false), None);
+        assert_eq!(typed_text_char(&xkb::CoreKeymap::default(), l3, 10, 0, false), None);
+    }
+
+    #[test]
+    fn test_text_caret_editing_is_utf8_safe() {
+        let mut t = String::from("aїб");
+        let mut caret = t.len();
+        caret = prev_char_boundary(&t, caret);
+        assert_eq!(&t[caret..], "б");
+        caret = prev_char_boundary(&t, caret);
+        assert_eq!(&t[caret..], "їб");
+        assert_eq!(next_char_boundary(&t, caret), 3);
+        caret = t.len();
+        text_backspace(&mut t, &mut caret);
+        assert_eq!((t.as_str(), caret), ("aї", 3));
+        caret = 1;
+        text_delete(&mut t, &mut caret);
+        assert_eq!((t.as_str(), caret), ("a", 1));
+        // A caret inside a character (never produced, but must not panic) snaps down
+        let mut u = String::from("ж");
+        let mut mid = 1;
+        text_backspace(&mut u, &mut mid);
+        assert_eq!((u.as_str(), mid), ("ж", 0));
+        let mut mid = 1;
+        text_delete(&mut u, &mut mid);
+        assert_eq!((u.as_str(), mid), ("", 0));
+        let mut e = String::new();
+        let mut c0 = 0;
+        text_backspace(&mut e, &mut c0);
+        text_delete(&mut e, &mut c0);
+        assert_eq!((e.as_str(), c0), ("", 0));
+        assert_eq!(prev_char_boundary("", 5), 0);
+        assert_eq!(next_char_boundary("ab", 99), 2);
+    }
+
+    #[test]
+    fn test_size_pill_never_panics_when_wider_than_the_view() {
+        let mut v = Viewport::new();
+        // Minimum 640 px window at 200 % with the Layers panel open: an 84 px wide view.
+        v.vx = 154;
+        v.vw = 84;
+        assert_eq!(crate::ui::size_pill_x(&v, 200, 40, 180, 4), v.vx + 4);
+        v.vw = 2000;
+        assert_eq!(crate::ui::size_pill_x(&v, 1000, 200, 100, 4), 1050);
+        assert_eq!(crate::ui::size_pill_x(&v, 10_000, 200, 100, 4), v.vx + v.vw - 100 - 4);
+    }
+
+    #[test]
+    fn test_idle_loop_sleeps_instead_of_polling_every_25_ms() {
+        const { assert!(IDLE_POLL_MS >= 1000) };
+        let src = include_str!("lib.rs");
+        assert!(!src.contains(concat!("libc::poll(&mut pfd, 1, ", "25)")));
+    }
+
+    fn tmp_cfg(name: &str, body: &[u8]) -> PathBuf {
+        let dir = env::temp_dir().join(format!("nfua-paint-cfg-test-{}-{name}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("config.json");
+        fs::write(&p, body).unwrap();
+        p
+    }
+
+    #[test]
+    fn test_corrupt_truncated_and_hostile_configs_load_safely() {
+        let defaults = PaintConfig::default();
+        for (name, body) in [
+            ("empty", &b""[..]),
+            ("truncated", &b"{\"jpeg_quality\": 8"[..]),
+            ("array", &b"[1,2,3]"[..]),
+            ("binary", &b"\xff\xfe\x00\x01garbage"[..]),
+            ("wrongtypes", &b"{\"geometry\":\"x\",\"palette\":5,\"opts\":[],\"new_size\":{}}"[..]),
+        ] {
+            let p = tmp_cfg(name, body);
+            let c = PaintConfig::load(&p);
+            assert_eq!(c.jpeg_quality, defaults.jpeg_quality, "{name}");
+            assert_eq!(c.new_size, defaults.new_size, "{name}");
+            assert_eq!(c.geometry, None, "{name}");
+            let _ = fs::remove_dir_all(p.parent().unwrap());
+        }
+        // Out-of-range numbers saturate and clamp instead of wrapping (2^32 + 50 used to
+        // wrap to 50, 2^32 to 0).
+        let p = tmp_cfg(
+            "huge",
+            br#"{"jpeg_quality": 4294967346, "webp_quality": -4294967296,
+                "new_size": [4294967296, 0],
+                "geometry": [9999999999, -9999999999, 4294967297, 5],
+                "opts": {"text": {"size": 4294967300}, "pixelate": {"size": 1}}}"#,
+        );
+        let c = PaintConfig::load(&p);
+        assert_eq!(c.jpeg_quality, 100);
+        assert_eq!(c.webp_quality, 1);
+        assert_eq!(c.new_size, (16000, 1));
+        assert_eq!(c.geometry, Some([i32::MAX, i32::MIN, i32::MAX, 5]));
+        assert_eq!(c.opts.text_size, 1000);
+        assert_eq!(c.opts.pixelate_size, 2);
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+        let c = PaintConfig::load(Path::new("/nonexistent/nfua-paint/config.json"));
+        assert_eq!(c.jpeg_quality, defaults.jpeg_quality);
+    }
+
+    #[test]
+    fn test_cli_set_ranges_match_the_load_clamps() {
+        let src = include_str!("theme.rs");
+        for (key, lo, hi) in [("text", 4, 1000), ("blur", 1, 200), ("pixelate", 2, 200)] {
+            assert!(src.contains(&format!("\"opts.{key}.size\" => parse_int(v, {lo}, {hi})")), "--set {key}");
+            assert!(src.contains(&format!("key: \"opts.{key}.size\", values: \"{lo}..{hi}\"")), "--keys {key}");
+            assert!(
+                src.contains(&format!("get_i(\"{key}\", \"size\") {{ cfg.opts.{key}_size = v.clamp({lo}, {hi}); }}")),
+                "load clamp {key}"
+            );
+        }
+        assert_eq!(crate::theme::sat_i32(i64::MAX), i32::MAX);
+        assert_eq!(crate::theme::sat_i32(-5), -5);
     }
 }

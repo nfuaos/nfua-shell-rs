@@ -36,6 +36,11 @@ const RES_CACHE_CAP: usize = 128;
 const KEEP_WINDOW_MS: f64 = 3000.0;
 const KEEP_SETTLE_MS: f64 = 120.0;
 
+/// Clamp an untrusted X11 CARDINAL to the 16-bit coordinate range (`0..=0xFFFF`).
+fn clamp_card(v: u32) -> i32 {
+    v.min(0xFFFF) as i32
+}
+
 struct Atoms {
     client_list: Atom,
     allowed: Atom,
@@ -153,6 +158,9 @@ impl SignalFd {
             }
             let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
             if fd < 0 {
+                // Never leave SIGTERM / SIGINT / SIGHUP blocked without a reader:
+                // the daemon would then ignore `systemctl stop` forever.
+                libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
                 return None;
             }
             Some(Self { fd })
@@ -351,7 +359,9 @@ impl Daemon {
             .unwrap_or(false)
     }
 
-    fn read_cardinals4(&self, w: Window, prop: Atom, clamp_nonneg: bool) -> Option<[i32; 4]> {
+    /// Read 4 CARDINALs, each clamped to `0..=0xFFFF` (X11 coordinates are 16-bit), so hostile
+    /// or garbage property values can never overflow later `i32` geometry arithmetic.
+    fn read_cardinals4(&self, w: Window, prop: Atom) -> Option<[i32; 4]> {
         let c = self
             .conn
             .get_property(false, w, prop, AtomEnum::CARDINAL, 0, 4)
@@ -360,19 +370,18 @@ impl Daemon {
         let mut it = rep.value32()?;
         let mut out = [0i32; 4];
         for slot in &mut out {
-            let raw = it.next()? as i32;
-            *slot = if clamp_nonneg && raw < 0 { 0 } else { raw };
+            *slot = clamp_card(it.next()?);
         }
         Some(out)
     }
 
     fn read_ext(&self, c: Window) -> [i32; 4] {
-        self.read_cardinals4(c, self.atoms.gtk_ext, true)
+        self.read_cardinals4(c, self.atoms.gtk_ext)
             .unwrap_or([0; 4])
     }
 
     fn read_fe(&self, c: Window) -> [i32; 4] {
-        self.read_cardinals4(c, self.atoms.net_fe, false)
+        self.read_cardinals4(c, self.atoms.net_fe)
             .unwrap_or([0; 4])
     }
 
@@ -870,14 +879,13 @@ impl Daemon {
             let swin = self.stack[i];
             let f_opt = self.frames.iter().find(|fr| fr.frame == swin).copied();
             let over = o.contains(px, py);
-            let zone = f_opt.and_then(|fr| zone_at(&fr, px, py, &self.sizes));
-            let Some((dir, piece)) = zone else {
+            let hit = f_opt.and_then(|fr| zone_at(&fr, px, py, &self.sizes).map(|z| (fr, z)));
+            let Some((f, (dir, piece))) = hit else {
                 if over {
                     break;
                 }
                 continue;
             };
-            let f = f_opt.unwrap();
             if !self.resizable(f.client) {
                 if self.debug > 1 {
                     eprintln!("  0x{:x} dir {} not resizable", f.client, dir.as_u32());
@@ -1039,8 +1047,9 @@ impl Daemon {
         let sw = i32::from(scr.width_in_pixels);
         let sh = i32::from(scr.height_in_pixels);
         self.net_wa = self
-            .read_cardinals4(self.root, self.atoms.workarea, false)
+            .read_cardinals4(self.root, self.atoms.workarea)
             .map(|v| Rect::new(v[0], v[1], v[2], v[3]))
+            .filter(|r| r.w > 0 && r.h > 0)
             .unwrap_or(Rect::new(0, 0, sw, sh));
         self.wa_valid = true;
         self.mons.clear();
@@ -1097,8 +1106,8 @@ impl Daemon {
                     if let Some(it) = r.value32() {
                         let v: Vec<u32> = it.collect();
                         if v.len() >= 12 {
-                            for i in 0..12 {
-                                s[i] = v[i] as i32;
+                            for (dst, &src) in s.iter_mut().zip(v.iter()) {
+                                *dst = clamp_card(src);
                             }
                             have = true;
                         }
@@ -1106,7 +1115,7 @@ impl Daemon {
                 }
             }
             if !have {
-                if let Some(v) = self.read_cardinals4(w, self.atoms.strut, false) {
+                if let Some(v) = self.read_cardinals4(w, self.atoms.strut) {
                     s[0..4].copy_from_slice(&v);
                     s[5] = sh - 1;
                     s[7] = sh - 1;
@@ -2447,6 +2456,21 @@ pub fn run_daemon() -> i32 {
             fold_wait(d.keep_until + 1.0);
         }
 
+        // Timer handlers above (sample / stuck / snap / keep checks) do request-reply round
+        // trips; x11rb may have read further events into its internal queue meanwhile. Those
+        // never make the socket readable again, so poll() would sleep on them (lost wakeup).
+        match d.conn.poll_for_event_with_sequence() {
+            Ok(Some((ev, seq))) => {
+                d.handle_event(ev, seq);
+                continue 'main;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                exit_code = 1;
+                break 'main;
+            }
+        }
+
         let timeout_ms: libc::c_int = match wait_ms {
             None => -1,
             Some(w) => (w.ceil() as i32).clamp(0, 999),
@@ -2493,4 +2517,21 @@ pub fn run_daemon() -> i32 {
         d.shutdown();
     }
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_card;
+
+    #[test]
+    fn test_clamp_card_bounds_hostile_cardinals() {
+        assert_eq!(clamp_card(0), 0);
+        assert_eq!(clamp_card(92), 92);
+        assert_eq!(clamp_card(0xFFFF), 0xFFFF);
+        assert_eq!(clamp_card(0x1_0000), 0xFFFF);
+        assert_eq!(clamp_card(u32::MAX), 0xFFFF);
+        // Worst-case frame arithmetic stays far from i32 overflow.
+        let w = 0xFFFF + 2 * 0xFFFF;
+        assert!(w - clamp_card(u32::MAX) - clamp_card(u32::MAX) > i32::MIN);
+    }
 }

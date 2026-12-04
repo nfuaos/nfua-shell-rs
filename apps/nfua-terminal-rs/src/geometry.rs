@@ -665,6 +665,15 @@ impl GeometryTracker {
         }
     }
 
+    /// Next instant `tick_debounce` has work to do (debounced save / restore expiry), if any,
+    /// so the event loop can sleep until then instead of polling.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let save = (self.enabled && self.dirty)
+            .then(|| self.last_change + Duration::from_millis(DEBOUNCE_MS));
+        let restore = self.pending_restore.map(|_| self.restore_deadline);
+        save.into_iter().chain(restore).min()
+    }
+
     /// Expire pending restore verification once startup window elapses, and flush debounced writes.
     pub fn tick_debounce(&mut self) {
         if self.pending_restore.is_some() && Instant::now() > self.restore_deadline {
@@ -714,6 +723,26 @@ impl GeometryTracker {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn test_next_deadline_only_while_work_is_pending() {
+        let path = PathBuf::from("/nonexistent/w.json");
+        let mut t = GeometryTracker::new(path.clone(), 1.0, true, None, None);
+        assert!(t.next_deadline().is_none(), "idle tracker must not wake the loop");
+        t.record_queried(QueriedGeom {
+            outer_x: 10,
+            outer_y: 20,
+            width: 300,
+            height: 200,
+            maximized: false,
+            skip_normal: false,
+        });
+        assert!(t.next_deadline().expect("dirty geometry has a save deadline") > Instant::now());
+        let disabled = GeometryTracker::new(path.clone(), 1.0, false, None, None);
+        assert!(disabled.next_deadline().is_none());
+        let restoring = GeometryTracker::new(path, 1.0, true, None, Some((0, 0, 10, 10)));
+        assert!(restoring.next_deadline().is_some());
+    }
 
     fn tmp_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

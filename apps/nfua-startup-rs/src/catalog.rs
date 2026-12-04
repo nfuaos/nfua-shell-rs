@@ -305,7 +305,7 @@ pub fn builtin_items() -> Vec<CatalogItem> {
             .desc("Win+V clipboard flyout and history")
             .script("{projects}/nfua-clipboard/run.py")
             .quit(&["python3", "{projects}/nfua-clipboard/run.py", "--quit"])
-            .off_means("The daemon stops and won't start at login. Xfce's own Clipman stays off. Win+V stays bound in keyboard shortcuts, so pressing it starts the daemon again."),
+            .off_means("The daemon stops and won't start at login. No other clipboard manager takes over. Win+V stays bound in keyboard shortcuts, so pressing it starts the daemon again."),
 
         CatalogItem::base("actioncenter", "Tray apps", ItemKind::Xdg, "Action Center", "NFUA OS")
             .file("{config}/autostart/nfua-actioncenter.desktop")
@@ -374,11 +374,11 @@ pub fn builtin_items() -> Vec<CatalogItem> {
             .file("{config}/autostart/nfua-lockscreen.desktop")
             .optional()
             .essential()
-            .desc("The lock screen: locks on Win+L, on logind's Lock and when idle; replaces xfce4-screensaver")
+            .desc("The lock screen: locks on Win+L, on logind's Lock and when idle; the only NFUA OS screen locker")
             .script("{home}/.local/bin/nfua-lockscreen")
             .match_args(&["--daemon"])
-            .warn("Win+L and the idle lock do nothing: the screen is never locked. To go back to xfce4-screensaver use {projects}/nfua-lockscreen/install.py --undo instead.")
-            .off_means("Win+L and the idle lock do nothing: the screen is never locked. Use `install.py --undo` to go back to xfce4-screensaver instead of switching it off here."),
+            .warn("Win+L and the idle lock do nothing: the screen is never locked. To restore the previous locker use {projects}/nfua-lockscreen/install.py --undo instead.")
+            .off_means("Win+L and the idle lock do nothing: the screen is never locked. Use `install.py --undo` to restore the previous locker instead of switching it off here."),
 
         CatalogItem::base("nfua-keys", "Helpers", ItemKind::Xdg, "Win key tap opens start menu", "NFUA OS")
             .file("{config}/autostart/nfua-keys.desktop")
@@ -513,7 +513,7 @@ pub fn builtin_items() -> Vec<CatalogItem> {
             .essential()
             .desc("xfce4-screensaver as a lock-only locker, the one before the lock screen: the lock screen's install.py turned its autostart off (undo = install.py --undo)")
             .warn_on("Replaced by the lock screen: turning it back on while the lock screen runs gives two lockers. To go back use {projects}/nfua-lockscreen/install.py --undo instead.")
-            .off_means("Under Xfce Lock and Win+L do nothing (xflock4 / loginctl lock-session find no locker). Turning it off writes a Hidden=true override; the system entry stays."),
+            .off_means("Without the NFUA OS lock screen, Lock and Win+L do nothing (no screen locker answers loginctl lock-session). Turning it off writes a Hidden=true override; the system entry stays."),
 
         // ---- System items kept off
         CatalogItem::base("sys-geoclue", "System items kept off", ItemKind::KeptOff, "GeoClue agent", "system (turned off)")
@@ -626,6 +626,18 @@ fn parse_user_item(v: &Value, taken: &HashSet<String>) -> Result<CatalogItem, St
         && obj.get("file").and_then(|x| x.as_str()).is_none()
     {
         return Err(format!("{iid}: file missing"));
+    }
+    // A `..` step in a user entry's file would let a typo (or a pasted catalog) point a
+    // `Hidden=true` write outside the folder it names.
+    if let Some(f) = obj.get("file").and_then(|x| x.as_str()) {
+        if f.is_empty() || f.contains('\0') || Path::new(f).components().any(|c| c == std::path::Component::ParentDir) {
+            return Err(format!("{iid}: file must not be empty or contain '..'"));
+        }
+    }
+    if let Some(u) = obj.get("unit").and_then(|x| x.as_str()) {
+        if u.is_empty() || u.contains('/') || u.contains('\0') {
+            return Err(format!("{iid}: unit must be a plain unit name"));
+        }
     }
     if matches!(kind, ItemKind::UserUnit | ItemKind::SystemUnit)
         && obj.get("unit").and_then(|x| x.as_str()).is_none()
@@ -832,5 +844,52 @@ mod tests {
             vec!["nfua-edge-grab.desktop", "edge-grab.desktop"]
         );
         assert_eq!(name_variants("unrelated.desktop", &tb), vec!["unrelated.desktop"]);
+    }
+
+    fn load_with(name: &str, body: &[u8]) -> Catalog {
+        let dir = std::env::temp_dir().join(format!("nfua-startup-cat-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(USER_FILE), body).unwrap();
+        let cat = load(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        cat
+    }
+
+    #[test]
+    fn corrupt_user_catalog_keeps_builtins_and_reports() {
+        let n = builtin_items().len();
+        for (tag, body) in [
+            ("empty", &b""[..]),
+            ("truncated", &b"{\"items\": [{\"id\": \"x\""[..]),
+            ("scalar", &b"42"[..]),
+            ("badutf8", &b"\xff\xfe{\"items\":[]}"[..]),
+            ("wrongtypes", &b"{\"items\": 7, \"ignored_files\": \"nope\"}"[..]),
+        ] {
+            let cat = load_with(tag, body);
+            assert_eq!(cat.items.len(), n, "{tag}: built-ins must survive");
+            assert!(cat.user_ids.is_empty(), "{tag}");
+            if tag != "wrongtypes" {
+                assert!(!cat.errors.is_empty(), "{tag}: error must be reported");
+            }
+        }
+    }
+
+    #[test]
+    fn user_items_are_validated() {
+        let body = br#"{"items": [
+            {"id": "ok", "kind": "xdg", "name": "Ok", "group": "Other", "file": "{config}/autostart/ok.desktop"},
+            {"id": "ok", "kind": "xdg", "name": "Dup", "group": "Other", "file": "{config}/autostart/dup.desktop"},
+            {"id": "trav", "kind": "xdg", "name": "T", "group": "Other", "file": "{config}/autostart/../../.profile"},
+            {"id": "unit", "kind": "user-unit", "name": "U", "group": "Other", "unit": "../evil.service"},
+            {"id": "other:x", "kind": "xdg", "name": "X", "group": "Other", "file": "a"},
+            {"id": "q", "kind": "xdg", "name": "Q", "group": "Other", "file": "a", "quit": [1, 2]},
+            {"id": "k", "kind": "nonsense", "name": "K", "group": "Other"},
+            "not an object",
+            {"id": "", "kind": "xdg"}
+        ]}"#;
+        let cat = load_with("validate", body);
+        assert_eq!(cat.user_ids, vec!["ok".to_string()]);
+        assert_eq!(cat.errors.len(), 8, "{:?}", cat.errors);
     }
 }

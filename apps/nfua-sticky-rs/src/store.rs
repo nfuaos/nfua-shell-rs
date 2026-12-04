@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -553,23 +553,29 @@ pub fn note_path(nid: &str) -> Result<PathBuf, String> {
     Ok(notes_dir(false).join(format!("{nid}.json")))
 }
 
-fn atomic_write_json(path: &Path, val: &Value) -> Result<(), String> {
+pub(crate) fn atomic_write_json(path: &Path, val: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{e}"))?;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let body = serde_json::to_string_pretty(val).map_err(|e| format!("{e}"))?;
-    {
+    let written = (|| -> std::io::Result<()> {
         let mut f = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
-            .open(&tmp)
-            .map_err(|e| format!("{e}"))?;
-        f.write_all(body.as_bytes()).map_err(|e| format!("{e}"))?;
-        f.write_all(b"\n").map_err(|e| format!("{e}"))?;
-        f.sync_all().map_err(|e| format!("{e}"))?;
+            // Notes are private: owner-only even under a permissive umask.
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        // A full disk must not leave half-written temp files next to the notes.
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{e}"));
     }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);

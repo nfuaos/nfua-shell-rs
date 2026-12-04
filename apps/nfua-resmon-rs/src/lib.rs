@@ -37,6 +37,7 @@ use nfua_common_rs::theme::{self, ThemeCache, ThemeMode, ThemeTarget};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::CursorManager;
+use nfua_common_rs::xkb;
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask};
@@ -55,6 +56,11 @@ const XK_MENU: u32 = 0xff67;
 const XK_F1: u32 = 0xffbe;
 const XK_F5: u32 = 0xffc2;
 const XK_F10: u32 = 0xffc7;
+
+/// Longest handle search text (characters): keeps a held-down key from growing it forever.
+const SEARCH_MAX_CHARS: usize = 256;
+/// How often the shell theme / font files are checked for changes.
+const THEME_CHECK: Duration = Duration::from_millis(500);
 
 static GOT_TERM: AtomicBool = AtomicBool::new(false);
 
@@ -279,7 +285,12 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 
 fn __nfua_orig_main() {
     shm_surface::configure_glibc_allocator();
-    let args: Vec<String> = env::args().skip(1).collect();
+    // `args_os` + lossy: an argument that is not valid UTF-8 must give a clean usage error,
+    // never the panic `env::args()` raises.
+    let args: Vec<String> = env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     let code = run(args);
     std::process::exit(code);
 }
@@ -556,6 +567,9 @@ fn run_gui(initial_tab: Option<String>, standalone: bool) -> i32 {
     let mut icons = IconLoader::new();
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let pkeys = PhysicalKeys::from_connection(&conn);
+    // Layout-aware text input for the handle search (Ukrainian group, AltGr, Caps Lock).
+    let _ = xkb::enable_xkb_text_input(&conn);
+    let level3_mask = xkb::level3_mask(&conn, &xkb::CoreKeymap::from_connection(&conn));
     let keys = key_table();
 
     let mut surf = ShmSurface::new(&conn);
@@ -608,7 +622,10 @@ fn run_gui(initial_tab: Option<String>, standalone: bool) -> i32 {
                     if nw != app.width || nh != app.height {
                         app.width = nw;
                         app.height = nh;
-                        surf.ensure_size(&conn, nw, nh);
+                        // While unmapped the buffer stays released; MapNotify allocates it.
+                        if !app.minimized {
+                            surf.ensure_size(&conn, nw, nh);
+                        }
                         dirty = true;
                     }
                 }
@@ -674,7 +691,7 @@ fn run_gui(initial_tab: Option<String>, standalone: bool) -> i32 {
                         bp.root_y as i32,
                     ) {
                         dirty = true;
-                        cursors.set(&conn, win.window, app.cursor_at(mx, my));
+                        resync_pointer(&conn, win.window, &mut app, &mut cursors, (mx, my));
                     }
                 }
                 Event::ButtonRelease(br) if br.event == win.window => {
@@ -693,11 +710,15 @@ fn run_gui(initial_tab: Option<String>, standalone: bool) -> i32 {
                         dirty = true;
                     } else if sym == XK_F1 {
                         app.show_about(&conn, screen_num, win.window, &mut surf, win.gc, win.depth, &mut text);
+                        let hp = app.hover_pos;
+                        resync_pointer(&conn, win.window, &mut app, &mut cursors, hp);
                         dirty = true;
                     } else if sym == XK_MENU || (shift && sym == XK_F10) {
                         app.open_keyboard_context_menu(
                             &conn, screen_num, win.window, &mut surf, win.gc, win.depth, &mut text, &mut icons,
                         );
+                        let hp = app.hover_pos;
+                        resync_pointer(&conn, win.window, &mut app, &mut cursors, hp);
                         dirty = true;
                     } else if ctrl && sym == XK_TAB {
                         let next = if shift { (app.tab + 4) % 5 } else { (app.tab + 1) % 5 };
@@ -721,10 +742,8 @@ fn run_gui(initial_tab: Option<String>, standalone: bool) -> i32 {
                             }
                             dirty = true;
                         } else if !ctrl {
-                            let ssym = pkeys.shifted_keysym(kp.detail, shift);
-                            if (0x20..=0x7e).contains(&ssym) {
-                                if let Some(ch) = char::from_u32(ssym) {
-                                    app.search_text.push(ch);
+                            if let Some(ch) = decode_text_char(&conn, kp.detail, u16::from(kp.state), level3_mask) {
+                                if push_search_char(&mut app.search_text, ch) {
                                     dirty = true;
                                 }
                             }
@@ -911,7 +930,7 @@ fn run_gui(initial_tab: Option<String>, standalone: bool) -> i32 {
         }
 
         // Check shell theme.json / fonts.json every 500ms
-        if now.duration_since(last_theme_check) >= Duration::from_millis(500) {
+        if now.duration_since(last_theme_check) >= THEME_CHECK {
             last_theme_check = now;
             if theme_cache.refresh() {
                 let sn = theme_cache.snapshot().clone();
@@ -921,6 +940,11 @@ fn run_gui(initial_tab: Option<String>, standalone: bool) -> i32 {
             }
         }
 
+        // Nothing to draw into while unmapped (the buffer is released): skip the frame and
+        // render once MapNotify brings the window back.
+        if dirty && app.minimized {
+            dirty = false;
+        }
         if dirty {
             app.render(&mut surf, &mut text);
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
@@ -932,10 +956,7 @@ fn run_gui(initial_tab: Option<String>, standalone: bool) -> i32 {
         }
 
         // Sleep cleanly via poll(2) on X11 fd + IPC listener + IPC clients
-        let timeout_ms = next_tick
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(250))
-            .as_millis() as libc::c_int;
+        let timeout_ms = idle_timeout_ms(Instant::now(), next_tick, last_theme_check + THEME_CHECK);
         let mut fds = Vec::with_capacity(8);
         fds.push(libc::pollfd {
             fd: x11_fd,
@@ -979,9 +1000,112 @@ fn run_gui(initial_tab: Option<String>, standalone: bool) -> i32 {
     0
 }
 
+/// After a click or a keyboard popup: re-read the pointer (a modal popup may have
+/// held it while it moved) so hover highlights and the cursor shape match where the
+/// mouse really is. `fallback` is used when the X server cannot be asked.
+fn resync_pointer(
+    conn: &RustConnection,
+    win: u32,
+    app: &mut ResMonApp,
+    cursors: &mut CursorManager,
+    fallback: (i32, i32),
+) {
+    let pos = match conn.query_pointer(win).ok().and_then(|c| c.reply().ok()) {
+        Some(r) if r.same_screen => Some((r.win_x as i32, r.win_y as i32)),
+        Some(_) => None,
+        None => Some(fallback),
+    };
+    app.resync_hover(pos);
+    let (cx, cy) = pos.unwrap_or((-1, -1));
+    cursors.set(conn, win, app.cursor_at(cx, cy));
+}
+
+/// poll(2) timeout: sleep exactly until the next sampling tick or theme check, whichever
+/// comes first (no fixed short cap, so an idle window wakes only when there is work).
+/// Never 0 (no busy loop) and never above one second.
+fn idle_timeout_ms(now: Instant, next_tick: Instant, next_theme: Instant) -> libc::c_int {
+    let due = next_tick.min(next_theme);
+    let ms = due.saturating_duration_since(now).as_millis().min(1000) as libc::c_int;
+    ms.max(1)
+}
+
+/// Printable character for a KeyPress through the shared XKB rules. The key's row is read
+/// fresh on each press (search typing only), so a live layout switch is never stale.
+fn decode_text_char(conn: &RustConnection, kc: u8, state: u16, level3_mask: u16) -> Option<char> {
+    if kc < conn.setup().min_keycode {
+        return None;
+    }
+    let rep = conn.get_keyboard_mapping(kc, 1).ok()?.reply().ok()?;
+    decode_key_row(kc, rep.keysyms_per_keycode as usize, rep.keysyms, state, level3_mask)
+}
+
+/// Pure part of [`decode_text_char`]: one keycode's keysym row → printable character.
+fn decode_key_row(kc: u8, per: usize, row: Vec<u32>, state: u16, level3_mask: u16) -> Option<char> {
+    let map = xkb::CoreKeymap::from_parts(kc, per, row);
+    if map.is_empty() {
+        return None;
+    }
+    xkb::keysym_to_char(map.lookup_with_level3(kc, state, level3_mask)).filter(|c| !c.is_control())
+}
+
+/// Append `ch` to the handle search text unless it is full; returns true when it changed.
+fn push_search_char(text: &mut String, ch: char) -> bool {
+    if ch.is_control() || text.chars().count() >= SEARCH_MAX_CHARS {
+        return false;
+    }
+    text.push(ch);
+    true
+}
+
 fn save_settings(app: &ResMonApp) {
     let mut m = Map::new();
     m.insert("graph_size".into(), json!(app.graph_size.as_str()));
     m.insert("theme".into(), json!(app.theme_setting.as_str()));
     let _ = config::merge_write(&cfg_path(), &m, &[], false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_idle_timeout_waits_for_the_next_job_only() {
+        let now = Instant::now();
+        // Next job 900 ms away: one long sleep, not four 250 ms wakeups.
+        assert_eq!(idle_timeout_ms(now, now + Duration::from_millis(900), now + Duration::from_secs(5)), 900);
+        assert_eq!(idle_timeout_ms(now, now + Duration::from_secs(5), now + Duration::from_millis(420)), 420);
+        // Overdue jobs never give 0 (busy loop) and far ones are capped at one second.
+        assert_eq!(idle_timeout_ms(now + Duration::from_secs(2), now, now), 1);
+        assert_eq!(idle_timeout_ms(now, now + Duration::from_secs(60), now + Duration::from_secs(60)), 1000);
+    }
+
+    #[test]
+    fn test_search_text_decodes_ukrainian_altgr_and_caps() {
+        const G1: u16 = 1 << 13; // second XKB group (Ukrainian)
+        const SHIFT: u16 = 1;
+        const LOCK: u16 = 2;
+        const MOD5: u16 = 0x80;
+        // Row of keycode 43 under `us,ua`: h H / р Р (legacy Cyrillic keysyms).
+        let row = vec![0x68, 0x48, 0x6d2, 0x6f2];
+        assert_eq!(decode_key_row(43, 4, row.clone(), 0, MOD5), Some('h'));
+        assert_eq!(decode_key_row(43, 4, row.clone(), SHIFT, MOD5), Some('H'));
+        assert_eq!(decode_key_row(43, 4, row.clone(), G1, MOD5), Some('р'));
+        assert_eq!(decode_key_row(43, 4, row.clone(), G1 | LOCK, MOD5), Some('Р'));
+        // Empty / control rows type nothing instead of garbage.
+        assert_eq!(decode_key_row(43, 0, Vec::new(), 0, MOD5), None);
+        assert_eq!(decode_key_row(43, 2, vec![0xff0d, 0], 0, MOD5), None);
+    }
+
+    #[test]
+    fn test_search_text_is_capped_and_rejects_controls() {
+        let mut s = String::new();
+        assert!(push_search_char(&mut s, 'ї'));
+        assert!(!push_search_char(&mut s, '\u{7f}'));
+        assert!(!push_search_char(&mut s, '\n'));
+        for _ in 0..1000 {
+            push_search_char(&mut s, 'x');
+        }
+        assert_eq!(s.chars().count(), SEARCH_MAX_CHARS);
+        assert!(s.starts_with('ї'));
+    }
 }

@@ -222,11 +222,16 @@ impl RgbImage {
     pub fn resize_bilinear(&self, nw: u32, nh: u32) -> Self {
         let nw = nw.max(1);
         let nh = nh.max(1);
+        // A degenerate source (0 px, or a buffer shorter than w*h*3) can't be sampled: fill
+        // black instead of panicking on `clamp(0, sw - 1.001)` with max < min or out-of-range rows.
+        if self.w == 0 || self.h == 0 || self.data.len() < (self.w as usize) * (self.h as usize) * 3 {
+            return Self::solid(nw, nh, (0, 0, 0));
+        }
         let mut out = vec![0u8; (nw as usize) * (nh as usize) * 3];
         let sw = self.w as f32;
         let sh = self.h as f32;
         for y in 0..nh {
-            let fy = ((y as f32 + 0.5) * sh / (nh as f32) - 0.5).clamp(0.0, sh - 1.001);
+            let fy = ((y as f32 + 0.5) * sh / (nh as f32) - 0.5).clamp(0.0, (sh - 1.001).max(0.0));
             let y0 = fy as u32;
             let y1 = (y0 + 1).min(self.h - 1);
             let wy = fy - y0 as f32;
@@ -234,7 +239,7 @@ impl RgbImage {
             let row1 = (y1 as usize) * (self.w as usize) * 3;
             let dst_row = (y as usize) * (nw as usize) * 3;
             for x in 0..nw {
-                let fx = ((x as f32 + 0.5) * sw / (nw as f32) - 0.5).clamp(0.0, sw - 1.001);
+                let fx = ((x as f32 + 0.5) * sw / (nw as f32) - 0.5).clamp(0.0, (sw - 1.001).max(0.0));
                 let x0 = fx as u32;
                 let x1 = (x0 + 1).min(self.w - 1);
                 let wx = fx - x0 as f32;
@@ -357,6 +362,9 @@ impl RgbImage {
 }
 
 fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: i32) {
+    if w == 0 || h == 0 || r < 0 || src.len() < w * h * 3 || dst.len() < w * h * 3 {
+        return;
+    }
     let diam = (2 * r + 1) as u32;
     for y in 0..h {
         let row = y * w * 3;
@@ -386,6 +394,9 @@ fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: i32) {
 }
 
 fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: i32) {
+    if w == 0 || h == 0 || r < 0 || src.len() < w * h * 3 || dst.len() < w * h * 3 {
+        return;
+    }
     let diam = (2 * r + 1) as u32;
     let stride = w * 3;
     for x in 0..w {

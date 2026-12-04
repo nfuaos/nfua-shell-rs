@@ -821,7 +821,10 @@ impl SearchIndex {
     }
 
     fn mark_dead(&mut self, eid: u32) {
-        if let Some(e) = self.entries.get_mut((eid - 1) as usize) {
+        let Some(slot) = (eid as usize).checked_sub(1) else {
+            return;
+        };
+        if let Some(e) = self.entries.get_mut(slot) {
             if e.alive {
                 e.alive = false;
                 self.live_entries = self.live_entries.saturating_sub(1);
@@ -1650,13 +1653,26 @@ impl SearchIndex {
         cfg: &SearchConfig,
         excluder: &Excluder,
     ) -> Option<Vec<PathBuf>> {
-        let dir_target = if target.is_dir() {
+        // `symlink_metadata`: a symlink to a directory is NOT walked (it would index whatever the
+        // link points at, outside the root, under the link's entry); its parent is rescanned.
+        let is_real_dir = fs::symlink_metadata(target)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        let dir_target = if is_real_dir {
             target.to_path_buf()
         } else {
             target.parent()?.to_path_buf()
         };
         let norm = dir_target.to_string_lossy();
         let (dir_eid, root_idx) = self.lookup_path(&norm)?;
+        // Only a real indexed directory may be re-walked (never a file or link entry).
+        let is_dir_entry = self
+            .get(dir_eid)
+            .map(|e| e.flags & F_DIR != 0 && e.flags & F_LINK == 0)
+            .unwrap_or(false);
+        if !is_dir_entry {
+            return None;
+        }
         let (root_str, root_dev, root_content, is_private) = {
             let r = self.roots.get(root_idx)?;
             let priv_flag = self
@@ -2178,6 +2194,72 @@ mod tests {
         assert!(SearchIndex::load_from_disk(&snap_path).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rescan_symlink_dir_does_not_escape_root_and_truncated_snapshots_never_panic() {
+        let base = std::env::temp_dir().join(format!("nfua-searchd-rescan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("sub/inside.txt"), "x").unwrap();
+        fs::write(outside.join("escapedsecretfile.txt"), "x").unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+
+        let mut cfg = SearchConfig::default();
+        cfg.locations = vec![root.to_string_lossy().into_owned()];
+        let spaths = SearchPaths::resolve();
+        let excluder = Excluder::from_config(&cfg, &spaths);
+        let mut idx = SearchIndex::new();
+        idx.full_build(&cfg, &excluder);
+        assert!(idx.lookup_path(&root.join("link").to_string_lossy()).is_some());
+        assert!(idx.prefix_name_candidates("escapedsecretfile", 5).is_empty());
+
+        // Rescanning the link (as a raw IPC path) re-walks its parent, never the link target.
+        let dirs = idx.rescan_subtree(&root.join("link"), &cfg, &excluder).expect("in root");
+        assert!(!dirs.iter().any(|d| d.starts_with(&outside)));
+        assert!(idx.prefix_name_candidates("escapedsecretfile", 5).is_empty());
+        assert!(idx.lookup_path(&root.join("sub/inside.txt").to_string_lossy()).is_some());
+        // Outside every root: no targeted rescan.
+        assert!(idx.rescan_subtree(&outside, &cfg, &excluder).is_none());
+        // eid 0 is never a valid slot.
+        idx.mark_dead(0);
+
+        // Every truncated prefix of a valid snapshot loads as None or a sane index, never panics.
+        let snap = base.join("index.db");
+        idx.save_to_disk(&snap).unwrap();
+        let full = fs::read(&snap).unwrap();
+        let cut = base.join("cut.db");
+        for n in 0..full.len() {
+            fs::write(&cut, &full[..n]).unwrap();
+            assert!(SearchIndex::load_from_disk(&cut).is_none(), "prefix {n} loaded");
+        }
+        // Hostile counts / parent ids are bounded and never loop.
+        let mut evil = INDEX_SNAP_MAGIC.to_vec();
+        evil.extend_from_slice(&0u32.to_le_bytes()); // no roots
+        evil.extend_from_slice(&2u32.to_le_bytes()); // two entries forming a parent cycle
+        for parent in [2u32, 1u32] {
+            evil.extend_from_slice(&parent.to_le_bytes());
+            evil.extend_from_slice(&0u16.to_le_bytes());
+            evil.extend_from_slice(&[F_DIR, K_FOLDER, C_NONE]);
+            evil.extend_from_slice(&0u64.to_le_bytes());
+            evil.extend_from_slice(&0i64.to_le_bytes());
+            evil.extend_from_slice(&1u32.to_le_bytes());
+            evil.push(b'a');
+        }
+        evil.extend_from_slice(&u32::MAX.to_le_bytes()); // absurd posting count
+        fs::write(&cut, &evil).unwrap();
+        assert!(SearchIndex::load_from_disk(&cut).is_none());
+        evil.truncate(evil.len() - 4);
+        evil.extend_from_slice(&0u32.to_le_bytes());
+        fs::write(&cut, &evil).unwrap();
+        let loaded = SearchIndex::load_from_disk(&cut).expect("structurally valid");
+        assert!(loaded.entry_path(1).is_none());
+        let _ = ReuseCache::from_index(&loaded);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

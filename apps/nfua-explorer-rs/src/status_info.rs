@@ -214,8 +214,10 @@ impl StatusProbe {
 // ---------------------------------------------------------------------------
 
 /// The parts of the status bar, in order. `dims` as from [`StatusProbe::dimensions`].
+/// `folder_file_bytes` is the total size of direct files in the current view when nothing is selected.
 pub fn segments(
     total: usize,
+    folder_file_bytes: Option<u64>,
     selected: &[&DirEntryItem],
     free: Option<u64>,
     dims: Option<Option<Dims>>,
@@ -223,6 +225,9 @@ pub fn segments(
     let count = |n: usize| format!("{} item{}", fs_ops::fmt_num_commas(n as u64), if n == 1 { "" } else { "s" });
     let mut out = vec![count(total)];
     if selected.is_empty() {
+        if let Some(bytes) = folder_file_bytes {
+            out.push(fs_ops::fmt_size(bytes));
+        }
         out.extend(free.map(|b| format!("{} free", fs_ops::fmt_size(b))));
         return out;
     }
@@ -357,28 +362,40 @@ mod tests {
     fn status_text() {
         const MB: u64 = 1024 * 1024;
         let (pic, txt, dir) = (entry("a.png", false, 5 * MB), entry("b.txt", false, 3 * MB), entry("d", true, 4096));
+        let mut vid = entry("clip.mp4", false, 842 * MB);
+        vid.is_video = true;
+        vid.kind_label = "MP4 Video".into();
         let size = fs_ops::fmt_size;
         let when = fs_ops::fmt_mtime(pic.mtime);
         let free = Some(896 * 1024 * MB);
-        // Nothing selected: free space, or just the count where there is no drive.
-        assert_eq!(segments(251, &[], free, None), ["251 items", "896 GB free"]);
-        assert_eq!(segments(1, &[], None, None), ["1 item"]);
-        // One file.
+        // Nothing selected: optional total size of folder files + free space, or just count where there is no drive.
+        assert_eq!(segments(251, None, &[], free, None), ["251 items", "896 GB free"]);
+        assert_eq!(
+            segments(13, Some(2_587_717_795), &[], Some(742 * 1024 * MB), None),
+            ["13 items", &size(2_587_717_795), "742 GB free"]
+        );
+        assert_eq!(segments(1, None, &[], None, None), ["1 item"]);
+        // One file (image, text, video).
         let one = format!("1 item selected  {}", size(5 * MB));
-        assert_eq!(segments(251, &[&pic], free, Some(Some((3840, 2160)))), ["251 items", &one, "3840 × 2160", &when]);
-        assert_eq!(segments(251, &[&pic], free, None), ["251 items", &one, &when], "size still unknown");
+        assert_eq!(segments(251, Some(8 * MB), &[&pic], free, Some(Some((3840, 2160)))), ["251 items", &one, "3840 × 2160", &when]);
+        assert_eq!(segments(251, Some(8 * MB), &[&pic], free, None), ["251 items", &one, &when], "size still unknown");
         let one = format!("1 item selected  {}", size(3 * MB));
-        assert_eq!(segments(251, &[&txt], free, Some(None)), ["251 items", &one, "TXT File", &when]);
+        assert_eq!(segments(251, Some(8 * MB), &[&txt], free, Some(None)), ["251 items", &one, "TXT File", &when]);
+        let one_vid = format!("1 item selected  {}", size(842 * MB));
+        assert_eq!(
+            segments(13, Some(850 * MB), &[&vid], free, Some(None)),
+            ["13 items", &one_vid, "MP4 Video", &when]
+        );
         // One folder: no size, nothing is walked.
         let m = format!("Modified: {when}");
-        assert_eq!(segments(251, &[&dir], free, Some(None)), ["251 items", "1 item selected", &m]);
+        assert_eq!(segments(251, None, &[&dir], free, Some(None)), ["251 items", "1 item selected", &m]);
         // Several: the files' sizes only.
         let sum = format!("3 items selected  {}", size(8 * MB));
-        assert_eq!(segments(251, &[&pic, &txt, &dir], free, Some(None)), ["251 items", &sum]);
-        assert_eq!(segments(251, &[&dir, &dir], free, Some(None)), ["251 items", "2 items selected"]);
+        assert_eq!(segments(251, Some(8 * MB), &[&pic, &txt, &dir], free, Some(None)), ["251 items", &sum]);
+        assert_eq!(segments(251, None, &[&dir, &dir], free, Some(None)), ["251 items", "2 items selected"]);
         // Unknown date.
         let undated = DirEntryItem { mtime: 0, ..dir.clone() };
-        assert_eq!(segments(2, &[&undated], None, None), ["2 items", "1 item selected"]);
+        assert_eq!(segments(2, None, &[&undated], None, None), ["2 items", "1 item selected"]);
     }
 
     #[test]

@@ -2600,11 +2600,10 @@ pub fn merge_searchd_and_local(
     organize_grouped_hits(combined, limit)
 }
 
+/// Launch a `.desktop` `Exec=` line without a shell. Quoted arguments (`"a b"`, `'a b'` as
+/// written by [`make_pin`]) stay one argv entry; field codes (`%f`, `%U` …) are dropped.
 pub fn spawn_desktop_exec(exec: &str, workdir: &str, terminal: bool) {
-    let parts: Vec<&str> = exec
-        .split_whitespace()
-        .filter(|tok| !tok.starts_with('%'))
-        .collect();
+    let parts = split_exec_tokens(exec);
     if let Some((cmd, args)) = parts.split_first() {
         let mut c = if terminal {
             let mut tc = Command::new("xfce4-terminal");
@@ -2625,10 +2624,7 @@ pub fn spawn_desktop_exec(exec: &str, workdir: &str, terminal: bool) {
 /// Launch a `.desktop` command with elevated privileges via `pkexec`, forwarding X11 display
 /// environment (`DISPLAY`, `XAUTHORITY`) so graphical apps open cleanly on the active session.
 pub fn spawn_desktop_exec_as_admin(exec: &str, workdir: &str, terminal: bool) {
-    let parts: Vec<&str> = exec
-        .split_whitespace()
-        .filter(|tok| !tok.starts_with('%'))
-        .collect();
+    let parts = split_exec_tokens(exec);
     let Some((cmd, args)) = parts.split_first() else {
         return;
     };

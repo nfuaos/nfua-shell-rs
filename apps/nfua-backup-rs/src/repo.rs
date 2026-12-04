@@ -667,18 +667,17 @@ impl ResticRepo {
             return;
         };
         let now = Instant::now();
-        let sig = if st.pid != pid || st.when.is_none() {
-            libc::SIGINT
-        } else if st.sig == libc::SIGINT
-            && now.duration_since(st.when.unwrap()) >= Self::CANCEL_GRACE
-        {
-            libc::SIGTERM
-        } else if st.sig == libc::SIGTERM
-            && now.duration_since(st.when.unwrap()) >= Self::KILL_GRACE
-        {
-            libc::SIGKILL
+        let since = st.when.filter(|_| st.pid == pid).map(|w| now.duration_since(w));
+        let sig = if let Some(since) = since {
+            if st.sig == libc::SIGINT && since >= Self::CANCEL_GRACE {
+                libc::SIGTERM
+            } else if st.sig == libc::SIGTERM && since >= Self::KILL_GRACE {
+                libc::SIGKILL
+            } else {
+                return;
+            }
         } else {
-            return;
+            libc::SIGINT
         };
         st.pid = pid;
         st.sig = sig;

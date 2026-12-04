@@ -39,6 +39,24 @@ pub const COLS: &[(&str, f32)] = &[
     ("Font embeddability", 110.0),
 ];
 
+/// Minimum logical widths the Details columns may shrink to (same order as `COLS`).
+const COL_MIN: &[f32] = &[140.0, 90.0, 70.0, 90.0, 70.0, 90.0, 90.0];
+
+/// Logical Details column widths for `avail` logical pixels: the `COLS` defaults when they fit,
+/// otherwise every column gives up width in proportion to its slack above `COL_MIN`.
+pub fn fit_col_widths(avail: f32) -> Vec<f32> {
+    let total: f32 = COLS.iter().map(|c| c.1).sum();
+    if avail >= total {
+        return COLS.iter().map(|c| c.1).collect();
+    }
+    let slack: f32 = COLS.iter().zip(COL_MIN).map(|(c, m)| c.1 - m).sum();
+    let ratio = ((total - avail) / slack).clamp(0.0, 1.0);
+    COLS.iter()
+        .zip(COL_MIN)
+        .map(|(c, m)| (c.1 - (c.1 - m) * ratio).floor())
+        .collect()
+}
+
 const XK_F1: u32 = 0xffbe;
 const XK_F3: u32 = 0xffc0;
 const XK_F4: u32 = 0xffc1;
@@ -1363,11 +1381,14 @@ impl FontsFolderWin {
                 self.last_sb = sb;
 
                 // Column header rects
+                // Shrink the columns to the visible width (down to readable minimums) so every
+                // column stays visible and sortable in the default window size.
+                let sb_w = sb.map(|g| g.track.w).unwrap_or(0);
+                let avail_log = (content_w - sb_w).max(1) as f32 / scale;
                 let mut col_x = header_rect.x;
-                for &(cname, cw_log) in COLS {
+                for cw_log in fit_col_widths(avail_log) {
                     let cw = px(cw_log);
                     header_cols.push(Rect::new(col_x, header_rect.y, cw, hdr_h));
-                    let _ = cname;
                     col_x += cw;
                 }
 
@@ -2806,6 +2827,8 @@ impl FontsFolderWin {
         }
         match fontdb::delete(&files) {
             Ok(_) => {
+                // Replace any older notice ("Shown again: ...") that no longer applies.
+                self.notice = delete_notice(&entries.iter().map(Entry::name).collect::<Vec<_>>());
                 self.load(conn, Some(faces_r));
             }
             Err(e) => {
@@ -3596,4 +3619,48 @@ pub fn wrap_text(
         .into_iter()
         .map(|l| text_eng.elide_right(&l, max_w, logical_px, scale, FontRole::UiRegular))
         .collect()
+}
+
+/// Notice shown after fonts were moved to the Recycle Bin.
+pub fn delete_notice(names: &[String]) -> String {
+    match names {
+        [one] => format!("Deleted: \u{201c}{one}\u{201d} is in the Recycle Bin; restore it from there to use it again."),
+        many => format!(
+            "Deleted: {} fonts are in the Recycle Bin; restore them from there to use them again.",
+            many.len()
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_delete_notice_replaces_stale_text() {
+        let one = delete_notice(&["QaTest Sans".to_string()]);
+        assert!(one.starts_with("Deleted:") && one.contains("\u{201c}QaTest Sans\u{201d}"));
+        assert!(!one.contains("Shown again"));
+        let two = delete_notice(&["A".to_string(), "B".to_string()]);
+        assert!(two.contains("2 fonts"));
+    }
+
+    #[test]
+    fn test_details_columns_fit_default_window() {
+        assert_eq!(COLS.len(), COL_MIN.len());
+        // Default window: 900 logical wide minus the 210 task pane and a 17 px scrollbar.
+        let avail = 900.0 - 210.0 - 17.0;
+        let w = fit_col_widths(avail);
+        assert_eq!(w.len(), COLS.len());
+        let sum: f32 = w.iter().sum();
+        assert!(sum <= avail, "columns {sum} overflow {avail}: the last ones were unreachable");
+        for (got, min) in w.iter().zip(COL_MIN) {
+            assert!(*got >= *min - 1.0, "column shrank below its minimum: {got} < {min}");
+        }
+        // Wide window keeps the defaults untouched.
+        let wide = fit_col_widths(2000.0);
+        assert_eq!(wide, COLS.iter().map(|c| c.1).collect::<Vec<_>>());
+        // Narrower than every minimum: clamp at the minimums instead of going negative.
+        assert_eq!(fit_col_widths(100.0), COL_MIN.to_vec());
+    }
 }

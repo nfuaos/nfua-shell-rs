@@ -197,6 +197,17 @@ pub struct RunResult {
 
 /// Run a program with timeout, respecting automation gate and test harness stand-in rules.
 pub fn run(argv: &[&str], timeout_secs: u64, read_only: bool) -> Result<RunResult, Refused> {
+    run_with_input(argv, None, timeout_secs, read_only)
+}
+
+/// Like [`run`], but feeds `input` on the child's stdin (then closes it). Secrets such as a
+/// Wi-Fi password go this way so they never appear in `/proc/<pid>/cmdline`.
+pub fn run_with_input(
+    argv: &[&str],
+    input: Option<&[u8]>,
+    timeout_secs: u64,
+    read_only: bool,
+) -> Result<RunResult, Refused> {
     if !read_only {
         require()?;
     }
@@ -223,7 +234,11 @@ pub fn run(argv: &[&str], timeout_secs: u64, read_only: bool) -> Result<RunResul
     }
     let mut cmd = Command::new(&prog);
     cmd.args(rest)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -238,6 +253,18 @@ pub fn run(argv: &[&str], timeout_secs: u64, read_only: bool) -> Result<RunResul
         }
     };
 
+    // Feed stdin from its own thread (a child that never reads must not block us), then
+    // drop the pipe so the child sees EOF instead of waiting for more.
+    let in_handle = match (child.stdin.take(), input) {
+        (Some(mut pipe), Some(data)) => {
+            let data = data.to_vec();
+            Some(std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = pipe.write_all(&data);
+            }))
+        }
+        _ => None,
+    };
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let out_handle = std::thread::spawn(move || {
@@ -275,6 +302,10 @@ pub fn run(argv: &[&str], timeout_secs: u64, read_only: bool) -> Result<RunResul
         }
     };
 
+    if let Some(h) = in_handle {
+        // The child has exited (or was killed), so a blocked write has failed by now.
+        let _ = h.join();
+    }
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
     match status {
@@ -314,7 +345,16 @@ pub fn spawn_detached(argv: &[String]) -> Result<(), String> {
             Ok(())
         });
     }
-    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    // `setsid` detaches the session but the app is still our child: reap it when it exits so
+    // every app opened from Welcome does not linger as a zombie until Welcome itself quits.
+    // The thread only blocks in `waitpid` (no CPU); a failed thread spawn just skips reaping.
+    let _ = std::thread::Builder::new()
+        .name("reap-child".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
 }
 
 /// True when running in a live USB session (`boot=casper` in `/proc/cmdline`).

@@ -76,6 +76,11 @@ impl FRect {
     }
 }
 
+/// Elide `label` with a trailing "…" so it fits `max_w` physical pixels in the UI font.
+pub fn fit_label(text: &mut TextEngine, label: &str, max_w: f32, lpx: f32, s: f32) -> String {
+    text.elide_right(label, max_w.floor().max(0.0) as i32, lpx, s, FontRole::UiRegular)
+}
+
 /// Fixed wall-clock override for `--demo` captures.
 #[derive(Debug, Clone, Copy)]
 pub struct FixedClock {
@@ -755,13 +760,15 @@ impl LockView {
         let name_lpx = 40.0 * boost;
         let name_top = top + av_h + 18.0 * s;
         let (na, _, _) = text.line_metrics(name_lpx, s, FontRole::UiRegular);
-        let nw = text.measure_width(&self.user_name, name_lpx, s, FontRole::UiRegular) as f32;
+        // A long display name is elided with "…" instead of running off both screen edges.
+        let name_label = fit_label(text, &self.user_name, w - 48.0 * s, name_lpx, s);
+        let nw = text.measure_width(&name_label, name_lpx, s, FontRole::UiRegular) as f32;
         surf.draw_text(
             text,
             (cx - nw * 0.5).round() as i32,
             (name_top + na as f32).round() as i32,
             w as i32,
-            &self.user_name,
+            &name_label,
             name_lpx,
             s,
             FontRole::UiRegular,
@@ -927,6 +934,8 @@ impl LockView {
                     op,
                 );
             }
+            // Elide to the tile so a long name ends in "…" instead of a glyph cut in half.
+            let label = fit_label(text, &label, r.w - 76.0 * s, lpx, s);
             surf.draw_text(
                 text,
                 (r.x + 68.0 * s).round() as i32,

@@ -39,6 +39,27 @@ use crate::protect::Scope;
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_DELETE: u32 = 0xffff;
 const XK_KP_ENTER: u32 = 0xff8d;
+/// Shift+Tab: with Shift held most keymaps report `ISO_Left_Tab`, not `Tab`.
+const XK_ISO_LEFT_TAB: u32 = 0xfe20;
+
+/// `$HOME/...` shown as `~/...` (display only: shorter, and no account folder in screenshots).
+fn tilde_home(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let home = home.trim_end_matches('/');
+    match path.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
+/// Ctrl+Tab / Ctrl+Shift+Tab cycle the four property tabs; `None` for any other key.
+fn ctrl_tab_target(active_tab: usize, ks: u32, ctrl: bool, shift: bool) -> Option<usize> {
+    if !ctrl || !(ks == XK_TAB || ks == XK_ISO_LEFT_TAB) {
+        return None;
+    }
+    let back = shift || ks == XK_ISO_LEFT_TAB;
+    Some(if back { (active_tab + 3) % 4 } else { (active_tab + 1) % 4 })
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Rect {
@@ -187,16 +208,13 @@ fn create_modal_window(
     ))
 }
 
-fn poll_x11_blocking(conn: &RustConnection, timeout_ms: i32) {
-    let mut pfd = libc::pollfd {
-        fd: conn.stream().as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: valid stack `pollfd`.
-    unsafe {
-        libc::poll(&mut pfd, 1, timeout_ms);
-    }
+/// Sleep until X input (or a stop signal) arrives. `false` = the dialog must close now
+/// (X connection lost, or SIGTERM / SIGINT asked the app to quit).
+fn wait_dialog_input(conn: &RustConnection, x_lost: bool) -> bool {
+    !x_lost
+        && !crate::stop_requested()
+        && crate::wake::wait_x11(conn.stream().as_raw_fd(), -1)
+        && !crate::stop_requested()
 }
 
 fn keysym_to_ascii_char(ks: u32) -> Option<char> {
@@ -480,8 +498,9 @@ pub fn show_message_modal(
     draw_all(&mut surf, text, icons, &typed_val, hover_btn);
 
     let outcome;
+    let mut x_lost = false;
     'dlg: loop {
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = crate::next_x_event(conn, &mut x_lost) {
             match ev {
                 Event::Expose(e) if e.window == win => {
                     if e.count == 0 {
@@ -573,7 +592,10 @@ pub fn show_message_modal(
                 _ => {}
             }
         }
-        poll_x11_blocking(conn, 25);
+        if !wait_dialog_input(conn, x_lost) {
+            outcome = MessageOutcome::Cancel;
+            break 'dlg;
+        }
     }
 
     surf.release(conn);
@@ -1368,7 +1390,7 @@ pub fn show_properties_modal<FLookup, FAction>(
                 y += s(26, scale);
 
                 // Drop-in note
-                let dp = dropin_path(svc);
+                let dp = tilde_home(&dropin_path(svc));
                 let mut note = if rec_ok {
                     format!("Apply writes these settings to {dp} (a drop-in: the unit file itself is not changed) and reloads systemd.")
                 } else {
@@ -1380,7 +1402,7 @@ pub fn show_properties_modal<FLookup, FAction>(
                 if rec_ok && rec_orig.ours {
                     note.push_str(" The settings shown come from that file now.");
                 }
-                for line in wrap_lines(text, &note, iw, 11.0, scale, FontRole::UiRegular).iter().take(4) {
+                for line in wrap_lines(text, &note, iw, 11.0, scale, FontRole::UiRegular).iter().take(6) {
                     surf.draw_text(text, ix, y + s(12, scale), ix + iw, line, 11.0, scale, FontRole::UiRegular, pal.text_muted);
                     y += s(15, scale);
                 }
@@ -1687,9 +1709,10 @@ pub fn show_properties_modal<FLookup, FAction>(
         *interval_sec_str = format!("{}", rec_orig.interval_sec.round() as u32);
     };
 
+    let mut x_lost = false;
     'props: loop {
         let mut dirty_paint = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = crate::next_x_event(conn, &mut x_lost) {
             match ev {
                 Event::Expose(e) if e.window == win => {
                     if e.count == 0 {
@@ -1969,12 +1992,8 @@ pub fn show_properties_modal<FLookup, FAction>(
                         } else {
                             break 'props;
                         }
-                    } else if ctrl && ks == XK_TAB {
-                        active_tab = if shift {
-                            (active_tab + 3) % 4
-                        } else {
-                            (active_tab + 1) % 4
-                        };
+                    } else if let Some(t) = ctrl_tab_target(active_tab, ks, ctrl, shift) {
+                        active_tab = t;
                         focus_field = FocusField::None;
                         dirty_paint = true;
                     } else if ks == XK_RETURN || ks == XK_KP_ENTER {
@@ -2046,7 +2065,9 @@ pub fn show_properties_modal<FLookup, FAction>(
         if dirty_paint {
             redraw!();
         }
-        poll_x11_blocking(conn, 25);
+        if !wait_dialog_input(conn, x_lost) {
+            break 'props;
+        }
     }
 
     surf.release(conn);
@@ -2055,4 +2076,38 @@ pub fn show_properties_modal<FLookup, FAction>(
     let _ = conn.flush();
     on_host_expose();
     shm_surface::trim_heap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tilde_home_only_shortens_paths_inside_home() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        if home.len() > 1 {
+            let p = format!("{}/.config/systemd/user/a.service.d/90.conf", home.trim_end_matches('/'));
+            assert_eq!(tilde_home(&p), "~/.config/systemd/user/a.service.d/90.conf");
+            // A sibling folder that merely shares the prefix is left alone.
+            let sib = format!("{}x/file", home.trim_end_matches('/'));
+            assert_eq!(tilde_home(&sib), sib);
+        }
+        assert_eq!(
+            tilde_home("/etc/systemd/system/a.service.d/90.conf"),
+            "/etc/systemd/system/a.service.d/90.conf"
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_tab_cycles_backwards_even_as_iso_left_tab() {
+        assert_eq!(ctrl_tab_target(0, XK_TAB, true, false), Some(1));
+        assert_eq!(ctrl_tab_target(3, XK_TAB, true, false), Some(0));
+        // Shift+Tab arrives as ISO_Left_Tab on most keymaps.
+        assert_eq!(ctrl_tab_target(0, XK_ISO_LEFT_TAB, true, true), Some(3));
+        assert_eq!(ctrl_tab_target(2, XK_ISO_LEFT_TAB, true, true), Some(1));
+        assert_eq!(ctrl_tab_target(0, XK_TAB, true, true), Some(3));
+        assert_eq!(ctrl_tab_target(0, XK_TAB, false, false), None);
+        assert_eq!(ctrl_tab_target(0, XK_ISO_LEFT_TAB, false, true), None);
+        assert_eq!(ctrl_tab_target(0, XK_RETURN, true, false), None);
+    }
 }

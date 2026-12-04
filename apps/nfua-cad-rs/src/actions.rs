@@ -314,7 +314,7 @@ where
 
     thread::spawn(move || {
         let code = if let Some(secs) = timeout_s {
-            let dl = Instant::now() + Duration::from_secs_f64(secs.max(0.0));
+            let dl = Instant::now() + procs::secs_dur(secs);
             loop {
                 match child.try_wait() {
                     Ok(Some(st)) => break Some(st.code().unwrap_or(1)),

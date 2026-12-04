@@ -16,6 +16,7 @@ use x11rb::rust_connection::RustConnection;
 const XKB_USE_CORE_KBD: c_uint = 0x100;
 const LOCK_MASK: u8 = 1 << 1;
 const XK_NUM_LOCK: c_ulong = 0xFF7F;
+const XK_ISO_LEVEL3_SHIFT: c_ulong = 0xFE03;
 
 #[repr(C)]
 #[derive(Default, Debug, Clone, Copy)]
@@ -165,39 +166,27 @@ impl XkbHandle {
         }
     }
 
-    /// Resolve an X11 keycode in the given XKB `group` and shift/caps `level`.
-    pub fn keysym_for(&self, keycode: u8, group: usize, shift: bool, caps: bool) -> u32 {
+    /// Modifier mask bound to `ISO_Level3_Shift` (AltGr), usually Mod5; falls back to Mod5.
+    pub fn level3_mask(&self) -> u16 {
+        let mask = unsafe { (self.xkb_keysym_to_mods)(self.dpy, XK_ISO_LEVEL3_SHIFT) };
+        if mask == 0 { 0x80 } else { (mask & 0xff) as u16 }
+    }
+
+    /// Resolve an X11 keycode in the given XKB `group` for the Shift / Caps Lock / AltGr state.
+    pub fn keysym_for(&self, keycode: u8, group: usize, shift: bool, caps: bool, level3: bool) -> u32 {
         let Some(f) = self.xkb_kc_to_ks else {
             return 0;
         };
-        unsafe {
-            let base = f(self.dpy, keycode, group as c_int, 0) as u32;
-            let shifted = f(self.dpy, keycode, group as c_int, 1) as u32;
-            if shift {
-                if shifted != 0 {
-                    shifted
-                } else {
-                    base
-                }
-            } else if caps {
-                // Caps Lock only affects alphabetic characters
-                if let Some(ch) = keysym_to_char(base) {
-                    if ch.is_alphabetic() {
-                        if shifted != 0 {
-                            return shifted;
-                        }
-                        if let Some(up) = ch.to_uppercase().next() {
-                            return char_to_unicode_keysym(up);
-                        }
-                    }
-                }
-                base
-            } else {
-                base
-            }
+        let mut levels = [0u32; 4];
+        for (i, slot) in levels.iter_mut().enumerate() {
+            *slot = unsafe { f(self.dpy, keycode, group as c_int, i as c_int) as u32 };
         }
+        pick_level_keysym(levels, shift, caps, level3)
     }
 }
+
+/// AltGr level 3/4 + Shift / Caps Lock level picking: the shared NFUA OS rules.
+pub use nfua_common_rs::xkb::pick_level_keysym;
 
 impl Drop for XkbHandle {
     fn drop(&mut self) {
@@ -212,110 +201,49 @@ impl Drop for XkbHandle {
     }
 }
 
-fn char_to_unicode_keysym(c: char) -> u32 {
-    let cp = c as u32;
-    if (0x20..=0x7e).contains(&cp) {
-        cp
-    } else {
-        0x0100_0000 | cp
+/// Convert an X11 keysym into a printable `char`: the shared NFUA OS table (Latin-1, Unicode
+/// keysyms, the Ukrainian alphabet's legacy `0x06xx` keysyms) plus the keypad digits / operators
+/// a password field must accept.
+pub fn keysym_to_char(ks: u32) -> Option<char> {
+    if let Some(c) = nfua_common_rs::xkb::keysym_to_char(ks) {
+        return Some(c);
+    }
+    match ks {
+        0xffaa => Some('*'),
+        0xffab => Some('+'),
+        0xffad => Some('-'),
+        0xffae => Some('.'),
+        0xffaf => Some('/'),
+        0xffb0..=0xffb9 => char::from_u32(('0' as u32) + (ks - 0xffb0)),
+        _ => None,
     }
 }
 
-/// Convert an X11 keysym (Latin-1, Unicode `0x0100_0000+`, Cyrillic `0x06xx`) into a printable `char`.
-pub fn keysym_to_char(ks: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&ks) || (0x00a0..=0x00ff).contains(&ks) {
-        return char::from_u32(ks);
+const XKB_STATE_NOTIFY_MASK: u16 = 1 << 2;
+const XKB_STATE_NOTIFY: u8 = 2;
+
+/// Make the connection XKB-aware (shared [`nfua_common_rs::xkb::enable_xkb_text_input`]) and also
+/// select XKB `StateNotify`, so Caps Lock / layout-group changes wake the event loop instead of
+/// a periodic `XkbGetState` poll. Returns the XKB first event code, or `None` without XKEYBOARD.
+pub fn enable_xkb_state_events(conn: &RustConnection) -> Option<u8> {
+    use std::io::IoSlice;
+    use x11rb::connection::RequestConnection;
+    let first = nfua_common_rs::xkb::enable_xkb_text_input(conn)?;
+    let op = conn.extension_information("XKEYBOARD").ok()??.major_opcode;
+    // SelectEvents: minor 1, 4 words: deviceSpec UseCoreKbd, affectWhich = selectAll =
+    // StateNotify, clear 0, affectMap = map = 0 (leaves the keymap selection above untouched).
+    let mut sel = vec![op, 1, 4, 0];
+    for v in [0x0100u16, XKB_STATE_NOTIFY_MASK, 0, XKB_STATE_NOTIFY_MASK, 0, 0] {
+        sel.extend_from_slice(&v.to_ne_bytes());
     }
-    if (0x0100_0000..=0x0110_ffff).contains(&ks) {
-        let ch = char::from_u32(ks & 0x00ff_ffff)?;
-        return (!ch.is_control()).then_some(ch);
-    }
-    // X11 Cyrillic keysyms (Ukrainian + standard Cyrillic block)
-    let cyr = match ks {
-        0x06a3 => 'ё',
-        0x06b3 => 'Ё',
-        0x06a4 => 'є',
-        0x06b4 => 'Є',
-        0x06a6 => 'і',
-        0x06b6 => 'І',
-        0x06a7 => 'ї',
-        0x06b7 => 'Ї',
-        0x06ad => 'ґ',
-        0x06bd => 'Ґ',
-        0x06c0 => 'ю',
-        0x06c1 => 'а',
-        0x06c2 => 'б',
-        0x06c3 => 'ц',
-        0x06c4 => 'д',
-        0x06c5 => 'е',
-        0x06c6 => 'ф',
-        0x06c7 => 'г',
-        0x06c8 => 'х',
-        0x06c9 => 'и',
-        0x06ca => 'й',
-        0x06cb => 'к',
-        0x06cc => 'л',
-        0x06cd => 'м',
-        0x06ce => 'н',
-        0x06cf => 'о',
-        0x06d0 => 'п',
-        0x06d1 => 'я',
-        0x06d2 => 'р',
-        0x06d3 => 'с',
-        0x06d4 => 'т',
-        0x06d5 => 'у',
-        0x06d6 => 'ж',
-        0x06d7 => 'в',
-        0x06d8 => 'ь',
-        0x06d9 => 'ы',
-        0x06da => 'з',
-        0x06db => 'ш',
-        0x06dc => 'э',
-        0x06dd => 'щ',
-        0x06de => 'ч',
-        0x06df => 'ъ',
-        0x06e0 => 'Ю',
-        0x06e1 => 'А',
-        0x06e2 => 'Б',
-        0x06e3 => 'Ц',
-        0x06e4 => 'Д',
-        0x06e5 => 'Е',
-        0x06e6 => 'Ф',
-        0x06e7 => 'Г',
-        0x06e8 => 'Х',
-        0x06e9 => 'И',
-        0x06ea => 'Й',
-        0x06eb => 'К',
-        0x06ec => 'Л',
-        0x06ed => 'М',
-        0x06ee => 'Н',
-        0x06ef => 'О',
-        0x06f0 => 'П',
-        0x06f1 => 'Я',
-        0x06f2 => 'Р',
-        0x06f3 => 'С',
-        0x06f4 => 'Т',
-        0x06f5 => 'У',
-        0x06f6 => 'Ж',
-        0x06f7 => 'В',
-        0x06f8 => 'Ь',
-        0x06f9 => 'Ы',
-        0x06fa => 'З',
-        0x06fb => 'Ш',
-        0x06fc => 'Э',
-        0x06fd => 'Щ',
-        0x06fe => 'Ч',
-        0x06ff => 'Ъ',
-        // Keypad digits / symbols
-        0xffaa => '*',
-        0xffab => '+',
-        0xffad => '-',
-        0xffae => '.',
-        0xffaf => '/',
-        0xffb0..=0xffb9 => char::from_u32(('0' as u32) + (ks - 0xffb0))?,
-        _ => return None,
-    };
-    Some(cyr)
+    conn.send_request_without_reply(&[IoSlice::new(&sel)], Vec::new()).ok()?;
+    let _ = conn.flush();
+    Some(first)
+}
+
+/// True for a raw XKB `StateNotify` event (xkbType 2) from [`enable_xkb_state_events`].
+pub fn is_xkb_state_notify(raw: &[u8], xkb_first_event: u8) -> bool {
+    raw.len() >= 2 && raw[0] & 0x7f == xkb_first_event && raw[1] == XKB_STATE_NOTIFY
 }
 
 /// Read configured XKB layout codes from `_XKB_RULES_NAMES` on the root window.
@@ -359,7 +287,6 @@ pub fn layout_label(code: &str) -> String {
     match code {
         "us" | "gb" => "ENG".to_string(),
         "ua" => "УКР".to_string(),
-        "ru" => "РУС".to_string(),
         "de" => "DEU".to_string(),
         "fr" => "FRA".to_string(),
         "pl" => "POL".to_string(),
@@ -374,7 +301,6 @@ pub fn layout_descriptions_for(codes: &[String]) -> HashMap<String, String> {
         ("us", "English (US)"),
         ("gb", "English (UK)"),
         ("ua", "Ukrainian"),
-        ("ru", "Russian"),
         ("de", "German"),
         ("fr", "French"),
         ("pl", "Polish"),

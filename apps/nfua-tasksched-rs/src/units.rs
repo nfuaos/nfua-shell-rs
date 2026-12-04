@@ -791,7 +791,7 @@ pub fn spec_from_args(opts: &BTreeMap<String, String>) -> Result<TaskSpec, Strin
             }
             let pref: String = trimmed.chars().take(3).collect();
             let cap = if let Some(first) = pref.chars().next() {
-                format!("{}{}", first.to_ascii_uppercase(), pref[1..].to_ascii_lowercase())
+                format!("{}{}", first.to_ascii_uppercase(), pref.chars().skip(1).collect::<String>().to_ascii_lowercase())
             } else {
                 String::new()
             };
@@ -910,5 +910,19 @@ mod tests {
             merged["Timer"]["Persistent"],
             vec!["true".to_string()]
         );
+    }
+
+    #[test]
+    fn non_ascii_weekly_days_are_rejected_not_panicking() {
+        let mut opts = BTreeMap::new();
+        opts.insert("name".into(), "Weekly".into());
+        opts.insert("program".into(), "/usr/bin/true".into());
+        opts.insert("trigger".into(), "weekly".into());
+        for days in ["Пн", "Пн,Вт", "ñ", "Mon,Ср", "\u{1F600}"] {
+            opts.insert("days".into(), days.into());
+            let _ = spec_from_args(&opts); // an error is fine, a panic is not
+        }
+        opts.insert("days".into(), "mon,FRI".into());
+        assert!(spec_from_args(&opts).is_ok());
     }
 }

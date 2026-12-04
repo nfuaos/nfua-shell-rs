@@ -36,8 +36,10 @@ use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem, MenuOutcome,
 };
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, LineServer};
 use nfua_common_rs::paths;
+use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE,
     XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_SPACE, XK_UP,
@@ -50,7 +52,7 @@ use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, BackPixmap, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux,
-    EventMask, Gravity, KeyButMask, PropMode, StackMode, Window, WindowClass,
+    EventMask, Gravity, KeyButMask, Mapping, PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -90,6 +92,8 @@ const XK_KP_ENTER: u32 = 0xff8d;
 const XK_PLUS: u32 = 0x002b;
 const XK_EQUAL: u32 = 0x003d;
 const XK_MINUS: u32 = 0x002d;
+const XK_KP_ADD: u32 = 0xffab;
+const XK_KP_SUBTRACT: u32 = 0xffad;
 const XK_COMMA: u32 = 0x002c;
 const XK_PERIOD: u32 = 0x002e;
 const XK_0: u32 = 0x0030;
@@ -250,6 +254,41 @@ fn parse_launch_opts(args: &[String]) -> LaunchOpts {
     opts
 }
 
+/// Headline shown when a picture can't be opened: a file that is gone (moved or deleted by
+/// another program while the folder was open) or unreadable must not be called "damaged".
+fn open_error_headline(path: &Path) -> &'static str {
+    match fs::File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            "Photo Viewer can't find this picture. It may have been moved, renamed, or deleted."
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            "Photo Viewer can't open this picture because you don't have permission to read it."
+        }
+        _ => "Photo Viewer can't open this picture because the file appears to be damaged, corrupted, or unsupported.",
+    }
+}
+
+/// Zoom factor for a zoom key: `+` / `=` and the numeric keypad `+` zoom in, `-` and the
+/// keypad `-` zoom out (the keypad keys have their own keysyms and were ignored before).
+fn zoom_key_factor(is: impl Fn(u32) -> bool) -> Option<f32> {
+    if is(XK_PLUS) || is(XK_EQUAL) || is(XK_KP_ADD) {
+        Some(1.25)
+    } else if is(XK_MINUS) || is(XK_KP_SUBTRACT) {
+        Some(0.8)
+    } else {
+        None
+    }
+}
+
+/// Whether the current window size may be remembered as the normal (restore) geometry.
+/// A window manager can put the window into fullscreen on its own (its keyboard shortcut or
+/// window menu): the full-screen ConfigureNotify then arrives before our `fullscreen` flag
+/// follows the `_NET_WM_STATE` change, so the live WM state must be checked too, or the
+/// full-screen size is saved and the next start opens a screen-sized window.
+fn snapshot_is_normal_geometry(app_full: bool, wm_full: bool, wm_max: bool, w: i32, h: i32) -> bool {
+    !app_full && !wm_full && !wm_max && w >= 200 && h >= 150
+}
+
 fn find_paint_command() -> Option<Vec<String>> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -274,6 +313,42 @@ fn find_paint_command() -> Option<Vec<String>> {
         }
     }
     None
+}
+
+/// Fallback theme-file polling period when inotify isn't available.
+const THEME_POLL_MS: u64 = 500;
+
+/// `poll(2)` timeout for the earliest of `deadlines`: `-1` (block) when there is none, `0`
+/// when one is already due, otherwise the remaining time rounded up so we never wake early.
+fn earliest_deadline_ms(now: Instant, deadlines: &[Option<Instant>]) -> i32 {
+    deadlines
+        .iter()
+        .flatten()
+        .map(|t| {
+            let rem = t.saturating_duration_since(now);
+            let ms = rem.as_millis() + u128::from(rem.subsec_nanos() % 1_000_000 != 0);
+            ms.min(i32::MAX as u128) as i32
+        })
+        .min()
+        .unwrap_or(-1)
+}
+
+/// Pick a random slideshow index in `0..n` that differs from `current` (when `n > 1`).
+/// `seed` is mixed with SplitMix64 so nearby clock values still give unrelated picks.
+fn shuffle_pick(n: usize, current: usize, seed: u64) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15).wrapping_add(current as u64);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    // Pick among the n-1 other pictures, then skip over `current`.
+    let mut next = (z % (n as u64 - 1)) as usize;
+    if next >= current.min(n - 1) {
+        next += 1;
+    }
+    next.min(n - 1)
 }
 
 fn spawn_detached(cmd: &[String]) {
@@ -391,6 +466,8 @@ struct ViewerApp {
     last_click_at: Instant,
     last_click_pos: (i32, i32),
     last_theme_poll: Instant,
+    /// inotify on the shell theme / fonts files: idle sleeps without a timer when present.
+    theme_watch: Option<FileWatcher>,
 
     can_paint: bool,
     decode_ms: f64,
@@ -471,8 +548,10 @@ impl ViewerApp {
 
         let wx = (lx as f32 * scale).round() as i32;
         let wy = (ly as f32 * scale).round() as i32;
-        let win_w = ((lw as f32 * scale).round() as i32).clamp(dp(420, scale), sw.max(420));
-        let win_h = ((lh as f32 * scale).round() as i32).clamp(dp(300, scale), sh.max(300));
+        // `clamp_len` caps the minimum to the screen: at 200% a sub-840 px screen would make
+        // `clamp(840, 800)` panic.
+        let win_w = clamp_len((lw as f32 * scale).round() as i32, dp(420, scale), sw.max(420));
+        let win_h = clamp_len((lh as f32 * scale).round() as i32, dp(300, scale), sh.max(300));
 
         // Create window with ZERO-FLICKER uncomposited X11 hygiene:
         // BackPixmap::NONE, NorthWestGravity, graphics_exposures(0)!
@@ -653,6 +732,7 @@ impl ViewerApp {
             last_click_at: now - Duration::from_secs(1),
             last_click_pos: (0, 0),
             last_theme_poll: now,
+            theme_watch: FileWatcher::new(&[shell_theme::theme_file(), shell_theme::fonts_file()]).ok(),
             can_paint,
             decode_ms: 0.0,
             first_paint_ms: 0.0,
@@ -1060,7 +1140,7 @@ impl ViewerApp {
                                 self.camera = CameraInfo::default();
                                 self.next_anim_at = None;
                                 self.error_msg = Some((
-                                    "Photo Viewer can't open this picture because the file appears to be damaged, corrupted, or unsupported.".into(),
+                                    open_error_headline(&path).into(),
                                     e,
                                 ));
                             }
@@ -1189,7 +1269,7 @@ impl ViewerApp {
                     self.loading_path = None;
                     self.next_anim_at = None;
                     self.error_msg = Some((
-                        "Photo Viewer can't open this picture because the file appears to be damaged, corrupted, or unsupported.".into(),
+                        open_error_headline(&path).into(),
                         e,
                     ));
                 }
@@ -1215,14 +1295,11 @@ impl ViewerApp {
         }
         let n = self.files.len() as isize;
         if self.slideshow && self.cfg.shuffle && n > 2 {
-            let mut seed = (Instant::now().elapsed().subsec_nanos() as usize)
-                ^ (self.index.wrapping_mul(2654435761));
-            seed = seed.wrapping_add(1);
-            let mut next = seed % (n as usize);
-            if next == self.index {
-                next = (next + 1) % (n as usize);
-            }
-            self.index = next;
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            self.index = shuffle_pick(n as usize, self.index, seed);
         } else {
             let next = self.index as isize + delta;
             if next < 0 || next >= n {
@@ -1291,10 +1368,10 @@ impl ViewerApp {
         };
         if horizontal {
             img.flip_h();
-            self.flash("Flipped horizontally", 900);
+            self.flash("Flipped on screen only", 1200);
         } else {
             img.flip_v();
-            self.flash("Flipped vertically", 900);
+            self.flash("Flipped on screen only", 1200);
         }
     }
 
@@ -1338,36 +1415,50 @@ impl ViewerApp {
             return;
         };
         self.stop_video();
+        // Already gone (deleted or moved by another program): nothing to put in the Recycle
+        // Bin, so just drop it from the list instead of failing with "Could not delete".
+        if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            self.drop_from_list(&path, "There are no more pictures in this folder.", "");
+            self.flash("This picture was already moved or deleted", 1800);
+            return;
+        }
         match move_to_trash(&path) {
             Ok(entry) => {
                 self.undo_stack.push(UndoAction::Trash(entry));
                 if self.undo_stack.len() > 20 {
                     self.undo_stack.remove(0);
                 }
-                self.thumbs.forget(&path);
-                self.loader.cache_invalidate(&path);
-                if let Some(pos) = self.files.iter().position(|p| p == &path) {
-                    self.files.remove(pos);
-                    if self.files.is_empty() {
-                        self.index = 0;
-                        self.current_path = None;
-                        self.image = None;
-                        self.loading_path = None;
-                        self.error_msg = Some((
-                            "There are no more pictures in this folder.".into(),
-                            "Ctrl+Z puts the deleted picture back.".into(),
-                        ));
-                        set_window_title(&self.conn, self.win, &self.atoms, WINDOW_TITLE_BASE);
-                    } else {
-                        self.index = pos.min(self.files.len() - 1);
-                        self.load_current(false);
-                    }
-                }
+                self.drop_from_list(
+                    &path,
+                    "There are no more pictures in this folder.",
+                    "Ctrl+Z puts the deleted picture back.",
+                );
                 self.flash("Moved to the Recycle Bin — Ctrl+Z to undo", 1800);
             }
             Err(e) => {
                 self.flash(format!("Could not delete: {e}"), 2200);
             }
+        }
+    }
+
+    /// Remove `path` from the folder list and show the next picture (or the empty state).
+    fn drop_from_list(&mut self, path: &Path, empty_title: &str, empty_hint: &str) {
+        self.thumbs.forget(path);
+        self.loader.cache_invalidate(path);
+        let Some(pos) = self.files.iter().position(|p| p == path) else {
+            return;
+        };
+        self.files.remove(pos);
+        if self.files.is_empty() {
+            self.index = 0;
+            self.current_path = None;
+            self.image = None;
+            self.loading_path = None;
+            self.error_msg = Some((empty_title.into(), empty_hint.into()));
+            set_window_title(&self.conn, self.win, &self.atoms, WINDOW_TITLE_BASE);
+        } else {
+            self.index = pos.min(self.files.len() - 1);
+            self.load_current(false);
         }
     }
 
@@ -1494,7 +1585,15 @@ impl ViewerApp {
         if s.is_empty() { None } else { Some(PathBuf::from(s)) }
     }
 
+    /// Edit needs a decoded picture: a damaged / missing file or a playing video can't be edited.
+    fn can_edit_current(&self) -> bool {
+        self.can_paint && self.current_path.is_some() && self.video_player.is_none() && self.error_msg.is_none()
+    }
+
     fn edit_in_paint(&mut self) {
+        if !self.can_edit_current() {
+            return;
+        }
         let Some(ref path) = self.current_path else {
             return;
         };
@@ -1667,9 +1766,9 @@ impl ViewerApp {
         if self.fullscreen {
             return;
         }
-        let (_, is_max) = query_wm_state(&self.conn, self.win, &self.atoms);
+        let (wm_full, is_max) = query_wm_state(&self.conn, self.win, &self.atoms);
         self.maximized = is_max;
-        if !is_max && self.win_w >= 200 && self.win_h >= 150 {
+        if snapshot_is_normal_geometry(self.fullscreen, wm_full, is_max, self.win_w, self.win_h) {
             let (ox, oy) = window_outer_origin(&self.conn, self.win, self.root, &self.atoms);
             let lx = (ox as f32 / self.scale).round() as i32;
             let ly = (oy as f32 / self.scale).round() as i32;
@@ -1743,7 +1842,7 @@ impl ViewerApp {
             strip_offset_dp: self.strip_offset_dp,
             info_scroll_px: self.info_scroll_px,
             modal: &self.modal,
-            can_paint: self.can_paint && self.current_path.is_some() && self.video_player.is_none(),
+            can_paint: self.can_edit_current(),
         };
         self.layout = render_frame(
             &mut self.surface,
@@ -1778,7 +1877,7 @@ impl ViewerApp {
 
     fn build_menubar_items(&mut self, midx: usize) -> Vec<MenuItem> {
         let have = self.current_path.is_some();
-        let can_paint = self.can_paint && have && self.video_player.is_none();
+        let can_paint = self.can_edit_current();
         match midx {
             0 => {
                 self.folder_targets_cache =
@@ -2333,9 +2432,40 @@ impl ViewerApp {
         need_repaint
     }
 
+    /// Milliseconds until the next timer-driven repaint, or `-1` (block) when nothing is pending.
+    fn next_wakeup_ms(&self, now: Instant) -> i32 {
+        let animating = !self.anim_paused && self.image.as_ref().is_some_and(|i| i.frames.len() > 1);
+        let loading_label = self
+            .loading_path
+            .as_ref()
+            .filter(|_| self.image.is_none())
+            .map(|(_, started)| *started + Duration::from_millis(120))
+            .filter(|t| *t > now);
+        let deadlines = [
+            self.next_anim_at.filter(|_| animating),
+            self.next_slide_at.filter(|_| self.slideshow && !self.slide_paused),
+            self.toast.as_ref().map(|(_, until)| *until),
+            self.nav_until.filter(|_| !self.dragging_nav),
+            loading_label,
+            (self.fullscreen && self.show_overlay).then(|| self.last_activity + Duration::from_millis(2500)),
+            // mpv's position / pause state is polled over its IPC socket while a video is open.
+            self.video_player.as_ref().map(|_| now + Duration::from_millis(250)),
+            // No inotify (e.g. fd limit): fall back to polling the theme files.
+            self.theme_watch
+                .is_none()
+                .then(|| self.last_theme_poll + Duration::from_millis(THEME_POLL_MS)),
+        ];
+        earliest_deadline_ms(now, &deadlines)
+    }
+
     fn poll_theme_reload(&mut self) -> bool {
         let now = Instant::now();
-        if now.duration_since(self.last_theme_poll) < Duration::from_millis(500) {
+        if let Some(ref mut w) = self.theme_watch {
+            // Event-driven: only re-read the signatures after inotify reported a change.
+            if w.drain_changes().is_empty() {
+                return false;
+            }
+        } else if now.duration_since(self.last_theme_poll) < Duration::from_millis(THEME_POLL_MS) {
             return false;
         }
         self.last_theme_poll = now;
@@ -2372,21 +2502,28 @@ impl ViewerApp {
                 }
             }
 
-            // Compute next wakeup timeout for animations / slideshow / toast / fullscreen idle
-            let mut timeout_ms = 50i32;
-            let now = Instant::now();
-            if let Some(t) = self.next_anim_at {
-                if !self.anim_paused {
-                    let rem = t.saturating_duration_since(now).as_millis() as i32;
-                    timeout_ms = timeout_ms.min(rem.max(4));
-                }
+            // Sleep until the next real deadline (animation, slideshow, toast, navigator, overlay
+            // hide, video position poll); with nothing pending the loop blocks with no timeout.
+            let mut timeout_ms = self.next_wakeup_ms(Instant::now());
+            if let Some(lim) = max_ms {
+                let left = lim.saturating_sub(start.elapsed().as_millis() as u64).min(i32::MAX as u64) as i32;
+                timeout_ms = if timeout_ms < 0 { left } else { timeout_ms.min(left) };
             }
-            if let Some(t) = self.next_slide_at {
-                let rem = t.saturating_duration_since(now).as_millis() as i32;
-                timeout_ms = timeout_ms.min(rem.max(8));
+            // Events already read into x11rb's queue (e.g. during a paint round-trip) don't make
+            // the socket readable again: handle them right away instead of blocking in poll().
+            let mut early_event = self.conn.poll_for_event().ok().flatten();
+            if early_event.is_some() {
+                timeout_ms = 0;
             }
 
-            let mut pfds = Vec::with_capacity(6);
+            let mut pfds = Vec::with_capacity(7);
+            if let Some(ref w) = self.theme_watch {
+                pfds.push(libc::pollfd {
+                    fd: w.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
             pfds.push(libc::pollfd {
                 fd: self.conn.stream().as_raw_fd(),
                 events: libc::POLLIN,
@@ -2429,8 +2566,19 @@ impl ViewerApp {
             // Collect and coalesce X11 events (including fast held Left/Right auto-repeat!)
             let mut latest_motion: Option<(i32, i32)> = None;
             let mut pending_nav_delta: isize = 0;
-            while let Ok(Some(ev)) = self.conn.poll_for_event() {
+            loop {
+                let ev = match early_event.take() {
+                    Some(ev) => ev,
+                    None => match self.conn.poll_for_event() {
+                        Ok(Some(ev)) => ev,
+                        _ => break,
+                    },
+                };
                 match ev {
+                    Event::MappingNotify(m) if m.request != Mapping::POINTER => {
+                        // setxkbmap / xmodmap at runtime: rebuild the keycode table.
+                        self.pkeys = PhysicalKeys::from_connection(&self.conn);
+                    }
                     Event::Expose(ex) => {
                         if ex.count == 0 {
                             dirty = true;
@@ -2622,6 +2770,9 @@ impl ViewerApp {
             if self.slideshow && !self.slide_paused {
                 if let Some(t) = self.next_slide_at {
                     if now >= t {
+                        // `navigate` re-arms the timer; clear it first so a no-op navigate can't
+                        // leave a past deadline behind (that would make poll() spin at 0 ms).
+                        self.next_slide_at = None;
                         self.navigate(1);
                         dirty = true;
                     }
@@ -2793,7 +2944,7 @@ impl ViewerApp {
                     build_canvas_context_menu(
                         self.current_path.is_some(),
                         self.image.is_some(),
-                        self.can_paint && self.current_path.is_some(),
+                        self.can_edit_current(),
                         self.fullscreen,
                         !self.files.is_empty(),
                         animated,
@@ -3152,12 +3303,8 @@ impl ViewerApp {
                 self.dispatch_menu_id("zoom_fill");
                 return true;
             }
-            if is(XK_PLUS) || is(XK_EQUAL) {
-                self.zoom_by(1.25, None);
-                return true;
-            }
-            if is(XK_MINUS) {
-                self.zoom_by(0.8, None);
+            if let Some(f) = zoom_key_factor(is) {
+                self.zoom_by(f, None);
                 return true;
             }
             if is(XK_PERIOD) || (is(XK_R) && !shift) {
@@ -3246,12 +3393,8 @@ impl ViewerApp {
             self.go_to(self.files.len() - 1);
             return true;
         }
-        if is(XK_PLUS) || is(XK_EQUAL) {
-            self.zoom_by(1.25, None);
-            return true;
-        }
-        if is(XK_MINUS) {
-            self.zoom_by(0.8, None);
+        if let Some(f) = zoom_key_factor(is) {
+            self.zoom_by(f, None);
             return true;
         }
         if is(XK_0) {
@@ -3681,5 +3824,239 @@ mod tests {
         assert_eq!(argv[2], "--no-splash");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- Manual-QA regressions (2026-12-03) ---
+
+    #[test]
+    fn test_geometry_snapshot_skips_wm_initiated_fullscreen() {
+        // The window manager's own fullscreen shortcut resizes the window before our flag
+        // follows: the live WM state must still keep the full-screen size out of the snapshot.
+        assert!(!snapshot_is_normal_geometry(false, true, false, 3840, 2160));
+        assert!(!snapshot_is_normal_geometry(true, false, false, 3840, 2160));
+        assert!(!snapshot_is_normal_geometry(false, false, true, 3840, 2160));
+        assert!(!snapshot_is_normal_geometry(false, false, false, 120, 90));
+        assert!(snapshot_is_normal_geometry(false, false, false, 2380, 1556));
+    }
+
+    #[test]
+    fn test_svg_properties_report_intrinsic_size_not_raster_size() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nfua-rust-lab-test-pv-dims-{}.svg",
+            std::process::id()
+        ));
+        fs::write(
+            &tmp,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><rect width="400" height="300" fill="#08f"/></svg>"##,
+        )
+        .unwrap();
+        let mut img = decode_image_file(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+        // Rasterized larger for crisp zoom, but the user-facing size is the SVG's own size.
+        assert!(img.w > 400 && img.h > 300);
+        assert_eq!(img.display_size(), (400, 300));
+        img.rotate_cw();
+        assert_eq!(img.display_size(), (300, 400));
+        img.rotate_ccw();
+        assert_eq!(img.display_size(), (400, 300));
+
+        // Raster pictures report their pixel size.
+        let png = std::env::temp_dir().join(format!(
+            "nfua-rust-lab-test-pv-dims-{}.png",
+            std::process::id()
+        ));
+        image::RgbaImage::from_pixel(37, 21, image::Rgba([1, 2, 3, 255])).save(&png).unwrap();
+        let rimg = decode_image_file(&png).unwrap();
+        let _ = fs::remove_file(&png);
+        assert_eq!(rimg.display_size(), (37, 21));
+    }
+
+    #[test]
+    fn test_keypad_plus_minus_zoom() {
+        let only = |want: u32| move |sym: u32| sym == want;
+        assert_eq!(zoom_key_factor(only(XK_KP_ADD)), Some(1.25));
+        assert_eq!(zoom_key_factor(only(XK_KP_SUBTRACT)), Some(0.8));
+        assert_eq!(zoom_key_factor(only(XK_PLUS)), Some(1.25));
+        assert_eq!(zoom_key_factor(only(XK_EQUAL)), Some(1.25));
+        assert_eq!(zoom_key_factor(only(XK_MINUS)), Some(0.8));
+        assert_eq!(zoom_key_factor(only(XK_0)), None);
+    }
+
+    #[test]
+    fn test_open_error_headline_missing_vs_damaged() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfua-rust-lab-test-pv-headline-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("gone.png");
+        assert!(open_error_headline(&missing).contains("can't find this picture"));
+        let damaged = dir.join("bad.png");
+        fs::write(&damaged, b"\x89PNG\r\n\x1a\n truncated").unwrap();
+        assert!(open_error_headline(&damaged).contains("damaged"));
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.join("locked.png");
+            fs::write(&locked, b"x").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(open_error_headline(&locked).contains("permission"));
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_properties_size_does_not_repeat_small_byte_counts() {
+        use crate::theme::format_size_exact;
+        assert_eq!(format_size_exact(162), "162 bytes");
+        assert_eq!(format_size_exact(3000), "2.93 KB (3,000 bytes)");
+    }
+
+    // ---- Wave 2 Diamond pass ------------------------------------------------------------
+
+    #[test]
+    fn test_shuffle_pick_never_repeats_and_reaches_every_picture() {
+        assert_eq!(shuffle_pick(0, 0, 7), 0);
+        assert_eq!(shuffle_pick(1, 0, 7), 0);
+        for n in [2usize, 3, 10, 57] {
+            let mut seen = vec![false; n];
+            let mut cur = 0usize;
+            for i in 0..(n as u64 * 64) {
+                // Nearby seeds (clock ticks a few ns apart) must still spread out.
+                let next = shuffle_pick(n, cur, 1_700_000_000_000_000_000 + i * 3);
+                assert!(next < n);
+                assert_ne!(next, cur, "n={n}: shuffle repeated the current picture");
+                seen[next] = true;
+                cur = next;
+            }
+            assert!(seen.iter().all(|&s| s), "n={n}: shuffle never reached some pictures");
+        }
+        // Out-of-range current index (list shrank) stays in range.
+        assert!(shuffle_pick(3, 99, 5) < 3);
+    }
+
+    #[test]
+    fn test_idle_loop_blocks_without_deadlines() {
+        let now = Instant::now();
+        assert_eq!(earliest_deadline_ms(now, &[]), -1);
+        assert_eq!(earliest_deadline_ms(now, &[None, None]), -1);
+        // Past deadline -> due now; future ones round up so poll() never wakes early.
+        assert_eq!(earliest_deadline_ms(now, &[Some(now)]), 0);
+        let t = now + Duration::from_micros(2_500);
+        assert_eq!(earliest_deadline_ms(now, &[None, Some(t)]), 3);
+        let a = now + Duration::from_millis(900);
+        let b = now + Duration::from_millis(40);
+        assert_eq!(earliest_deadline_ms(now, &[Some(a), Some(b)]), 40);
+        // Far future saturates instead of overflowing.
+        let far = now + Duration::from_secs(60 * 60 * 24 * 365);
+        assert_eq!(earliest_deadline_ms(now, &[Some(far)]), i32::MAX);
+    }
+
+    #[test]
+    fn test_zoom_popup_left_never_panics_on_tiny_windows() {
+        use crate::ui::popup_left;
+        // Normal window: centred under the button, inside the margins.
+        assert_eq!(popup_left(500, 2000, 92, 8), 500);
+        assert_eq!(popup_left(-50, 2000, 92, 8), 8);
+        assert_eq!(popup_left(5000, 2000, 92, 8), 2000 - 92 - 8);
+        // Window narrower than the popup used to call clamp(8, 0) and panic.
+        for w in [0, 1, 10, 50, 99] {
+            assert_eq!(popup_left(40, w, 92, 8), 8);
+        }
+    }
+
+    #[test]
+    fn test_window_size_clamp_on_screens_smaller_than_the_minimum() {
+        // At 200% the minimum is 840 x 600 device px; an 800 x 480 screen must not panic.
+        let scale = 2.0;
+        assert_eq!(clamp_len(1600, dp(420, scale), 800), 800);
+        assert_eq!(clamp_len(100, dp(300, scale), 480), 480);
+        assert_eq!(clamp_len(1000, dp(420, scale), 3840), 1000);
+    }
+
+    #[test]
+    fn test_automation_sandbox_gate_refuses_traversal_and_escaping_symlinks() {
+        use crate::media::in_test_sandbox;
+        assert!(!in_test_sandbox(Path::new("/tmp/nfua-rust-lab-x/../../etc/passwd")));
+        assert!(!in_test_sandbox(Path::new("/tmp/nfua-rust-lab-x/a/../../../home/pic.png")));
+        assert!(!in_test_sandbox(Path::new("/tmp/other/pic.png")));
+        assert!(!in_test_sandbox(Path::new("relative/nfua-rust-lab-x/pic.png")));
+        let dir = PathBuf::from(format!("/tmp/nfua-rust-lab-diamond-gate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let inside = dir.join("pic.png");
+        fs::write(&inside, b"x").unwrap();
+        assert!(in_test_sandbox(&inside));
+        assert!(in_test_sandbox(&dir.join("not-yet-created.png")));
+        let link = dir.join("escape.png");
+        std::os::unix::fs::symlink("/etc/hostname", &link).unwrap();
+        assert!(!in_test_sandbox(&link), "symlink leaving the sandbox must be refused");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_corrupt_config_values_are_ignored() {
+        use crate::theme::ViewerConfig;
+        let dir = PathBuf::from(format!("/tmp/nfua-rust-lab-diamond-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        let def = ViewerConfig::default();
+        for raw in [
+            &b""[..],
+            b"{",
+            b"\xff\xfe\x00garbage",
+            b"[1,2,3]",
+            b"null",
+            br#"{"geometry":[0,0,4294967000,4294967000]}"#,
+            br#"{"geometry":[9223372036854775807,0,800,600]}"#,
+            br#"{"geometry":[0,0,"800",600],"slideshow_speed":"fast","transparency":7}"#,
+            br#"{"geometry":[1,2,3],"targets":[1,"",null,"relative"]}"#,
+        ] {
+            fs::write(&p, raw).unwrap();
+            let cfg = ViewerConfig::load(&p);
+            assert_eq!(cfg.geometry, None, "input {:?}", String::from_utf8_lossy(raw));
+            assert_eq!(cfg.slideshow_speed, def.slideshow_speed);
+            assert_eq!(cfg.transparency, def.transparency);
+            assert!(cfg.targets.is_empty());
+        }
+        fs::write(&p, br#"{"geometry":[-40,10,900,700],"slideshow_speed":1}"#).unwrap();
+        let cfg = ViewerConfig::load(&p);
+        assert_eq!(cfg.geometry, Some([-40, 10, 900, 700]));
+        assert_eq!(cfg.slideshow_speed, 500);
+        // Missing file / missing folder -> defaults, no panic.
+        let gone = ViewerConfig::load(&dir.join("nope/none.json"));
+        assert_eq!(gone.geometry, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_geometry_rejects_malformed_input() {
+        for bad in ["", "x", "800", "800x", "x600", "10x10", "-800x600", "800x600x1", "axb", "800x99999999999"] {
+            assert_eq!(parse_geometry(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_geometry("800x600"), Some((800, 600, None)));
+        assert_eq!(parse_geometry("800x600+10+20"), Some((800, 600, Some((10, 20)))));
+        // Bad position: size is kept, position dropped.
+        assert_eq!(parse_geometry("800x600+a+b"), Some((800, 600, None)));
+    }
+
+    #[test]
+    fn test_word_wrap_cut_prefers_spaces_and_stays_on_char_boundaries() {
+        use crate::ui::word_wrap_cut;
+        let s = "Move \"long name\" to the bin?";
+        // Cut inside "name" -> back to after "long ".
+        assert_eq!(&s[..word_wrap_cut(s, 13)], "Move \"long ");
+        // Cut exactly at a space keeps it.
+        assert_eq!(word_wrap_cut(s, 4), 4);
+        // No space: keep the character cut (long paths still wrap).
+        assert_eq!(word_wrap_cut("/tmp/abcdefgh", 6), 6);
+        // Zero-width fit still advances by one whole character (no endless loop).
+        assert_eq!(word_wrap_cut("Фото", 0), "Ф".len());
+        assert_eq!(word_wrap_cut("abc", 0), 1);
+        assert_eq!(word_wrap_cut("abc", 99), 3);
+        // Leading space only: don't return 0.
+        assert_eq!(word_wrap_cut(" abc", 2), 2);
     }
 }

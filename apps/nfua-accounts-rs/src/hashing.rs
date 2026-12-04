@@ -93,10 +93,10 @@ pub fn make_hash_with_prefix(password: &str, prefix: &str) -> Result<String, Str
 
     let res = (|| {
         let mut guard = LIB.lock().map_err(|_| "crypt lock poisoned".to_string())?;
-        if guard.is_none() {
-            *guard = Some(load_lib()?);
-        }
-        let lib = guard.as_ref().unwrap();
+        let lib = match guard.as_ref() {
+            Some(lib) => lib,
+            None => guard.insert(load_lib()?),
+        };
         let s_ptr = unsafe {
             (lib.gensalt_rn)(
                 c_prefix.as_ptr(),

@@ -1924,11 +1924,7 @@ fn render_page_ethernet(
                 );
             }
 
-            let name = if d.connection_id.is_empty() {
-                d.iface.clone()
-            } else {
-                d.connection_id.clone()
-            };
+            let name = model::tile_name(&st.snap, d);
             let sub = if connected {
                 let sp = model::speed_text(d.speed);
                 let ip = model::device_ip(d);
@@ -4746,12 +4742,13 @@ fn render_adapters(
         );
         surf.fill_rect(card_x + line_t, card_y + hdr_h, card_w - 2 * line_t, line_t, pal.border);
 
+        let cw = details_column_widths(card_w - sc(24.0, scale), scale);
         let cols = [
-            ("Name", sc(200.0, scale)),
-            ("Status", sc(160.0, scale)),
-            ("Device name", sc(210.0, scale)),
-            ("Connectivity", sc(120.0, scale)),
-            ("Kind", sc(96.0, scale)),
+            ("Name", cw[0]),
+            ("Status", cw[1]),
+            ("Device name", cw[2]),
+            ("Connectivity", cw[3]),
+            ("Kind", cw[4]),
         ];
         let asc = text.layout_line("Ag", 11.8, scale, FontRole::UiBold).ascent_phys;
         let mut cx = card_x + sc(12.0, scale);
@@ -4801,7 +4798,7 @@ fn render_adapters(
             }
             let vals = [
                 model::tile_name(&st.snap, d),
-                model::device_state_text(d),
+                model::adapter_status_line(d),
                 if d.description.is_empty() {
                     d.iface.clone()
                 } else {
@@ -4944,11 +4941,7 @@ fn render_adapters(
             let text_x = well_x + well_sz + sc(12.0, scale);
             let max_tw = (r.x + r.w - text_x - sc(10.0, scale)).max(40);
             let line1 = model::tile_name(&st.snap, d);
-            let line2 = if d.state == K::ACTIVATED {
-                model::connected_line(d)
-            } else {
-                model::device_state_text(d)
-            };
+            let line2 = model::adapter_status_line(d);
             let line3 = if d.description.is_empty() {
                 d.iface.clone()
             } else {
@@ -7141,4 +7134,33 @@ fn render_regdomain_dialog(
         push_hit(st, apply_r, HitAction::RegDomainApply, CursorKind::Pointer);
     }
     push_hit(st, cancel_r, HitAction::ReturnView, CursorKind::Pointer);
+}
+
+/// Column widths of Network Connections' Details view for a table `avail` pixels wide.
+/// The Device name column takes whatever the fixed columns leave (it used to stay at
+/// 210 dp and elide long adapter names next to a wide empty strip), down to 120 dp.
+pub(crate) fn details_column_widths(avail: i32, scale: f32) -> [i32; 5] {
+    let name = sc(200.0, scale);
+    let status = sc(160.0, scale);
+    let conn = sc(120.0, scale);
+    let kind = sc(96.0, scale);
+    let dev = (avail - name - status - conn - kind).max(sc(120.0, scale));
+    [name, status, dev, conn, kind]
+}
+
+#[cfg(test)]
+mod details_tests {
+    use super::*;
+
+    #[test]
+    fn device_name_column_fills_the_table() {
+        // 200% scale, the 1840 px wide window: the table is about 1740 px wide.
+        let cw = details_column_widths(1740, 2.0);
+        assert_eq!(cw.iter().sum::<i32>(), 1740);
+        assert!(cw[2] > sc(210.0, 2.0));
+        // Narrow table: Device name shrinks but keeps a usable minimum.
+        let narrow = details_column_widths(500, 1.0);
+        assert_eq!(narrow[2], 120);
+        assert_eq!(narrow[0], 200);
+    }
 }

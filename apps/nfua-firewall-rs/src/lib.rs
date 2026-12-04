@@ -5,10 +5,131 @@
 mod icons;
 mod model;
 mod theme;
+mod typing;
 mod ui_adv;
 mod ui_cpl;
 mod ui_dialogs;
 mod ui_draw;
+
+// ---------------------------------------------------------------------------
+// Main-loop wake pipe + clean SIGTERM / SIGINT / SIGHUP exit
+// ---------------------------------------------------------------------------
+
+/// Set by the termination signal handler; the main loop exits cleanly (geometry saved).
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Write end of the main loop's wake pipe (`-1` while no loop runs). Workers and the signal
+/// handler write one byte so the loop can sleep in `poll(2)` with no timeout when idle.
+static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Wake the main loop (async-signal-safe: only `write(2)` on a non-blocking pipe).
+fn wake_main_loop() {
+    let fd = WAKE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let byte = [1u8; 1];
+        unsafe {
+            let _ = libc::write(fd, byte.as_ptr().cast(), 1);
+        }
+    }
+}
+
+extern "C" fn on_term_signal(sig: libc::c_int) {
+    if STOP_REQUESTED.swap(true, Ordering::SeqCst) {
+        // Second request while the first could not be served (e.g. an own modal dialog is
+        // blocking in `wait_for_event`): fall back to the default action.
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+        return;
+    }
+    nfua_common_rs::dialogs::request_dialog_abort();
+    wake_main_loop();
+}
+
+fn install_term_signals() {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        unsafe {
+            libc::signal(sig, on_term_signal as *const () as usize as libc::sighandler_t);
+        }
+    }
+}
+
+/// Non-blocking close-on-exec pipe; the write end is published to [`WAKE_FD`] until drop.
+struct WakePipe {
+    read_fd: libc::c_int,
+    write_fd: libc::c_int,
+}
+
+impl WakePipe {
+    fn new() -> Option<Self> {
+        let mut fds = [-1 as libc::c_int; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if rc != 0 {
+            return None;
+        }
+        WAKE_FD.store(fds[1], Ordering::SeqCst);
+        Some(WakePipe {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        WAKE_FD.store(-1, Ordering::SeqCst);
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
+
+/// `poll(2)` timeout for the main loop: sleep forever when idle (workers and signals wake the
+/// loop through the pipe), else until the debounced external-change reload is due.
+fn idle_poll_timeout_ms(pending_reload: Option<Instant>, now: Instant) -> libc::c_int {
+    match pending_reload {
+        None => -1,
+        Some(when) => {
+            let ms = when.saturating_duration_since(now).as_millis();
+            ms.min(i32::MAX as u128) as libc::c_int
+        }
+    }
+}
+
+/// The single action of `--do ACTION` (only `refresh` exists).
+fn do_action_arg(args: &[String]) -> Result<&'static str, String> {
+    match args.get(1..) {
+        Some([a]) if a == "refresh" => Ok("refresh"),
+        Some([a]) => Err(format!("unknown action {a} (known: refresh)")),
+        _ => Err("usage: --do refresh".into()),
+    }
+}
+
+/// Start a helper program detached from the UI and reap it in a background thread so it never
+/// lingers as a zombie while the firewall window stays open.
+fn spawn_reaped(cmd: &str) {
+    if let Ok(mut child) = Command::new(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
 
 use std::collections::HashMap;
 use std::env;
@@ -16,6 +137,7 @@ use std::fs;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -73,6 +195,9 @@ NFUA Firewall (firewall.cpl and wf.msc) for ufw on this desktop.
     nfua-firewall --quit              close the windows
     nfua-firewall --standalone        run an independent window without single-instance handover
     nfua-firewall --theme MODE        follow | dark | light (window override)";
+
+/// Longest search text (characters, not bytes: Cyrillic letters are two bytes each).
+const SEARCH_MAX_CHARS: usize = 64;
 
 const PAGES: &[&str] = &[
     "status",
@@ -552,6 +677,8 @@ impl FirewallApp {
         let cursors = CursorManager::new(&conn, screen_num, scale);
         let clipboard = ClipboardManager::new(&conn).map_err(|e| format!("clipboard: {e}"))?;
         let keys = PhysicalKeys::from_connection(&conn);
+        // Key events must carry the active layout group, or Ukrainian can't be typed.
+        typing::enable_xkb_group_reporting(&conn);
         let geom_store = WindowGeomStore::for_app(FILES_APP).ok();
 
         let settings = Settings::load();
@@ -788,6 +915,7 @@ impl FirewallApp {
                 net_info: ni,
                 socks: sk,
             });
+            wake_main_loop();
         });
     }
 
@@ -824,6 +952,7 @@ impl FirewallApp {
                 after_page,
                 ok_notice,
             });
+            wake_main_loop();
         });
     }
 
@@ -1287,7 +1416,7 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
             }
             CplHit::Launch(cmd) => {
                 if !in_harness() {
-                    let _ = Command::new(&cmd).spawn();
+                    spawn_reaped(&cmd);
                 }
             }
             CplHit::ToggleSwitch => {
@@ -1944,7 +2073,7 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                 else {
                     return;
                 };
-                match fs::read_to_string(&path) {
+                match model::read_text_capped(&path, model::POLICY_MAX_BYTES) {
                     Ok(txt) => match serde_json::from_str::<Value>(&txt) {
                         Ok(pol) => {
                             let n = pol["rules"].as_array().map(|a| a.len()).unwrap_or(0);
@@ -2594,7 +2723,6 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
             Event::KeyPress(k) => {
                 let kc = k.detail;
                 let state = u16::from(k.state);
-                let shift = state & 1 != 0;
                 let ctrl = state & 4 != 0;
                 let alt = state & 8 != 0;
                 if kc == self.keys.code_for_keysym(0xffc2).unwrap_or(0) {
@@ -2618,14 +2746,10 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                             self.cpl_view.apps_scroll_y = 0;
                             self.mark_all_dirty();
                         } else if !ctrl && !alt {
-                            let sym = self.keys.shifted_keysym(kc, shift);
-                            if (0x20..=0x7e).contains(&sym) {
-                                if let Some(ch) = char::from_u32(sym) {
-                                    if self.cpl_view.apps_search.len() < 64 {
-                                        self.cpl_view.apps_search.push(ch);
-                                        self.cpl_view.apps_scroll_y = 0;
-                                        self.mark_all_dirty();
-                                    }
+                            if let Some(ch) = typing::typed_char(&self.conn, kc, k.state) {
+                                if typing::push_char(&mut self.cpl_view.apps_search, ch, SEARCH_MAX_CHARS) {
+                                    self.cpl_view.apps_scroll_y = 0;
+                                    self.mark_all_dirty();
                                 }
                             }
                         }
@@ -2654,14 +2778,10 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                             self.adv_view.scroll_y = 0;
                             self.mark_all_dirty();
                         } else if !ctrl && !alt {
-                            let sym = self.keys.shifted_keysym(kc, shift);
-                            if (0x20..=0x7e).contains(&sym) {
-                                if let Some(ch) = char::from_u32(sym) {
-                                    if self.adv_view.search_query.len() < 64 {
-                                        self.adv_view.search_query.push(ch);
-                                        self.adv_view.scroll_y = 0;
-                                        self.mark_all_dirty();
-                                    }
+                            if let Some(ch) = typing::typed_char(&self.conn, kc, k.state) {
+                                if typing::push_char(&mut self.adv_view.search_query, ch, SEARCH_MAX_CHARS) {
+                                    self.adv_view.scroll_y = 0;
+                                    self.mark_all_dirty();
                                 }
                             }
                         }
@@ -2991,6 +3111,32 @@ fn __nfua_orig_main() -> ExitCode  {
     let cfg_path = settings_path();
 
     if let Some(first) = args.first().map(String::as_str) {
+        // `--do ACTION`: the running window serves `DO ACTION` itself (the shared hook runner
+        // has no generic `--do`, so it would always refuse).
+        if first == "--do" {
+            let action = match do_action_arg(&args) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("{APP_NAME}: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            return match ipc::ask(&sock, &format!("DO {action}"), Duration::from_secs(5)) {
+                AskResult::Reply(r) if r.starts_with("OK") => ExitCode::from(0),
+                AskResult::Reply(r) => {
+                    eprintln!("{APP_NAME}: {}", r.trim().strip_prefix("ERR ").unwrap_or(r.trim()));
+                    ExitCode::from(1)
+                }
+                AskResult::NoReply => {
+                    eprintln!("{APP_NAME}: the open NFUA Firewall window does not answer");
+                    ExitCode::from(1)
+                }
+                AskResult::NoServer => {
+                    eprintln!("{APP_NAME}: NFUA Firewall is not running");
+                    ExitCode::from(1)
+                }
+            };
+        }
         if cli::HOOKS.contains(&first) {
             let mut out = std::io::stdout();
             let mut err = std::io::stderr();
@@ -3136,8 +3282,13 @@ fn __nfua_orig_main() -> ExitCode  {
     let mut pending_ufw_reload: Option<Instant> = None;
 
     let x_fd = app.conn.stream().as_raw_fd();
+    let wake = WakePipe::new();
+    install_term_signals();
 
     while !app.quit {
+        if STOP_REQUESTED.load(Ordering::SeqCst) {
+            break;
+        }
         // 1. Drain X11 events
         while let Ok(Some(ev)) = app.conn.poll_for_event() {
             app.handle_event(ev);
@@ -3182,6 +3333,12 @@ fn __nfua_orig_main() -> ExitCode  {
         if app.quit {
             break;
         }
+        // Rendering may have read replies off the socket and queued events behind them;
+        // those would not raise POLLIN, so serve them before sleeping.
+        if let Ok(Some(ev)) = app.conn.poll_for_event() {
+            app.handle_event(ev);
+            continue;
+        }
 
         // 6. Sleep cleanly in poll(2) until X11 / IPC / inotify / 50ms worker tick
         let mut pfds = vec![libc::pollfd {
@@ -3210,13 +3367,23 @@ fn __nfua_orig_main() -> ExitCode  {
                 revents: 0,
             });
         }
-        let timeout_ms = if app.busy_title.is_some() || pending_ufw_reload.is_some() {
-            35
-        } else {
-            100
+        if let Some(ref wp) = wake {
+            pfds.push(libc::pollfd {
+                fd: wp.read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        // Without a wake pipe (pipe2 failed) keep a slow tick so worker results still land.
+        let timeout_ms = match (&wake, idle_poll_timeout_ms(pending_ufw_reload, Instant::now())) {
+            (None, t) if t < 0 || t > 100 => 100,
+            (_, t) => t,
         };
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+        }
+        if let Some(ref wp) = wake {
+            wp.drain();
         }
     }
 
@@ -3742,6 +3909,66 @@ mod tests {
             .all(|r| r.name.to_ascii_lowercase().contains("upnp")));
     }
 
+    /// Regression (manual QA 2026-12-04): rule search and the Allowed apps search lower-cased
+    /// only ASCII, so an upper-case Ukrainian query ("ВЕБ") never found "Веб-сервер".
+    #[test]
+    fn test_adv_search_and_sort_are_case_insensitive_for_ukrainian() {
+        let mut st = model::demo_mock_state(true);
+        let mut rules = st.rules.clone().unwrap_or_default();
+        let base = rules[0].clone();
+        for (id, name) in [("u1", "Веб-сервер розробки"), ("u2", "Ґанок"), ("u3", "абонент")] {
+            let mut r = base.clone();
+            r.id = id.into();
+            r.name = name.into();
+            r.direction = "in".into();
+            rules.push(r);
+        }
+        st.rules = Some(rules);
+        let settings = Settings::default();
+        let mut adv = AdvView::new(true);
+        adv.select_node(AdvNode::Inbound);
+
+        for q in ["ВЕБ", "веб", "Веб-СЕРВЕР"] {
+            adv.search_query = q.into();
+            let rows = adv.visible_rows_for(&st, &settings);
+            assert_eq!(rows.len(), 1, "query {q:?}");
+            assert_eq!(rows[0].name, "Веб-сервер розробки");
+        }
+        adv.search_query = "ґАНОК".into();
+        assert_eq!(adv.visible_rows_for(&st, &settings).len(), 1);
+
+        // Name sort must ignore case for Cyrillic too: "абонент" sorts before "Веб..." and "Ґанок".
+        adv.search_query.clear();
+        let names: Vec<String> = model::sorted_rule_rows(adv.visible_rows_for(&st, &settings), 0, true)
+            .into_iter()
+            .map(|r| r.name)
+            .filter(|n| !n.is_ascii())
+            .collect();
+        assert_eq!(names, ["абонент", "Веб-сервер розробки", "Ґанок"]);
+    }
+
+    /// Regression (manual QA 2026-12-04): the Allowed apps filter lower-cased only ASCII.
+    #[test]
+    fn test_allowed_apps_search_matches_ukrainian_any_case() {
+        let mut st = model::demo_mock_state(true);
+        for p in st.profiles.iter_mut() {
+            if p.name == "Torrent Client" {
+                p.description = "Вхідні з'єднання торент-клієнта".into();
+            }
+        }
+        let rows = |q: &str| -> Vec<String> {
+            let q_low = q.trim().to_lowercase();
+            model::allowed_apps(&st)
+                .into_iter()
+                .filter(|a| ui_cpl::app_matches_query(a, &q_low))
+                .map(|a| a.name)
+                .collect()
+        };
+        assert_eq!(rows("ТОРЕНТ"), ["Torrent Client"]);
+        assert_eq!(rows("торент"), ["Torrent Client"]);
+        assert!(rows("STREAM").iter().any(|n| n == "Game Store Streaming"));
+    }
+
     #[test]
     fn test_c6_overview_renders_cleanly_at_100_150_200_scales() {
         use crate::ui_draw::MemSurface;
@@ -3782,4 +4009,100 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_idle_poll_timeout_sleeps_forever_without_pending_reload() {
+        let now = Instant::now();
+        assert_eq!(idle_poll_timeout_ms(None, now), -1, "idle loop must not tick");
+        assert_eq!(idle_poll_timeout_ms(Some(now), now), 0);
+        assert_eq!(idle_poll_timeout_ms(Some(now - Duration::from_secs(1)), now), 0, "overdue = now");
+        let t = idle_poll_timeout_ms(Some(now + Duration::from_millis(250)), now);
+        assert!((249..=250).contains(&t), "debounce wait {t}");
+    }
+
+    #[test]
+    fn test_wake_pipe_wakes_poll_and_drains() {
+        let wp = WakePipe::new().expect("pipe2");
+        wake_main_loop();
+        wake_main_loop();
+        let mut pfd = libc::pollfd { fd: wp.read_fd, events: libc::POLLIN, revents: 0 };
+        let n = unsafe { libc::poll(&mut pfd, 1, 1000) };
+        assert_eq!(n, 1, "a worker wake must end the poll");
+        wp.drain();
+        pfd.revents = 0;
+        let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+        assert_eq!(n, 0, "drained pipe is quiet again");
+        drop(wp);
+        assert_eq!(WAKE_FD.load(Ordering::SeqCst), -1);
+        wake_main_loop(); // no loop: harmless no-op
+    }
+
+    #[test]
+    fn test_spawn_reaped_leaves_no_zombie_and_missing_tool_is_harmless() {
+        spawn_reaped("/nonexistent/nfua-firewall-helper");
+        // `true` exits at once; the reaper thread must collect it.
+        let before = zombie_children();
+        spawn_reaped("true");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while zombie_children() > before && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert!(zombie_children() <= before, "launched helper left a zombie");
+    }
+
+    fn zombie_children() -> usize {
+        let me = std::process::id().to_string();
+        let Ok(rd) = fs::read_dir("/proc") else { return 0 };
+        rd.flatten()
+            .filter_map(|e| fs::read_to_string(e.path().join("stat")).ok())
+            .filter(|st| {
+                let Some(close) = st.rfind(')') else { return false };
+                let mut f = st[close + 1..].split_whitespace();
+                let state = f.next();
+                let ppid = f.next();
+                state == Some("Z") && ppid == Some(me.as_str())
+            })
+            .count()
+    }
+
+    #[test]
+    fn test_port_badge_truncates_by_characters_not_bytes() {
+        use crate::ui_cpl::short_port_badge;
+        assert_eq!(short_port_badge("80/tcp|443/tcp"), "80/tcp, 443/tcp");
+        // A non-ASCII profile used to panic: byte 21 fell inside a two-byte letter.
+        let cyr = "порт|порт|порт|порт|порт|порт";
+        let s = short_port_badge(cyr);
+        assert_eq!(s.chars().count(), 22);
+        assert!(s.ends_with('\u{2026}'));
+        let exact: String = "x".repeat(22);
+        assert_eq!(short_port_badge(&exact), exact, "22 characters fit without an ellipsis");
+        assert_eq!(short_port_badge(""), "");
+    }
+
+    #[test]
+    fn test_adv_three_pane_layout_survives_tiny_windows() {
+        use nfua_common_rs::scrollbar::clamp_len;
+        // These used to be `.clamp(px(150), w / 2)`, which panics once w / 2 < 150 px.
+        for w in [0, 1, 50, 120, 299, 300, 640, 3840] {
+            for scale in [1.0f32, 2.0] {
+                let left = clamp_len(px(220, scale), px(150, scale), w / 2);
+                let right = clamp_len(px(260, scale), px(160, scale), w / 3);
+                assert!(left >= 1 && right >= 1);
+                if w / 2 >= px(150, scale) {
+                    assert!(left >= px(150, scale) && left <= w / 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_do_action_arg_accepts_only_refresh() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(do_action_arg(&v(&["--do", "refresh"])), Ok("refresh"));
+        assert!(do_action_arg(&v(&["--do"])).is_err());
+        assert!(do_action_arg(&v(&["--do", "refresh", "x"])).is_err());
+        assert!(do_action_arg(&v(&["--do", "reset\nQUIT"])).is_err(), "no IPC line injection");
+    }
 }
+

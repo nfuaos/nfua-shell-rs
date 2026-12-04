@@ -24,6 +24,19 @@ pub struct IconPixmap {
     pub rgba: Vec<u8>,
 }
 
+impl IconPixmap {
+    /// `true` when the pixmap is empty or every pixel is fully transparent (alpha == 0).
+    /// Such icons are treated as missing so callers fall back instead of drawing nothing.
+    pub fn is_blank(&self) -> bool {
+        self.w == 0 || self.h == 0 || self.rgba.chunks_exact(4).all(|px| px[3] == 0)
+    }
+}
+
+/// Drop invisible decode results (`None` stays `None`, all-transparent becomes `None`).
+pub fn reject_blank(pix: Option<IconPixmap>) -> Option<IconPixmap> {
+    pix.filter(|p| !p.is_blank())
+}
+
 /// Cached PNG/SVG icon loader.
 #[derive(Debug, Default)]
 pub struct IconLoader {
@@ -811,7 +824,12 @@ pub fn decode_icon_file(path: &Path, target_px: u32) -> Option<IconPixmap> {
 }
 
 /// Decode PNG bytes and resize with bilinear filtering to fit inside `target_px × target_px`.
+/// All-transparent images decode to `None` (treated as missing).
 pub fn decode_png_bytes(bytes: &[u8], target_px: u32) -> Option<IconPixmap> {
+    reject_blank(decode_png_bytes_raw(bytes, target_px))
+}
+
+fn decode_png_bytes_raw(bytes: &[u8], target_px: u32) -> Option<IconPixmap> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
@@ -865,7 +883,12 @@ pub fn decode_png_bytes(bytes: &[u8], target_px: u32) -> Option<IconPixmap> {
 }
 
 /// Rasterize SVG bytes cleanly into `target_px × target_px` straight RGBA8 using `resvg` (no `fontdb`).
+/// All-transparent renders decode to `None` (treated as missing).
 pub fn decode_svg_bytes(bytes: &[u8], target_px: u32) -> Option<IconPixmap> {
+    reject_blank(decode_svg_bytes_raw(bytes, target_px))
+}
+
+fn decode_svg_bytes_raw(bytes: &[u8], target_px: u32) -> Option<IconPixmap> {
     let sz = target_px.clamp(8, 512);
     let opts = resvg::usvg::Options::default();
     let tree = resvg::usvg::Tree::from_data(bytes, &opts).ok()?;
@@ -1106,6 +1129,53 @@ mod tests {
         assert_eq!(icon.rgba[ci + 1], 180);
         assert_eq!(icon.rgba[ci + 2], 40);
         assert_eq!(icon.rgba[ci + 3], 255);
+    }
+
+    #[test]
+    fn test_all_transparent_icons_are_treated_as_missing() {
+        let blank = IconPixmap { w: 4, h: 4, rgba: vec![0u8; 4 * 4 * 4] };
+        assert!(blank.is_blank());
+        assert!(reject_blank(Some(blank)).is_none());
+        let mut one = vec![0u8; 4 * 4 * 4];
+        one[7] = 1;
+        let visible = IconPixmap { w: 4, h: 4, rgba: one };
+        assert!(!visible.is_blank());
+        assert!(reject_blank(Some(visible)).is_some());
+        assert!(IconPixmap { w: 0, h: 0, rgba: vec![] }.is_blank());
+
+        // Fully transparent RGBA PNG decodes to None
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 8, 8);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[0u8; 8 * 8 * 4]).unwrap();
+        }
+        assert!(decode_png_bytes(&png_bytes, 16).is_none());
+
+        // Empty / invisible SVG decodes to None; corrupt bytes too
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="none"/></svg>"#;
+        assert!(decode_svg_bytes(svg, 16).is_none());
+        assert!(decode_png_bytes(b"not a png", 16).is_none());
+
+        // Loader falls back to the next candidate when the first file is blank
+        let dir = std::env::temp_dir().join(format!("nfua-blank-icon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blank_path = dir.join("blank.png");
+        std::fs::write(&blank_path, &png_bytes).unwrap();
+        let good_path = dir.join("good.svg");
+        std::fs::write(
+            &good_path,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="red"/></svg>"#,
+        )
+        .unwrap();
+        let mut loader = IconLoader::new();
+        let got = loader
+            .load_any(&[blank_path.to_str().unwrap(), good_path.to_str().unwrap()], 16)
+            .expect("falls back to the visible icon");
+        assert!(!got.is_blank());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

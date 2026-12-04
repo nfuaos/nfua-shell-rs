@@ -685,8 +685,19 @@ pub fn dispatch(args: &[String]) -> CliAction {
             return CliAction::Exit(0);
         }
         let st = e.status();
+        // Column wide enough for the longest id (e.g. `other:third-party-sync`), at least 18.
+        let id_w = e
+            .items
+            .iter()
+            .chain(e.gone.iter())
+            .map(|it| it.id.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(18);
         for it in &e.items {
-            let s = &st[&it.id];
+            let Some(s) = st.get(&it.id) else {
+                continue;
+            };
             let run = if s.pids.is_empty() {
                 "-".to_string()
             } else {
@@ -704,7 +715,7 @@ pub fn dispatch(args: &[String]) -> CliAction {
                 extra.push_str(&format!("  [{only} only]"));
             }
             println!(
-                "{} {:18} {:20} pids={:12} {}{extra}",
+                "{} {:id_w$} {:20} pids={:12} {}{extra}",
                 if s.on_disk { "on " } else { "off" },
                 it.id,
                 it.group,
@@ -714,7 +725,7 @@ pub fn dispatch(args: &[String]) -> CliAction {
         }
         for it in &e.gone {
             println!(
-                "--  {:18} {:20} hidden: program removed ({})",
+                "--  {:id_w$} {:20} hidden: program removed ({})",
                 it.id, it.group, it.name
             );
         }

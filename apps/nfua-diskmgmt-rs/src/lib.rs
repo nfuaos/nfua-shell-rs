@@ -77,6 +77,9 @@ use crate::ui::{
 };
 
 const APP: &str = "nfua-diskmgmt";
+
+/// Embed features we implement: plain window + `@MENUS` (no own tree / pane / toolbar wire).
+const EMBED_CAPS: cli::EmbedCaps = cli::EmbedCaps { pane: false, tree: false, toolbar: false };
 const TITLE: &str = "Disk Management";
 const XK_F1: u32 = 0xffbe;
 const XK_F5: u32 = 0xffc2;
@@ -88,6 +91,79 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_stop(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+}
+
+/// Main-loop idle poll timeout. Background threads (udev hotplug, embed stdin) wake the loop
+/// through a [`WakePipe`], so nothing needs faster polling; this only paces the theme and
+/// mount-table checks.
+const IDLE_POLL_MS: i32 = 800;
+
+/// Self-pipe that lets background threads wake the main `poll()` immediately.
+pub(crate) struct WakePipe {
+    rd: std::os::fd::OwnedFd,
+    wr: std::sync::Arc<std::os::fd::OwnedFd>,
+}
+
+/// Cloneable write end of a [`WakePipe`]; keeps the fd alive for as long as any thread holds it.
+#[derive(Clone)]
+pub(crate) struct Waker(std::sync::Arc<std::os::fd::OwnedFd>);
+
+impl Waker {
+    pub(crate) fn wake(&self) {
+        let b = [1u8];
+        // SAFETY: valid open fd owned by the Arc; non-blocking, a full pipe (EAGAIN) is fine.
+        unsafe {
+            libc::write(self.0.as_raw_fd(), b.as_ptr().cast(), 1);
+        }
+    }
+}
+
+impl WakePipe {
+    pub(crate) fn new() -> Option<Self> {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: pipe2 fills two fresh fds that we take ownership of right away.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            return None;
+        }
+        let (rd, wr) = unsafe {
+            (
+                std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+                std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+            )
+        };
+        Some(Self {
+            rd,
+            wr: std::sync::Arc::new(wr),
+        })
+    }
+
+    pub(crate) fn waker(&self) -> Waker {
+        Waker(std::sync::Arc::clone(&self.wr))
+    }
+
+    pub(crate) fn read_fd(&self) -> std::os::fd::RawFd {
+        self.rd.as_raw_fd()
+    }
+
+    /// Empty the pipe after a wake-up.
+    pub(crate) fn drain(&self) {
+        let mut buf = [0u8; 64];
+        // SAFETY: non-blocking read into a local buffer until EAGAIN / EOF.
+        while unsafe { libc::read(self.rd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    }
+}
+
+/// Poll timeout for the main loop: `base_ms`, shortened so a pending deadline (status-bar
+/// clear, debounced hotplug rescan) fires on time. Never negative, never longer than `base_ms`.
+fn main_poll_timeout_ms(now: Instant, base_ms: i32, deadlines: [Option<Instant>; 2]) -> i32 {
+    let mut t = base_ms.max(0);
+    for d in deadlines.into_iter().flatten() {
+        let left = d.saturating_duration_since(now).as_millis();
+        let left = i32::try_from(left).unwrap_or(i32::MAX).saturating_add(1);
+        t = t.min(left);
+    }
+    t
 }
 
 fn socket_path() -> PathBuf {
@@ -1177,24 +1253,20 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
     };
 
     // Computer Management `--embed-into` stdin/stdout protocol
+    let wake = WakePipe::new();
     let embed_rx: Option<mpsc::Receiver<String>> = if opts.embed_into.is_some() {
-        let embed_info = json!({
-            "app": APP,
-            "window": zwin.window,
-            "toolbar": [
-                {"id": "properties", "label": "Properties"},
-                {"id": "refresh", "label": "Refresh"},
-                {"id": "help", "label": "Help"}
-            ]
-        });
-        println!("EMBED {embed_info}");
-        let _ = io::stdout().flush();
+        // Standard `proto: 1` handshake (wid + pid) so Computer Management adopts our window.
+        let _ = cli::write_embed_hello(&mut io::stdout(), zwin.window, APP, EMBED_CAPS);
         let (tx, rx) = mpsc::channel();
+        let embed_waker = wake.as_ref().map(WakePipe::waker);
         thread::spawn(move || {
             let stdin = io::stdin();
             for line in BufReader::new(stdin.lock()).lines().map_while(Result::ok) {
                 if tx.send(line).is_err() {
                     break;
+                }
+                if let Some(w) = &embed_waker {
+                    w.wake();
                 }
             }
         });
@@ -1286,7 +1358,7 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
     let mut last_mount_sig = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let mut last_mount_check = Instant::now();
     let hotplug_mon = if src.lsblk_cmd.is_none() {
-        ntfs_fstab::UdevHotplugMonitor::start()
+        ntfs_fstab::UdevHotplugMonitor::start(wake.as_ref().map(WakePipe::waker))
     } else {
         None
     };
@@ -1302,6 +1374,14 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
             events: libc::POLLIN,
             revents: 0,
         }];
+        if let Some(ref wp) = wake {
+            pfds.push(libc::pollfd {
+                fd: wp.read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let ipc_first = pfds.len();
         if let Some(ref srv) = server {
             pfds.push(libc::pollfd {
                 fd: srv.listener_fd(),
@@ -1316,14 +1396,27 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
                 });
             }
         }
-        let timeout_ms = if status_clear_at.is_some() || embed_rx.is_some() {
-            50
-        } else {
+        // Without a wake pipe the background channels can only be noticed by polling.
+        let base_ms = if wake.is_none() && (embed_rx.is_some() || hotplug_mon.is_some()) {
             250
+        } else {
+            IDLE_POLL_MS
         };
+        let timeout_ms = main_poll_timeout_ms(
+            Instant::now(),
+            base_ms,
+            [status_clear_at, hotplug_rescan_at],
+        );
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
         }
+        if let Some(ref wp) = wake {
+            wp.drain();
+        }
+        // Service IPC only when the listener / a client is readable, or while clients are
+        // connected (so the server can still time out a silent client).
+        let ipc_ready =
+            pfds.len() > ipc_first + 1 || pfds[ipc_first..].iter().any(|p| p.revents != 0);
 
         let mut need_repaint = false;
 
@@ -1414,15 +1507,14 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
         let mut pending_props: Option<String> = None;
         let mut pending_refresh = false;
         let mut pending_raise = false;
-        if let Some(ref mut srv) = server {
-            let status_obj = build_running_status(&lay, &ui, scans, painted, &theme_snap, &last_action_json);
+        if let Some(srv) = server.as_mut().filter(|_| ipc_ready) {
             srv.poll_once(|line, _pid| {
                 if let Some(rep) = cli::serve_hook(
                     line,
                     keys,
                     || Map::new(),
                     |_key, _val| Ok(()),
-                    || status_obj.clone(),
+                    || build_running_status(&lay, &ui, scans, painted, &theme_snap, &last_action_json),
                 ) {
                     return Some(rep);
                 }
@@ -1704,6 +1796,7 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
                                 } else {
                                     FocusPane::Bottom
                                 };
+                                ui.reveal_skip_pane = Some(ui.focus_pane);
                                 ui.show_focus_rect = false;
                                 let is_dbl = last_click_id.as_deref() == Some(id.as_str())
                                     && last_click_time.elapsed() <= Duration::from_millis(400);
@@ -1737,6 +1830,7 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
                                 } else {
                                     FocusPane::Bottom
                                 };
+                                ui.reveal_skip_pane = Some(ui.focus_pane);
                                 ui.show_focus_rect = false;
                                 let is_dbl = last_click_id.as_deref() == Some(id.as_str())
                                     && last_click_time.elapsed() <= Duration::from_millis(400);
@@ -1770,6 +1864,7 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
                                 } else {
                                     FocusPane::Bottom
                                 };
+                                ui.reveal_skip_pane = Some(ui.focus_pane);
                                 ui.show_focus_rect = true;
                                 let is_dbl = last_click_id.as_deref() == Some(id.as_str())
                                     && last_click_time.elapsed() <= Duration::from_millis(400);
@@ -1837,8 +1932,10 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
                         }
                     } else if b.detail == 3 {
                         // Right-click context menu!
+                        let rc_pane = click_pane(&ui, &target);
                         match target {
                             HitTarget::VolRow(id) | HitTarget::DiskRow(id) | HitTarget::MapItem(id) => {
+                                ui.reveal_skip_pane = rc_pane;
                                 ui.selected = Some(id);
                                 hits = render_main_window(&mut surf, &mut text, &lay, &mut ui, scale, &pal);
                                 let _ = surf.present(&conn, zwin.window, zwin.gc, depth);
@@ -1970,6 +2067,7 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
                         quit_requested = true;
                     } else if matches!(ks, XK_UP | XK_DOWN | XK_LEFT | XK_RIGHT | XK_HOME | XK_END) {
                         if handle_arrow_nav(&lay, &mut ui, &hits, ks) {
+                            ui.last_revealed = None;
                             need_repaint = true;
                         }
                     }
@@ -2204,6 +2302,43 @@ fn apply_pane_scroll(ui: &mut UiState, view: PaneView, delta: i32, hits: &FrameH
         }
         PaneView::Hidden => {}
     }
+}
+
+/// New (top, bottom) views after the user picks `v` for the top (`for_top`) or bottom pane.
+/// Picking the view the other pane shows swaps the two; the top pane is never Hidden, so
+/// when the bottom takes the top's view while the bottom was Hidden, the top falls back to
+/// the first other view.
+fn choose_pane_view(top: PaneView, bottom: PaneView, for_top: bool, v: PaneView) -> (PaneView, PaneView) {
+    if for_top {
+        if v == PaneView::Hidden {
+            return (top, bottom);
+        }
+        let b = if bottom == v { top } else { bottom };
+        (v, b)
+    } else {
+        let t = if top != v {
+            top
+        } else if bottom != PaneView::Hidden {
+            bottom
+        } else {
+            [PaneView::Volumes, PaneView::Graph, PaneView::Disks]
+                .into_iter()
+                .find(|&x| x != v)
+                .unwrap_or(PaneView::Volumes)
+        };
+        (t, v)
+    }
+}
+
+/// Pane slot a click on `target` happened in (None for non-row targets).
+fn click_pane(ui: &UiState, target: &HitTarget) -> Option<FocusPane> {
+    let view = match target {
+        HitTarget::VolRow(_) => PaneView::Volumes,
+        HitTarget::DiskRow(_) => PaneView::Disks,
+        HitTarget::MapItem(_) => PaneView::Graph,
+        _ => return None,
+    };
+    Some(if ui.top_view == view { FocusPane::Top } else { FocusPane::Bottom })
 }
 
 fn handle_arrow_nav(lay: &Layout, ui: &mut UiState, hits: &FrameHits, ks: u32) -> bool {
@@ -2887,12 +3022,13 @@ fn dispatch_menu_command(
                         };
                         argv.push(v.mount_point().to_string());
                         if let Some((prog, rest)) = argv.split_first() {
-                            let _ = Command::new(prog)
-                                .args(rest)
+                            let mut cmd = Command::new(prog);
+                            cmd.args(rest)
                                 .stdin(Stdio::null())
                                 .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .spawn();
+                                .stderr(Stdio::null());
+                            // Reaped in the background: no zombie per "Open".
+                            let _ = paths::spawn_reaped(&mut cmd);
                         }
                     }
                 }
@@ -2902,17 +3038,10 @@ fn dispatch_menu_command(
             let parts: Vec<&str> = c.split(':').collect();
             if parts.len() == 3 {
                 if let Some(v) = PaneView::from_str_opt(parts[2]) {
-                    if parts[1] == "top" && v != PaneView::Hidden {
-                        if ui.bottom_view == v {
-                            ui.bottom_view = ui.top_view;
-                        }
-                        ui.top_view = v;
-                    } else if parts[1] == "bottom" {
-                        if ui.top_view == v {
-                            ui.top_view = ui.bottom_view;
-                        }
-                        ui.bottom_view = v;
-                    }
+                    let (t, b) = choose_pane_view(ui.top_view, ui.bottom_view, parts[1] == "top", v);
+                    ui.top_view = t;
+                    ui.bottom_view = b;
+                    ui.last_revealed = None;
                     save_view_state(ui, surf.height(), scale);
                 }
             }
@@ -3454,6 +3583,21 @@ mod tests {
         parse_udisks_dump, SmartInfo, GIB, MIB,
     };
     use crate::ui::compute_segment_widths;
+
+    #[test]
+    fn test_embed_hello_uses_standard_proto1_wid_pid() {
+        let mut out = Vec::new();
+        cli::write_embed_hello(&mut out, 0x2a0_0007, APP, EMBED_CAPS).unwrap();
+        let line = String::from_utf8(out).unwrap();
+        let payload = line.trim_end().strip_prefix("EMBED ").expect("EMBED prefix");
+        let v: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(v["proto"], json!(1));
+        assert_eq!(v["wid"], json!(0x2a0_0007u32));
+        assert_eq!(v["pid"], json!(std::process::id()));
+        assert_eq!(v["app"], json!(APP));
+        assert!(v.get("window").is_none(), "legacy key must be gone");
+        assert_eq!(v["toolbar"], json!(false));
+    }
 
     fn mock_source() -> Source {
         Source {
@@ -4240,5 +4384,188 @@ mod tests {
         // Write operations must be gated in test/agent context
         assert!(ntfs_fstab::set_ntfs_driver("ntfs3", "").is_err());
         assert!(ntfs_fstab::set_fstab_automount(&data, true).is_err());
+    }
+
+    /// QA 2026-12-03: keyboard / cross-pane selection must scroll its row into view.
+    #[test]
+    fn test_reveal_scroll_brings_selection_into_view() {
+        use crate::ui::reveal_scroll;
+        // Row below the viewport: bottom-align it.
+        assert_eq!(reveal_scroll(0, 7 * 56, 56, 392, 56), 56);
+        // Row above the viewport: top-align it.
+        assert_eq!(reveal_scroll(300, 112, 56, 392, 500), 112);
+        // Row already fully visible: leave the scroll alone.
+        assert_eq!(reveal_scroll(40, 112, 56, 392, 500), 40);
+        // Clamped to the scroll range.
+        assert_eq!(reveal_scroll(0, 900, 56, 392, 200), 200);
+        // Row taller than the viewport: show its top.
+        assert_eq!(reveal_scroll(0, 300, 152, 100, 1000), 300);
+    }
+
+    #[test]
+    fn test_reveal_skips_clicked_pane_and_maps_items_to_disk_rows() {
+        use crate::ui::{disk_index_of, wants_reveal};
+        let lay = build_three_tier_layout();
+        let disks: Vec<_> = lay.all_disks().collect();
+        // A volume, a gap and a disk all resolve to their disk's row.
+        let vol = lay.find("linux_clone").expect("clone volume").id().to_string();
+        let clone_row = disks.iter().position(|d| d.id == "sda").unwrap();
+        assert_eq!(disk_index_of(&lay, &disks, &vol), Some(clone_row));
+        assert_eq!(disk_index_of(&lay, &disks, "sda"), Some(clone_row));
+        let gap_disk = disks
+            .iter()
+            .position(|d| d.segments.iter().any(|s| matches!(s, model::Segment::Gap(_))))
+            .unwrap();
+        let gap_id = disks[gap_disk]
+            .segments
+            .iter()
+            .find(|s| matches!(s, model::Segment::Gap(_)))
+            .unwrap()
+            .id()
+            .to_string();
+        assert_eq!(disk_index_of(&lay, &disks, &gap_id), Some(gap_disk));
+        assert_eq!(disk_index_of(&lay, &disks, "no-such-item"), None);
+
+        let mut ui = UiState { selected: Some(vol.clone()), ..Default::default() };
+        assert!(wants_reveal(&ui, FocusPane::Top));
+        assert!(wants_reveal(&ui, FocusPane::Bottom));
+        // The pane the user clicked in is not scrolled (double-click stays on target).
+        ui.reveal_skip_pane = Some(FocusPane::Top);
+        assert!(!wants_reveal(&ui, FocusPane::Top));
+        assert!(wants_reveal(&ui, FocusPane::Bottom));
+        // Once revealed, wheel scrolling is no longer overridden.
+        ui.last_revealed = Some(vol);
+        ui.reveal_skip_pane = None;
+        assert!(!wants_reveal(&ui, FocusPane::Bottom));
+    }
+
+    /// QA 2026-12-03: View > Bottom > (top's view) while Bottom was Hidden blanked the top pane.
+    #[test]
+    fn test_view_menu_never_hides_top_pane() {
+        use PaneView::*;
+        assert_eq!(choose_pane_view(Volumes, Hidden, false, Volumes), (Graph, Volumes));
+        assert_eq!(choose_pane_view(Graph, Hidden, false, Graph), (Volumes, Graph));
+        // Plain swaps keep working.
+        assert_eq!(choose_pane_view(Volumes, Graph, false, Volumes), (Graph, Volumes));
+        assert_eq!(choose_pane_view(Volumes, Graph, true, Graph), (Graph, Volumes));
+        assert_eq!(choose_pane_view(Volumes, Graph, true, Disks), (Disks, Graph));
+        assert_eq!(choose_pane_view(Volumes, Graph, false, Hidden), (Volumes, Hidden));
+        // Top can never be set to Hidden.
+        assert_eq!(choose_pane_view(Volumes, Graph, true, Hidden), (Volumes, Graph));
+        for t in [Volumes, Disks, Graph] {
+            for b in [Volumes, Disks, Graph, Hidden] {
+                if t == b {
+                    continue;
+                }
+                for v in [Volumes, Disks, Graph, Hidden] {
+                    for top in [true, false] {
+                        let (nt, nb) = choose_pane_view(t, b, top, v);
+                        assert_ne!(nt, Hidden, "{t:?}/{b:?} pick {v:?} top={top}");
+                        assert_ne!(nt, nb, "{t:?}/{b:?} pick {v:?} top={top}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// QA 2026-12-03: a disk with more partitions than fit at the minimum width drew
+    /// every segment equally wide (600 GB looked like 100 MB).
+    #[test]
+    fn test_segment_widths_stay_proportional_when_crowded() {
+        let sizes = [
+            100 * MIB,
+            300 * MIB,
+            600 * GIB,
+            50 * GIB,
+            8 * GIB,
+            GIB,
+            2 * GIB,
+            300 * GIB,
+            38 * GIB,
+        ];
+        let (avail, min_w, sep) = (1450, 208, 12);
+        let w = compute_segment_widths(&sizes, avail, min_w, sep);
+        assert_eq!(w.iter().sum::<i32>() + sep * 8, avail);
+        assert!(w[2] > w[7] && w[7] > w[3] && w[3] > w[0], "{w:?}");
+        assert!(w[2] >= 2 * w[0], "{w:?}");
+        assert!(w.iter().all(|&x| x > 0));
+        // Degenerate room still sums exactly and never goes to zero.
+        let w = compute_segment_widths(&sizes, 20, min_w, sep);
+        assert_eq!(w.len(), 9);
+        assert!(w.iter().all(|&x| x >= 1));
+    }
+
+    #[test]
+    fn test_label_keys_type_ukrainian_and_refuse_shortcuts() {
+        use crate::modals::{label_text_char, push_label_char};
+        use nfua_common_rs::xkb::CoreKeymap;
+        // keycode 10: us a/A, ua ф/Ф (legacy Cyrillic keysyms); 4 columns per keycode.
+        let map = CoreKeymap::from_parts(10, 4, vec![0x61, 0x41, 0x06c6, 0x06e6]);
+        let g1: u16 = 1 << 13;
+        assert_eq!(label_text_char(&map, 0x80, 10, 0, 0), Some('a'));
+        assert_eq!(label_text_char(&map, 0x80, 10, 1, 0), Some('A'));
+        assert_eq!(label_text_char(&map, 0x80, 10, g1, 0), Some('ф'));
+        assert_eq!(label_text_char(&map, 0x80, 10, g1 | 1, 0), Some('Ф'));
+        // Ctrl / Alt shortcuts never type into the label.
+        assert_eq!(label_text_char(&map, 0x80, 10, 1 << 2, 0), None);
+        assert_eq!(label_text_char(&map, 0x80, 10, 1 << 3, 0), None);
+        // Unknown keycodes give nothing; an unreadable keymap falls back to the US keysym.
+        assert_eq!(label_text_char(&map, 0x80, 200, 0, 0x61), None);
+        let empty = CoreKeymap::default();
+        assert_eq!(label_text_char(&empty, 0x80, 10, 0, 0x62), Some('b'));
+        assert_eq!(label_text_char(&empty, 0x80, 10, 0, 0xff0d), None);
+
+        // Byte-capped: a two-byte letter never splits or overflows the limit.
+        let mut label = "x".repeat(31);
+        assert!(!push_label_char(&mut label, 'ф', 32));
+        assert_eq!(label.len(), 31);
+        assert!(push_label_char(&mut label, 'y', 32));
+        assert!(!push_label_char(&mut label, 'z', 32));
+        assert_eq!(label.len(), 32);
+    }
+
+    #[test]
+    fn test_main_poll_timeout_honours_deadlines() {
+        let now = Instant::now();
+        assert_eq!(main_poll_timeout_ms(now, IDLE_POLL_MS, [None, None]), IDLE_POLL_MS);
+        let soon = now + Duration::from_millis(100);
+        let t = main_poll_timeout_ms(now, IDLE_POLL_MS, [Some(soon), None]);
+        assert!((100..=101).contains(&t), "{t}");
+        let t2 = main_poll_timeout_ms(now, IDLE_POLL_MS, [Some(soon), Some(now + Duration::from_millis(30))]);
+        assert!((30..=31).contains(&t2), "{t2}");
+        // Overdue deadlines poll (almost) immediately, never negative.
+        let past = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
+        let t3 = main_poll_timeout_ms(now, IDLE_POLL_MS, [Some(past), None]);
+        assert!((0..=1).contains(&t3), "{t3}");
+        // A far deadline never lengthens the idle tick; a bogus base is floored at 0.
+        let far = now + Duration::from_secs(3600 * 24 * 365);
+        assert_eq!(main_poll_timeout_ms(now, IDLE_POLL_MS, [Some(far), None]), IDLE_POLL_MS);
+        assert_eq!(main_poll_timeout_ms(now, -5, [None, None]), 0);
+    }
+
+    #[test]
+    fn test_wake_pipe_wakes_poll_and_drains() {
+        let wp = WakePipe::new().expect("pipe");
+        let poll_ready = |ms: i32| -> bool {
+            let mut pfd = libc::pollfd {
+                fd: wp.read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe { libc::poll(&mut pfd, 1, ms) > 0 }
+        };
+        assert!(!poll_ready(0));
+        let w = wp.waker();
+        let w2 = w.clone();
+        std::thread::spawn(move || w2.wake()).join().unwrap();
+        for _ in 0..10_000 {
+            w.wake(); // a full non-blocking pipe must never block the sender
+        }
+        assert!(poll_ready(1000));
+        wp.drain();
+        assert!(!poll_ready(0));
+        // The write end outlives the WakePipe while a thread still holds a Waker.
+        drop(wp);
+        w.wake();
     }
 }

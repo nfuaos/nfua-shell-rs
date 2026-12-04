@@ -38,6 +38,7 @@ use nfua_common_rs::context_menu::{
 };
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::modern_ui::ModernTokens;
 use nfua_common_rs::paths::{self, XdgKind};
@@ -71,6 +72,30 @@ const XK_BACKSPACE: u32 = 0xff08;
 const XK_F5: u32 = 0xffc2;
 const XK_KP_ENTER: u32 = 0xff8d;
 const SYNC_DEBOUNCE_MS: u64 = 700;
+/// Theme stat-poll period when inotify is unavailable.
+const THEME_FALLBACK_POLL_MS: u64 = 600;
+/// Worker-reply poll period when the self-pipe could not be created.
+const WORKER_FALLBACK_POLL_MS: i32 = 250;
+
+/// `poll(2)` timeout for the main loop: block forever when idle (0.00 % CPU), wake exactly at the
+/// live-sync debounce deadline, and fall back to periodic polling only when the self-pipe or
+/// inotify could not be set up.
+fn idle_timeout_ms(sync_left: Option<Duration>, have_wake_pipe: bool, have_theme_watch: bool) -> i32 {
+    let mut t: i32 = -1;
+    let mut cap = |ms: i32| t = if t < 0 { ms } else { t.min(ms) };
+    if let Some(left) = sync_left {
+        // Round up so the deadline has passed when poll returns; never 0-spin below 1 ms.
+        let ms = left.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
+        cap(ms.max(1));
+    }
+    if !have_wake_pipe {
+        cap(WORKER_FALLBACK_POLL_MS);
+    }
+    if !have_theme_watch {
+        cap(THEME_FALLBACK_POLL_MS as i32);
+    }
+    t
+}
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -1077,6 +1102,11 @@ fn run_gui(
     let mut running = true;
     let mut live_sync_due: Option<Instant> = None;
     let mut last_theme_poll = Instant::now();
+    // inotify on theme.json / fonts.json: zero idle wakeups; the 600 ms stat poll is only the
+    // fallback when inotify is unavailable.
+    let mut theme_watch =
+        FileWatcher::new(&[shell_theme::theme_file(), shell_theme::fonts_file()]).ok();
+    let mut theme_check_now = false;
     let mut last_theme_sig: Option<FileSig> = config::signature(&shell_theme::theme_file());
     let mut last_tile_click: Option<(String, Instant)> = None;
 
@@ -1298,8 +1328,11 @@ fn run_gui(
             }
         }
 
-        // 3. Periodic shell theme/font smoothing check (every 600 ms)
-        if last_theme_poll.elapsed() >= Duration::from_millis(600) {
+        // 3. Shell theme/font smoothing check (inotify-driven; 600 ms poll only as fallback)
+        let theme_poll_due = theme_watch.is_none()
+            && last_theme_poll.elapsed() >= Duration::from_millis(THEME_FALLBACK_POLL_MS);
+        if theme_check_now || theme_poll_due {
+            theme_check_now = false;
             last_theme_poll = Instant::now();
             let cur_sig = config::signature(&shell_theme::theme_file());
             if theme_cache.refresh() || cur_sig != last_theme_sig {
@@ -1454,36 +1487,11 @@ fn run_gui(
                             }
                             if !handled_spin {
                                 let delta = (step as f32 * 36.0 * scale).round() as i32;
-                                match view.scroll_target_at(mx, my) {
-                                    Some("presets_main") => {
-                                        view.presets_main_scroll = (view.presets_main_scroll + delta).max(0);
+                                if let Some(name) = view.scroll_target_at(mx, my) {
+                                    // Never past the end of the content (an empty pane before).
+                                    if view.scroll_by(name, delta) {
                                         dirty = true;
                                     }
-                                    Some("preset_list") => {
-                                        view.preset_list_scroll = (view.preset_list_scroll + delta).max(0);
-                                        dirty = true;
-                                    }
-                                    Some("preset_tree") => {
-                                        view.preset_tree_scroll = (view.preset_tree_scroll + delta).max(0);
-                                        dirty = true;
-                                    }
-                                    Some("inspector") => {
-                                        view.inspector_scroll = (view.inspector_scroll + delta).max(0);
-                                        dirty = true;
-                                    }
-                                    Some("area_tree") => {
-                                        view.tree_scroll = (view.tree_scroll + delta).max(0);
-                                        dirty = true;
-                                    }
-                                    Some("icon_grid") => {
-                                        view.grid_scroll = (view.grid_scroll + delta).max(0);
-                                        dirty = true;
-                                    }
-                                    Some("icon_detail") => {
-                                        view.detail_scroll = (view.detail_scroll + delta).max(0);
-                                        dirty = true;
-                                    }
-                                    _ => {}
                                 }
                             }
                         }
@@ -2107,7 +2115,12 @@ fn run_gui(
                                         if let Ok(v) = serde_json::from_str::<Value>(&edited_s) {
                                             if v.is_object() {
                                                 let mut d = cur.data.clone();
-                                                d.as_object_mut().unwrap().insert("parts".into(), v);
+                                                if !d.is_object() {
+                                                    d = json!({});
+                                                }
+                                                if let Some(o) = d.as_object_mut() {
+                                                    o.insert("parts".into(), v);
+                                                }
                                                 match presets::store_preset(&d, Some(&path)) {
                                                     Ok(_) => {
                                                         view.reload_presets(None);
@@ -3116,22 +3129,54 @@ fn run_gui(
 
         if dirty {
             view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+            if view.settle_scrolls() {
+                view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+            }
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
             dirty = false;
         }
 
         // 7. Zero-CPU poll wait
-        let mut pfds = [
+        // Connected IPC clients whose request line has not arrived yet are polled too, so an
+        // infinite idle wait never strands a half-received command.
+        let mut pfds = vec![
             libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: ipc_fd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd: theme_watch.as_ref().map(FileWatcher::as_raw_fd).unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        let timeout_ms = if live_sync_due.is_some() { 80 } else { 250 };
+        if let Some(srv) = server.as_ref() {
+            pfds.extend(
+                srv.client_fds()
+                    .into_iter()
+                    .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }),
+            );
+        }
+        let mut timeout_ms = idle_timeout_ms(
+            live_sync_due.map(|d| d.saturating_duration_since(Instant::now())),
+            wake.is_some(),
+            theme_watch.is_some(),
+        );
+        if pfds.len() > 4 {
+            // A silent connected client must still hit the server's idle-client timeout.
+            timeout_ms = if timeout_ms < 0 { 1000 } else { timeout_ms.min(1000) };
+        }
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if rc > 0 && (pfds[2].revents & libc::POLLIN) != 0 {
             if let Some(w) = &wake {
                 w.drain();
+            }
+        }
+        if rc > 0 && (pfds[3].revents & libc::POLLIN) != 0 {
+            if let Some(w) = theme_watch.as_mut() {
+                if !w.drain_changes().is_empty() {
+                    theme_check_now = true;
+                }
             }
         }
     }
@@ -3174,13 +3219,27 @@ fn sample_surface_rgb(surf: &ShmSurface, x: i32, y: i32) -> Option<(u8, u8, u8)>
     Some((px[off + 2], px[off + 1], px[off]))
 }
 
+const PENDING_SUFFIX: &str = " not on the desktop yet.";
+const NO_PENDING: &str = "No changes waiting: the picture matches the desktop.";
+
+/// Status line for `n` pending scene changes; `None` keeps `current` (an unrelated message).
+fn pending_status_text(n: usize, current: &str) -> Option<String> {
+    if n > 0 {
+        Some(format!("{n} change{}{PENDING_SUFFIX}", if n == 1 { "" } else { "s" }))
+    } else if current.ends_with(PENDING_SUFFIX) {
+        // Undo took the last change back: a stale "1 change not on the desktop yet." misleads.
+        Some(NO_PENDING.to_string())
+    } else {
+        None
+    }
+}
+
 fn update_live_pending_status(view: &mut StudioView) {
-    let n = view.scene.pending_count();
-    if n > 0 && !view.live_syncing {
-        view.live_status = format!(
-            "{n} change{} not on the desktop yet.",
-            if n == 1 { "" } else { "s" }
-        );
+    if view.live_syncing {
+        return;
+    }
+    if let Some(msg) = pending_status_text(view.scene.pending_count(), &view.live_status) {
+        view.live_status = msg;
     }
 }
 
@@ -3197,7 +3256,7 @@ fn nudge_int_prop(view: &mut StudioView, part: &str, key: &str, delta: i64) {
     } else {
         view.scene.get_i64(part, key, lo)
     };
-    let next = (cur + delta).clamp(lo, hi);
+    let next = cur.saturating_add(delta).clamp(lo.min(hi), hi);
     if let Some(bad) = scene::pair_problem(&view.scene.values, part, key, &json!(next)) {
         view.live_status = format!("{key}: {bad}");
         return;
@@ -3332,15 +3391,23 @@ fn commit_active_field(view: &mut StudioView) -> bool {
                 if view.scene.set(&part, &key, json!(norm), false) {
                     update_live_pending_status(view);
                 }
+            } else {
+                // Typos used to vanish without a word: say why nothing changed.
+                view.live_status = format!(
+                    "Not a colour: \"{}\". Enter #rrggbb (for example #3898ff).",
+                    view.field_buf.trim()
+                );
             }
             false
         }
         ActiveField::PropFont(part, key) => {
             let t = view.field_buf.trim().to_string();
-            if !t.is_empty() && t.len() <= 100 {
+            if !t.is_empty() && t.chars().count() <= 100 {
                 if view.scene.set(&part, &key, json!(t), false) {
                     update_live_pending_status(view);
                 }
+            } else {
+                view.live_status = "A font needs a name of 1 to 100 characters.".into();
             }
             false
         }
@@ -4055,6 +4122,20 @@ mod tests {
     }
 
     #[test]
+    fn test_idle_loop_blocks_forever_when_nothing_is_pending() {
+        // Idle with self-pipe + inotify: infinite wait (0.00 % CPU).
+        assert_eq!(idle_timeout_ms(None, true, true), -1);
+        // Debounce deadline: wake at (just after) the deadline, never spin at 0 ms.
+        assert_eq!(idle_timeout_ms(Some(Duration::from_millis(300)), true, true), 301);
+        assert_eq!(idle_timeout_ms(Some(Duration::ZERO), true, true), 1);
+        assert!(idle_timeout_ms(Some(Duration::from_secs(u64::MAX / 4)), true, true) > 0);
+        // Fallbacks only when the wake pipe or inotify is missing.
+        assert_eq!(idle_timeout_ms(None, false, true), WORKER_FALLBACK_POLL_MS);
+        assert_eq!(idle_timeout_ms(None, true, false), THEME_FALLBACK_POLL_MS as i32);
+        assert_eq!(idle_timeout_ms(Some(Duration::from_millis(90)), false, false), 91);
+    }
+
+    #[test]
     fn test_catalog_manifest_discovery_and_filtering() {
         let _g = ENV_LOCK.lock().unwrap();
         let root = temp_world("cat");
@@ -4425,6 +4506,151 @@ mod tests {
         assert_eq!(p.window, (0x12, 0x13, 0x14));
         assert_eq!(p.danger, (0xee, 0x22, 0x33));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Regression: at the minimum window width the Desktop element tab row dropped
+    /// "Wallpaper" (no way to pick it from the row).
+    #[test]
+    fn test_desktop_element_tabs_all_fit_at_min_width() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let scale = 2.0;
+        let mut view = StudioView::new(false, "dark".into(), "all".into(), None);
+        view.page = PageId::Desktop;
+        let pal = Palette::for_mode(false, "#0078d7");
+        let mut icons = IconLoader::new();
+        let mut surf = ShmSurface::new_offscreen(MIN_W_LOG * 2, MIN_H_LOG * 2);
+        view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+        for eid in ["title", "taskbar", "taskbuttons", "border", "startmenu", "notes", "desktopicons", "wallpaper"] {
+            assert!(
+                view.hits
+                    .iter()
+                    .any(|h| h.target == HitTarget::LiveSelectElement(eid.to_string())),
+                "element tab {eid} is missing at the minimum window size"
+            );
+        }
+        assert_eq!(ui::pill_row_width(&[10, 20], 4, 2), 10 + 20 + 8 + 2);
+    }
+
+    /// Regression: a typo in a Desktop hex field was thrown away without any message.
+    #[test]
+    fn test_invalid_desktop_hex_and_font_are_reported() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let mut view = StudioView::new(false, "dark".into(), "all".into(), None);
+        view.field_buf = "#00000ff8800".into();
+        view.active_field = ActiveField::PropHex("title".into(), "active_bg".into());
+        assert!(!commit_active_field(&mut view));
+        assert!(view.live_status.starts_with("Not a colour"), "{}", view.live_status);
+        assert_eq!(view.active_field, ActiveField::None);
+
+        view.field_buf = "   ".into();
+        view.active_field = ActiveField::PropFont("title".into(), "font".into());
+        commit_active_field(&mut view);
+        assert!(view.live_status.contains("1 to 100"), "{}", view.live_status);
+        // 100 Cyrillic letters are 200 bytes but still a valid length.
+        view.field_buf = "ї".repeat(100);
+        view.live_status.clear();
+        view.active_field = ActiveField::PropFont("title".into(), "font".into());
+        commit_active_field(&mut view);
+        assert!(!view.live_status.contains("1 to 100"));
+    }
+
+    /// Regression: undoing the last change left "1 change not on the desktop yet." behind.
+    #[test]
+    fn test_pending_status_clears_after_last_undo() {
+        assert_eq!(pending_status_text(1, "").as_deref(), Some("1 change not on the desktop yet."));
+        assert_eq!(pending_status_text(3, "x").as_deref(), Some("3 changes not on the desktop yet."));
+        assert_eq!(
+            pending_status_text(0, "1 change not on the desktop yet.").as_deref(),
+            Some(NO_PENDING)
+        );
+        // Other messages (errors, eyedropper hints) are left alone.
+        assert_eq!(pending_status_text(0, "Read."), None);
+    }
+
+    /// Regression: icon tiles scrolled half out of the grid painted over the search bar and
+    /// the "N icons shown" line above it (the grid had no top clip).
+    #[test]
+    fn test_icon_grid_scroll_never_paints_over_search_bar() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let Some(mut text) = TextEngine::new(None) else {
+            return; // no fonts on this machine: nothing to render
+        };
+        let root = temp_world("gridclip");
+        let assets = root.join("nfua-calc").join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        let slots: Vec<String> = (0..60)
+            .map(|i| {
+                format!(
+                    r#"{{"id":"calc.icon{i}","where":"sample icon {i}","sizes":[16,32],"tint":false,"origin":"ours","fallback":"fluent:calculator"}}"#
+                )
+            })
+            .collect();
+        fs::write(
+            assets.join("slots.json"),
+            format!(r#"{{"format":1,"app":"calc","slots":[{}]}}"#, slots.join(",")),
+        )
+        .unwrap();
+        let old_apps = env::var_os("NFUA_APPS_DIR");
+        env::set_var("NFUA_APPS_DIR", &root);
+
+        let scale = 2.0;
+        let mut view = StudioView::new(false, "dark".into(), "all".into(), None);
+        view.page = PageId::Icons;
+        view.selected_slot = None;
+        let pal = Palette::for_mode(false, "#0078d7");
+        let mut icons = IconLoader::new();
+        let mut surf = ShmSurface::new_offscreen(2560, 1600);
+
+        let band = |view: &StudioView, surf: &ShmSurface| -> Vec<u8> {
+            let (g, _) = view
+                .scroll_regions
+                .iter()
+                .find(|(_, n)| *n == "icon_grid")
+                .copied()
+                .expect("icon grid scroll region");
+            let stride = surf.width() as usize * 4;
+            let mut out = Vec::new();
+            for y in (g.y - 90).max(0)..g.y {
+                let off = y as usize * stride + g.x as usize * 4;
+                out.extend_from_slice(&surf.pixels()[off..off + g.w as usize * 4]);
+            }
+            out
+        };
+
+        view.grid_scroll = 0;
+        view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+        let before = band(&view, &surf);
+        // Half a tile row: the first visible row straddles the grid's top edge.
+        view.grid_scroll = 150;
+        view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+        let after = band(&view, &surf);
+        assert!(before == after, "scrolled icon tiles bled into the search bar band");
+
+        // Regression: wheel scrolling had no upper bound, so a short category tree or icon
+        // inspector could be scrolled until the pane was empty.
+        view.grid_scroll = 0;
+        view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+        assert!(!view.scroll_by("area_tree", 100_000), "a tree that fits must not scroll");
+        assert_eq!(view.tree_scroll, 0);
+        assert!(!view.scroll_by("icon_detail", -50), "never above the top");
+        assert!(view.scroll_by("icon_grid", 1_000_000));
+        let grid_max = view.grid_scroll;
+        assert!(grid_max > 0 && grid_max < 1_000_000, "grid clamps at its last row ({grid_max})");
+        assert!(!view.scroll_by("icon_grid", 500), "already at the end");
+        // A shorter list after filtering pulls the offset back inside the content.
+        view.search_text = "icon5".into(); // icon5, icon50..icon59
+        view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+        assert!(view.settle_scrolls());
+        assert_eq!(view.grid_scroll, 0);
+
+        match old_apps {
+            Some(v) => env::set_var("NFUA_APPS_DIR", v),
+            None => env::remove_var("NFUA_APPS_DIR"),
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

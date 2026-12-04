@@ -115,7 +115,8 @@ pub struct Strut(pub [i32; 12]);
 impl Strut {
     /// Build from a property value: 12 cardinals (partial) or 4 (legacy, full-length edges).
     pub fn from_cardinals(v: &[u32], screen_w: i32, screen_h: i32) -> Option<Self> {
-        let at = |i: usize| i32::try_from(v[i]).unwrap_or(i32::MAX / 4);
+        // X coordinates fit in 16 bits; anything larger is a broken client and must not overflow below.
+        let at = |i: usize| i32::try_from(v[i]).unwrap_or(MAX_DIM).min(MAX_DIM);
         let mut s = [0i32; 12];
         match v.len() {
             12.. => (0..12).for_each(|i| s[i] = at(i)),
@@ -433,5 +434,25 @@ mod tests {
         assert_eq!(clamp_into(Rect::new(900, 700, 300, 200), wa), Rect::new(700, 600, 300, 200));
         assert_eq!(clamp_into(Rect::new(-50, -50, 3000, 2000), wa), Rect::new(0, 0, 3000, 2000));
         assert_eq!(centred(200, 100, wa), Rect::new(400, 350, 200, 100));
+    }
+}
+
+#[cfg(test)]
+mod hostile_struts {
+    use super::*;
+
+    #[test]
+    fn extreme_strut_values_never_overflow() {
+        let screen = Rect::new(0, 0, 3840, 2160);
+        for v in [0x7fff_ffffu32, u32::MAX, 0x4000_0000] {
+            for len in [4usize, 12] {
+                let mut raw = vec![v; len];
+                raw[0] = 40;
+                if let Some(s) = Strut::from_cardinals(&raw, 3840, 2160) {
+                    let wa = workarea(screen, &[s], 3840, 2160);
+                    assert!(wa.w >= screen.w / 4 && wa.h >= screen.h / 4, "{v:#x}/{len}: {wa:?}");
+                }
+            }
+        }
     }
 }

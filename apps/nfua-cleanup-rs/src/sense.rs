@@ -187,19 +187,40 @@ pub fn timer_paths(ctx: &Ctx) -> (String, String) {
     )
 }
 
+/// Quote one argument for a systemd `ExecStart=` line.
+///
+/// Escapes `%` specifiers (`%%`) and `$` variable expansion (`$$`) always, and
+/// double-quotes the word (with C-style escapes) whenever it holds whitespace,
+/// quotes, backslashes or `;`, so an unusual install path can never split into
+/// extra arguments, expand a variable or start a second command line.
+pub(crate) fn exec_quote(a: &str) -> String {
+    let base = a.replace('%', "%%").replace('$', "$$");
+    let needs_quotes = base.is_empty()
+        || base
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ';'));
+    if !needs_quotes {
+        return base;
+    }
+    let mut out = String::with_capacity(base.len() + 2);
+    out.push('"');
+    for c in base.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn unit_texts() -> (String, String) {
     let argv = nfua_common_rs::paths::self_exec_argv("nfua-cleanup");
-    let exe_part = argv
-        .iter()
-        .map(|a| {
-            if a.contains(' ') || a.contains('"') {
-                format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\""))
-            } else {
-                a.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let exe_part = argv.iter().map(|a| exec_quote(a)).collect::<Vec<_>>().join(" ");
     let cmd = format!("{exe_part} --storage-sense");
     let service = format!(
         "[Unit]\n\

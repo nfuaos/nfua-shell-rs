@@ -668,3 +668,143 @@ fn test_kernel_pkg_parsing_and_fallbacks() {
     assert!(guard::normal("/tmp/foo"));
     assert!(!guard::normal("/tmp/../foo"));
 }
+
+// ── Batch-2 manual QA regressions (Xvfb 4K / 200%) ─────────────────────────
+
+#[test]
+fn qa_return_key_does_nothing_without_selection() {
+    // Enter with 0 ticked categories used to close the window silently while the
+    // "Clean selected files" button was shown disabled.
+    assert!(!crate::ui::return_key_cleans(0));
+    assert!(crate::ui::return_key_cleans(1));
+    assert!(crate::ui::return_key_cleans(9));
+}
+
+#[test]
+fn qa_secondary_pill_label_weight_is_state_independent() {
+    use nfua_common_rs::text::FontRole;
+    assert_eq!(crate::ui::secondary_label_role(false), FontRole::UiRegular);
+    assert_eq!(crate::ui::secondary_label_role(true), FontRole::UiBold);
+}
+
+#[test]
+fn qa_system_files_pill_label_never_elided_when_pressed() {
+    use crate::ui::{pill_text_room, s, secondary_label_role, FONT_SMALL_LPX};
+    use nfua_common_rs::text::{FontRole, TextEngine};
+    let Some(mut text) = TextEngine::new(None) else {
+        eprintln!("no fonts available: skipped");
+        return;
+    };
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        for label in ["Clean up system files", "System files"] {
+            // Same sizing as the header pill in `render`.
+            let w = text.measure_width(label, FONT_SMALL_LPX, scale, FontRole::UiRegular)
+                + s(40.0, scale);
+            let room = pill_text_room(w, true, FONT_SMALL_LPX, scale);
+            let role = secondary_label_role(false);
+            let shown = text.elide_right(label, room, FONT_SMALL_LPX, scale, role);
+            assert_eq!(shown, label, "label elided at scale {scale}");
+        }
+    }
+}
+
+// --------------------------------------------------------------------------- Wave 2 Diamond regressions
+
+#[test]
+fn w2_runner_drains_output_larger_than_pipe_buffer() {
+    // The old runner polled `try_wait` and only read the pipes after exit: a child
+    // writing more than 64 KiB blocked forever and was killed at the timeout.
+    let argv: Vec<String> = ["seq", "1", "200000"].iter().map(|s| (*s).to_string()).collect();
+    let t0 = std::time::Instant::now();
+    let (rc, out, _err) = crate::model::default_run(&argv, 20);
+    assert_eq!(rc, 0);
+    assert!(out.len() > 1_000_000, "full output captured: {} bytes", out.len());
+    assert!(out.ends_with("200000\n"));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(15));
+}
+
+#[test]
+fn w2_runner_timeout_kills_and_reaps_and_reports_missing_tools() {
+    let argv: Vec<String> = ["sleep", "30"].iter().map(|s| (*s).to_string()).collect();
+    let t0 = std::time::Instant::now();
+    let (rc, _out, err) = crate::model::default_run(&argv, 1);
+    assert_eq!(rc, 124, "timeout code");
+    assert!(err.contains("no answer"));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(10));
+
+    let missing: Vec<String> = vec!["nfua-cleanup-no-such-tool-xyz".to_string()];
+    let (rc, _out, err) = crate::model::default_run(&missing, 5);
+    assert_eq!(rc, 127);
+    assert!(err.contains("not installed"));
+    assert_eq!(crate::model::default_run(&[], 5).0, 127, "empty argv refused");
+
+    // Non-UTF-8 output never panics (lossy decode).
+    let argv: Vec<String> = ["printf", "\\377\\376ok"].iter().map(|s| (*s).to_string()).collect();
+    let (rc, out, _) = crate::model::default_run(&argv, 5);
+    assert_eq!(rc, 0);
+    assert!(out.ends_with("ok"));
+}
+
+#[test]
+fn w2_walk_skips_non_utf8_names_and_counts_truthfully() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let sb = Sandbox::new("nonutf8");
+    let h = sb.home.to_string_lossy().into_owned();
+    let r = sb.root.to_string_lossy().into_owned();
+    let th_path = sb.home.join(".cache/thumbnails");
+    sb.put_file(&th_path.join("normal/a.png"), 4096);
+    let bad = th_path.join("normal").join(OsStr::from_bytes(b"bad-\xff-name.png"));
+    fs::write(&bad, vec![0u8; 4096]).unwrap();
+    let th = th_path.to_string_lossy().into_owned();
+
+    // The walk never lists a name the Fence cannot address again.
+    for (_top, dirs, files) in guard::walk(&th, None) {
+        for n in dirs.iter().chain(files.iter()) {
+            assert!(!n.contains('\u{FFFD}'), "lossy name leaked: {n}");
+        }
+    }
+
+    let fence = Fence::new(&[th.clone()], Some(&h), &[], &r).unwrap();
+    let (_freed, count, _problems) = fence.remove_tree(&format!("{th}/normal")).unwrap();
+    assert_eq!(count, 1, "only the addressable file is counted as removed");
+    assert!(!th_path.join("normal/a.png").exists());
+    assert!(fs::symlink_metadata(&bad).is_ok(), "non-UTF-8 file left untouched");
+}
+
+#[test]
+fn w2_idle_wait_blocks_and_detects_hangup() {
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    let (rd, wr) = (fds[0], fds[1]);
+
+    // Nothing readable: the wait times out (no hang-up).
+    let t0 = std::time::Instant::now();
+    assert!(!crate::ui::wait_readable(rd, None, 50));
+    assert!(t0.elapsed() >= std::time::Duration::from_millis(40));
+
+    // Readable data wakes it at once, still no hang-up.
+    assert_eq!(unsafe { libc::write(wr, b"x".as_ptr().cast(), 1) }, 1);
+    assert!(!crate::ui::wait_readable(rd, Some(-1), 5_000));
+
+    // Writer closed = POLLHUP: the main loop must stop instead of spinning.
+    unsafe { libc::close(wr) };
+    assert!(crate::ui::wait_readable(rd, None, 5_000));
+    unsafe { libc::close(rd) };
+}
+
+#[test]
+fn w2_storage_sense_exec_line_quoting_is_injection_safe() {
+    use crate::sense::exec_quote;
+    assert_eq!(exec_quote("/usr/bin/nfua-cleanup"), "/usr/bin/nfua-cleanup");
+    assert_eq!(exec_quote("/opt/a b/x"), "\"/opt/a b/x\"");
+    assert_eq!(exec_quote("/opt/100%/x"), "/opt/100%%/x", "no %-specifier expansion");
+    assert_eq!(exec_quote("/opt/$HOME/x"), "/opt/$$HOME/x", "no variable expansion");
+    assert_eq!(exec_quote("/opt/a\nExecStart=/bin/evil"), "\"/opt/a\\nExecStart=/bin/evil\"");
+    assert_eq!(exec_quote("/opt/a;b"), "\"/opt/a;b\"");
+    assert_eq!(exec_quote("/opt/q\"\\"), "\"/opt/q\\\"\\\\\"");
+    assert_eq!(exec_quote(""), "\"\"");
+    for hostile in ["a\nb", "x\ty", "p\rq"] {
+        assert!(!exec_quote(hostile).contains(['\n', '\t', '\r']), "raw control char kept");
+    }
+}

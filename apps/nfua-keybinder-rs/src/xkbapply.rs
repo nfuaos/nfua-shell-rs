@@ -23,14 +23,24 @@ fn run_cmd(prog: &str, args: &[String], stdin_text: Option<&str>) -> Result<std:
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("{prog} failed: {e}"))?;
-    if let Some(input) = stdin_text {
-        if let Some(mut st) = child.stdin.take() {
-            let _ = st.write_all(input.as_bytes());
+    // Feed stdin from a helper thread: a keymap is larger than a pipe buffer, and a child
+    // that fills its stdout/stderr pipe before reading all of stdin would deadlock us.
+    let feeder = match (stdin_text, child.stdin.take()) {
+        (Some(input), Some(mut st)) => {
+            let data = input.as_bytes().to_vec();
+            Some(std::thread::spawn(move || {
+                let _ = st.write_all(&data);
+            }))
         }
-    }
-    child
+        _ => None,
+    };
+    let out = child
         .wait_with_output()
-        .map_err(|e| format!("{prog} failed: {e}"))
+        .map_err(|e| format!("{prog} failed: {e}"));
+    if let Some(t) = feeder {
+        let _ = t.join();
+    }
+    out
 }
 
 pub fn names_args(spec: &xkb::Spec) -> Vec<String> {

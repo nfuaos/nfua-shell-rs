@@ -444,7 +444,26 @@ pub fn serve(conn: &Connection, disp: Arc<Dispatcher>, idle: Duration, claim: bo
     };
     let mut last = Instant::now();
     let mut leaving = false;
+    // Give the names back first, then answer what was already on its way.
+    let release = || {
+        if claim {
+            for info in disp.infos() {
+                let _ = conn.release_name(info.iface);
+            }
+        }
+    };
     loop {
+        // Checked on every turn, not only when the line is quiet: a steady stream of requests
+        // must not keep a stop signal waiting.
+        if STOP.load(Ordering::Relaxed) {
+            if !leaving {
+                release();
+                leaving = true;
+            }
+            if count(&running) == 0 {
+                break;
+            }
+        }
         let wait = if leaving { Duration::from_millis(200) } else { idle.min(Duration::from_millis(500)) };
         match rx.recv_timeout(wait) {
             Ok(msg) => {
@@ -479,20 +498,12 @@ pub fn serve(conn: &Connection, disp: Arc<Dispatcher>, idle: Duration, claim: bo
                 });
             }
             Err(RecvTimeoutError::Timeout) => {
-                if STOP.load(Ordering::Relaxed) && count(&running) == 0 {
-                    break;
-                }
                 if count(&running) > 0 || disp.busy() {
                     last = Instant::now();
                 } else if leaving {
                     break;
                 } else if last.elapsed() >= idle {
-                    // Give the names back first, then answer what was already on its way.
-                    if claim {
-                        for info in disp.infos() {
-                            let _ = conn.release_name(info.iface);
-                        }
-                    }
+                    release();
                     leaving = true;
                 }
             }

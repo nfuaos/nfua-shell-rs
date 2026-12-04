@@ -1017,6 +1017,51 @@ mod integration_tests {
     }
 
     #[test]
+    fn test_executor_refuses_option_like_or_hostile_plans() {
+        struct Rec(Vec<String>);
+        impl ActionRunner for Rec {
+            fn start(&mut self, argv: &[String]) -> bool {
+                self.0.push(argv.join(" "));
+                true
+            }
+            fn call(&mut self, _argv: &[String]) -> Option<String> {
+                None
+            }
+            fn query(&mut self, _argv: &[String]) -> Option<String> {
+                None
+            }
+            fn x11(&mut self, _msg: &str, _xid: u32, _values: &[u32]) -> bool {
+                false
+            }
+        }
+        let cat = fixture_catalog();
+        let hostile = [
+            json!({ "ok": true, "actions": [{ "do": "url", "url": "--help" }] }),
+            json!({ "ok": true, "actions": [{ "do": "url", "url": "  " }] }),
+            json!({ "ok": true, "actions": [{ "do": "folder", "path": "-x" }] }),
+            json!({ "ok": true, "actions": [{ "do": "folder" }] }),
+            json!({ "ok": true, "actions": [{ "do": "launch", "app": "../../etc/passwd" }] }),
+            json!({ "ok": true, "actions": [{ "do": 5 }, null, "x"] }),
+            json!({ "ok": true, "actions": "not a list" }),
+            json!("garbage"),
+            json!(null),
+        ];
+        for plan in hostile {
+            let mut rec = Rec(Vec::new());
+            let mut ex = Executor::new(Some(true), None, Some(&mut rec));
+            let res = ex.run(&plan, &cat);
+            assert!(res.get("ok").is_some(), "{plan}");
+            assert!(rec.0.is_empty(), "{plan} started {:?}", rec.0);
+        }
+        // A normal URL still opens.
+        let mut rec = Rec(Vec::new());
+        let mut ex = Executor::new(Some(true), None, Some(&mut rec));
+        let ok = json!({ "ok": true, "actions": [{ "do": "url", "url": "https://example.org/" }] });
+        assert_eq!(ex.run(&ok, &cat)["ok"], json!(true));
+        assert_eq!(rec.0, vec!["xdg-open https://example.org/"]);
+    }
+
+    #[test]
     fn test_mock_executor_and_crx_window_isolation() {
         struct MockRunner {
             log: Vec<String>,

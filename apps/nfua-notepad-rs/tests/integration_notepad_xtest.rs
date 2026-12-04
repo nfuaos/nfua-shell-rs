@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -53,10 +54,13 @@ fn lock_is_live(d: u32) -> bool {
 
 impl XvfbGuard {
     fn start() -> Self {
+        // A per-test sequence number: `Instant::now().elapsed()` is ~0, so
+        // parallel tests used to share (and delete) one folder.
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
         let tmp_dir = env::temp_dir().join(format!(
             "nfua-rust-lab-np-xtest-{}-{}",
             std::process::id(),
-            Instant::now().elapsed().as_nanos()
+            SEQ.fetch_add(1, Ordering::SeqCst)
         ));
         fs::create_dir_all(&tmp_dir).expect("create tmp dir");
 
@@ -79,9 +83,17 @@ impl XvfbGuard {
                 .spawn()
                 .expect("spawn Xvfb");
             let sock = PathBuf::from(format!("/tmp/.X11-unix/X{d}"));
+            let lock = PathBuf::from(format!("/tmp/.X{d}-lock"));
             let dl = Instant::now() + Duration::from_secs(3);
             while Instant::now() < dl {
-                if sock.exists() {
+                // The display is ours only when OUR Xvfb wrote the lock: a
+                // parallel test may have started a server on it a moment ago
+                // (then this Xvfb exits and the next display is tried).
+                let owned = fs::read_to_string(&lock)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<u32>().ok())
+                    == Some(child.id());
+                if owned && sock.exists() {
                     return Self {
                         disp_num: d,
                         display: format!(":{d}"),
@@ -667,7 +679,7 @@ fn test_rich_font_picker_google_search_help_and_geometry_persistence() {
     assert_eq!(st0["win_w"], 1840, "exact restored width: {st0}");
     assert_eq!(st0["win_h"], 1200, "exact restored height: {st0}");
 
-    // 2. Search with Google (Ctrl+E): triple-click line 1 -> Ctrl+E -> verify exact URL logged!
+    // 2. Search the web (Ctrl+E): triple-click line 1 -> Ctrl+E -> verify exact URL logged!
     let (l1x, l1y) = pos_xy(&sock, 1, 3);
     click_at(&conn, l1x, l1y, 1);
     thread::sleep(Duration::from_millis(35));
@@ -800,4 +812,112 @@ fn test_cli_contract_keys_status_get_set() {
     assert_eq!(bad.status.code(), Some(2));
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Regression (manual QA 2026-12-03): Ctrl+navigation keys were decoded as
+/// letter shortcuts (`Home` 0xff50 -> 'p' = Print, `Left` -> 'q' = Exit,
+/// `Right` -> 's' = Save, `Page_Down` -> 'v' = Paste); End / Up on a wrapped
+/// row jumped a row too far or got stuck; the Go To field appended to its
+/// prefilled number and took letters.
+#[test]
+fn test_ctrl_navigation_wrapped_rows_and_goto_field() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_nfua-notepad-rs"));
+    let mut g = XvfbGuard::start();
+    let (home, cfg, rt) = init_isolated_env(
+        &g.tmp_dir,
+        r#"{"width":1000,"height":640,"x":100,"y":100,"theme":"light","statusbar":true,"wrap":true,"zoom":100}"#,
+    );
+    let mut body = String::new();
+    for i in 1..=12 {
+        body.push_str(&format!("row{i} {} END{i}\n", "abcdefghij".repeat(40)));
+    }
+    let file = g.tmp_dir.join("wrapped.txt");
+    fs::write(&file, &body).unwrap();
+    let sock = rt.join("notepad-test.sock");
+    g.app = Some(spawn_notepad(
+        &bin,
+        &g.display,
+        &home,
+        &cfg,
+        &rt,
+        &sock,
+        &[file.to_str().unwrap(), "--standalone"],
+        &[],
+    ));
+    wait_sock_ready(&sock);
+
+    let (conn, _screen_num) = RustConnection::connect(Some(&g.display)).expect("X11 connect");
+    let pkeys = PhysicalKeys::from_connection(&conn);
+    let kc = |ks: u32| pkeys.code_for_keysym(ks).unwrap_or_else(|| panic!("kc {ks:#x}"));
+    let kc_ctrl = kc(XK_CONTROL_L);
+    let settle = || thread::sleep(Duration::from_millis(120));
+
+    let (x, y) = pos_xy(&sock, 3, 40);
+    click_at(&conn, x, y, 1);
+    settle();
+
+    // Ctrl+Home must move to the start, not open the (modal) Print dialog.
+    tap_ctrl_key(&conn, kc_ctrl, kc(0xff50));
+    settle();
+    let st = state_json(&sock);
+    assert_eq!((st["cur_line"].as_u64(), st["cur_col"].as_u64()), (Some(1), Some(1)), "{st}");
+
+    // Ctrl+Right = next word (not Save), Ctrl+Left = previous word (not Exit).
+    tap_key(&conn, kc('x' as u32));
+    settle();
+    tap_ctrl_key(&conn, kc_ctrl, kc(0xff53));
+    tap_ctrl_key(&conn, kc_ctrl, kc(0xff51));
+    settle();
+    let st = state_json(&sock);
+    assert_eq!(st["modified"], true, "Ctrl+Right must not save: {st}");
+    assert_eq!(st["cur_line"], 1, "{st}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), body, "file must be untouched");
+    // Ctrl+Page Down must not paste.
+    tap_ctrl_key(&conn, kc_ctrl, kc(0xff56));
+    settle();
+    let st = state_json(&sock);
+    assert_eq!(st["line_count"], 13, "{st}");
+    assert_eq!(st["lines"][0].as_str().unwrap(), format!("x{}", body.lines().next().unwrap()));
+
+    // End on a wrapped row stays on that row: pressing it twice changes nothing,
+    // and Home then returns to the row start (not the next row's start).
+    let (x, y) = pos_xy(&sock, 2, 20);
+    click_at(&conn, x, y, 1);
+    settle();
+    tap_key(&conn, kc(XK_END));
+    settle();
+    let end1 = state_json(&sock)["cur_col"].as_u64().unwrap();
+    tap_key(&conn, kc(XK_END));
+    settle();
+    let end2 = state_json(&sock)["cur_col"].as_u64().unwrap();
+    assert_eq!(end1, end2, "End must be idempotent on a wrapped row");
+    assert!(end1 < 400, "End must stop at the visual row end, got col {end1}");
+    tap_key(&conn, kc(0xff50));
+    settle();
+    let home_col = state_json(&sock)["cur_col"].as_u64().unwrap();
+    assert!(home_col <= 20, "Home must return to the row start, got col {home_col}");
+
+    // Up from deep inside line 3 always reaches line 1 (never sticks at a row edge).
+    let (x, y) = pos_xy(&sock, 3, 300);
+    click_at(&conn, x, y, 1);
+    settle();
+    tap_key(&conn, kc(XK_END));
+    for _ in 0..40 {
+        tap_key(&conn, kc(0xff52));
+    }
+    settle();
+    let st = state_json(&sock);
+    assert_eq!(st["cur_line"], 1, "Up must reach the first line: {st}");
+
+    // Go To: the prefilled number is replaced by typing, letters are ignored.
+    tap_ctrl_key(&conn, kc_ctrl, kc('g' as u32));
+    settle();
+    for ks in ['a' as u32, '7' as u32, 'q' as u32] {
+        tap_key(&conn, kc(ks));
+    }
+    tap_key(&conn, kc(XK_RETURN));
+    settle();
+    let st = state_json(&sock);
+    assert_eq!(st["bar_mode"], "None", "{st}");
+    assert_eq!(st["cur_line"], 7, "Go To must jump to line 7: {st}");
 }

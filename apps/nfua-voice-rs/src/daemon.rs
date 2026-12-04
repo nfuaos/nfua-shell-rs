@@ -31,8 +31,9 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -60,6 +61,65 @@ const HALLUCINATIONS: &[&str] = &[
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Largest request line a client may send (anything longer is cut off, never buffered).
+const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+/// Longest `wait` a client may ask for (a huge JSON number would panic `Duration`).
+const MAX_WAIT_S: f64 = 3600.0;
+
+/// Woken whenever the daemon goes back to "idle" (replaces a 25 ms `wait` poll).
+static STATE_CV: Condvar = Condvar::new();
+/// Write end of the serve loop's self-pipe (-1 = no loop running).
+static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+/// Set by SIGTERM / SIGINT: the serve loop exits cleanly and removes its socket.
+static TERM: AtomicBool = AtomicBool::new(false);
+
+/// Poison-tolerant lock: a panicking session thread must not take the daemon down with it.
+fn lock(shared: &Mutex<DaemonState>) -> MutexGuard<'_, DaemonState> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Wake the serve loop so it re-checks its exit / idle deadline at once.
+fn wake_loop() {
+    let fd = WAKE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        // SAFETY: write(2) of one byte to our own non-blocking pipe; async-signal-safe.
+        unsafe {
+            libc::write(fd, b"w".as_ptr().cast(), 1);
+        }
+    }
+}
+
+extern "C" fn on_term_signal(_sig: libc::c_int) {
+    TERM.store(true, Ordering::Relaxed);
+    wake_loop();
+}
+
+fn install_term_handlers() {
+    // SAFETY: plain sigaction with a handler that only touches atomics and write(2).
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_term_signal as extern "C" fn(libc::c_int) as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+/// Reap a child we no longer talk to (kill it first if it is still running).
+fn reap_child(mut child: Child) {
+    if child.try_wait().ok().flatten().is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Clamp a client- or settings-supplied number of seconds into a `Duration` that cannot panic.
+pub fn safe_secs(secs: f64, min: f64, max: f64) -> Duration {
+    let v = if secs.is_finite() { secs.clamp(min, max) } else { min };
+    Duration::from_secs_f64(v)
+}
+
 struct TempFileGuard(PathBuf);
 
 impl Drop for TempFileGuard {
@@ -86,11 +146,19 @@ fn now_timestamp() -> String {
     }
 }
 
+/// The log rolls over to `voice.log.1` past this size (it used to grow forever).
+const LOG_MAX_BYTES: u64 = 1024 * 1024;
+
 pub fn append_log(msg: &str) {
     let path = wire::log_path();
     if let Some(parent) = path.parent() {
         let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    if fs::metadata(&path).map(|m| m.len() > LOG_MAX_BYTES).unwrap_or(false) {
+        let mut old = path.clone().into_os_string();
+        old.push(".1");
+        let _ = fs::rename(&path, PathBuf::from(old));
     }
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
@@ -349,13 +417,13 @@ fn terminate_child(child: &mut Child) {
 fn listen_microphone(shared: &Arc<Mutex<DaemonState>>) -> Result<RecordedAudio, String> {
     let cfg = VadConfig::from_settings();
     let mut child = spawn_audio_recorder()?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "audio recorder stdout unavailable".to_string())?;
+    let Some(stdout) = child.stdout.take() else {
+        terminate_child(&mut child);
+        return Err("audio recorder stdout unavailable".to_string());
+    };
     let t0 = Instant::now();
     let recorded = capture_pcm_with_vad(stdout, &cfg, || {
-        shared.lock().map(|st| st.stop_now).unwrap_or(true)
+        lock(shared).stop_now || TERM.load(Ordering::Relaxed)
     });
     terminate_child(&mut child);
     append_log(&format!(
@@ -778,7 +846,10 @@ impl OsdPipe {
             if let Some(ref mut stdin) = c.stdin {
                 let clean = line.replace('\n', " ");
                 if writeln!(stdin, "{clean}").is_err() || stdin.flush().is_err() {
-                    self.child = None;
+                    // Reap the dead HUD now instead of leaving a zombie for the daemon's life.
+                    if let Some(dead) = self.child.take() {
+                        reap_child(dead);
+                    }
                 }
             }
         }
@@ -786,7 +857,10 @@ impl OsdPipe {
 
     fn close(&mut self) {
         if let Some(mut c) = self.child.take() {
+            // EOF lets the HUD finish its last pill and exit by itself; the daemon exits
+            // right after, so the HUD is re-parented and reaped by the session.
             drop(c.stdin.take());
+            let _ = c.try_wait();
         }
     }
 }
@@ -814,6 +888,8 @@ struct DaemonState {
     last_active: Instant,
     started: Instant,
     sessions: u64,
+    /// Clients accepted but not yet answered (the daemon never idle-exits under them).
+    clients: usize,
     last: Value,
     pending: Option<PendingOffer>,
     context: Option<String>,
@@ -864,6 +940,7 @@ impl DaemonState {
             last_active: Instant::now(),
             started: Instant::now(),
             sessions: 0,
+            clients: 0,
             last: json!({}),
             pending: None,
             context: None,
@@ -872,21 +949,28 @@ impl DaemonState {
     }
 }
 
-fn finish_session_error(shared: &Arc<Mutex<DaemonState>>, err_msg: &str) {
-    let say = format!("Error: {err_msg}");
-    append_log(&format!("session error: {err_msg}"));
-    let mut st = shared.lock().unwrap();
-    st.model_error = err_msg.to_string();
-    st.osd.send(&format!("fail {say}"));
-    st.last = json!({ "ok": false, "say": say, "text": "" });
+/// End a session: back to "idle", count it, and wake `wait` clients + the serve loop.
+fn mark_idle(st: &mut DaemonState) {
     st.sessions += 1;
     st.state = "idle".into();
     st.last_active = Instant::now();
+    STATE_CV.notify_all();
+    wake_loop();
+}
+
+fn finish_session_error(shared: &Arc<Mutex<DaemonState>>, err_msg: &str) {
+    let say = format!("Error: {err_msg}");
+    append_log(&format!("session error: {err_msg}"));
+    let mut st = lock(&shared);
+    st.model_error = err_msg.to_string();
+    st.osd.send(&format!("fail {say}"));
+    st.last = json!({ "ok": false, "say": say, "text": "" });
+    mark_idle(&mut st);
 }
 
 fn run_session(shared: Arc<Mutex<DaemonState>>) {
     let (lang_setting, ctx, confirm_s, engine_pref, model_name, cpu_model, device, beam_size) = {
-        let mut st = shared.lock().unwrap();
+        let mut st = lock(&shared);
         st.osd.send("listening");
         (
             st.lang_setting.clone(),
@@ -922,12 +1006,12 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
 
     // Deterministic test/no-model bypass OR real mic capture + Whisper STT
     let text = if let Some(fake) = wire::env_var("FAKE_TEXT") {
-        let mut st = shared.lock().unwrap();
+        let mut st = lock(&shared);
         st.state = "working".into();
         st.osd.send("working");
         fake
     } else if wire::env_var("NO_MODEL").as_deref() == Some("1") {
-        let mut st = shared.lock().unwrap();
+        let mut st = lock(&shared);
         st.state = "working".into();
         st.osd.send("working");
         String::new()
@@ -940,16 +1024,14 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
             }
         };
         if !rec.speech_seen || rec.pcm.is_empty() {
-            let mut st = shared.lock().unwrap();
+            let mut st = lock(&shared);
             st.osd.send("fail Didn't hear a command");
             st.last = json!({ "ok": false, "say": "Didn't hear a command", "text": "" });
-            st.sessions += 1;
-            st.state = "idle".into();
-            st.last_active = Instant::now();
+            mark_idle(&mut st);
             return;
         }
         {
-            let mut st = shared.lock().unwrap();
+            let mut st = lock(&shared);
             st.state = "working".into();
             st.osd.send("working");
         }
@@ -982,12 +1064,10 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
 
     if text.trim().is_empty() {
         result["say"] = json!("Didn't hear a command");
-        let mut st = shared.lock().unwrap();
+        let mut st = lock(&shared);
         st.osd.send("fail Didn't hear a command");
         st.last = result;
-        st.sessions += 1;
-        st.state = "idle".into();
-        st.last_active = Instant::now();
+        mark_idle(&mut st);
         return;
     }
 
@@ -995,12 +1075,10 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
     if HALLUCINATIONS.contains(&norm_t.as_str()) && !uk::has_cyrillic(&text) {
         result["say"] = json!("Didn't catch a command");
         append_log(&format!("heard {text:?} in {ms} ms: ignored"));
-        let mut st = shared.lock().unwrap();
+        let mut st = lock(&shared);
         st.osd.send("fail Didn't catch a command");
         st.last = result;
-        st.sessions += 1;
-        st.state = "idle".into();
-        st.last_active = Instant::now();
+        mark_idle(&mut st);
         return;
     }
 
@@ -1016,12 +1094,10 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
             "lang": lang,
         });
         append_log(&format!("heard a name {text:?} in {ms} ms"));
-        let mut st = shared.lock().unwrap();
+        let mut st = lock(&shared);
         st.osd.send(&format!("{}{}", if ok { "ok " } else { "fail " }, say));
         st.last = result;
-        st.sessions += 1;
-        st.state = "idle".into();
-        st.last_active = Instant::now();
+        mark_idle(&mut st);
         return;
     }
 
@@ -1052,12 +1128,12 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
         if ok { "OK" } else { "NO" }
     ));
 
-    let mut st = shared.lock().unwrap();
+    let mut st = lock(&shared);
     if !ok {
         if let Some(sug) = result.get("suggest").and_then(Value::as_str) {
             st.pending = Some(PendingOffer {
                 text: sug.to_string(),
-                until: Instant::now() + Duration::from_secs_f64(confirm_s),
+                until: Instant::now() + safe_secs(confirm_s, 0.5, 60.0),
                 context: ctx,
             });
             st.osd.send(&format!(
@@ -1065,9 +1141,7 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
                 text.trim().trim_end_matches('.')
             ));
             st.last = result;
-            st.sessions += 1;
-            st.state = "idle".into();
-            st.last_active = Instant::now();
+            mark_idle(&mut st);
             return;
         }
     }
@@ -1077,9 +1151,7 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
         text.trim().trim_end_matches('.')
     ));
     st.last = result;
-    st.sessions += 1;
-    st.state = "idle".into();
-    st.last_active = Instant::now();
+    mark_idle(&mut st);
 }
 
 fn run_confirm(shared: Arc<Mutex<DaemonState>>, text: String, ctx: Option<String>) {
@@ -1101,20 +1173,18 @@ fn run_confirm(shared: Arc<Mutex<DaemonState>>, text: String, ctx: Option<String
         "confirmed {quoted_text} -> {}: {say}{dry_suffix}",
         if ok { "OK" } else { "NO" }
     ));
-    let mut st = shared.lock().unwrap();
+    let mut st = lock(&shared);
     st.osd
         .send(&format!("{}\"{text}\"  {say}", if ok { "ok " } else { "fail " }));
     st.last = result;
-    st.sessions += 1;
-    st.state = "idle".into();
-    st.last_active = Instant::now();
+    mark_idle(&mut st);
 }
 
 fn handle_request(shared: &Arc<Mutex<DaemonState>>, req: &Value) -> Value {
     let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
     match cmd {
         "toggle" => {
-            let mut st = shared.lock().unwrap();
+            let mut st = lock(&shared);
             let offer = st.pending.take();
             if st.state == "idle" {
                 if let Some(off) = offer {
@@ -1145,7 +1215,7 @@ fn handle_request(shared: &Arc<Mutex<DaemonState>>, req: &Value) -> Value {
             }
         }
         "status" => {
-            let st = shared.lock().unwrap();
+            let st = lock(&shared);
             let offer = st
                 .pending
                 .as_ref()
@@ -1172,25 +1242,35 @@ fn handle_request(shared: &Arc<Mutex<DaemonState>>, req: &Value) -> Value {
         }
         "wait" => {
             let secs = req.get("timeout").and_then(Value::as_f64).unwrap_or(60.0);
-            let deadline = Instant::now() + Duration::from_secs_f64(secs.max(0.1));
-            while Instant::now() < deadline {
-                {
-                    let st = shared.lock().unwrap();
-                    if st.state == "idle" {
-                        return json!({ "ok": true, "last": st.last });
-                    }
+            let deadline = Instant::now() + safe_secs(secs, 0.1, MAX_WAIT_S);
+            let mut st = lock(shared);
+            loop {
+                if st.state == "idle" {
+                    return json!({ "ok": true, "last": st.last });
                 }
-                thread::sleep(Duration::from_millis(25));
+                let now = Instant::now();
+                if now >= deadline {
+                    return json!({ "ok": false, "error": "timeout" });
+                }
+                st = STATE_CV
+                    .wait_timeout(st, deadline - now)
+                    .map(|(g, _)| g)
+                    .unwrap_or_else(|e| e.into_inner().0);
             }
-            json!({ "ok": false, "error": "timeout" })
         }
         "quit" => {
-            let mut st = shared.lock().unwrap();
+            let mut st = lock(&shared);
             st.stop_now = true;
             st.running = false;
+            drop(st);
+            wake_loop();
             json!({ "ok": true })
         }
-        _ => json!({ "ok": false, "error": format!("unknown command {cmd:?}") }),
+        _ => {
+            // Never echo a huge hostile request back in full.
+            let shown: String = cmd.chars().take(64).collect();
+            json!({ "ok": false, "error": format!("unknown command {shown:?}") })
+        }
     }
 }
 
@@ -1210,10 +1290,88 @@ pub fn send_request(path: &Path, req: &Value, timeout: Duration) -> Result<Value
     serde_json::from_str(&resp).map_err(|e| e.to_string())
 }
 
+/// Serve one client: read at most `MAX_REQUEST_BYTES` of one line, answer, close.
+fn serve_client(shared: Arc<Mutex<DaemonState>>, stream: UnixStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new((&stream).take(MAX_REQUEST_BYTES));
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_ok() {
+        let trimmed = line.trim();
+        let reply = if trimmed == "PING" {
+            "PONG\n".to_string()
+        } else {
+            let req: Value =
+                serde_json::from_str(trimmed).unwrap_or_else(|_| json!({ "cmd": trimmed }));
+            let resp = handle_request(&shared, &req);
+            format!("{resp}\n")
+        };
+        let mut w = &stream;
+        let _ = w.write_all(reply.as_bytes());
+    }
+    {
+        let mut st = lock(&shared);
+        st.clients = st.clients.saturating_sub(1);
+        st.last_active = Instant::now();
+    }
+    wake_loop();
+}
+
+/// Why the serve loop should stop now, or how long it may sleep (`None` = until woken).
+fn exit_or_sleep(st: &mut DaemonState, now: Instant) -> Result<Option<Duration>, ()> {
+    if !st.running || TERM.load(Ordering::Relaxed) {
+        return Err(());
+    }
+    // Negative idle_s = stay forever; a busy daemon is woken by mark_idle().
+    if st.idle_s < 0.0 || st.state != "idle" || st.clients > 0 {
+        return Ok(None);
+    }
+    let idle = safe_secs(st.idle_s, 0.0, 3600.0);
+    let mut deadline = st.last_active + idle;
+    if st.sessions == 0 {
+        deadline = deadline.max(st.started + Duration::from_secs(30));
+    }
+    if let Some(off) = st.pending.as_ref().filter(|o| now < o.until) {
+        deadline = deadline.max(off.until);
+    }
+    if now >= deadline {
+        st.running = false;
+        return Err(());
+    }
+    Ok(Some(deadline - now))
+}
+
+fn poll_timeout_ms(d: Option<Duration>) -> libc::c_int {
+    match d {
+        None => -1,
+        // Round up so we never wake a hair early and spin.
+        Some(d) => d.as_millis().saturating_add(1).min(libc::c_int::MAX as u128) as libc::c_int,
+    }
+}
+
+fn make_wake_pipe() -> Option<(RawFd, RawFd)> {
+    let mut fds = [-1 as RawFd; 2];
+    // SAFETY: pipe2 fills two fds we own from here on.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    (rc == 0).then_some((fds[0], fds[1]))
+}
+
+fn drain_fd(fd: RawFd) {
+    let mut buf = [0u8; 64];
+    // SAFETY: non-blocking read into a local buffer.
+    while unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+}
+
 pub fn serve() -> i32 {
     let path = wire::sock_path();
     if let Some(parent) = path.parent() {
         let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
+    }
+    // A live daemon already answers on this socket: never steal it (a stale file refuses).
+    if UnixStream::connect(&path).is_ok() {
+        append_log("another daemon already listens; this one exits");
+        return 0;
     }
     let _ = fs::remove_file(&path);
     let listener = match UnixListener::bind(&path) {
@@ -1225,6 +1383,13 @@ pub fn serve() -> i32 {
     };
     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     let _ = listener.set_nonblocking(true);
+    let Some((wake_r, wake_w)) = make_wake_pipe() else {
+        eprintln!("nfua-voice --daemon: cannot create wake pipe");
+        let _ = fs::remove_file(&path);
+        return 1;
+    };
+    WAKE_FD.store(wake_w, Ordering::Relaxed);
+    install_term_handlers();
 
     let shared = Arc::new(Mutex::new(DaemonState::new()));
     append_log(&format!(
@@ -1234,71 +1399,55 @@ pub fn serve() -> i32 {
     ));
 
     loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                {
-                    let mut st = shared.lock().unwrap();
-                    st.last_active = Instant::now();
-                }
-                let s2 = Arc::clone(&shared);
-                thread::spawn(move || {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                    let mut reader = BufReader::new(&stream);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).is_ok() {
-                        let trimmed = line.trim();
-                        let reply = if trimmed == "PING" {
-                            "PONG\n".to_string()
-                        } else {
-                            let req: Value = serde_json::from_str(trimmed)
-                                .unwrap_or_else(|_| json!({ "cmd": trimmed }));
-                            let resp = handle_request(&s2, &req);
-                            format!("{resp}\n")
-                        };
-                        let mut w = &stream;
-                        let _ = w.write_all(reply.as_bytes());
+        // Accept everything queued (the listener is non-blocking).
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    {
+                        let mut st = lock(&shared);
+                        st.last_active = Instant::now();
+                        st.clients += 1;
                     }
-                });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(40));
-            }
-            Err(_) => {
-                thread::sleep(Duration::from_millis(40));
+                    let s2 = Arc::clone(&shared);
+                    thread::spawn(move || serve_client(s2, stream));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
+        drain_fd(wake_r);
 
-        let should_exit = {
-            let mut st = shared.lock().unwrap();
-            if !st.running {
-                true
-            } else if st.idle_s >= 0.0 && st.state == "idle" {
-                let waiting_offer = st
-                    .pending
-                    .as_ref()
-                    .map(|o| Instant::now() < o.until)
-                    .unwrap_or(false);
-                let waited = st.sessions > 0 || st.started.elapsed().as_secs() >= 30;
-                if !waiting_offer && waited && st.last_active.elapsed().as_secs_f64() >= st.idle_s {
-                    st.running = false;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
+        let sleep_for = match exit_or_sleep(&mut lock(&shared), Instant::now()) {
+            Ok(d) => d,
+            Err(()) => break,
         };
-        if should_exit {
-            break;
+        // Zero idle wakeups: sleep until a client connects, a session ends, a quit /
+        // signal arrives, or the idle-exit deadline passes.
+        let mut fds = [
+            libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: wake_r, events: libc::POLLIN, revents: 0 },
+        ];
+        // SAFETY: poll(2) on two valid fds owned by this function.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, poll_timeout_ms(sleep_for)) };
+        if rc < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            // poll itself failed: back off instead of spinning.
+            thread::sleep(Duration::from_millis(200));
         }
     }
 
-    if let Ok(mut st) = shared.lock() {
+    {
+        let mut st = lock(&shared);
+        st.stop_now = true;
         st.osd.close();
     }
     let _ = fs::remove_file(&path);
-    append_log("stopped");
+    WAKE_FD.store(-1, Ordering::Relaxed);
+    // SAFETY: closing the two pipe fds we created above.
+    unsafe {
+        libc::close(wake_w);
+        libc::close(wake_r);
+    }
+    append_log(if TERM.load(Ordering::Relaxed) { "stopped (signal)" } else { "stopped" });
     0
 }
 
@@ -1377,5 +1526,108 @@ mod tests {
         let (txt, backend) = res.expect("custom STT should succeed");
         assert_eq!(txt, "volume up");
         assert_eq!(backend, "custom");
+    }
+
+    fn test_state() -> Arc<Mutex<DaemonState>> {
+        let mut st = DaemonState::new();
+        st.idle_s = 0.0;
+        Arc::new(Mutex::new(st))
+    }
+
+    #[test]
+    fn test_safe_secs_never_panics() {
+        assert_eq!(safe_secs(f64::NAN, 0.1, 10.0), Duration::from_secs_f64(0.1));
+        assert_eq!(safe_secs(f64::INFINITY, 0.1, 10.0), Duration::from_secs_f64(0.1));
+        assert_eq!(safe_secs(1e300, 0.1, 10.0), Duration::from_secs(10));
+        assert_eq!(safe_secs(-5.0, 0.5, 60.0), Duration::from_secs_f64(0.5));
+        assert_eq!(safe_secs(8.0, 0.5, 60.0), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn test_hostile_requests_do_not_panic() {
+        let shared = test_state();
+        // Idle: wait returns at once even with an absurd timeout (used to panic in Duration).
+        for t in [json!(1e300), json!(-1), json!("soon"), json!(null)] {
+            let r = handle_request(&shared, &json!({ "cmd": "wait", "timeout": t }));
+            assert_eq!(r["ok"], json!(true), "{t}");
+        }
+        // Busy: a negative timeout is clamped and times out quickly.
+        lock(&shared).state = "working".into();
+        let t0 = Instant::now();
+        let r = handle_request(&shared, &json!({ "cmd": "wait", "timeout": -100 }));
+        assert_eq!(r["error"], json!("timeout"));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        // A waiter is woken by mark_idle() instead of polling.
+        let s2 = Arc::clone(&shared);
+        let waiter = thread::spawn(move || handle_request(&s2, &json!({ "cmd": "wait", "timeout": 30 })));
+        thread::sleep(Duration::from_millis(50));
+        mark_idle(&mut lock(&shared));
+        let r = waiter.join().unwrap();
+        assert_eq!(r["ok"], json!(true));
+        // Unknown / non-object requests.
+        let long = "x".repeat(10_000);
+        let r = handle_request(&shared, &json!({ "cmd": long }));
+        assert!(r["error"].as_str().unwrap().len() < 100);
+        assert_eq!(handle_request(&shared, &json!([1, 2]))["ok"], json!(false));
+        assert_eq!(handle_request(&shared, &json!({ "cmd": 7 }))["ok"], json!(false));
+    }
+
+    #[test]
+    fn test_serve_client_caps_oversized_request() {
+        let shared = test_state();
+        let (server, client) = UnixStream::pair().unwrap();
+        lock(&shared).clients = 1;
+        let s2 = Arc::clone(&shared);
+        let h = thread::spawn(move || serve_client(s2, server));
+        let writer = {
+            let mut c2 = client.try_clone().unwrap();
+            thread::spawn(move || {
+                let _ = c2.write_all(&vec![b'a'; 512 * 1024]);
+            })
+        };
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut resp = String::new();
+        BufReader::new(&client).read_line(&mut resp).unwrap();
+        h.join().unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        let _ = writer.join();
+        let v: Value = serde_json::from_str(resp.trim()).unwrap();
+        assert_eq!(v["ok"], json!(false));
+        assert_eq!(lock(&shared).clients, 0);
+    }
+
+    #[test]
+    fn test_exit_or_sleep_decisions() {
+        let shared = test_state();
+        let mut st = lock(&shared);
+        let now = Instant::now();
+        // Fresh daemon, no session yet: sleeps until the 30 s start grace ends.
+        let d = exit_or_sleep(&mut st, now).unwrap().unwrap();
+        assert!(d > Duration::from_secs(25) && d <= Duration::from_secs(30));
+        // After a session with idle_s = 0 it exits...
+        st.sessions = 1;
+        st.last_active = now - Duration::from_secs(1);
+        assert!(exit_or_sleep(&mut st, now).is_err());
+        st.running = true;
+        // ...but never while a client is being answered or a session runs.
+        st.clients = 1;
+        assert_eq!(exit_or_sleep(&mut st, now), Ok(None));
+        st.clients = 0;
+        st.state = "listening".into();
+        assert_eq!(exit_or_sleep(&mut st, now), Ok(None));
+        st.state = "idle".into();
+        // A pending offer keeps it alive until the offer expires.
+        st.pending = Some(PendingOffer { text: "next track".into(), until: now + Duration::from_secs(5), context: None });
+        let d = exit_or_sleep(&mut st, now).unwrap().unwrap();
+        assert!(d > Duration::from_secs(4));
+        st.pending = None;
+        // idle_s = -1: stay forever, sleep with no timeout at all.
+        st.idle_s = -1.0;
+        assert_eq!(exit_or_sleep(&mut st, now), Ok(None));
+        assert_eq!(poll_timeout_ms(None), -1);
+        assert_eq!(poll_timeout_ms(Some(Duration::from_secs(u64::MAX))), libc::c_int::MAX);
+        // quit
+        st.running = false;
+        assert!(exit_or_sleep(&mut st, now).is_err());
     }
 }

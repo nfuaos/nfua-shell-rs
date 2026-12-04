@@ -142,4 +142,24 @@ mod contrast_tests {
             }
         }
     }
+
+    /// Body text, dim text, links and warnings stay readable (WCAG AA 4.5:1) on every surface
+    /// they are drawn on, selected rows included; disabled labels keep at least 3:1.
+    #[test]
+    fn text_roles_are_readable_in_dark_and_light() {
+        use nfua_common_rs::theme::contrast_ratio_rgb as cr;
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = Palette::for_mode(mode, "#0078d7");
+            for (name, fg) in [("text", p.text), ("text_dim", p.text_dim), ("link", p.link), ("warn", p.warn)] {
+                for (bg_name, bg) in [("window", p.window), ("pane", p.pane), ("list_bg", p.list_bg), ("bar", p.bar)] {
+                    let r = cr(fg, bg);
+                    assert!(r >= 4.5, "{mode:?} {name} on {bg_name}: {r:.2}");
+                }
+            }
+            for bg in [p.row_selected, p.row_selected_inactive, p.row_hover] {
+                assert!(cr(p.row_selected_text, bg) >= 4.5, "{mode:?} selected row text");
+            }
+            assert!(cr(p.disabled_text, p.window) >= 3.0, "{mode:?} disabled");
+        }
+    }
 }

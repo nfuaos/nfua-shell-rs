@@ -649,6 +649,22 @@ impl ExplorerTab {
         out
     }
 
+    /// Select the rows of these archive members (after a change to the archive), if listed.
+    pub fn select_archive_members(&mut self, members: &[String]) {
+        let hits: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.archive_member.as_ref().is_some_and(|m| members.contains(m)))
+            .map(|(i, _)| i)
+            .collect();
+        if hits.is_empty() {
+            return;
+        }
+        self.selected = hits.iter().copied().collect();
+        self.anchor = hits.first().copied();
+    }
+
     pub fn selected_entries(&self) -> Vec<&DirEntryItem> {
         let mut out = Vec::new();
         for &idx in &self.filtered {
@@ -1295,6 +1311,42 @@ pub fn rename_cursor_from_click(
         prev_w = w;
     }
     best_ci
+}
+
+/// Compute the grid icon-view inline rename box `(x, y, w, h)`:
+/// - Fits cleanly inside the tile (`cx + 2px`, width `bw - 4px`) when the text fits.
+/// - Expands gracefully centered around the tile ONLY when the measured text + padding
+///   exceeds `bw - 4px`, clamped strictly to the usable content pane width.
+#[allow(clippy::too_many_arguments)]
+pub fn grid_inline_rename_rect(
+    cx: i32,
+    bw: i32,
+    lbl_y: i32,
+    rx: i32,
+    ry: i32,
+    usable_w: i32,
+    rh: i32,
+    measured_text_w: i32,
+    scale: f32,
+) -> (i32, i32, i32, i32) {
+    let margin = sp(2, scale);
+    let base_w = (bw - margin * 2).max(sp(40, scale));
+    let needed_w = measured_text_w + sp(14, scale);
+    let max_w = (usable_w - margin * 2).max(base_w);
+    let want_w = if needed_w <= base_w {
+        base_w
+    } else {
+        needed_w.min(max_w)
+    };
+    let bx = if want_w == base_w {
+        (cx + margin).clamp(rx + margin, (rx + usable_w - want_w - margin).max(rx + margin))
+    } else {
+        (cx + (bw - want_w) / 2).clamp(rx + margin, (rx + usable_w - want_w - margin).max(rx + margin))
+    };
+    let bh = sp(22, scale);
+    // Align vertically right over the first label line (line_h = 16 -> center at lbl_y + 8)
+    let by = (lbl_y - sp(3, scale)).clamp(ry + margin, (ry + rh - bh - margin).max(ry + margin));
+    (bx, by, want_w, bh)
 }
 
 /// Draw a crisp visible inline rename text box with accent border, selection highlight,
@@ -2475,15 +2527,35 @@ pub fn render_explorer(
     let sy = h - m - status_h;
     surf.fill_rect(ix, sy, iw, status_h, pal.status);
 
-    let total_count = if tab.loc == Location::ThisPc {
+    let status_tab = if st.active_pane == 1 {
+        st.secondary_tab.unwrap_or(tab)
+    } else {
+        tab
+    };
+    let total_count = if status_tab.loc == Location::ThisPc {
         st.local_drives.len() + st.net_drives.len()
-    } else if tab.loc == Location::QuickAccess {
+    } else if status_tab.loc == Location::QuickAccess {
         st.pins.iter().filter(|p| p.is_dir()).count()
     } else {
-        tab.filtered.len()
+        status_tab.filtered.len()
     };
-    let sel_entries = if tab.loc == Location::ThisPc { Vec::new() } else { tab.selected_entries() };
-    let free = match &tab.loc {
+    let folder_file_bytes = if matches!(status_tab.loc, Location::ThisPc | Location::QuickAccess) {
+        None
+    } else {
+        let mut has_file = false;
+        let mut sum: u64 = 0;
+        for &idx in &status_tab.filtered {
+            if let Some(e) = status_tab.entries.get(idx) {
+                if !e.is_dir {
+                    has_file = true;
+                    sum = sum.saturating_add(e.size);
+                }
+            }
+        }
+        has_file.then_some(sum)
+    };
+    let sel_entries = if status_tab.loc == Location::ThisPc { Vec::new() } else { status_tab.selected_entries() };
+    let free = match &status_tab.loc {
         Location::Dir(p) if sel_entries.is_empty() => icons.status.free_space(p),
         _ => None,
     };
@@ -2491,7 +2563,7 @@ pub fn render_explorer(
         [e] => icons.status.dimensions(e),
         _ => None,
     };
-    let mut segs = status_info::segments(total_count, &sel_entries, free, dims);
+    let mut segs = status_info::segments(total_count, folder_file_bytes, &sel_entries, free, dims);
     if st.status_notice.is_some() {
         // A message needs the room more than the details do.
         segs.truncate(if sel_entries.is_empty() { 1 } else { 2 });
@@ -3148,10 +3220,11 @@ fn render_icon_view(
 
             let lbl_y = cy + sp(10, scale) + icon_px as i32;
             let lbl_max_w = (bw - sp(8, scale)).max(sp(32, scale));
-            if st.inline_rename.is_some_and(|r| r.idx == idx) {
-                let want_w = bw.max(sp(136, scale)).min((usable_w - sp(8, scale)).max(sp(80, scale)));
-                let bx = (cx + (bw - want_w) / 2).clamp(rx + sp(2, scale), (rx + usable_w - want_w - sp(2, scale)).max(rx + sp(2, scale)));
-                deferred_rename = Some((bx, lbl_y - sp(2, scale), want_w, sp(22, scale)));
+            if let Some(ren) = st.inline_rename.filter(|r| r.idx == idx) {
+                let text_w = text.measure_width(&ren.text, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+                deferred_rename = Some(grid_inline_rename_rect(
+                    cx, bw, lbl_y, rx, ry, usable_w, rh, text_w, scale,
+                ));
             } else {
                 let disp = display_entry_name(e, st.show_ext);
                 let lines = wrap_icon_label(&disp, lbl_max_w, |s| {

@@ -371,6 +371,7 @@ pub fn show_message_dialog(
         let Ok(ev) = ctx.conn.wait_for_event() else {
             break;
         };
+        crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             return None;
         }
@@ -571,6 +572,7 @@ pub fn show_diff_dialog(
 
     loop {
         let Ok(ev) = ctx.conn.wait_for_event() else { break };
+        crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             break;
         }
@@ -883,6 +885,7 @@ pub fn show_red_warning_dialog(
 
     loop {
         let Ok(ev) = ctx.conn.wait_for_event() else { break };
+        crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             return false;
         }
@@ -1148,6 +1151,7 @@ fn show_edit_var_dialog(
 
     loop {
         let Ok(ev) = ctx.conn.wait_for_event() else { break };
+        crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             return None;
         }
@@ -1413,8 +1417,17 @@ fn show_list_edit_dialog(
     dlg.map();
     paint(&mut dlg, ctx, &entries, &tbl, hovered_btn, &mut table_r, &mut btns);
 
+    let mut enter_click: Option<Event> = None;
+    let mut last_row_click: Option<(&'static str, usize, u32)> = None;
     loop {
-        let Ok(ev) = ctx.conn.wait_for_event() else { break };
+        let ev = match enter_click.take() {
+            Some(ev) => ev,
+            None => {
+                let Ok(ev) = ctx.conn.wait_for_event() else { break };
+                ev
+            }
+        };
+        crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             return None;
         }
@@ -1466,6 +1479,15 @@ fn show_list_edit_dialog(
                         if r < entries.len() {
                             tbl.selected = Some(r);
                             paint(&mut dlg, ctx, &entries, &tbl, hovered_btn, &mut table_r, &mut btns);
+                            // Double-click an entry = Edit (when the Edit button allows it).
+                            if is_double_click(last_row_click, ("list", r, bp.time)) {
+                                last_row_click = None;
+                                if let Some(&(_, er, true)) = btns.iter().find(|(k, _, _)| *k == "edit") {
+                                    enter_click = Some(click_at_center(dlg.win, er, bp.time));
+                                }
+                            } else {
+                                last_row_click = Some(("list", r, bp.time));
+                            }
                         }
                     }
                     continue;
@@ -1582,6 +1604,11 @@ fn show_list_edit_dialog(
                 if sym == XK_ESCAPE {
                     return None;
                 }
+                if sym == XK_RETURN || sym == XK_KP_ENTER {
+                    if let Some(&(_, r, true)) = btns.iter().find(|(k, _, _)| *k == "ok") {
+                        enter_click = Some(click_at_center(dlg.win, r, kp.time));
+                    }
+                }
             }
             _ => {}
         }
@@ -1599,18 +1626,12 @@ fn show_sources_dialog(
         return;
     };
     let src_map = envd::sources(session);
-    let mut keys: Vec<String> = session.keys().cloned().collect();
-    keys.sort_by(|a, b| a.to_uppercase().cmp(&b.to_uppercase()));
-    let rows: Vec<TableRowData> = keys
-        .iter()
-        .map(|k| {
-            let val = session.get(k).cloned().unwrap_or_default();
-            let from = src_map.get(k).map(|v| v.join("; ")).unwrap_or_default();
-            TableRowData {
-                cells: vec![k.clone(), val, from],
-                disabled: false,
-                icon: None,
-            }
+    let rows: Vec<TableRowData> = rules::session_source_rows(session, &src_map)
+        .into_iter()
+        .map(|(k, val, from)| TableRowData {
+            cells: vec![k, val, from],
+            disabled: false,
+            icon: None,
         })
         .collect();
     let mut tbl = TableState::default();
@@ -1670,6 +1691,7 @@ fn show_sources_dialog(
 
     loop {
         let Ok(ev) = ctx.conn.wait_for_event() else { break };
+        crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             break;
         }
@@ -1745,6 +1767,37 @@ fn show_sources_dialog(
             _ => {}
         }
     }
+}
+
+/// A left click in the middle of `r`, queued when Enter presses a dialog's default button so
+/// the key takes exactly the click's path (enabled checks, confirmations).
+fn click_at_center(win: Window, r: Rect, time: u32) -> Event {
+    Event::ButtonPress(x11rb::protocol::xproto::ButtonPressEvent {
+        response_type: x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
+        detail: 1,
+        sequence: 0,
+        time,
+        root: win,
+        event: win,
+        child: x11rb::NONE,
+        root_x: 0,
+        root_y: 0,
+        event_x: (r.x + r.w / 2) as i16,
+        event_y: (r.y + r.h / 2) as i16,
+        state: KeyButMask::default(),
+        same_screen: true,
+    })
+}
+
+/// Double-click window for list rows (ms, X server time).
+const DOUBLE_CLICK_MS: u32 = 500;
+
+/// True when `now` is the second click on the same row of the same list within
+/// [`DOUBLE_CLICK_MS`] of `prev`.
+fn is_double_click(prev: Option<(&str, usize, u32)>, now: (&str, usize, u32)) -> bool {
+    prev.is_some_and(|(scope, row, t)| {
+        scope == now.0 && row == now.1 && now.2.wrapping_sub(t) <= DOUBLE_CLICK_MS
+    })
 }
 
 pub fn show_env_vars_dialog(
@@ -1888,7 +1941,7 @@ pub fn show_env_vars_dialog(
         let u_trows: Vec<TableRowData> = u_list
             .iter()
             .map(|r| TableRowData {
-                cells: vec![r.name.clone(), r.template.clone()],
+                cells: vec![r.name.clone(), rules::display_value(&r.name, &r.template)],
                 disabled: !r.editable,
                 icon: None,
             })
@@ -1920,7 +1973,7 @@ pub fn show_env_vars_dialog(
         let s_trows: Vec<TableRowData> = s_list
             .iter()
             .map(|r| TableRowData {
-                cells: vec![r.name.clone(), r.template.clone()],
+                cells: vec![r.name.clone(), rules::display_value(&r.name, &r.template)],
                 disabled: !r.editable,
                 icon: None,
             })
@@ -1983,11 +2036,15 @@ pub fn show_env_vars_dialog(
     dlg.map();
     paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
 
+    let mut last_row_click: Option<(&'static str, usize, u32)> = None;
     loop {
         let Ok(ev) = ctx.conn.wait_for_event() else { break };
+        crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             break;
         }
+        // A button click, Enter (default OK) or a double-clicked row (Edit) all end up here.
+        let mut action: Option<&'static str> = None;
         match ev {
             Event::Expose(ex) => {
                 if ex.window == dlg.win {
@@ -2064,290 +2121,45 @@ pub fn show_env_vars_dialog(
                     paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
                     continue;
                 }
-                if u_table_r.contains(x, y) {
-                    if let Some(r) = user_tbl.row_at(u_table_r, y, true, ctx.scale) {
-                        if r < user.len() {
+                let row_hit = if u_table_r.contains(x, y) {
+                    Some(("user", user_tbl.row_at(u_table_r, y, true, ctx.scale).filter(|&r| r < user.len())))
+                } else if s_table_r.contains(x, y) {
+                    Some(("system", sys_tbl.row_at(s_table_r, y, true, ctx.scale).filter(|&r| r < sys.len())))
+                } else {
+                    None
+                };
+                if let Some((scope, row)) = row_hit {
+                    if let Some(r) = row {
+                        if scope == "user" {
                             user_tbl.selected = Some(r);
-                            paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
-                        }
-                    }
-                    continue;
-                }
-                if s_table_r.contains(x, y) {
-                    if let Some(r) = sys_tbl.row_at(s_table_r, y, true, ctx.scale) {
-                        if r < sys.len() {
+                        } else {
                             sys_tbl.selected = Some(r);
-                            paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
+                        }
+                        paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
+                        if is_double_click(last_row_click, (scope, r, bp.time)) {
+                            last_row_click = None;
+                            let k = if scope == "user" { "u_edit" } else { "s_edit" };
+                            // Same rule as the Edit button: a disabled button means no editing.
+                            if btns.iter().any(|&(b, _, en)| b == k && en) {
+                                action = Some(k);
+                            }
+                        } else {
+                            last_row_click = Some((scope, r, bp.time));
                         }
                     }
-                    continue;
+                    if action.is_none() {
+                        continue;
+                    }
                 }
                 if src_link_r.contains(x, y) {
                     show_sources_dialog(ctx, Some(dlg.win), &session, &mut |_| {});
                     paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
                     continue;
                 }
-                if let Some((k, _, en)) = btns.iter().find(|(_, r, _)| r.contains(x, y)).copied() {
-                    if !en {
-                        continue;
-                    }
-                    match k {
-                        "cancel" => break,
-                        "u_new" | "s_new" => {
-                            let scope = if k == "u_new" { "user" } else { "system" };
-                            let map = if scope == "user" { &user } else { &sys };
-                            let taken: Vec<String> = map
-                                .values()
-                                .filter(|r| r.editable || scope == "user")
-                                .map(|r| r.name.clone())
-                                .collect();
-                            if let Some((name, tpl)) = show_edit_var_dialog(ctx, Some(dlg.win), scope, "", "", true, &taken, false, &mut |_| {}) {
-                                let p = if scope == "user" {
-                                    envd::own_path(None).to_string_lossy().into_owned()
-                                } else {
-                                    etc_env.to_string_lossy().into_owned()
-                                };
-                                let val = if scope == "user" {
-                                    envd::expand(&tpl, &HashMap::new(), Some(&session))
-                                } else {
-                                    tpl.clone()
-                                };
-                                let row = EnvRow {
-                                    name: name.clone(),
-                                    template: tpl,
-                                    value: val,
-                                    source: String::new(),
-                                    path: p,
-                                    scope: scope.into(),
-                                    editable: true,
-                                    why: String::new(),
-                                    note: String::new(),
-                                    shadowed: Vec::new(),
-                                };
-                                if scope == "user" {
-                                    user.insert(name, row);
-                                } else {
-                                    sys.insert(name, row);
-                                }
-                            }
-                            paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
-                        }
-                        "u_edit" | "s_edit" => {
-                            let scope = if k == "u_edit" { "user" } else { "system" };
-                            let list = if scope == "user" { sorted_rows(&user) } else { sorted_rows(&sys) };
-                            let sel = if scope == "user" { user_tbl.selected } else { sys_tbl.selected };
-                            if let Some(r) = sel.and_then(|i| list.get(i)) {
-                                if r.editable {
-                                    let updated = if envd::is_list(&r.name, &r.template) {
-                                        show_list_edit_dialog(ctx, Some(dlg.win), scope, &r.name, &r.template, &session, &mut |_| {})
-                                            .map(|tpl| (r.name.clone(), tpl))
-                                    } else {
-                                        let taken: Vec<String> = list
-                                            .iter()
-                                            .filter(|x| x.name != r.name && (x.editable || scope == "user"))
-                                            .map(|x| x.name.clone())
-                                            .collect();
-                                        show_edit_var_dialog(ctx, Some(dlg.win), scope, &r.name, &r.template, false, &taken, false, &mut |_| {})
-                                    };
-                                    if let Some((new_name, tpl)) = updated {
-                                        let target_map = if scope == "user" { &mut user } else { &mut sys };
-                                        if new_name != r.name {
-                                            target_map.remove(&r.name);
-                                        }
-                                        let mut nr = r.clone();
-                                        nr.name = new_name.clone();
-                                        nr.value = if scope == "user" {
-                                            envd::expand(&tpl, &HashMap::new(), Some(&session))
-                                        } else {
-                                            tpl.clone()
-                                        };
-                                        nr.template = tpl;
-                                        target_map.insert(new_name, nr);
-                                    }
-                                }
-                            }
-                            paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
-                        }
-                        "u_del" | "s_del" => {
-                            let scope = if k == "u_del" { "user" } else { "system" };
-                            let list = if scope == "user" { sorted_rows(&user) } else { sorted_rows(&sys) };
-                            let sel = if scope == "user" { user_tbl.selected } else { sys_tbl.selected };
-                            if let Some(r) = sel.and_then(|i| list.get(i)) {
-                                if r.editable {
-                                    if scope == "user" {
-                                        user.remove(&r.name);
-                                    } else {
-                                        sys.remove(&r.name);
-                                    }
-                                }
-                            }
-                            paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
-                        }
-                        "ok" => {
-                            // Compute diff plan
-                            let mut plan = EnvPlan::new(None);
-                            let mut uc: BTreeMap<String, Option<String>> = BTreeMap::new();
-                            let all_u: std::collections::BTreeSet<&String> = user0.keys().chain(user.keys()).collect();
-                            for n in all_u {
-                                let a = user0.get(n);
-                                let b = user.get(n);
-                                if b.is_none() && a.map(|x| x.editable).unwrap_or(false) {
-                                    uc.insert(n.clone(), None);
-                                    let old = a.unwrap();
-                                    let mut ps: Vec<PathBuf> = old.shadowed.iter().map(PathBuf::from).collect();
-                                    ps.push(PathBuf::from(&old.path));
-                                    plan.remove_user(n, &ps);
-                                } else if let Some(br) = b {
-                                    if br.editable && a.map(|ar| ar.template != br.template || !ar.editable).unwrap_or(true) {
-                                        uc.insert(n.clone(), Some(br.template.clone()));
-                                        let _ = plan.set_user(n, &br.template, Some(PathBuf::from(&br.path)));
-                                    }
-                                }
-                            }
-                            let all_s: std::collections::BTreeSet<&String> = sys0.keys().chain(sys.keys()).collect();
-                            for n in all_s {
-                                let a = sys0.get(n);
-                                let b = sys.get(n);
-                                if b.is_none() && a.map(|x| x.editable).unwrap_or(false) {
-                                    plan.remove_system(n);
-                                } else if let Some(br) = b {
-                                    if br.editable && a.map(|ar| ar.template != br.template || !ar.editable).unwrap_or(true) {
-                                        plan.set_system(n, &br.template);
-                                    }
-                                }
-                            }
-                            if plan.is_empty() {
-                                break;
-                            }
-                            // Risky check with typed confirmation
-                            let mut risky_items: Vec<(&str, String, RiskKind)> = Vec::new();
-                            for (n, t_opt) in &uc {
-                                let exp = t_opt.as_deref().map(|t| envd::expand(t, &HashMap::new(), Some(&session)));
-                                if let Some(rk) = rules::risk(n, exp.as_deref(), false) {
-                                    risky_items.push(("user", n.clone(), rk));
-                                }
-                            }
-                            for (n, v) in &plan.sys_set {
-                                if let Some(rk) = rules::risk(n, Some(v), true) {
-                                    risky_items.push(("system", n.clone(), rk));
-                                }
-                            }
-                            for n in &plan.sys_remove {
-                                if let Some(rk) = rules::risk(n, None, true) {
-                                    risky_items.push(("system", n.clone(), rk));
-                                }
-                            }
-                            let mut confirmed = Vec::new();
-                            let mut aborted = false;
-                            for (sc, name, kind) in risky_items {
-                                let (a, b) = kind.words(&name);
-                                let where_str = if sc == "user" {
-                                    if kind == RiskKind::Session {
-                                        "your user variables (only systemd services get it: programs started from the desktop keep the session's own value)"
-                                    } else {
-                                        "your user variables (every program you start)"
-                                    }
-                                } else {
-                                    "/etc/environment: every account, sudo and ssh sign-ins"
-                                };
-                                let rec = if sc == "user" {
-                                    format!("rm ~/.config/environment.d/{}   (or put back a copy from ~/.local/share/nfua/sysprop/backups/)", envd::OWN_FILE)
-                                } else {
-                                    "/usr/bin/sudo /usr/bin/cp /var/lib/nfua-sysprop/backups/environment/<newest>/environment /etc/environment   (or: sudo nano /etc/environment)".into()
-                                };
-                                let ok = show_red_warning_dialog(
-                                    ctx,
-                                    Some(dlg.win),
-                                    "Environment Variables",
-                                    &format!("Changing {name} can break the next sign-in"),
-                                    &format!("{a} {b}"),
-                                    &[format!("Where: {where_str}"), "It takes effect at the next sign-in.".into()],
-                                    Some(&name),
-                                    Some(&rec),
-                                    "Change it",
-                                    &mut |_| {},
-                                );
-                                if !ok {
-                                    aborted = true;
-                                    break;
-                                }
-                                if sc == "system" {
-                                    confirmed.push(name);
-                                }
-                            }
-                            if aborted {
-                                paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
-                                continue;
-                            }
-                            if !plan.sys_set.is_empty() || !plan.sys_remove.is_empty() {
-                                if confirmed.is_empty() {
-                                    let mut names: Vec<String> = plan.sys_set.keys().cloned().chain(plan.sys_remove.iter().cloned()).collect();
-                                    names.sort();
-                                    let ok = show_red_warning_dialog(
-                                        ctx,
-                                        Some(dlg.win),
-                                        "Environment Variables",
-                                        "Change the system environment variables?",
-                                        "System variables are in /etc/environment: every account on this PC gets them at sign-in, and so do sudo and ssh sign-ins (system services keep their own).",
-                                        &[
-                                            format!("Variables: {}", names.join(", ")),
-                                            "A copy of the file is kept first (/var/lib/nfua-sysprop/backups).".into(),
-                                            "You are asked for your password next.".into(),
-                                        ],
-                                        None,
-                                        None,
-                                        "Change",
-                                        &mut |_| {},
-                                    );
-                                    if !ok {
-                                        paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
-                                        continue;
-                                    }
-                                }
-                                if let Err(e) = HelperClient.set_system_env(&plan.sys_set, &plan.sys_remove, &confirmed, &base_hash) {
-                                    if e.kind == "Dismissed" {
-                                        note_text = "Nothing was changed: the password window was closed.".into();
-                                    } else {
-                                        show_message_dialog(
-                                            ctx,
-                                            Some(dlg.win),
-                                            "Environment Variables",
-                                            &format!("The system variables were not changed.\n\n{}", e.message),
-                                            None,
-                                            MsgIcon::Error,
-                                            &[("ok", "OK")],
-                                            "ok",
-                                            &mut |_| {},
-                                        );
-                                    }
-                                    paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
-                                    continue;
-                                }
-                            }
-                            let uch = plan.user_changes();
-                            if !uch.is_empty() {
-                                if let Err(e) = envd::write_user(&uch) {
-                                    show_message_dialog(
-                                        ctx,
-                                        Some(dlg.win),
-                                        "Environment Variables",
-                                        &format!("Your user variables were not saved:\n\n{e}"),
-                                        None,
-                                        MsgIcon::Error,
-                                        &[("ok", "OK")],
-                                        "ok",
-                                        &mut |_| {},
-                                    );
-                                    paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
-                                    continue;
-                                }
-                            }
-                            let u_names: Vec<String> = uc.keys().cloned().collect();
-                            let s_names: Vec<String> = plan.sys_set.keys().cloned().collect();
-                            log_change("environment", &u_names, &s_names, &plan.sys_remove);
-                            break;
-                        }
-                        _ => {}
+                if action.is_none() {
+                    match btns.iter().find(|(_, r, _)| r.contains(x, y)).copied() {
+                        Some((k, _, true)) => action = Some(k),
+                        _ => continue,
                     }
                 }
             }
@@ -2356,8 +2168,271 @@ pub fn show_env_vars_dialog(
                 if sym == XK_ESCAPE {
                     break;
                 }
+                if sym == XK_RETURN || sym == XK_KP_ENTER {
+                    action = Some("ok");
+                }
             }
             _ => {}
+        }
+        if let Some(k) = action {
+            match k {
+                "cancel" => break,
+                "u_new" | "s_new" => {
+                    let scope = if k == "u_new" { "user" } else { "system" };
+                    let map = if scope == "user" { &user } else { &sys };
+                    let taken: Vec<String> = map
+                        .values()
+                        .filter(|r| r.editable || scope == "user")
+                        .map(|r| r.name.clone())
+                        .collect();
+                    if let Some((name, tpl)) = show_edit_var_dialog(ctx, Some(dlg.win), scope, "", "", true, &taken, false, &mut |_| {}) {
+                        let p = if scope == "user" {
+                            envd::own_path(None).to_string_lossy().into_owned()
+                        } else {
+                            etc_env.to_string_lossy().into_owned()
+                        };
+                        let val = if scope == "user" {
+                            envd::expand(&tpl, &HashMap::new(), Some(&session))
+                        } else {
+                            tpl.clone()
+                        };
+                        let row = EnvRow {
+                            name: name.clone(),
+                            template: tpl,
+                            value: val,
+                            source: String::new(),
+                            path: p,
+                            scope: scope.into(),
+                            editable: true,
+                            why: String::new(),
+                            note: String::new(),
+                            shadowed: Vec::new(),
+                        };
+                        if scope == "user" {
+                            user.insert(name, row);
+                        } else {
+                            sys.insert(name, row);
+                        }
+                    }
+                    paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
+                }
+                "u_edit" | "s_edit" => {
+                    let scope = if k == "u_edit" { "user" } else { "system" };
+                    let list = if scope == "user" { sorted_rows(&user) } else { sorted_rows(&sys) };
+                    let sel = if scope == "user" { user_tbl.selected } else { sys_tbl.selected };
+                    if let Some(r) = sel.and_then(|i| list.get(i)) {
+                        if r.editable {
+                            let updated = if envd::is_list(&r.name, &r.template) {
+                                show_list_edit_dialog(ctx, Some(dlg.win), scope, &r.name, &r.template, &session, &mut |_| {})
+                                    .map(|tpl| (r.name.clone(), tpl))
+                            } else {
+                                let taken: Vec<String> = list
+                                    .iter()
+                                    .filter(|x| x.name != r.name && (x.editable || scope == "user"))
+                                    .map(|x| x.name.clone())
+                                    .collect();
+                                show_edit_var_dialog(ctx, Some(dlg.win), scope, &r.name, &r.template, false, &taken, false, &mut |_| {})
+                            };
+                            if let Some((new_name, tpl)) = updated {
+                                let target_map = if scope == "user" { &mut user } else { &mut sys };
+                                if new_name != r.name {
+                                    target_map.remove(&r.name);
+                                }
+                                let mut nr = r.clone();
+                                nr.name = new_name.clone();
+                                nr.value = if scope == "user" {
+                                    envd::expand(&tpl, &HashMap::new(), Some(&session))
+                                } else {
+                                    tpl.clone()
+                                };
+                                nr.template = tpl;
+                                target_map.insert(new_name, nr);
+                            }
+                        }
+                    }
+                    paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
+                }
+                "u_del" | "s_del" => {
+                    let scope = if k == "u_del" { "user" } else { "system" };
+                    let list = if scope == "user" { sorted_rows(&user) } else { sorted_rows(&sys) };
+                    let sel = if scope == "user" { user_tbl.selected } else { sys_tbl.selected };
+                    if let Some(r) = sel.and_then(|i| list.get(i)) {
+                        if r.editable {
+                            if scope == "user" {
+                                user.remove(&r.name);
+                            } else {
+                                sys.remove(&r.name);
+                            }
+                        }
+                    }
+                    paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
+                }
+                "ok" => {
+                    // Compute diff plan
+                    let mut plan = EnvPlan::new(None);
+                    let mut uc: BTreeMap<String, Option<String>> = BTreeMap::new();
+                    let all_u: std::collections::BTreeSet<&String> = user0.keys().chain(user.keys()).collect();
+                    for n in all_u {
+                        let a = user0.get(n);
+                        let b = user.get(n);
+                        if b.is_none() && a.map(|x| x.editable).unwrap_or(false) {
+                            uc.insert(n.clone(), None);
+                            let old = a.unwrap();
+                            let mut ps: Vec<PathBuf> = old.shadowed.iter().map(PathBuf::from).collect();
+                            ps.push(PathBuf::from(&old.path));
+                            plan.remove_user(n, &ps);
+                        } else if let Some(br) = b {
+                            if br.editable && a.map(|ar| ar.template != br.template || !ar.editable).unwrap_or(true) {
+                                uc.insert(n.clone(), Some(br.template.clone()));
+                                let _ = plan.set_user(n, &br.template, Some(PathBuf::from(&br.path)));
+                            }
+                        }
+                    }
+                    let all_s: std::collections::BTreeSet<&String> = sys0.keys().chain(sys.keys()).collect();
+                    for n in all_s {
+                        let a = sys0.get(n);
+                        let b = sys.get(n);
+                        if b.is_none() && a.map(|x| x.editable).unwrap_or(false) {
+                            plan.remove_system(n);
+                        } else if let Some(br) = b {
+                            if br.editable && a.map(|ar| ar.template != br.template || !ar.editable).unwrap_or(true) {
+                                plan.set_system(n, &br.template);
+                            }
+                        }
+                    }
+                    if plan.is_empty() {
+                        break;
+                    }
+                    // Risky check with typed confirmation
+                    let mut risky_items: Vec<(&str, String, RiskKind)> = Vec::new();
+                    for (n, t_opt) in &uc {
+                        let exp = t_opt.as_deref().map(|t| envd::expand(t, &HashMap::new(), Some(&session)));
+                        if let Some(rk) = rules::risk(n, exp.as_deref(), false) {
+                            risky_items.push(("user", n.clone(), rk));
+                        }
+                    }
+                    for (n, v) in &plan.sys_set {
+                        if let Some(rk) = rules::risk(n, Some(v), true) {
+                            risky_items.push(("system", n.clone(), rk));
+                        }
+                    }
+                    for n in &plan.sys_remove {
+                        if let Some(rk) = rules::risk(n, None, true) {
+                            risky_items.push(("system", n.clone(), rk));
+                        }
+                    }
+                    let mut confirmed = Vec::new();
+                    let mut aborted = false;
+                    for (sc, name, kind) in risky_items {
+                        let (a, b) = kind.words(&name);
+                        let where_str = if sc == "user" {
+                            if kind == RiskKind::Session {
+                                "your user variables (only systemd services get it: programs started from the desktop keep the session's own value)"
+                            } else {
+                                "your user variables (every program you start)"
+                            }
+                        } else {
+                            "/etc/environment: every account, sudo and ssh sign-ins"
+                        };
+                        let rec = if sc == "user" {
+                            format!("rm ~/.config/environment.d/{}   (or put back a copy from ~/.local/share/nfua/sysprop/backups/)", envd::OWN_FILE)
+                        } else {
+                            "/usr/bin/sudo /usr/bin/cp /var/lib/nfua-sysprop/backups/environment/<newest>/environment /etc/environment   (or: sudo nano /etc/environment)".into()
+                        };
+                        let ok = show_red_warning_dialog(
+                            ctx,
+                            Some(dlg.win),
+                            "Environment Variables",
+                            &format!("Changing {name} can break the next sign-in"),
+                            &format!("{a} {b}"),
+                            &[format!("Where: {where_str}"), "It takes effect at the next sign-in.".into()],
+                            Some(&name),
+                            Some(&rec),
+                            "Change it",
+                            &mut |_| {},
+                        );
+                        if !ok {
+                            aborted = true;
+                            break;
+                        }
+                        if sc == "system" {
+                            confirmed.push(name);
+                        }
+                    }
+                    if aborted {
+                        paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
+                        continue;
+                    }
+                    if !plan.sys_set.is_empty() || !plan.sys_remove.is_empty() {
+                        if confirmed.is_empty() {
+                            let mut names: Vec<String> = plan.sys_set.keys().cloned().chain(plan.sys_remove.iter().cloned()).collect();
+                            names.sort();
+                            let ok = show_red_warning_dialog(
+                                ctx,
+                                Some(dlg.win),
+                                "Environment Variables",
+                                "Change the system environment variables?",
+                                "System variables are in /etc/environment: every account on this PC gets them at sign-in, and so do sudo and ssh sign-ins (system services keep their own).",
+                                &[
+                                    format!("Variables: {}", names.join(", ")),
+                                    "A copy of the file is kept first (/var/lib/nfua-sysprop/backups).".into(),
+                                    "You are asked for your password next.".into(),
+                                ],
+                                None,
+                                None,
+                                "Change",
+                                &mut |_| {},
+                            );
+                            if !ok {
+                                paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
+                                continue;
+                            }
+                        }
+                        if let Err(e) = HelperClient.set_system_env(&plan.sys_set, &plan.sys_remove, &confirmed, &base_hash) {
+                            if e.kind == "Dismissed" {
+                                note_text = "Nothing was changed: the password window was closed.".into();
+                            } else {
+                                show_message_dialog(
+                                    ctx,
+                                    Some(dlg.win),
+                                    "Environment Variables",
+                                    &format!("The system variables were not changed.\n\n{}", e.message),
+                                    None,
+                                    MsgIcon::Error,
+                                    &[("ok", "OK")],
+                                    "ok",
+                                    &mut |_| {},
+                                );
+                            }
+                            paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
+                            continue;
+                        }
+                    }
+                    let uch = plan.user_changes();
+                    if !uch.is_empty() {
+                        if let Err(e) = envd::write_user(&uch) {
+                            show_message_dialog(
+                                ctx,
+                                Some(dlg.win),
+                                "Environment Variables",
+                                &format!("Your user variables were not saved:\n\n{e}"),
+                                None,
+                                MsgIcon::Error,
+                                &[("ok", "OK")],
+                                "ok",
+                                &mut |_| {},
+                            );
+                            paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
+                            continue;
+                        }
+                    }
+                    let u_names: Vec<String> = uc.keys().cloned().collect();
+                    let s_names: Vec<String> = plan.sys_set.keys().cloned().collect();
+                    log_change("environment", &u_names, &s_names, &plan.sys_remove);
+                    break;
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -2365,6 +2440,20 @@ pub fn show_env_vars_dialog(
 // ---------------------------------------------------------------------------
 // Startup and Recovery Dialog (`--startup`)
 // ---------------------------------------------------------------------------
+
+/// "Helper missing" hint with the reason the boot menu needs it, as one sentence.
+fn helper_reason_text(hint: &str) -> String {
+    format!(
+        "{} (it reads the boot menu, which only root may read, and changes it).",
+        hint.trim_end().trim_end_matches('.')
+    )
+}
+
+/// Height of a group frame starting at `top` that must reach past `content_bottom` by
+/// `bottom_pad`, never smaller than its designed `min_h`.
+fn fit_group_height(min_h: i32, top: i32, content_bottom: i32, bottom_pad: i32) -> i32 {
+    min_h.max(content_bottom - top + bottom_pad)
+}
 
 pub fn show_startup_dialog(
     ctx: &mut UiCtx<'_>,
@@ -2480,10 +2569,7 @@ pub fn show_startup_dialog(
         rec_time = vals.get("GRUB_RECORDFAIL_TIMEOUT").and_then(|s| s.parse().ok()).unwrap_or(30);
         osp_on = rules::os_prober_on(vals.get("GRUB_DISABLE_OS_PROBER").map(String::as_str), Some("")).unwrap_or(false);
         osp_found_text = "What os-prober put into the boot menu shows once the helper can read it.".into();
-        boot_reason = Some(format!(
-            "{} (it reads the boot menu, which only root may read, and changes it).",
-            sysbus::INSTALL_HINT
-        ));
+        boot_reason = Some(helper_reason_text(sysbus::INSTALL_HINT));
         osp_reason = boot_reason.clone();
     }
 
@@ -2590,9 +2676,8 @@ pub fn show_startup_dialog(
         } else {
             String::new()
         };
-        let g1_h = spx(198, s) + if forced_note.is_empty() { 0 } else { spx(28, s) };
-        let g1_r = Rect::new(pad, cy, gw, g1_h);
-        draw_group_box(&mut dlg.surf, ctx.text, g1_r, "System startup", pal.dialog, s, pal, true);
+        let g1_min = spx(198, s) + if forced_note.is_empty() { 0 } else { spx(28, s) };
+        let g1_r = Rect::new(pad, cy, gw, g1_min);
         let gx = g1_r.x + in_pad;
         let giw = g1_r.w - in_pad * 2;
         let mut y1 = g1_r.y + spx(18, s);
@@ -2633,14 +2718,15 @@ pub fn show_startup_dialog(
         let probe_w = spx(122, s);
         let bh = spx(24, s);
         hits.btn_probe = Rect::new(gx + giw - probe_w, y1, probe_w, bh);
-        draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y1, giw - probe_w - spx(8, s), &osp_found_text, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
+        let osp_h = draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y1, giw - probe_w - spx(8, s), &osp_found_text, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
         draw_button(&mut dlg.surf, ctx.text, ctx.icons, hits.btn_probe, "Look for them now...", s, pal, osp_en, false, hover_tag == Some("probe"), false, false);
+        // The frame grows with its text (long os-prober results, the forced-menu note).
+        let g1_h = fit_group_height(g1_min, g1_r.y, y1 + osp_h.max(bh), spx(10, s));
+        draw_group_box(&mut dlg.surf, ctx.text, Rect::new(pad, cy, gw, g1_h), "System startup", pal.dialog, s, pal, true);
 
         // ---- Group 2: Dual boot clock ----
         cy += g1_h + spx(8, s);
-        let g2_h = spx(172, s);
-        let g2_r = Rect::new(pad, cy, gw, g2_h);
-        draw_group_box(&mut dlg.surf, ctx.text, g2_r, "Dual boot: keep the clock in step", pal.dialog, s, pal, true);
+        let g2_r = Rect::new(pad, cy, gw, spx(172, s));
         let mut y2 = g2_r.y + spx(18, s);
         y2 += draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y2, giw, rtc_now_text, UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
         y2 += spx(6, s);
@@ -2650,7 +2736,7 @@ pub fn show_startup_dialog(
         y2 += spx(24, s);
         let reg_w = spx(122, s);
         hits.btn_reg = Rect::new(gx + giw - reg_w, y2, reg_w, bh);
-        draw_wrapped_text(
+        let reg_note_h = draw_wrapped_text(
             &mut dlg.surf,
             ctx.text,
             gx,
@@ -2663,6 +2749,10 @@ pub fn show_startup_dialog(
             pal.text_dim,
         );
         draw_button(&mut dlg.surf, ctx.text, ctx.icons, hits.btn_reg, "Save registry file...", s, pal, true, false, hover_tag == Some("reg"), false, false);
+        // A multi-line clock status (e.g. timedated cannot be reached) pushes the note down:
+        // the frame grows with it instead of cutting through the last line.
+        let g2_h = fit_group_height(g2_r.h, g2_r.y, y2 + reg_note_h.max(bh), spx(10, s));
+        draw_group_box(&mut dlg.surf, ctx.text, Rect::new(g2_r.x, g2_r.y, g2_r.w, g2_h), "Dual boot: keep the clock in step", pal.dialog, s, pal, true);
 
         // ---- Group 3: System failure (read-only / greyed 1:1) ----
         cy += g2_h + spx(8, s);
@@ -2765,8 +2855,16 @@ pub fn show_startup_dialog(
     dlg.map();
     paint(&mut dlg, ctx, &entries, selected_idx, list_on, list_time, rec_on, rec_time, osp_on, local_rtc, &rtc_now_text, &status_text, scroll_y, hover_tag, &mut hits);
 
+    let mut enter_click: Option<Event> = None;
     loop {
-        let Ok(ev) = ctx.conn.wait_for_event() else { break };
+        let ev = match enter_click.take() {
+            Some(ev) => ev,
+            None => {
+                let Ok(ev) = ctx.conn.wait_for_event() else { break };
+                ev
+            }
+        };
+        crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             break;
         }
@@ -3130,8 +3228,13 @@ pub fn show_startup_dialog(
                 }
             }
             Event::KeyPress(kp) if kp.event == dlg.win => {
-                if ctx.keys.group0_keysym(kp.detail) == XK_ESCAPE {
+                let sym = ctx.keys.group0_keysym(kp.detail);
+                if sym == XK_ESCAPE {
                     break;
+                }
+                // Enter = the default OK button; the click path keeps its own enabled checks.
+                if sym == XK_RETURN || sym == XK_KP_ENTER {
+                    enter_click = Some(click_at_center(dlg.win, hits.btn_ok, kp.time));
                 }
             }
             _ => {}
@@ -3263,6 +3366,7 @@ fn show_virtual_memory_dialog(
 
     loop {
         let Ok(ev) = ctx.conn.wait_for_event() else { break };
+        crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             break;
         }
@@ -3573,8 +3677,16 @@ pub fn show_performance_dialog(
     dlg.map();
     paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
 
+    let mut enter_click: Option<Event> = None;
     loop {
-        let Ok(ev) = ctx.conn.wait_for_event() else { break };
+        let ev = match enter_click.take() {
+            Some(ev) => ev,
+            None => {
+                let Ok(ev) = ctx.conn.wait_for_event() else { break };
+                ev
+            }
+        };
+        crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             break;
         }
@@ -3727,8 +3839,12 @@ pub fn show_performance_dialog(
                 }
             }
             Event::KeyPress(kp) if kp.event == dlg.win => {
-                if ctx.keys.group0_keysym(kp.detail) == XK_ESCAPE {
+                let sym = ctx.keys.group0_keysym(kp.detail);
+                if sym == XK_ESCAPE {
                     break;
+                }
+                if sym == XK_RETURN || sym == XK_KP_ENTER {
+                    enter_click = Some(click_at_center(dlg.win, ok_r, kp.time));
                 }
             }
             _ => {}
@@ -3873,6 +3989,7 @@ pub fn show_profiles_dialog(
 
     loop {
         let Ok(ev) = ctx.conn.wait_for_event() else { break };
+        crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             break;
         }
@@ -4075,6 +4192,8 @@ pub fn show_name_changes_dialog(
 
     loop {
         let Ok(ev) = ctx.conn.wait_for_event() else { break };
+        crate::keymap::observe(ctx.conn, &ev);
+        let mut submit = false;
         if dlg.is_delete(&ev) {
             return false;
         }
@@ -4131,90 +4250,20 @@ pub fn show_name_changes_dialog(
                     continue;
                 }
                 if ok_r.contains(x, y) && validate(&name_in.text).0 {
-                    let n = name_in.text.trim().to_string();
-                    if n == info.static_name {
-                        return false;
-                    }
-                    if n.len() > 15 {
-                        let nb: String = n.to_ascii_uppercase().chars().take(15).collect();
-                        let cont = show_message_dialog(
-                            ctx,
-                            Some(dlg.win),
-                            "Computer Name/Domain Changes",
-                            &format!("The computer name is longer than 15 characters. Older computers and folder sharing (Samba's NetBIOS name) will see it shortened to \"{nb}\". Do you want to continue?"),
-                            None,
-                            MsgIcon::Warning,
-                            &[("yes", "Yes"), ("no", "No")],
-                            "no",
-                            &mut |_| {},
-                        );
-                        if cont.as_deref() != Some("yes") {
-                            paint(&mut dlg, ctx, &name_in, hover, &mut name_r, &mut more_r, &mut ok_r, &mut cancel_r);
-                            continue;
-                        }
-                    }
-                    let old = if !info.kernel_name.is_empty() {
-                        &info.kernel_name
-                    } else {
-                        &info.static_name
-                    };
-                    let ok = show_red_warning_dialog(
-                        ctx,
-                        Some(dlg.win),
-                        "Computer Name/Domain Changes",
-                        &format!("Rename this computer to {n}?"),
-                        &format!("The new name takes effect when you restart the PC. Things that know this PC as {old}:"),
-                        &[
-                            format!("Other computers: drive mappings and ssh known_hosts entries for {old} stop matching."),
-                            format!("Devices and services on your network that use {old}.local."),
-                            "A copy of /etc/hostname and /etc/hosts is kept first; you are asked for your password.".into(),
-                        ],
-                        None,
-                        None,
-                        "Rename",
-                        &mut |_| {},
-                    );
-                    if !ok {
-                        paint(&mut dlg, ctx, &name_in, hover, &mut name_r, &mut more_r, &mut ok_r, &mut cancel_r);
-                        continue;
-                    }
-                    match HelperClient.set_computer_name(&n, &info.base) {
-                        Ok(_) => {
-                            log_change("hostname", &[], &[], &[]);
-                            show_message_dialog(
-                                ctx,
-                                Some(dlg.win),
-                                "Computer Name/Domain Changes",
-                                "You must restart your computer to apply these changes.",
-                                Some("Before restarting, save any open files and close all programs."),
-                                MsgIcon::Info,
-                                &[("ok", "OK")],
-                                "ok",
-                                &mut |_| {},
-                            );
-                            return true;
-                        }
-                        Err(e) => {
-                            show_message_dialog(
-                                ctx,
-                                Some(dlg.win),
-                                "Computer Name/Domain Changes",
-                                &format!("The computer was not renamed.\n\n{}", e.message),
-                                None,
-                                MsgIcon::Error,
-                                &[("ok", "OK")],
-                                "ok",
-                                &mut |_| {},
-                            );
-                        }
-                    }
-                    paint(&mut dlg, ctx, &name_in, hover, &mut name_r, &mut more_r, &mut ok_r, &mut cancel_r);
+                    submit = true;
                 }
             }
             Event::KeyPress(kp) if kp.event == dlg.win => {
                 let sym = ctx.keys.group0_keysym(kp.detail);
                 if sym == XK_ESCAPE {
                     return false;
+                }
+                // Enter = the default OK button (only while the name is valid, like the button).
+                if sym == XK_RETURN || sym == XK_KP_ENTER {
+                    submit = validate(&name_in.text).0;
+                    if !submit {
+                        continue;
+                    }
                 }
                 if name_in.handle_key(&kp, ctx.keys, ctx.clip, ctx.conn, dlg.win) {
                     paint(&mut dlg, ctx, &name_in, hover, &mut name_r, &mut more_r, &mut ok_r, &mut cancel_r);
@@ -4226,6 +4275,127 @@ pub fn show_name_changes_dialog(
             Event::SelectionClear(cl) => ctx.clip.handle_selection_clear(&cl),
             _ => {}
         }
+        if submit {
+            let n = name_in.text.trim().to_string();
+            if n == info.static_name {
+                return false;
+            }
+            if n.len() > 15 {
+                let nb: String = n.to_ascii_uppercase().chars().take(15).collect();
+                let cont = show_message_dialog(
+                    ctx,
+                    Some(dlg.win),
+                    "Computer Name/Domain Changes",
+                    &format!("The computer name is longer than 15 characters. Older computers and folder sharing (Samba's NetBIOS name) will see it shortened to \"{nb}\". Do you want to continue?"),
+                    None,
+                    MsgIcon::Warning,
+                    &[("yes", "Yes"), ("no", "No")],
+                    "no",
+                    &mut |_| {},
+                );
+                if cont.as_deref() != Some("yes") {
+                    paint(&mut dlg, ctx, &name_in, hover, &mut name_r, &mut more_r, &mut ok_r, &mut cancel_r);
+                    continue;
+                }
+            }
+            let old = if !info.kernel_name.is_empty() {
+                &info.kernel_name
+            } else {
+                &info.static_name
+            };
+            let ok = show_red_warning_dialog(
+                ctx,
+                Some(dlg.win),
+                "Computer Name/Domain Changes",
+                &format!("Rename this computer to {n}?"),
+                &format!("The new name takes effect when you restart the PC. Things that know this PC as {old}:"),
+                &[
+                    format!("Other computers: drive mappings and ssh known_hosts entries for {old} stop matching."),
+                    format!("Devices and services on your network that use {old}.local."),
+                    "A copy of /etc/hostname and /etc/hosts is kept first; you are asked for your password.".into(),
+                ],
+                None,
+                None,
+                "Rename",
+                &mut |_| {},
+            );
+            if !ok {
+                paint(&mut dlg, ctx, &name_in, hover, &mut name_r, &mut more_r, &mut ok_r, &mut cancel_r);
+                continue;
+            }
+            match HelperClient.set_computer_name(&n, &info.base) {
+                Ok(_) => {
+                    log_change("hostname", &[], &[], &[]);
+                    show_message_dialog(
+                        ctx,
+                        Some(dlg.win),
+                        "Computer Name/Domain Changes",
+                        "You must restart your computer to apply these changes.",
+                        Some("Before restarting, save any open files and close all programs."),
+                        MsgIcon::Info,
+                        &[("ok", "OK")],
+                        "ok",
+                        &mut |_| {},
+                    );
+                    return true;
+                }
+                Err(e) => {
+                    show_message_dialog(
+                        ctx,
+                        Some(dlg.win),
+                        "Computer Name/Domain Changes",
+                        &format!("The computer was not renamed.\n\n{}", e.message),
+                        None,
+                        MsgIcon::Error,
+                        &[("ok", "OK")],
+                        "ok",
+                        &mut |_| {},
+                    );
+                }
+            }
+            paint(&mut dlg, ctx, &name_in, hover, &mut name_r, &mut more_r, &mut ok_r, &mut cancel_r);
+        }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_click_needs_the_same_row_within_the_window() {
+        assert!(is_double_click(Some(("user", 2, 1000)), ("user", 2, 1400)));
+        assert!(is_double_click(Some(("list", 0, u32::MAX - 100)), ("list", 0, 200)), "server time wraps");
+        assert!(!is_double_click(None, ("user", 2, 1000)));
+        assert!(!is_double_click(Some(("user", 2, 1000)), ("user", 3, 1100)));
+        assert!(!is_double_click(Some(("user", 2, 1000)), ("system", 2, 1100)));
+        assert!(!is_double_click(Some(("user", 2, 1000)), ("user", 2, 1000 + DOUBLE_CLICK_MS + 1)));
+    }
+
+    #[test]
+    fn enter_becomes_a_left_click_in_the_default_button() {
+        let Event::ButtonPress(bp) = click_at_center(42, Rect::new(100, 200, 150, 48), 7) else {
+            panic!("not a button press");
+        };
+        assert_eq!((bp.event, bp.detail, bp.time), (42, 1, 7));
+        assert_eq!((bp.event_x, bp.event_y), (175, 224));
+        assert!(Rect::new(100, 200, 150, 48).contains(bp.event_x as i32, bp.event_y as i32));
+    }
+
+    #[test]
+    fn group_frames_grow_with_their_text() {
+        // Fits: the designed height stays.
+        assert_eq!(fit_group_height(344, 100, 380, 20), 344);
+        // A three-line clock error pushed the note to 520: the frame now reaches past it.
+        assert_eq!(fit_group_height(344, 100, 520, 20), 440);
+    }
+
+    #[test]
+    fn helper_hint_reads_as_one_sentence() {
+        let t = helper_reason_text(sysbus::INSTALL_HINT);
+        assert!(t.ends_with("installer (it reads the boot menu, which only root may read, and changes it)."), "{t}");
+        assert!(!t.contains(". ("));
+        assert_eq!(helper_reason_text("No helper"), "No helper (it reads the boot menu, which only root may read, and changes it).");
+    }
 }

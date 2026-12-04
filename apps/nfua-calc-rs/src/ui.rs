@@ -759,6 +759,87 @@ fn quantize_logical(logical: f32) -> f32 {
     logical.floor().max(6.0)
 }
 
+/// One laid-out line of the currency rate / status card.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct InfoLine {
+    pub text: String,
+    pub size: f32,
+    pub role: FontRole,
+}
+
+/// Greedy word wrap of `s` into lines no wider than `max_w` physical pixels.
+pub(crate) fn wrap_words(
+    text: &mut TextEngine,
+    s: &str,
+    max_w: i32,
+    logical_px: f32,
+    scale: f32,
+    role: FontRole,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+        if cur.is_empty() || text.measure_width(&cand, logical_px, scale, role) <= max_w {
+            cur = cand;
+        } else {
+            out.push(std::mem::take(&mut cur));
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Lays out the currency card text (rate line + status lines) inside `max_w` pixels and
+/// at most `max_lines` lines: long status messages wrap instead of being cut mid-word,
+/// and anything that still does not fit ends with an ellipsis.
+pub(crate) fn currency_info_lines(
+    text: &mut TextEngine,
+    rate_l: &str,
+    sub1: &str,
+    sub2: &str,
+    max_w: i32,
+    scale: f32,
+    max_lines: usize,
+) -> Vec<InfoLine> {
+    let mut lines: Vec<InfoLine> = Vec::new();
+    if !rate_l.is_empty() {
+        let sz = fit_logical_size(text, rate_l, max_w, 12.5, 9.0, scale, FontRole::UiBold);
+        lines.push(InfoLine { text: rate_l.to_string(), size: sz, role: FontRole::UiBold });
+    }
+    let role = FontRole::UiRegular;
+    for sub in [sub1, sub2] {
+        if sub.is_empty() {
+            continue;
+        }
+        let sz = fit_logical_size(text, sub, max_w, 11.5, 10.0, scale, role);
+        if text.measure_width(sub, sz, scale, role) <= max_w {
+            lines.push(InfoLine { text: sub.to_string(), size: sz, role });
+        } else {
+            for part in wrap_words(text, sub, max_w, sz, scale, role) {
+                lines.push(InfoLine { text: part, size: sz, role });
+            }
+        }
+    }
+    let max_lines = max_lines.max(1);
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            let more = format!("{}\u{2026}", last.text.trim_end_matches(['.', ',', ' ']));
+            last.text = text.elide_right(&more, max_w, last.size, scale, last.role);
+        }
+    }
+    for ln in &mut lines {
+        if text.measure_width(&ln.text, ln.size, scale, ln.role) > max_w {
+            ln.text = text.elide_right(&ln.text, max_w, ln.size, scale, ln.role);
+        }
+    }
+    lines
+}
+
 fn fit_logical_size(
     text: &mut TextEngine,
     s: &str,
@@ -1854,6 +1935,19 @@ fn render_standard(
 // Scientific Page
 // ===========================================================================
 
+/// Label slot of a dropdown pill: wide enough for the bold (active) label, so the
+/// chevron never overlaps the text and the pill keeps one width in both states.
+pub(crate) fn drop_label_width(text: &mut TextEngine, label: &str, scale: f32) -> i32 {
+    let regular = text.measure_width(label, 13.0, scale, FontRole::UiRegular);
+    let bold = text.measure_width(label, 13.0, scale, FontRole::UiBold);
+    regular.max(bold)
+}
+
+/// Full width of a dropdown pill (icon + label + chevron + padding).
+fn drop_button_width(text: &mut TextEngine, label: &str, scale: f32) -> i32 {
+    drop_label_width(text, label, scale) + px(58.0, scale)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_drop_button(
     surf: &mut ShmSurface,
@@ -1870,7 +1964,7 @@ fn draw_drop_button(
     hover: bool,
     down: bool,
 ) -> i32 {
-    let tw = text.measure_width(label, 13.0, scale, FontRole::UiRegular);
+    let tw = drop_label_width(text, label, scale);
     let w = tw + px(58.0, scale);
     let bw = (1.0 * scale).round().max(1.0) as i32;
     let rad = ModernTokens::radius_px(pal.tok.r_pill, w, rh, scale);
@@ -2009,7 +2103,7 @@ fn render_scientific(
         ("trig", "Trigonometry", "trig", PopupKind::SciTrig),
         ("func", "Function", "function", PopupKind::SciFunc),
     ] {
-        let est_w = text.measure_width(lab, 13.0, scale, FontRole::UiRegular) + px(58.0, scale);
+        let est_w = drop_button_width(text, lab, scale);
         let hov = !err && mx >= tx && mx < tx + est_w && my >= tools_y && my < tools_y + th;
         let down = !err && pressed == Some(id);
         let active = st.popup == pk;
@@ -2293,7 +2387,7 @@ fn render_programmer(
             ("bitwise", "Bitwise", "bitwise", PopupKind::ProgBitwise),
             ("bitshift", "Bit shift", "bitshift", PopupKind::ProgBitshift),
         ] {
-            let est_w = text.measure_width(lab, 13.0, scale, FontRole::UiRegular) + px(58.0, scale);
+            let est_w = drop_button_width(text, lab, scale);
             let hov = !err && mx >= tx && mx < tx + est_w && my >= t2y && my < t2y + t2h;
             let down = !err && pressed == Some(id);
             let active = st.popup == pk;
@@ -2868,11 +2962,6 @@ fn render_currency(
     let iw = (upd_x - ix - px(8.0, scale)).max(40);
     let line_h = px(18.0, scale);
     let rate_l = st.cur.rate_line();
-    let rsz = fit_logical_size(text, &rate_l, iw, 12.5, 9.0, scale, FontRole::UiBold);
-    draw_aligned_text(
-        surf, text, ix, y + px(6.0, scale), iw, line_h, &rate_l, rsz, scale,
-        FontRole::UiBold, pal.tok.text, false,
-    );
     let upd_l = if let Some(ref rec) = st.cur.rec {
         if !rec.date.is_empty() {
             format!("Updated {}", rec.date)
@@ -2901,19 +2990,15 @@ fn render_currency(
     };
     let sub1 = if !upd_l.is_empty() { upd_l.as_str() } else { err_l };
     let sub2 = if !upd_l.is_empty() { err_l } else { "" };
-    if !sub1.is_empty() {
-        let s1z = fit_logical_size(text, sub1, iw, 11.5, 8.5, scale, FontRole::UiRegular);
-        draw_aligned_text(
-            surf, text, ix, y + px(6.0, scale) + line_h, iw, line_h, sub1, s1z, scale,
-            FontRole::UiRegular, pal.tok.muted, false,
-        );
-    }
-    if !sub2.is_empty() {
-        let s2z = fit_logical_size(text, sub2, iw, 11.0, 8.5, scale, FontRole::UiRegular);
-        draw_aligned_text(
-            surf, text, ix, y + px(6.0, scale) + 2 * line_h, iw, line_h, sub2, s2z, scale,
-            FontRole::UiRegular, pal.tok.muted, false,
-        );
+    let lines = currency_info_lines(
+        text, &rate_l, sub1, sub2, iw, scale, ((info_h - px(8.0, scale)) / line_h).max(1) as usize,
+    );
+    let block_h = line_h * lines.len() as i32;
+    let mut ly = y + (info_h - block_h) / 2;
+    for ln in &lines {
+        let col = if ln.role == FontRole::UiBold { pal.tok.text } else { pal.tok.muted };
+        draw_aligned_text(surf, text, ix, ly, iw, line_h, &ln.text, ln.size, scale, ln.role, col, false);
+        ly += line_h;
     }
     y += info_h + card_gap;
 

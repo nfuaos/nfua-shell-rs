@@ -1024,8 +1024,16 @@ pub fn plans() -> PlansInfo {
 }
 
 pub fn active_plan() -> String {
+    active_plan_from(None)
+}
+
+/// [`active_plan`] reusing an already fetched [`PlansInfo`] (no extra `powerprofilesctl list`).
+pub fn active_plan_from(info: Option<&PlansInfo>) -> String {
     saved_plan(None)
-        .or_else(|| plans().active)
+        .or_else(|| match info {
+            Some(i) => i.active.clone(),
+            None => plans().active,
+        })
         .unwrap_or_else(|| "balanced".into())
 }
 
@@ -1087,6 +1095,12 @@ fn apply_hdd_keep_awake() {
     }
 }
 
+/// The real `powerprofilesctl set` changes the host's system-wide profile: automation and hidden
+/// test sessions may only drive a stand-in tool (`NFUA_POWER_PPCTL`).
+pub fn may_run_ppd_set(automation: bool, test: bool, stand_in: bool) -> bool {
+    stand_in || !(automation || test)
+}
+
 pub fn set_plan(name: &str) -> (bool, String) {
     let norm = normalize_plan(name);
     if !PLANS.contains(&norm.as_str()) {
@@ -1096,7 +1110,12 @@ pub fn set_plan(name: &str) -> (bool, String) {
         );
     }
     let info = plans();
-    if let Some(ppd_target) = ppd_target_for_plan(&norm, &info.ppd_offered) {
+    let ppd_target = if may_run_ppd_set(cooling::in_automation(), in_test(), power_env("PPCTL").is_some()) {
+        ppd_target_for_plan(&norm, &info.ppd_offered)
+    } else {
+        None
+    };
+    if let Some(ppd_target) = ppd_target {
         let _ = Command::new(ppd_tool())
             .args(["set", ppd_target])
             .stdin(Stdio::null())
@@ -1413,8 +1432,12 @@ pub fn daemon_status(timeout: Duration) -> Option<Map<String, Value>> {
 }
 
 pub fn outside_state() -> Map<String, Value> {
+    outside_state_with(&plans())
+}
+
+/// [`outside_state`] for a caller that already ran `powerprofilesctl list` (one spawn, not two).
+pub fn outside_state_with(info: &PlansInfo) -> Map<String, Value> {
     let rows = inhibitors(None);
-    let info = plans();
     let ours = keys_holder(rows.as_deref(), &[WHO]);
     let xf = xfpm_pids();
     let xf_holds = keys_holder(rows.as_deref(), &[XFPM]).is_some();

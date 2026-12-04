@@ -10,6 +10,7 @@ mod snapins;
 mod theme_mmc;
 mod ui;
 mod users;
+mod wake;
 
 use std::env;
 use std::io;
@@ -582,6 +583,122 @@ mod tests {
         env::remove_var("NFUA_COMPMGMT_SMBD_RUNNING");
         env::remove_var("NFUA_COMPMGMT_SESSIONS_FIXTURE");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_hosted_lusrmgr_uses_hosted_page_not_empty_tables() {
+        use crate::snapins::NodeKind;
+        use crate::ui::{content_view_for, ContentView};
+        // Regression: with User Accounts installed, "lusrmgr" is a hosted node and the
+        // built-in user tables are never filled; it must show the hosted-tool page
+        // (Starting / Stopped, Start again, Open in its own window), not an empty table.
+        assert_eq!(
+            content_view_for("lusrmgr", Some(NodeKind::Hosted)),
+            ContentView::HostedTool
+        );
+        assert_eq!(
+            content_view_for("lusrmgr", Some(NodeKind::Users)),
+            ContentView::Users
+        );
+        assert_eq!(
+            content_view_for("lusrmgr/groups", Some(NodeKind::Users)),
+            ContentView::Users
+        );
+        assert_eq!(content_view_for("compmgmt", Some(NodeKind::Folder)), ContentView::Overview);
+        assert_eq!(content_view_for("fsmgmt/shares", Some(NodeKind::Shares)), ContentView::Shares);
+        assert_eq!(content_view_for("perfmon", Some(NodeKind::Perf)), ContentView::Perf);
+        assert_eq!(content_view_for("services", Some(NodeKind::Hosted)), ContentView::HostedTool);
+    }
+
+    #[test]
+    fn test_overview_count_labels_singular_plural() {
+        use crate::ui::count_label;
+        assert_eq!(count_label(1, "User", "Users"), "1 User");
+        assert_eq!(count_label(0, "User", "Users"), "0 Users");
+        assert_eq!(count_label(24, "Service", "Services"), "24 Services");
+        assert_eq!(count_label(1, "Share", "Shares"), "1 Share");
+    }
+
+    #[test]
+    fn test_nav_arrows_enabled_vs_disabled_contrast() {
+        // Regression: enabled Back / Forward were drawn in the dim glyph colour, so in Light
+        // mode an enabled arrow (154,162,176) was nearly the same as a disabled one (176,177,179).
+        fn darkest(p: &nfua_common_rs::icon_loader::IconPixmap) -> u32 {
+            p.rgba
+                .chunks_exact(4)
+                .filter(|px| px[3] > 200)
+                .map(|px| px[0] as u32 + px[1] as u32 + px[2] as u32)
+                .min()
+                .unwrap_or(765)
+        }
+        fn brightest(p: &nfua_common_rs::icon_loader::IconPixmap) -> u32 {
+            p.rgba
+                .chunks_exact(4)
+                .filter(|px| px[3] > 200)
+                .map(|px| px[0] as u32 + px[1] as u32 + px[2] as u32)
+                .max()
+                .unwrap_or(0)
+        }
+        let light = theme_mmc::MmcPalette::for_mode(theme::ThemeMode::Light, "#0078d7");
+        let dark = theme_mmc::MmcPalette::for_mode(theme::ThemeMode::Dark, "#0078d7");
+        for name in ["back", "forward"] {
+            let mut ic = icons::MmcIcons::new();
+            let on = darkest(ic.get(name, 28, &light, false));
+            assert!(on < 3 * 0x60, "light {name} enabled too pale: {on}");
+            let on_dark = brightest(ic.get(name, 28, &dark, false));
+            assert!(on_dark > 3 * 0xc0, "dark {name} enabled too dim: {on_dark}");
+        }
+    }
+
+    #[test]
+    fn test_plain_xembed_child_adoption_rules() {
+        use crate::embed::{should_adopt_plain_child, HostState};
+        // Regression: Event Viewer / Device Manager / User Accounts only reparent into the
+        // slot (no stdout EMBED line); they were hidden, then killed after 15 s.
+        let slot = 0x20_0009;
+        assert!(should_adopt_plain_child(HostState::Starting, 0, slot, slot, 0x40_0000));
+        // not in our slot
+        assert!(!should_adopt_plain_child(HostState::Starting, 0, slot, 0x20_0000, 0x40_0000));
+        // already has a child / not starting any more
+        assert!(!should_adopt_plain_child(HostState::Starting, 0x40_0000, slot, slot, 0x40_0001));
+        assert!(!should_adopt_plain_child(HostState::Ready, 0, slot, slot, 0x40_0000));
+        assert!(!should_adopt_plain_child(HostState::Failed, 0, slot, slot, 0x40_0000));
+        assert!(!should_adopt_plain_child(HostState::Ended, 0, slot, slot, 0x40_0000));
+        // the slot itself is never its own child
+        assert!(!should_adopt_plain_child(HostState::Starting, 0, slot, slot, slot));
+    }
+
+    #[test]
+    fn test_slot_is_sized_before_snapin_start() {
+        use crate::ui::{expected_embed_rect, Rect};
+        // Regression: the slot was 100x100 when the snap-in started; Device Manager laid out at
+        // that size and panicked (`min > max` in a clamp) before its first frame.
+        let r = expected_embed_rect(Rect::new(900, 0, 2900, 2000), 92, 1800, 1280);
+        assert_eq!(r, Rect::new(900, 92, 2900, 1908));
+        let first = expected_embed_rect(Rect::default(), 92, 1800, 1280);
+        assert_eq!((first.w, first.h), (1800, 1280));
+        assert!(first.w > 100 && first.h > 100);
+
+        // Regression: after a page without an embedded snap-in, embed_rect is empty; syncing
+        // then resized every slot + child to 1x1 (Device Manager panicked at 1 px height).
+        use crate::ui::slot_rect_for_sync;
+        let expected = Rect::new(900, 92, 2900, 1908);
+        assert_eq!(slot_rect_for_sync(Rect::default(), expected), expected);
+        assert_eq!(slot_rect_for_sync(Rect::new(0, 0, 1, 1), expected), expected);
+        let live = Rect::new(900, 92, 2000, 1500);
+        assert_eq!(slot_rect_for_sync(live, expected), live);
+    }
+
+    #[test]
+    fn test_overview_scroll_height_counts_stacked_snapshot_cards() {
+        use crate::ui::snapshot_strip_h;
+        // Regression: on a narrow pane the 3 snapshot cards stack, but the scroll height still
+        // counted one row, so the Services card could never be scrolled into view.
+        let (snap_h, row_pad, stack_pad) = (164, 40, 64);
+        assert_eq!(snapshot_strip_h(3, snap_h, row_pad, stack_pad), 204);
+        let stacked = snapshot_strip_h(1, snap_h, row_pad, stack_pad);
+        assert_eq!(stacked, 3 * 164 + 64);
+        assert!(stacked - snapshot_strip_h(3, snap_h, row_pad, stack_pad) >= 2 * snap_h);
     }
 
     #[test]

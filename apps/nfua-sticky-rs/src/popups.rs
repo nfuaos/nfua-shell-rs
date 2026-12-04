@@ -26,7 +26,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::store::{COLOURS, DISPLAY_NAME, VERSION};
 use crate::theme_look::{draw_disc, draw_ring, list_palette, note_strip_body, swatch_edge, Rgb};
 use crate::x11_util::{
-    self, set_normal_hints, set_window_title, set_wm_class, set_wm_protocols, X11Atoms,
+    self, set_fixed_dialog_hints, set_window_title, set_wm_class, set_wm_protocols, X11Atoms,
 };
 
 /// Show the floating rounded pill 6-colour picker popover anchored at `(anchor_x, anchor_y)` with RAII grabs.
@@ -173,9 +173,11 @@ pub fn show_colour_popup(
     let mut picked: Option<String> = None;
     let mut done = false;
 
+    // An event x11rb already read while drawing (reply requests) is handed back by the wait.
+    let mut pending: Option<Event> = None;
     while !done {
         let mut need = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = pending.take().or_else(|| conn.poll_for_event().ok().flatten()) {
             match ev {
                 Event::Expose(_) => need = true,
                 Event::MotionNotify(mn) => {
@@ -235,13 +237,12 @@ pub fn show_colour_popup(
             let _ = conn.flush();
         }
         if !done {
-            let mut pfd = libc::pollfd {
-                fd: xfd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            unsafe {
-                libc::poll(&mut pfd, 1, 25);
+            match crate::wait_x_or_signal(conn, xfd) {
+                Ok(ev) => pending = ev,
+                Err(()) => done = true,
+            }
+            if crate::stop_requested() {
+                done = true;
             }
         }
     }
@@ -322,7 +323,7 @@ pub fn show_confirm_dialog(
     set_window_title(conn, win, atoms, title);
     set_wm_class(conn, win, "nfua-sticky", "nfua-sticky");
     set_wm_protocols(conn, win, atoms);
-    set_normal_hints(conn, win, x, y, w, h, w, h);
+    set_fixed_dialog_hints(conn, win, x, y, w, h);
 
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w as u32, h as u32);
@@ -456,9 +457,11 @@ pub fn show_confirm_dialog(
         px >= r.0 && px < r.0 + r.2 && py >= r.1 && py < r.1 + r.3
     };
 
+    // An event x11rb already read while drawing (reply requests) is handed back by the wait.
+    let mut pending: Option<Event> = None;
     while !done {
         let mut need = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = pending.take().or_else(|| conn.poll_for_event().ok().flatten()) {
             match ev {
                 Event::Expose(e) if e.window == win => need = true,
                 Event::ClientMessage(cm) if cm.window == win => {
@@ -511,13 +514,12 @@ pub fn show_confirm_dialog(
             let _ = conn.flush();
         }
         if !done {
-            let mut pfd = libc::pollfd {
-                fd: xfd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            unsafe {
-                libc::poll(&mut pfd, 1, 25);
+            match crate::wait_x_or_signal(conn, xfd) {
+                Ok(ev) => pending = ev,
+                Err(()) => done = true,
+            }
+            if crate::stop_requested() {
+                done = true;
             }
         }
     }
@@ -590,7 +592,7 @@ pub fn show_about_dialog(
     set_window_title(conn, win, atoms, &format!("About {DISPLAY_NAME}"));
     set_wm_class(conn, win, "nfua-sticky", "nfua-sticky");
     set_wm_protocols(conn, win, atoms);
-    set_normal_hints(conn, win, x, y, w, h, w, h);
+    set_fixed_dialog_hints(conn, win, x, y, w, h);
 
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w as u32, h as u32);
@@ -738,9 +740,11 @@ pub fn show_about_dialog(
 
     let xfd = conn.stream().as_raw_fd();
     let mut done = false;
+    // An event x11rb already read while drawing (reply requests) is handed back by the wait.
+    let mut pending: Option<Event> = None;
     while !done {
         let mut need = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = pending.take().or_else(|| conn.poll_for_event().ok().flatten()) {
             match ev {
                 Event::Expose(e) if e.window == win => need = true,
                 Event::ClientMessage(cm) if cm.window == win => {
@@ -786,13 +790,12 @@ pub fn show_about_dialog(
             let _ = conn.flush();
         }
         if !done {
-            let mut pfd = libc::pollfd {
-                fd: xfd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            unsafe {
-                libc::poll(&mut pfd, 1, 25);
+            match crate::wait_x_or_signal(conn, xfd) {
+                Ok(ev) => pending = ev,
+                Err(()) => done = true,
+            }
+            if crate::stop_requested() {
+                done = true;
             }
         }
     }

@@ -80,9 +80,18 @@ const XK_KP_ENTER: u32 = 0xff8d;
 const GONE_MSG: &str = "This device is gone (unplugged or switched off elsewhere): nothing here can be changed until it is back.";
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Write end of the main loop's wake pipe, so SIGTERM / SIGINT wake an idle `poll(-1)` at once.
+static SIG_WAKE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 extern "C" fn on_sig(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+    let fd = SIG_WAKE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        // write(2) is async-signal-safe; the pipe is non-blocking, so a full pipe just drops the byte.
+        unsafe {
+            libc::write(fd, [1u8].as_ptr().cast(), 1);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -129,6 +138,22 @@ impl WakePipe {
     }
 }
 
+/// Points the signal handler at the wake pipe for its lifetime; disarms it on drop.
+struct SigWakeGuard;
+
+impl SigWakeGuard {
+    fn arm(fd: RawFd) -> Self {
+        SIG_WAKE_FD.store(fd, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for SigWakeGuard {
+    fn drop(&mut self) {
+        SIG_WAKE_FD.store(-1, Ordering::SeqCst);
+    }
+}
+
 impl Drop for WakePipe {
     fn drop(&mut self) {
         unsafe {
@@ -169,6 +194,11 @@ enum BgEvent {
         key: String,
         level: f32,
     },
+    /// The Browse file picker closed: the chosen file for event `eid` (None = cancelled).
+    SoundPicked {
+        eid: String,
+        path: Option<String>,
+    },
 }
 
 struct JobRequest {
@@ -200,9 +230,9 @@ impl JobWorker {
             .spawn(move || {
                 loop {
                     let job = {
-                        let mut guard = q2.lock().unwrap();
+                        let mut guard = q2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         while guard.is_empty() && !s2.load(Ordering::SeqCst) {
-                            guard = c2.wait(guard).unwrap();
+                            guard = c2.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
                         if s2.load(Ordering::SeqCst) {
                             return;
@@ -212,7 +242,7 @@ impl JobWorker {
                     };
                     let ev = (job.task)();
                     {
-                        let guard = q2.lock().unwrap();
+                        let guard = q2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if guard.is_empty() {
                             b2.store(false, Ordering::SeqCst);
                         }
@@ -236,7 +266,7 @@ impl JobWorker {
     where
         F: FnOnce() -> BgEvent + Send + 'static,
     {
-        let mut guard = self.queue.lock().unwrap();
+        let mut guard = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(ref t) = tag {
             guard.retain(|j| j.tag.as_deref() != Some(t.as_str()));
         }
@@ -276,7 +306,7 @@ struct ChildWatcher {
 impl ChildWatcher {
     fn kill_and_join(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(pid) = *self.child_pid.lock().unwrap() {
+        if let Some(pid) = *self.child_pid.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGKILL);
             }
@@ -314,7 +344,7 @@ fn spawn_subscribe(tx: Sender<BgEvent>, waker: Waker) -> Option<ChildWatcher> {
                 waker.wake();
                 return;
             };
-            *p2.lock().unwrap() = Some(ch.id());
+            *p2.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ch.id());
             if let Some(out) = ch.stdout.take() {
                 let reader = BufReader::new(out);
                 for line in reader.lines() {
@@ -332,7 +362,7 @@ fn spawn_subscribe(tx: Sender<BgEvent>, waker: Waker) -> Option<ChildWatcher> {
             }
             let _ = ch.kill();
             let _ = ch.wait();
-            *p2.lock().unwrap() = None;
+            *p2.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             if !s2.load(Ordering::SeqCst) {
                 let _ = tx.send(BgEvent::SubscribeEnded);
                 waker.wake();
@@ -371,18 +401,27 @@ fn spawn_meter(key: String, exe: PathBuf, args: Vec<String>, tx: Sender<BgEvent>
             else {
                 return;
             };
-            *p2.lock().unwrap() = Some(ch.id());
+            *p2.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ch.id());
             if let Some(mut out) = ch.stdout.take() {
                 let mut buf = [0u8; 800];
+                // A pipe read may end mid-sample: keep the odd byte for the next read so the
+                // 16-bit samples never go out of step (that would show bogus peaks).
+                let mut have = 0usize;
                 let mut old = 0.0f32;
                 loop {
                     if s2.load(Ordering::SeqCst) {
                         break;
                     }
-                    match out.read(&mut buf) {
+                    match out.read(&mut buf[have..]) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let v_raw = pa::peak_s16le(&buf[..n]);
+                            let total = have + n;
+                            let even = total & !1;
+                            let v_raw = pa::peak_s16le(&buf[..even]);
+                            have = total - even;
+                            if have == 1 {
+                                buf[0] = buf[even];
+                            }
                             let v = v_raw.max(old * 0.6);
                             if (v - old).abs() >= 0.02 || (v > 0.0) != (old > 0.0) {
                                 old = v;
@@ -398,7 +437,7 @@ fn spawn_meter(key: String, exe: PathBuf, args: Vec<String>, tx: Sender<BgEvent>
             }
             let _ = ch.kill();
             let _ = ch.wait();
-            *p2.lock().unwrap() = None;
+            *p2.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         })
         .ok()?;
 
@@ -742,6 +781,8 @@ struct AppRuntime {
     last_click_row: Option<(Direction, usize)>,
     last_ev_click_time: Instant,
     last_ev_click_row: Option<usize>,
+    /// A Browse file picker is open (it runs off the UI thread; one at a time).
+    picking_sound: bool,
     last_wheel_time: Instant,
     last_wheel_dir: i32,
     drag_dev_scroll: Option<(Direction, i32)>,
@@ -893,7 +934,7 @@ impl AppRuntime {
                 patch.insert("enable_event_sounds".to_string(), json!(b));
                 sounds::save_setting_patch(&patch);
                 sounds::sync_session(Some(b), None);
-                self.scheme_model = sounds::read_scheme(&self.settings);
+                self.reload_scheme();
                 self.main_dirty = true;
             }
             "sound_scheme" => {
@@ -909,7 +950,7 @@ impl AppRuntime {
                 patch.insert("sound_scheme".to_string(), json!(parsed));
                 sounds::save_setting_patch(&patch);
                 sounds::sync_session(None, Some(&self.settings.sound_scheme));
-                self.scheme_model = sounds::read_scheme(&self.settings);
+                self.reload_scheme();
                 self.main_dirty = true;
             }
             _ => return Err(format!("unknown key {key}")),
@@ -933,8 +974,20 @@ impl AppRuntime {
         );
         patch.insert("sound_scheme".to_string(), json!("custom"));
         sounds::save_setting_patch(&patch);
-        self.scheme_model = sounds::read_scheme(&self.settings);
+        self.reload_scheme();
         self.main_dirty = true;
+    }
+
+    /// Re-read the event list; the selected row follows its event, not its old position.
+    fn reload_scheme(&mut self) {
+        let was = self
+            .main_state
+            .selected_event
+            .and_then(|i| self.scheme_model.events.get(i))
+            .map(|e| e.id.clone());
+        self.scheme_model = sounds::read_scheme(&self.settings);
+        self.main_state.selected_event =
+            was.and_then(|id| self.scheme_model.events.iter().position(|e| e.id == id));
     }
 
     fn render_main(&mut self) {
@@ -1982,6 +2035,12 @@ impl AppRuntime {
                         self.request_read();
                     }
                 }
+                BgEvent::SoundPicked { eid, path } => {
+                    self.picking_sound = false;
+                    if let Some(p) = path.filter(|p| Path::new(p).is_file()) {
+                        self.set_event_override(&eid, &p);
+                    }
+                }
                 BgEvent::MeterLevel { key, level } => {
                     self.main_state.levels.insert(key, level);
                     if self.main_state.tab.direction().is_some() {
@@ -2483,12 +2542,7 @@ impl AppRuntime {
                                 .and_then(|cn| sn.cards.get(cn))
                                 .and_then(|c| c.sysfs_path.as_ref())
                             {
-                                let _ = Command::new(exe)
-                                    .args(["--device", sysfs])
-                                    .stdin(Stdio::null())
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null())
-                                    .spawn();
+                                launch_devmgr(exe, sysfs);
                             }
                         }
                     }
@@ -2568,24 +2622,37 @@ impl AppRuntime {
                     Some(MainHit::BrowseEvent) => {
                         if let Some(idx) = self.main_state.selected_event {
                             if let Some(ev) = self.scheme_model.events.get(idx).cloned() {
-                                if pa::sandbox_dir().is_none()
+                                if !self.picking_sound
+                                    && pa::sandbox_dir().is_none()
                                     && env::var_os("NFUA_SOUND_PACTL").is_none()
                                 {
-                                    if let Ok(out) = Command::new("zenity")
-                                        .args([
-                                            "--file-selection",
-                                            "--title=Choose Sound File",
-                                            "--file-filter=Sound Files | *.wav *.oga *.ogg *.flac",
-                                        ])
-                                        .output()
-                                    {
-                                        if out.status.success() {
-                                            let chosen =
-                                                String::from_utf8_lossy(&out.stdout).trim().to_string();
-                                            if !chosen.is_empty() && Path::new(&chosen).is_file() {
-                                                self.set_event_override(&ev.id, &chosen);
-                                            }
-                                        }
+                                    // Off the UI thread: the window keeps painting (and its
+                                    // meters running) while the picker is open.
+                                    self.picking_sound = true;
+                                    let tx = self.bg_tx.clone();
+                                    let waker = self.waker;
+                                    let eid = ev.id.clone();
+                                    let spawned = thread::Builder::new()
+                                        .name("nfua-sound-pick".to_string())
+                                        .spawn(move || {
+                                            let path = Command::new("zenity")
+                                                .args([
+                                                    "--file-selection",
+                                                    "--title=Choose Sound File",
+                                                    "--file-filter=Sound Files | *.wav *.oga *.ogg *.flac",
+                                                ])
+                                                .stdin(Stdio::null())
+                                                .stderr(Stdio::null())
+                                                .output()
+                                                .ok()
+                                                .filter(|o| o.status.success())
+                                                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                                                .filter(|p| !p.is_empty());
+                                            let _ = tx.send(BgEvent::SoundPicked { eid, path });
+                                            waker.wake();
+                                        });
+                                    if spawned.is_err() {
+                                        self.picking_sound = false;
                                     }
                                 }
                             }
@@ -2870,12 +2937,7 @@ impl AppRuntime {
                                 .and_then(|cn| sn.cards.get(cn))
                                 .and_then(|c| c.sysfs_path.as_ref())
                             {
-                                let _ = Command::new(exe)
-                                    .args(["--device", sysfs])
-                                    .stdin(Stdio::null())
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null())
-                                    .spawn();
+                                launch_devmgr(exe, sysfs);
                             }
                         }
                     }
@@ -3135,11 +3197,20 @@ impl AppRuntime {
             }
             Event::KeyPress(kp) => {
                 let ks = self.pkeys.group0_keysym(kp.detail);
-                if ks == XK_ESCAPE {
-                    self.close_props_at(idx);
-                    return;
+                let editing = self.props_wins[idx].state.vol_focused && !self.props_wins[idx].state.gone;
+                match props_dialog_key(ks, editing) {
+                    PropsKey::Cancel => {
+                        self.close_props_at(idx);
+                        return;
+                    }
+                    PropsKey::Ok => {
+                        self.apply_props(idx);
+                        self.close_props_at(idx);
+                        return;
+                    }
+                    PropsKey::Other => {}
                 }
-                if self.props_wins[idx].state.vol_focused && !self.props_wins[idx].state.gone {
+                if editing {
                     if ks == XK_BACKSPACE {
                         self.props_wins[idx].state.vol_text.pop();
                         self.props_wins[idx].dirty_paint = true;
@@ -3194,6 +3265,57 @@ impl AppRuntime {
             Event::FocusOut(e) => Some(e.event),
             _ => None,
         }
+    }
+}
+
+/// What a key does in a Properties window before the focused control sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PropsKey {
+    /// Esc: close without applying the staged changes.
+    Cancel,
+    /// Enter: the default button (OK) applies and closes, unless the level box is being
+    /// edited (there Enter commits the typed level only).
+    Ok,
+    Other,
+}
+
+fn props_dialog_key(ks: u32, editing_level: bool) -> PropsKey {
+    if ks == XK_ESCAPE {
+        PropsKey::Cancel
+    } else if (ks == XK_RETURN || ks == XK_KP_ENTER) && !editing_level {
+        PropsKey::Ok
+    } else {
+        PropsKey::Other
+    }
+}
+
+/// Open the Device Manager on a card's sysfs path. Detached and reaped by a helper thread, so
+/// closing it never leaves a zombie behind in this long-running process.
+fn launch_devmgr(exe: &Path, sysfs: &str) {
+    let mut cmd = Command::new(exe);
+    cmd.args(["--device", sysfs])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = nfua_common_rs::paths::spawn_reaped(&mut cmd);
+}
+
+/// Base `poll(2)` timeout of the main loop: block forever (`-1`) when nothing needs a timer,
+/// 250 ms while sound players run (so finished ones are reaped without zombies).
+fn idle_poll_timeout(no_players: bool) -> i32 {
+    if no_players {
+        -1
+    } else {
+        250
+    }
+}
+
+/// Merge a timer deadline into a `poll(2)` timeout where `-1` means "no timeout".
+fn merge_timeout(cur: i32, rem: i32) -> i32 {
+    if cur < 0 {
+        rem
+    } else {
+        cur.min(rem)
     }
 }
 
@@ -3304,6 +3426,8 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
         }
     };
     let waker = wake.waker();
+    // Declared after `wake`, so it is dropped first: the handler never writes to a closed / reused fd.
+    let _sig_wake = SigWakeGuard::arm(wake.write_fd);
     let (bg_tx, bg_rx) = mpsc::channel();
     let worker = JobWorker::new(bg_tx.clone(), waker);
 
@@ -3388,6 +3512,7 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
         last_click_row: None,
         last_ev_click_time: Instant::now() - Duration::from_secs(10),
         last_ev_click_row: None,
+        picking_sound: false,
         last_wheel_time: Instant::now() - Duration::from_secs(10),
         last_wheel_dir: 0,
         drag_dev_scroll: None,
@@ -3578,8 +3703,9 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
             break;
         }
 
-        // 6. Compute next timeout and poll(2) cleanly
-        let mut timeout_ms: i32 = 250;
+        // 6. Compute next timeout and poll(2) cleanly: sleep forever (0 wakeups) when idle;
+        //    only running sound players need a periodic reap check.
+        let mut timeout_ms: i32 = idle_poll_timeout(app.players.is_empty());
         for at in [
             app.debounce_at,
             app.retry_at,
@@ -3589,8 +3715,8 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
         .flatten()
         .chain(app.props_wins.iter().filter_map(|p| p.vol_debounce))
         {
-            let rem = at.saturating_duration_since(Instant::now()).as_millis() as i32;
-            timeout_ms = timeout_ms.min(rem.max(5));
+            let rem = at.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32;
+            timeout_ms = merge_timeout(timeout_ms, rem.max(5));
         }
 
         let mut pfds = [
@@ -3878,5 +4004,267 @@ mod tests {
         };
         assert_eq!(si.volume(), 80);
         assert_eq!(si.display_title(), "Media Player");
+    }
+
+    /// Two sound cards: an HDMI monitor whose card is switched Off, and a USB speaker set.
+    fn qa_snapshot() -> Snapshot {
+        let cards = json!([
+            {
+                "index": 48, "name": "alsa_card.hdmi",
+                "properties": {"device.description": "GPU HDMI Controller"},
+                "active_profile": "off",
+                "profiles": {
+                    "off": {"description": "Off", "sinks": 0, "sources": 0, "priority": 0, "available": true},
+                    "output:hdmi-stereo": {"description": "Digital Stereo (HDMI) Output", "sinks": 1, "sources": 0, "priority": 5900, "available": true}
+                },
+                "ports": {
+                    "hdmi-output-1": {"description": "HDMI / DisplayPort 2", "type": "HDMI", "availability": "not available", "properties": {}},
+                    "hdmi-output-0": {"description": "HDMI / DisplayPort", "type": "HDMI", "availability": "available",
+                                      "properties": {"device.product.name": "QA-MONITOR"}}
+                }
+            },
+            {
+                "index": 49, "name": "alsa_card.usb",
+                "properties": {"device.description": "USB Audio Device"},
+                "active_profile": "output:analog-stereo",
+                "profiles": {
+                    "off": {"description": "Off", "sinks": 0, "sources": 0, "priority": 0, "available": true},
+                    "output:analog-stereo": {"description": "Analog Stereo Output", "sinks": 1, "sources": 0, "priority": 6500, "available": true},
+                    "input:mono": {"description": "Mono Input", "sinks": 0, "sources": 1, "priority": 1, "available": true}
+                },
+                "ports": {
+                    "analog-output-speaker": {"description": "Speakers", "type": "Speaker", "availability": "availability unknown", "properties": {}},
+                    "analog-input-mic": {"description": "Microphone", "type": "Mic", "availability": "availability unknown", "properties": {}}
+                }
+            }
+        ]);
+        let sinks = json!([{
+            "index": 58, "state": "SUSPENDED", "name": "alsa_output.usb.speakers",
+            "description": "USB Audio Device Analog Stereo", "sample_specification": "s16le 2ch 48000Hz",
+            "mute": false,
+            "volume": {"front-left": {"value": 19661, "value_percent": "30%"}, "front-right": {"value": 19661, "value_percent": "30%"}},
+            "properties": {"device.id": "49", "device.name": "alsa_card.usb", "node.nick": "USB Audio Device"},
+            "ports": [{"name": "analog-output-speaker", "description": "Speakers", "type": "Speaker", "availability": "availability unknown"}],
+            "active_port": "analog-output-speaker", "monitor_source": "alsa_output.usb.speakers.monitor"
+        }]);
+        let info = json!({"server_name": "QA Server", "default_sink_name": "alsa_output.usb.speakers",
+                          "default_source_name": "", "default_sample_specification": "float32le 2ch 48000Hz"});
+        pa::snapshot_from(Ok(info), Ok(cards), Ok(sinks), Ok(json!([])), Ok(String::new()), Ok(json!([])))
+            .expect("snapshot")
+    }
+
+    #[test]
+    fn test_disabled_card_row_is_named_after_its_own_jack() {
+        let sn = qa_snapshot();
+        let dis: Vec<&pa::Device> = sn.playback.iter().filter(|d| d.disabled).collect();
+        assert_eq!(dis.len(), 1, "the Off HDMI card gets one disabled playback row");
+        let d = dis[0];
+        // Not the generic "Speakers" (which the live USB row is also called).
+        assert_eq!(d.title(&sn.cards), "QA-MONITOR");
+        assert_eq!(d.icon(), "hdmi");
+        assert_eq!(d.ports.len(), 1);
+        assert_eq!(d.ports[0].name, "hdmi-output-0", "an available jack is preferred");
+        // The disabled row never exposes a port to switch to or report as active.
+        assert!(d.active_port.is_empty());
+        assert!(d.port(None).is_none());
+        // The USB card can record too: its disabled input row is named after its mic jack.
+        let rec: Vec<&pa::Device> = sn.recording.iter().filter(|d| d.disabled).collect();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].title(&sn.cards), "Microphone");
+        assert_eq!(rec[0].icon(), "mic");
+        // A card without any recognisable jack keeps the generic name.
+        let mut bare = sn.cards["alsa_card.hdmi"].clone();
+        bare.ports.clear();
+        assert!(pa::card_port_for(&bare, Direction::Playback).is_none());
+    }
+
+    #[test]
+    fn test_disabled_row_has_exactly_one_enable_button() {
+        let sn = qa_snapshot();
+        let Some(mut text) = TextEngine::new(None) else {
+            return; // no font stack on this machine
+        };
+        let mut icons = SoundIconCache::new();
+        let pal = Palette::for_mode(false, "#0078d7");
+        let mut surf = ShmSurface::new_offscreen(1520, 1120);
+        let state = MainViewState::default();
+        let settings = SoundSettings::default();
+        let model = SchemeModel { scheme: "none".into(), enabled: true, events: Vec::new(), test_signal: None };
+        let layout = render_main_dialog(&mut surf, &mut text, &mut icons, &state, Some(&sn), &settings, &model, false, &pal, 2.0);
+        let shown = shown_devices(&sn, Direction::Playback, &settings);
+        let row = shown.iter().position(|d| d.disabled).expect("disabled row shown");
+        let enables = layout
+            .hits
+            .iter()
+            .filter(|(_, h)| *h == MainHit::CardToggleEnable(Direction::Playback, row))
+            .count();
+        assert_eq!(enables, 1, "one Enable button (two used to hover and press as one)");
+        assert!(
+            !layout.hits.iter().any(|(_, h)| *h == MainHit::CardSetDefault(Direction::Playback, row)),
+            "a disabled device cannot be made the default"
+        );
+    }
+
+    #[test]
+    fn test_properties_enter_is_ok_and_esc_is_cancel() {
+        assert_eq!(props_dialog_key(XK_RETURN, false), PropsKey::Ok);
+        assert_eq!(props_dialog_key(XK_KP_ENTER, false), PropsKey::Ok);
+        assert_eq!(props_dialog_key(XK_ESCAPE, false), PropsKey::Cancel);
+        assert_eq!(props_dialog_key(XK_ESCAPE, true), PropsKey::Cancel);
+        // While the level box is edited, Enter only commits the typed level.
+        assert_eq!(props_dialog_key(XK_RETURN, true), PropsKey::Other);
+        assert_eq!(props_dialog_key(XK_SPACE, false), PropsKey::Other);
+    }
+
+    #[test]
+    fn test_event_set_to_none_stays_listed() {
+        let dir = env::temp_dir().join(format!("nfua-sound-qa-theme-{}", std::process::id()));
+        let theme = dir.join("qa-only-theme");
+        fs::create_dir_all(theme.join("stereo")).unwrap();
+        fs::write(theme.join("index.theme"), "[Sound Theme]\nName=QA Only\nDirectories=stereo\n").unwrap();
+        fs::write(theme.join("stereo/alarm-clock-elapsed.oga"), b"x").unwrap();
+        fs::write(theme.join("stereo/bell.oga"), b"x").unwrap();
+        env::set_var("NFUA_SOUND_DATA_DIR", &dir);
+
+        let mut st = SoundSettings { sound_scheme: "qa-only-theme".into(), ..SoundSettings::default() };
+        let before = sounds::read_scheme(&st);
+        let alarm = |m: &SchemeModel| m.events.iter().find(|e| e.id == "alarm-clock-elapsed").cloned();
+        assert!(alarm(&before).and_then(|e| e.path).is_some(), "theme-only event listed with its file");
+
+        // What "(None)" does: switch to custom on top of the theme, override with "".
+        st.sound_base = "qa-only-theme".into();
+        st.sound_scheme = "custom".into();
+        st.sound_overrides.insert("alarm-clock-elapsed".into(), String::new());
+        let after = sounds::read_scheme(&st);
+        env::remove_var("NFUA_SOUND_DATA_DIR");
+        let _ = fs::remove_dir_all(&dir);
+
+        let a = alarm(&after).expect("a cleared event must stay in the list");
+        assert!(a.path.is_none(), "it reads (None)");
+        assert_eq!(before.events.len(), after.events.len(), "rows keep their positions");
+    }
+
+    // ---- Wave 2 Diamond: idle CPU, chaos / malformed input ----
+
+    #[test]
+    fn test_idle_loop_blocks_forever_without_timers() {
+        // No players, no timers: poll(-1), zero idle wakeups.
+        assert_eq!(idle_poll_timeout(true), -1);
+        // Running players need a periodic reap check.
+        assert_eq!(idle_poll_timeout(false), 250);
+        // A timer deadline turns "forever" into that deadline, and the shorter one wins.
+        assert_eq!(merge_timeout(-1, 40), 40);
+        assert_eq!(merge_timeout(250, 40), 40);
+        assert_eq!(merge_timeout(30, 40), 30);
+    }
+
+    #[test]
+    fn test_peak_s16le_odd_and_empty_inputs() {
+        assert_eq!(pa::peak_s16le(&[]), 0.0);
+        // A trailing half sample is ignored, never read out of bounds.
+        assert_eq!(pa::peak_s16le(&[0xff]), 0.0);
+        let v = pa::peak_s16le(&[0x00, 0x80, 0x01]); // i16::MIN + stray byte
+        assert!((v - 1.0).abs() < 1e-4, "i16::MIN clamps to full scale, got {v}");
+    }
+
+    #[test]
+    fn test_snapshot_from_garbage_never_panics() {
+        let garbage = [
+            json!(null),
+            json!("text"),
+            json!(42),
+            json!([null, 1, "x", [], {}]),
+            json!([{"name": 5, "index": "x", "volume": "loud", "ports": "none", "properties": []}]),
+            json!({"unexpected": true}),
+        ];
+        for g in &garbage {
+            let r = pa::snapshot_from(
+                Ok(json!({"server_name": "qa", "default_sink_name": 7})),
+                Ok(g.clone()),
+                Ok(g.clone()),
+                Ok(g.clone()),
+                Ok("garbage\tline\n\t\t\nnot-a-number\tmodule-x\n".to_string()),
+                Ok(g.clone()),
+            );
+            if let Ok(sn) = r {
+                // Whatever survived parsing must still be usable by the UI helpers.
+                for d in sn.playback.iter().chain(sn.recording.iter()) {
+                    let _ = d.title(&sn.cards);
+                    let _ = d.icon();
+                    let _ = d.volume();
+                }
+            }
+        }
+        // A dead server is an error, not a panic.
+        assert!(pa::snapshot_from(
+            Err("connection refused".into()),
+            Ok(json!([])),
+            Ok(json!([])),
+            Ok(json!([])),
+            Ok(String::new()),
+            Ok(json!([])),
+        )
+        .is_err());
+        assert!(pa::snapshot_from(
+            Ok(json!("not an object")),
+            Ok(json!([])),
+            Ok(json!([])),
+            Ok(json!([])),
+            Ok(String::new()),
+            Ok(json!([])),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_pactl_text_parsers_on_malformed_input() {
+        assert!(pa::modules_short("").is_empty());
+        assert!(pa::modules_short("\t\t\n\n").is_empty());
+        let m = pa::modules_short("12\tmodule-loopback\n-x\tbad\n7\tmodule-null-sink\targ=\"ü ü\"");
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[1].argument, "arg=\"ü ü\"");
+        // Unterminated quotes / trailing escapes keep what was read.
+        assert_eq!(pa::split_shell_words("a 'b c"), vec!["a", "b c"]);
+        assert_eq!(pa::split_shell_words("x\\"), vec!["x"]);
+        assert!(pa::split_shell_words("   ").is_empty());
+        assert_eq!(pa::arg_value("source='a b' sink=c", "source").as_deref(), Some("a b"));
+        assert_eq!(pa::arg_value("", "sink"), None);
+        // Odd sample specs fall back to the raw text, never panic.
+        assert_eq!(pa::format_text(""), "unknown");
+        assert_eq!(pa::format_text("s Hz ch"), "s Hz ch");
+        assert_eq!(pa::format_text("s99999999999le 2ch 0Hz"), "s99999999999le 2ch 0Hz");
+        // Out-of-range raw volumes saturate instead of overflowing.
+        let _ = pa::percent(i64::MAX);
+        let _ = pa::percent(i64::MIN);
+        let vols = pa::channel_volumes(Some(&json!({"front-left": {"value": "x"}, "front-right": 7})));
+        assert_eq!(vols.len(), 2);
+        assert!(vols.iter().all(|(_, v)| *v == 0));
+    }
+
+    #[test]
+    fn test_settings_from_hostile_config_values() {
+        let raw = json!({
+            "theme": "neon",
+            "show_disabled": "yes",
+            "enable_event_sounds": null,
+            "sound_scheme": "",
+            "sound_overrides": {"bell": 5, "alarm": "/tmp/a.oga"}
+        });
+        let st = sounds::settings_from_map(raw.as_object().unwrap());
+        let d = SoundSettings::default();
+        assert_eq!(st.theme, d.theme, "unknown theme falls back");
+        assert_eq!(st.show_disabled, d.show_disabled);
+        assert_eq!(st.enable_event_sounds, d.enable_event_sounds);
+        assert_eq!(st.sound_scheme, d.sound_scheme);
+        assert_eq!(st.sound_overrides.len(), 1, "non-string overrides are dropped");
+    }
+
+    #[test]
+    fn test_scheme_names_cannot_escape_the_data_dir() {
+        for bad in ["..", ".", "../x", "a/b", "a\\b", "x\0y", "", "  "] {
+            assert!(sounds::parse_scheme(bad).is_err(), "{bad:?} must be refused");
+        }
+        assert!(sounds::find_theme("..").is_none());
+        assert!(sounds::find_theme(".").is_none());
     }
 }

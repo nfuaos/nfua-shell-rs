@@ -52,83 +52,59 @@ impl Rule {
 }
 
 pub const RULES: &[Rule] = &[
-    // ---- red: critical (typed confirmation) & danger (Yes / No)
+    // ---- red: critical (typed confirmation): session / display / window manager breakers
     Rule {
-        pattern: "xfconf:xfwm4/general/use_compositing",
+        pattern: "nfua:wm/*composit*",
         level: GuardLevel::Critical,
         reason: "The window manager's compositor is off by default in this shell: turned on here it starts at once and at every log-in (frame pacing and input lag in games and video players change).",
         tool: "Settings > System > Display (the compositor switch).",
     },
     Rule {
-        pattern: "xfconf:xfwm4/general/vblank_mode",
-        level: GuardLevel::Danger,
-        reason: "The compositor's vsync method belongs to the compositor, which is off by default.",
-        tool: "Settings > System > Display (the compositor switch).",
+        pattern: "nfua:wm/config/*",
+        level: GuardLevel::Critical,
+        reason: "The window manager reads this file at every start: a value it cannot use leaves windows without frames, focus or snapping until it is fixed.",
+        tool: "Settings > Personalization and Settings > System > Multitasking.",
     },
     Rule {
-        pattern: "xfconf:displays/*",
+        pattern: "nfua:session/config/window_manager",
         level: GuardLevel::Critical,
-        reason: "Monitor modes, refresh rates and placement: the settings daemon applies a changed profile at once, and a mode the screen cannot show leaves it black.",
-        tool: "Settings > System > Display (nfua-settings display), which keeps the old mode if you do not confirm.",
+        reason: "The session starts this window manager at every log-in: a wrong name means no window frames after the next log-in.",
+        tool: "Settings > System (session).",
     },
     Rule {
-        pattern: "xfconf:xsettings/Gdk/WindowScalingFactor",
+        pattern: "nfua:session/config/services*",
         level: GuardLevel::Critical,
-        reason: "The screen scale is set in more than one place that must agree (this key and the Qt scale of the session); the shell's apps and the window frames are drawn for it.",
-        tool: "Settings > System > Display (scale is shown there; a scaling page is planned).",
-    },
-    Rule {
-        pattern: "xfconf:xsettings/Xft/DPI",
-        level: GuardLevel::Critical,
-        reason: "The font DPI belongs to the screen scale: changing it alone makes GTK text a different size from everything else.",
-        tool: "Settings > System > Display.",
-    },
-    Rule {
-        pattern: "xfconf:xfce4-session/sessions/Failsafe*",
-        level: GuardLevel::Critical,
-        reason: "The session's failsafe list starts the window manager and the settings daemon at every log-in (the saved session is off): a wrong entry here means no window frames or no settings daemon after the next log-in.",
+        reason: "The session starts these services at every log-in (taskbar, desktop, notifications): a wrong list leaves the desktop half started after the next log-in.",
         tool: "Startup apps (nfua-startup) for programs started at log-in.",
     },
     Rule {
-        pattern: "xfconf:xfce4-power-manager/xfce4-power-manager/power-button-action",
-        level: GuardLevel::Danger,
-        reason: "What xfce4-power-manager does with the power button (3 = ask). Power Options (nfua-power) handles the button now; if xfce4-power-manager takes over again (nfua-power's undo), a wrong value here powers the computer off at a touch.",
-        tool: "Power Options (nfua-power).",
+        pattern: "nfua:settings/display-mode/*",
+        level: GuardLevel::Critical,
+        reason: "Monitor modes, refresh rates and placement: a mode the screen cannot show leaves it black.",
+        tool: "Settings > System > Display (nfua-settings display), which keeps the old mode if you do not confirm.",
     },
     Rule {
-        pattern: "xfconf:xfce4-power-manager/xfce4-power-manager/dpms-*",
-        level: GuardLevel::Danger,
-        reason: "Sleep and screen blanking belong to Power Options.",
-        tool: "Power Options (nfua-power).",
+        pattern: "nfua:*/*scale_factor*",
+        level: GuardLevel::Critical,
+        reason: "The screen scale is set in more than one place that must agree; the shell's apps and the window frames are drawn for it.",
+        tool: "Settings > System > Display.",
     },
     Rule {
-        pattern: "xfconf:xfce4-power-manager/xfce4-power-manager/blank-*",
-        level: GuardLevel::Danger,
-        reason: "Screen blanking belongs to Power Options.",
-        tool: "Power Options (nfua-power).",
+        pattern: "nfua:*/global_scale",
+        level: GuardLevel::Critical,
+        reason: "The screen scale is set in more than one place that must agree; the shell's apps and the window frames are drawn for it.",
+        tool: "Settings > System > Display.",
     },
     Rule {
-        pattern: "xfconf:xfce4-power-manager/xfce4-power-manager/presentation-mode",
-        level: GuardLevel::Danger,
-        reason: "Presentation mode keeps the screen from blanking.",
-        tool: "Power Options (nfua-power).",
-    },
-    Rule {
-        pattern: "xfconf:xfce4-power-manager/xfce4-power-manager/inactivity-*",
-        level: GuardLevel::Danger,
-        reason: "Sleep after inactivity belongs to Power Options.",
-        tool: "Power Options (nfua-power).",
-    },
-    Rule {
-        pattern: "xfconf:keyboard-layout/Default/XkbOptions/*",
-        level: GuardLevel::Danger,
-        reason: "The XKB options decide how the keyboard layout is switched and what extra keys do; an XKB group option (grp:ctrl_shift_toggle) breaks Ctrl+Shift shortcuts.",
-        tool: "Settings > Time & Language > Keyboard.",
+        pattern: "nfua:*/*[dD][pP][iI]",
+        level: GuardLevel::Critical,
+        reason: "The font DPI belongs to the screen scale: changing it alone makes text a different size from everything else.",
+        tool: "Settings > System > Display.",
     },
     Rule {
         pattern: "dconf:org/gnome/desktop/interface/scaling-factor",
         level: GuardLevel::Critical,
-        reason: "GTK 4 / libadwaita apps take the screen scale from here; it must agree with xsettings.",
+        reason: "GTK 4 / libadwaita apps take the screen scale from here; it must agree with the session's scale.",
         tool: "Settings > System > Display.",
     },
     Rule {
@@ -137,109 +113,91 @@ pub const RULES: &[Rule] = &[
         reason: "Text scale of GTK 4 apps, part of the screen scale.",
         tool: "Settings > System > Display.",
     },
-    // ---- danger: keyboard shortcuts
+    // ---- red: danger (Yes / No): power, shortcuts, input
     Rule {
-        pattern: "xfconf:xfce4-keyboard-shortcuts/*",
+        pattern: "nfua:power/*",
         level: GuardLevel::Danger,
-        reason: "Keyboard shortcuts are kept by the shell's keyboard shortcut tool (nfua-keybinder), which writes this channel; a change made only here can be lost or undone when it writes it again (and some keys, like <Super>Tab, are left out on purpose).",
-        tool: "Settings > Keyboard shortcuts (nfua-keybinder).",
-    },
-    // ---- warned (yellow)
-    Rule {
-        pattern: "xfconf:xfce4-session/*",
-        level: GuardLevel::Warn,
-        reason: "Session settings decide what starts and how log-out works.",
-        tool: "Startup apps (nfua-startup) for login items.",
-    },
-    Rule {
-        pattern: "xfconf:xfce4-power-manager/*",
-        level: GuardLevel::Warn,
-        reason: "Power Options (nfua-power) replaced xfce4-power-manager; these keys take effect again only if that is undone.",
+        reason: "Power Options decide what the power button does, sleep and screen blanking: a wrong value can power the computer off at a touch or never blank the screen.",
         tool: "Power Options (nfua-power).",
     },
     Rule {
-        pattern: "xfconf:xfce4-screensaver/*",
-        level: GuardLevel::Warn,
-        reason: "The lock screen (nfua-lockscreen) replaced the screen saver; these keys take effect again only if that is undone.",
-        tool: "the lock screen's own setup (nfua-lockscreen).",
+        pattern: "nfua:keybinder/*",
+        level: GuardLevel::Danger,
+        reason: "Keyboard shortcuts are kept by the shell's keyboard shortcut tool (nfua-keybinder), which writes these files; a change made only here can be lost or undone when it writes them again.",
+        tool: "Settings > Keyboard shortcuts (nfua-keybinder).",
     },
     Rule {
-        pattern: "xfconf:xfwm4/general/theme",
-        level: GuardLevel::Warn,
-        reason: "The window frames are the shell's own theme (nfua-frames).",
-        tool: "Settings > Personalization > Window frames (nfua-frames).",
+        pattern: "nfua:session/hotkeys*",
+        level: GuardLevel::Danger,
+        reason: "The session's global hotkeys: a wrong entry can take a key away from every app.",
+        tool: "Settings > Keyboard shortcuts (nfua-keybinder).",
     },
     Rule {
-        pattern: "xfconf:xfwm4/general/wrap_windows",
-        level: GuardLevel::Warn,
-        reason: "Must stay false: with it on, xfwm4's own move-snapping (halves, quarters) never runs.",
-        tool: "Settings > System > Multitasking.",
+        pattern: "nfua:*/key_repeat_*",
+        level: GuardLevel::Danger,
+        reason: "Key repeat delay and rate: extreme values make the keyboard unusable until they are changed back.",
+        tool: "Settings > Devices > Keyboard.",
     },
     Rule {
-        pattern: "xfconf:xfwm4/general/tile_on_move",
-        level: GuardLevel::Warn,
-        reason: "xfwm4's move-snapping, part of the shell's snapping with edge-grab.",
-        tool: "Settings > System > Multitasking.",
-    },
-    Rule {
-        pattern: "xfconf:xfwm4/general/sync_to_vblank",
-        level: GuardLevel::Warn,
-        reason: "Compositor setting; the compositor is off by default.",
-        tool: "Settings > System > Display (the compositor switch).",
-    },
-    Rule {
-        pattern: "xfconf:xfwm4/general/unredirect_overlays",
-        level: GuardLevel::Warn,
-        reason: "Compositor setting; the compositor is off by default.",
-        tool: "Settings > System > Display (the compositor switch).",
-    },
-    Rule {
-        pattern: "xfconf:xsettings/Xft/*",
-        level: GuardLevel::Warn,
-        reason: "Font smoothing: the shell-wide switch keeps fontconfig, X resources and xsettings in step.",
-        tool: "nfua-fonts --smoothing on|off (Settings > Fonts).",
-    },
-    Rule {
-        pattern: "xfconf:xsettings/Net/ThemeName",
-        level: GuardLevel::Warn,
-        reason: "The GTK theme of the shell's look.",
-        tool: "Settings > Personalization.",
-    },
-    Rule {
-        pattern: "xfconf:xsettings/Net/IconThemeName",
-        level: GuardLevel::Warn,
-        reason: "The icon theme of the shell's look.",
-        tool: "Settings > Personalization.",
-    },
-    Rule {
-        pattern: "xfconf:xsettings/Gtk/FontName",
-        level: GuardLevel::Warn,
-        reason: "The UI font is chosen by the shell's font roles.",
-        tool: "Settings > Fonts.",
-    },
-    Rule {
-        pattern: "xfconf:keyboard-layout/*",
-        level: GuardLevel::Warn,
-        reason: "The keyboard layouts and how they are switched.",
+        pattern: "nfua:*/*xkb*",
+        level: GuardLevel::Danger,
+        reason: "The XKB options decide how the keyboard layout is switched and what extra keys do.",
         tool: "Settings > Time & Language > Keyboard.",
     },
     Rule {
-        pattern: "xfconf:pointers/*",
+        pattern: "nfua:lockscreen/*",
+        level: GuardLevel::Danger,
+        reason: "The lock screen guards the session: a wrong value can keep it from locking, or lock at once.",
+        tool: "Settings > Accounts > Sign-in options.",
+    },
+    // ---- warned (yellow)
+    Rule {
+        pattern: "nfua:wm/*",
         level: GuardLevel::Warn,
-        reason: "Mouse speed and acceleration of each pointer device.",
-        tool: "Settings > Devices > Mouse.",
+        reason: "Window manager data (remembered window spots and the like).",
+        tool: "",
     },
     Rule {
-        pattern: "xfconf:xfce4-desktop/*",
+        pattern: "nfua:session/*",
         level: GuardLevel::Warn,
-        reason: "The shell's desktop (nfua-desktop) replaces xfdesktop; these keys are xfdesktop's, kept as its fallback.",
-        tool: "Settings > Personalization (desktop).",
+        reason: "Session settings decide the look the session starts with (themes, cursor, fonts) and what starts at log-in.",
+        tool: "Settings > Personalization.",
     },
     Rule {
-        pattern: "xfconf:xfce4-panel/*",
+        pattern: "nfua:frames/*",
         level: GuardLevel::Warn,
-        reason: "The shell's taskbar replaces xfce4-panel; these keys are the panel's fallback.",
+        reason: "The window frames are the shell's own theme (nfua-frames).",
+        tool: "Settings > Personalization > Window frames.",
+    },
+    Rule {
+        pattern: "nfua:theme*",
+        level: GuardLevel::Warn,
+        reason: "The shell-wide theme (dark / light, accent colour) all apps follow.",
+        tool: "Settings > Personalization > Colours.",
+    },
+    Rule {
+        pattern: "nfua:font*",
+        level: GuardLevel::Warn,
+        reason: "The UI fonts are chosen by the shell's font roles and the font smoothing switch.",
+        tool: "Settings > Fonts.",
+    },
+    Rule {
+        pattern: "nfua:*/*font*",
+        level: GuardLevel::Warn,
+        reason: "The UI fonts are chosen by the shell's font roles.",
+        tool: "Settings > Fonts.",
+    },
+    Rule {
+        pattern: "nfua:taskbar/*",
+        level: GuardLevel::Warn,
+        reason: "The taskbar's layout and buttons.",
         tool: "Settings > Personalization > Taskbar.",
+    },
+    Rule {
+        pattern: "nfua:settings/*",
+        level: GuardLevel::Warn,
+        reason: "Settings app data (display modes, storage, window spots).",
+        tool: "Settings.",
     },
     Rule {
         pattern: "dconf:org/gnome/desktop/interface/font-name",
@@ -397,73 +355,56 @@ pub fn table() -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn level(c: &str) -> Option<GuardLevel> {
+        rule_for(c).map(|r| r.level)
+    }
+
     #[test]
     fn test_guard_tiers() {
-        assert_eq!(
-            rule_for("xfconf:xfwm4/general/use_compositing").map(|r| r.level),
-            Some(GuardLevel::Critical)
-        );
-        assert_eq!(
-            rule_for("xfconf:displays/Default/HDMI-0/Active").map(|r| r.level),
-            Some(GuardLevel::Critical)
-        );
-        assert_eq!(
-            rule_for("xfconf:xsettings/Gdk/WindowScalingFactor").map(|r| r.level),
-            Some(GuardLevel::Critical)
-        );
-        assert_eq!(
-            rule_for("xfconf:xfce4-keyboard-shortcuts/commands/custom/<Super>r").map(|r| r.level),
-            Some(GuardLevel::Danger)
-        );
-        assert_eq!(
-            rule_for("xfconf:xfwm4/general/theme").map(|r| r.level),
-            Some(GuardLevel::Warn)
-        );
-        assert_eq!(
-            rule_for("dconf:org/gnome/desktop/interface/scaling-factor").map(|r| r.level),
-            Some(GuardLevel::Critical)
-        );
-        assert_eq!(rule_for("xfconf:regedit-test/types/an_int"), None);
+        assert_eq!(level("nfua:wm/config/selective_composite_auto"), Some(GuardLevel::Critical));
+        assert_eq!(level("nfua:wm/config/edge_snap"), Some(GuardLevel::Critical));
+        assert_eq!(level("nfua:session/config/window_manager"), Some(GuardLevel::Critical));
+        assert_eq!(level("nfua:session/config/services"), Some(GuardLevel::Critical));
+        assert_eq!(level("nfua:settings/display-mode/rate"), Some(GuardLevel::Critical));
+        assert_eq!(level("nfua:settings/display-mode/global_scale"), Some(GuardLevel::Critical));
+        assert_eq!(level("nfua:session/config/xsettings_extra/Xft/DPI"), Some(GuardLevel::Critical));
+        assert_eq!(level("dconf:org/gnome/desktop/interface/scaling-factor"), Some(GuardLevel::Critical));
+        assert_eq!(level("nfua:power/config/sleep_after"), Some(GuardLevel::Danger));
+        assert_eq!(level("nfua:keybinder/look/theme"), Some(GuardLevel::Danger));
+        assert_eq!(level("nfua:session/config/key_repeat_rate"), Some(GuardLevel::Danger));
+        assert_eq!(level("nfua:lockscreen/config/idle_minutes"), Some(GuardLevel::Danger));
+        assert_eq!(level("nfua:session/config/gtk_theme_dark"), Some(GuardLevel::Warn));
+        assert_eq!(level("nfua:session/config/font_name"), Some(GuardLevel::Warn));
+        assert_eq!(level("nfua:wm/window-memory/x"), Some(GuardLevel::Warn));
+        assert_eq!(level("nfua:theme/mode"), Some(GuardLevel::Warn));
+        assert_eq!(level("nfua:calc/settings/precision"), None);
+        assert_eq!(level("nfua-system:wm/config/x"), None);
     }
 
     #[test]
     fn test_guard_key_subtree() {
-        assert_eq!(
-            rule_for_key("xfconf:displays", &[]).map(|r| r.level),
-            Some(GuardLevel::Critical)
-        );
-        assert_eq!(
-            rule_for_key("xfconf:xfce4-session", &[]).map(|r| r.level),
-            Some(GuardLevel::Critical)
-        );
-        assert_eq!(
-            rule_for_key("xfconf:xsettings", &[]).map(|r| r.level),
-            Some(GuardLevel::Critical)
-        );
+        assert_eq!(rule_for_key("nfua:wm", &[]).map(|r| r.level), Some(GuardLevel::Critical));
+        assert_eq!(rule_for_key("nfua:session", &[]).map(|r| r.level), Some(GuardLevel::Critical));
+        assert_eq!(rule_for_key("nfua:settings", &[]).map(|r| r.level), Some(GuardLevel::Critical));
+        assert_eq!(rule_for_key("nfua:power", &[]).map(|r| r.level), Some(GuardLevel::Danger));
+        assert_eq!(rule_for_key("nfua:calc", &[]), None);
     }
 
     #[test]
-    fn test_all_rules_generic_no_pc_specifics() {
-        assert!(RULES.len() >= 30);
+    fn test_all_rules_generic_no_pc_specifics_and_no_legacy_desktop() {
+        assert!(RULES.len() >= 20);
         for r in RULES {
-            let combined = format!("{} {}", r.reason, r.tool).to_ascii_lowercase();
+            assert!(
+                r.pattern.starts_with("nfua:") || r.pattern.starts_with("dconf:"),
+                "rule {} is not on an NFUA or dconf key",
+                r.pattern
+            );
+            let combined = format!("{} {} {}", r.pattern, r.reason, r.tool).to_ascii_lowercase();
             for forbidden in [
-                "160 hz",
-                "hdmi",
-                "200 %",
-                "xsessionrc",
-                "apply-hotkeys",
-                "ctrl-shift-layout",
-                "nvidia",
-                "ukrainian",
-                "notes/",
+                "160 hz", "hdmi", "200 %", "xsessionrc", "apply-hotkeys", "ctrl-shift-layout",
+                "nvidia", "ukrainian", "notes/", "xfce", "xfconf", "xfwm", "xsettings/",
             ] {
-                assert!(
-                    !combined.contains(forbidden),
-                    "rule {} contains forbidden term {}",
-                    r.pattern,
-                    forbidden
-                );
+                assert!(!combined.contains(forbidden), "rule {} contains {forbidden}", r.pattern);
             }
         }
     }

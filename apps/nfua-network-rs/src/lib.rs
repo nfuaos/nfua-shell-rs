@@ -7,6 +7,7 @@ mod draw;
 mod gate;
 mod icons;
 mod ipconf;
+mod keytext;
 mod linkinfo;
 mod listing;
 mod model;

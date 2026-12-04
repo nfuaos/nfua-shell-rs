@@ -109,6 +109,74 @@ fn async_oneshot<T>() -> (AsyncSender<T>, AsyncReceiver<T>) {
 }
 
 // ---------------------------------------------------------------------------
+// Keyring worker: Secret Service calls (which may raise a 120 s unlock prompt) run on ONE
+// dedicated, lazily started thread instead of the system-bus executor, so a pending keyring
+// prompt never stalls `CancelGetSecrets` / other `GetSecrets` calls. Jobs run in order (a
+// `DeleteSecrets` followed by a lookup sees the delete). The idle worker blocks in `recv()`.
+// ---------------------------------------------------------------------------
+
+type KeyringJob = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Clone, Default)]
+pub struct KeyringWorker {
+    tx: Arc<Mutex<Option<std::sync::mpsc::Sender<KeyringJob>>>>,
+}
+
+impl KeyringWorker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queue `job`; returns `false` when the worker thread can't be started.
+    fn submit(&self, job: KeyringJob) -> bool {
+        let Ok(mut g) = self.tx.lock() else {
+            return false;
+        };
+        if g.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<KeyringJob>();
+            let spawned = std::thread::Builder::new()
+                .name("nfua-netagent-keyring".into())
+                .spawn(move || {
+                    for job in rx {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                });
+            if spawned.is_err() {
+                return false;
+            }
+            *g = Some(tx);
+        }
+        match g.as_ref() {
+            Some(tx) => tx.send(job).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Run `f` on the worker; the future resolves to `None` if it panicked or never ran.
+    fn run<T, F>(&self, f: F) -> AsyncReceiver<Option<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (tx, rx) = async_oneshot::<Option<T>>();
+        let tx_job = tx.clone();
+        let queued = self.submit(Box::new(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+            tx_job.send(r);
+        }));
+        if !queued {
+            tx.send(None);
+        }
+        rx
+    }
+
+    /// Fire-and-forget job (store / delete).
+    fn spawn<F: FnOnce() + Send + 'static>(&self, f: F) {
+        let _ = self.submit(Box::new(f));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shared SecretAgent queue between zbus thread and X11 UI thread
 // ---------------------------------------------------------------------------
 
@@ -471,7 +539,20 @@ fn keyring_run_prompt(conn: &BlockingConn, prompt_path: &ObjectPath<'_>) -> bool
     {
         return false;
     }
-    rx.recv_timeout(Duration::from_secs(120)).unwrap_or(false)
+    if let Ok(ok) = rx.recv_timeout(Duration::from_secs(120)) {
+        return ok;
+    }
+    // Timed out: dismiss the prompt so it emits `Completed(dismissed)` and the signal thread
+    // above returns instead of staying blocked forever.
+    let _ = conn.call_method(
+        Some(SECRET_BUS),
+        prompt_path.clone(),
+        Some(SECRET_IFACE_PROMPT),
+        "Dismiss",
+        &(),
+    );
+    let _ = rx.recv_timeout(Duration::from_secs(2));
+    false
 }
 
 /// Search Secret Service items and unlock any locked matches via `Service.Unlock` (+ `Prompt`).
@@ -653,6 +734,7 @@ fn keyring_delete(uuid: &str, fenced: bool) {
 pub struct NetSecretAgent {
     pub q: Arc<Mutex<SecretQueue>>,
     pub fenced: bool,
+    pub keyring: KeyringWorker,
 }
 
 #[interface(name = "org.freedesktop.NetworkManager.SecretAgent")]
@@ -700,15 +782,25 @@ impl NetSecretAgent {
 
         // 1. Keyring lookup first unless NM asked for a brand-new password (REQUEST_NEW)
         if (flags & REQUEST_NEW) == 0 && !self.fenced {
-            let mut found: HashMap<String, SecretString> = HashMap::new();
-            for k in &keys {
-                if (k.flags & NOT_SAVED) != 0 {
-                    continue;
-                }
-                if let Some(sec) = keyring_lookup(&uuid, &setting_name, &k.key, self.fenced) {
-                    found.insert(k.key.clone(), sec);
-                }
-            }
+            let wanted: Vec<String> = keys
+                .iter()
+                .filter(|k| (k.flags & NOT_SAVED) == 0)
+                .map(|k| k.key.clone())
+                .collect();
+            let (lk_uuid, lk_setting) = (uuid.clone(), setting_name.clone());
+            let found: HashMap<String, SecretString> = self
+                .keyring
+                .run(move || {
+                    let mut found = HashMap::new();
+                    for key in wanted {
+                        if let Some(sec) = keyring_lookup(&lk_uuid, &lk_setting, &key, false) {
+                            found.insert(key, sec);
+                        }
+                    }
+                    found
+                })
+                .await
+                .unwrap_or_default();
             if keys.iter().all(|k| found.contains_key(&k.key)) {
                 if let Ok(mut g) = self.q.lock() {
                     g.answered_count += 1;
@@ -749,21 +841,19 @@ impl NetSecretAgent {
         match rx.await {
             SecretReply::Values { values, remember } => {
                 if remember && !self.fenced {
-                    for k in &keys {
-                        if (k.flags & NOT_SAVED) == 0 {
-                            if let Some(sec) = values.get(&k.key) {
-                                let lbl =
-                                    format!("Network secret for {conn_id}/{setting_name}/{}", k.key);
-                                keyring_store(
-                                    &uuid,
-                                    &setting_name,
-                                    &k.key,
-                                    sec.as_str(),
-                                    &lbl,
-                                    self.fenced,
-                                );
+                    let to_store: Vec<(String, SecretString)> = keys
+                        .iter()
+                        .filter(|k| (k.flags & NOT_SAVED) == 0)
+                        .filter_map(|k| values.get(&k.key).map(|v| (k.key.clone(), v.clone())))
+                        .collect();
+                    if !to_store.is_empty() {
+                        let sn = setting_name.clone();
+                        self.keyring.spawn(move || {
+                            for (key, sec) in to_store {
+                                let lbl = format!("Network secret for {conn_id}/{sn}/{key}");
+                                keyring_store(&uuid, &sn, &key, sec.as_str(), &lbl, false);
                             }
-                        }
+                        });
                     }
                 }
                 Ok(build_secret_reply_map(&setting_name, values))
@@ -798,12 +888,20 @@ impl NetSecretAgent {
         connection: HashMap<String, HashMap<String, OwnedValue>>,
         _connection_path: ObjectPath<'_>,
     ) -> zbus::fdo::Result<()> {
-        let uuid = map_str(&connection, "connection", "uuid").unwrap_or("");
-        let cid = map_str(&connection, "connection", "id").unwrap_or("Network");
+        let uuid = map_str(&connection, "connection", "uuid").unwrap_or("").to_string();
+        let cid = map_str(&connection, "connection", "id").unwrap_or("Network").to_string();
         if !self.fenced && !uuid.is_empty() {
-            for (setting, key, val) in extract_saveable_secrets(&connection) {
-                let lbl = format!("Network secret for {cid}/{setting}/{key}");
-                keyring_store(uuid, &setting, &key, &val, &lbl, false);
+            let to_store: Vec<(String, String, SecretString)> = extract_saveable_secrets(&connection)
+                .into_iter()
+                .map(|(setting, key, val)| (setting, key, SecretString::from_string(val)))
+                .collect();
+            if !to_store.is_empty() {
+                self.keyring.spawn(move || {
+                    for (setting, key, sec) in to_store {
+                        let lbl = format!("Network secret for {cid}/{setting}/{key}");
+                        keyring_store(&uuid, &setting, &key, sec.as_str(), &lbl, false);
+                    }
+                });
             }
         }
         if let Ok(mut g) = self.q.lock() {
@@ -817,8 +915,10 @@ impl NetSecretAgent {
         connection: HashMap<String, HashMap<String, OwnedValue>>,
         _connection_path: ObjectPath<'_>,
     ) -> zbus::fdo::Result<()> {
-        let uuid = map_str(&connection, "connection", "uuid").unwrap_or("");
-        keyring_delete(uuid, self.fenced);
+        let uuid = map_str(&connection, "connection", "uuid").unwrap_or("").to_string();
+        if !self.fenced && !uuid.is_empty() {
+            self.keyring.spawn(move || keyring_delete(&uuid, false));
+        }
         if let Ok(mut g) = self.q.lock() {
             g.deleted_count += 1;
         }
@@ -851,110 +951,135 @@ fn register_agent_with_nm(bus: &BlockingConn, queue: &Arc<Mutex<SecretQueue>>) -
     }
 }
 
+/// Handle of the background SecretAgent thread (see [`spawn_agent_thread`]).
+pub struct AgentThread {
+    handle: std::thread::JoinHandle<()>,
+    done: std::sync::mpsc::Receiver<()>,
+    stop: &'static AtomicBool,
+}
+
+impl AgentThread {
+    /// Ask the agent thread to unregister from NetworkManager and wait up to `wait` for it.
+    pub fn shutdown(self, wait: Duration) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.handle.thread().unpark();
+        // The thread drops its sender on exit, so this returns as soon as it is done.
+        let _ = self.done.recv_timeout(wait);
+    }
+}
+
 /// Spawn the background `zbus` SecretAgent thread.
 /// In fenced/test mode, connects ONLY to the isolated session bus (`DBUS_SESSION_BUS_ADDRESS`).
+/// The idle thread is parked (zero wakeups); [`AgentThread::shutdown`] wakes it to unregister.
 pub fn spawn_agent_thread(
     queue: Arc<Mutex<SecretQueue>>,
     dbus_ready: Arc<AtomicBool>,
     stop: &'static AtomicBool,
     fenced: bool,
-) {
-    std::thread::spawn(move || {
-        let builder = if fenced {
-            BusBuilder::session()
-        } else {
-            BusBuilder::system()
-        };
-        let Ok(b1) = builder else {
-            return;
-        };
-        let Ok(b2) = b1.serve_at(
-            AGENT_PATH,
-            NetSecretAgent {
-                q: Arc::clone(&queue),
-                fenced,
-            },
-        ) else {
-            return;
-        };
-        let Ok(bus) = b2.build() else {
-            return;
-        };
+) -> Option<AgentThread> {
+    let (done_tx, done) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("nfua-netagent-dbus".into())
+        .spawn(move || {
+            let _done_tx = done_tx;
+            let builder = if fenced {
+                BusBuilder::session()
+            } else {
+                BusBuilder::system()
+            };
+            let Ok(b1) = builder else {
+                return;
+            };
+            let Ok(b2) = b1.serve_at(
+                AGENT_PATH,
+                NetSecretAgent {
+                    q: Arc::clone(&queue),
+                    fenced,
+                    keyring: KeyringWorker::new(),
+                },
+            ) else {
+                return;
+            };
+            let Ok(bus) = b2.build() else {
+                return;
+            };
 
-        if fenced {
-            let _ = bus.request_name(TEST_AGENT_BUS_NAME);
-            if let Ok(mut g) = queue.lock() {
-                g.registered = true;
-            }
-        } else {
-            register_agent_with_nm(&bus, &queue);
-            // Watch org.freedesktop.DBus NameOwnerChanged for NetworkManager restarts
-            // so we automatically re-call RegisterWithCapabilities when NM comes back.
-            let watch_bus = bus.clone();
-            let watch_q = Arc::clone(&queue);
-            std::thread::spawn(move || {
-                let Ok(dbus_proxy) = zbus::blocking::Proxy::new(
-                    &watch_bus,
-                    "org.freedesktop.DBus",
-                    "/org/freedesktop/DBus",
-                    "org.freedesktop.DBus",
-                ) else {
-                    return;
-                };
-                let Ok(mut sigs) =
-                    dbus_proxy.receive_signal_with_args("NameOwnerChanged", &[(0, NM_BUS)])
-                else {
-                    return;
-                };
-                for msg in &mut sigs {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let Ok((name, _old_owner, new_owner)) =
-                        msg.body().deserialize::<(String, String, String)>()
-                    else {
-                        continue;
-                    };
-                    if name != NM_BUS {
-                        continue;
-                    }
-                    if !new_owner.is_empty() {
-                        std::thread::sleep(Duration::from_millis(500));
-                        if !stop.load(Ordering::Relaxed) {
-                            register_agent_with_nm(&watch_bus, &watch_q);
-                        }
-                    } else if let Ok(mut g) = watch_q.lock() {
-                        g.registered = false;
-                        for (_, tx) in g.waiters.drain() {
-                            tx.send(SecretReply::AgentCanceled);
-                        }
-                        g.wake();
-                    }
+            if fenced {
+                let _ = bus.request_name(TEST_AGENT_BUS_NAME);
+                if let Ok(mut g) = queue.lock() {
+                    g.registered = true;
                 }
-            });
-        }
-
-        dbus_ready.store(true, Ordering::Relaxed);
-        while !stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(80));
-        }
-
-        if !fenced {
-            let _ = bus.call_method(
-                Some(NM_BUS),
-                NM_AGENT_MGR,
-                Some(NM_IFACE_AGENT_MGR),
-                "Unregister",
-                &(),
-            );
-        }
-        if let Ok(mut g) = queue.lock() {
-            for (_, tx) in g.waiters.drain() {
-                tx.send(SecretReply::AgentCanceled);
+            } else {
+                register_agent_with_nm(&bus, &queue);
+                // Watch org.freedesktop.DBus NameOwnerChanged for NetworkManager restarts
+                // so we automatically re-call RegisterWithCapabilities when NM comes back.
+                let watch_bus = bus.clone();
+                let watch_q = Arc::clone(&queue);
+                std::thread::spawn(move || {
+                    let Ok(dbus_proxy) = zbus::blocking::Proxy::new(
+                        &watch_bus,
+                        "org.freedesktop.DBus",
+                        "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus",
+                    ) else {
+                        return;
+                    };
+                    let Ok(mut sigs) =
+                        dbus_proxy.receive_signal_with_args("NameOwnerChanged", &[(0, NM_BUS)])
+                    else {
+                        return;
+                    };
+                    for msg in &mut sigs {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let Ok((name, _old_owner, new_owner)) =
+                            msg.body().deserialize::<(String, String, String)>()
+                        else {
+                            continue;
+                        };
+                        if name != NM_BUS {
+                            continue;
+                        }
+                        if !new_owner.is_empty() {
+                            std::thread::sleep(Duration::from_millis(500));
+                            if !stop.load(Ordering::Relaxed) {
+                                register_agent_with_nm(&watch_bus, &watch_q);
+                            }
+                        } else if let Ok(mut g) = watch_q.lock() {
+                            g.registered = false;
+                            for (_, tx) in g.waiters.drain() {
+                                tx.send(SecretReply::AgentCanceled);
+                            }
+                            g.wake();
+                        }
+                    }
+                });
             }
-            g.registered = false;
-        }
-    });
+
+            dbus_ready.store(true, Ordering::Relaxed);
+            // zbus serves the agent on its own executor thread; this one just waits for shutdown.
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::park();
+            }
+
+            if !fenced {
+                let _ = bus.call_method(
+                    Some(NM_BUS),
+                    NM_AGENT_MGR,
+                    Some(NM_IFACE_AGENT_MGR),
+                    "Unregister",
+                    &(),
+                );
+            }
+            if let Ok(mut g) = queue.lock() {
+                for (_, tx) in g.waiters.drain() {
+                    tx.send(SecretReply::AgentCanceled);
+                }
+                g.registered = false;
+            }
+        });
+    spawned.ok().map(|handle| AgentThread { handle, done, stop })
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,7 +1405,7 @@ pub fn execute_action(state: &mut NetState, action: NetAction, fenced: bool) {
             }
             if let Some(dev) = state.devices.iter().find(|d| d.iface == iface) {
                 if let Ok(conn) = BlockingConn::system() {
-                    let root = ObjectPath::try_from("/").unwrap();
+                    let root = ObjectPath::from_static_str_unchecked("/");
                     if let Ok(dp) = ObjectPath::try_from(dev.path.as_str()) {
                         if let Err(e) = conn.call_method(
                             Some(NM_BUS),
@@ -1346,15 +1471,18 @@ pub fn execute_action(state: &mut NetState, action: NetAction, fenced: bool) {
             }
             if let Some(ap) = state.aps.iter().find(|a| a.ssid == ssid) {
                 if let Some(dev) = state.devices.iter().find(|d| d.iface == ap.device) {
+                    let cp = ObjectPath::try_from(if ap.profile_path.is_empty() {
+                        "/"
+                    } else {
+                        ap.profile_path.as_str()
+                    });
+                    let dp = ObjectPath::try_from(dev.path.as_str());
+                    let ap_p = ObjectPath::try_from(ap.path.as_str());
+                    let (Ok(cp), Ok(dp), Ok(ap_p)) = (cp, dp, ap_p) else {
+                        state.error = "Can't connect to this network.".into();
+                        return;
+                    };
                     if let Ok(conn) = BlockingConn::system() {
-                        let cp = ObjectPath::try_from(if ap.profile_path.is_empty() {
-                            "/"
-                        } else {
-                            ap.profile_path.as_str()
-                        })
-                        .unwrap();
-                        let dp = ObjectPath::try_from(dev.path.as_str()).unwrap();
-                        let ap_p = ObjectPath::try_from(ap.path.as_str()).unwrap();
                         if let Err(e) = conn.call_method(
                             Some(NM_BUS),
                             NM_ROOT,
@@ -1427,16 +1555,22 @@ pub fn execute_action(state: &mut NetState, action: NetAction, fenced: bool) {
                                 settings.insert("802-11-wireless-security", wsec);
                             }
                         }
-                        let dp = ObjectPath::try_from(dev.path.as_str()).unwrap();
-                        let ap_p = ObjectPath::try_from(ap_path.as_str()).unwrap();
-                        if let Err(e) = conn.call_method(
-                            Some(NM_BUS),
-                            NM_ROOT,
-                            Some(NM_IFACE),
-                            "AddAndActivateConnection",
-                            &(settings, dp, ap_p),
+                        match (
+                            ObjectPath::try_from(dev.path.as_str()),
+                            ObjectPath::try_from(ap_path.as_str()),
                         ) {
-                            state.error = crate::state::humanize_error(&e.to_string());
+                            (Ok(dp), Ok(ap_p)) => {
+                                if let Err(e) = conn.call_method(
+                                    Some(NM_BUS),
+                                    NM_ROOT,
+                                    Some(NM_IFACE),
+                                    "AddAndActivateConnection",
+                                    &(settings, dp, ap_p),
+                                ) {
+                                    state.error = crate::state::humanize_error(&e.to_string());
+                                }
+                            }
+                            _ => state.error = "Can't connect to this network.".into(),
                         }
                         // Zeroize temporary plain string
                         if let Some(mut p) = plain {
@@ -1553,7 +1687,7 @@ pub fn execute_action(state: &mut NetState, action: NetAction, fenced: bool) {
             {
                 if let Ok(conn) = BlockingConn::system() {
                     if connect {
-                        let root = ObjectPath::try_from("/").unwrap();
+                        let root = ObjectPath::from_static_str_unchecked("/");
                         if let Ok(cp) = ObjectPath::try_from(v.path.as_str()) {
                             if let Err(e) = conn.call_method(
                                 Some(NM_BUS),
@@ -1715,6 +1849,99 @@ mod tests {
         assert_eq!(vkeys.len(), 1);
         assert_eq!(vkeys[0].key, "password");
         assert_eq!(vkeys[0].label, "Password");
+    }
+
+    #[test]
+    fn test_keyring_worker_runs_in_order_and_survives_panics() {
+        let w = KeyringWorker::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        for i in 0..5 {
+            let l = Arc::clone(&log);
+            w.spawn(move || l.lock().unwrap().push(i));
+        }
+        let boom = w.run(|| -> u32 { panic!("keyring job panicked") });
+        let ok = w.run(|| 42u32);
+        let wait = |rx: AsyncReceiver<Option<u32>>| {
+            // Poll the oneshot synchronously (the worker sends from its own thread)
+            for _ in 0..500 {
+                if let Ok(mut g) = rx.inner.lock() {
+                    if let Some(v) = g.value.take() {
+                        return v;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("keyring worker never answered");
+        };
+        assert_eq!(wait(boom), None);
+        assert_eq!(wait(ok), Some(42));
+        assert_eq!(*log.lock().unwrap(), vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn test_malformed_connection_dicts_never_panic() {
+        // Empty dict: Wi-Fi falls back to the PSK spec; VPN asks for "password".
+        let empty: HashMap<String, HashMap<String, OwnedValue>> = HashMap::new();
+        let k = extract_needed_keys(&empty, "802-11-wireless-security", &[]);
+        assert_eq!(k.len(), 1);
+        assert_eq!(k[0].key, "psk");
+        let v = extract_needed_keys(&empty, "vpn", &["x-vpn-message:hello".into(), String::new()]);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].key, "password");
+        assert!(extract_saveable_secrets(&empty).is_empty());
+        assert_eq!(map_ssid(&empty), None);
+
+        // Wrong value types everywhere: string flags, numeric key-mgmt, u32 ssid, garbage vpn data
+        let mut conn: HashMap<String, HashMap<String, OwnedValue>> = HashMap::new();
+        let mut wsec = HashMap::new();
+        wsec.insert("key-mgmt".into(), OwnedValue::from(7u32));
+        wsec.insert(
+            "psk-flags".into(),
+            OwnedValue::try_from(Value::from("not-a-number")).unwrap(),
+        );
+        wsec.insert("psk".into(), OwnedValue::from(5u32));
+        conn.insert("802-11-wireless-security".into(), wsec);
+        let mut wifi = HashMap::new();
+        wifi.insert("ssid".into(), OwnedValue::from(99u32));
+        conn.insert("802-11-wireless".into(), wifi);
+        let mut vpn = HashMap::new();
+        vpn.insert("data".into(), OwnedValue::from(1u32));
+        vpn.insert("secrets".into(), OwnedValue::try_from(Value::from("x")).unwrap());
+        conn.insert("vpn".into(), vpn);
+        // Unreadable flags read as 0 (system-owned) -> nothing for the agent to ask or save
+        assert!(extract_needed_keys(&conn, "802-11-wireless-security", &[]).is_empty());
+        assert!(extract_saveable_secrets(&conn).is_empty());
+        assert_eq!(map_ssid(&conn), None);
+        assert_eq!(map_u32(&conn, "802-11-wireless-security", "psk-flags"), 0);
+        // Unknown setting names still get a sane default spec
+        assert_eq!(extract_needed_keys(&conn, "no-such-setting", &[])[0].key, "psk");
+    }
+
+    #[test]
+    fn test_ssid_invalid_utf8_bytes_are_lossy_not_fatal() {
+        let mut conn: HashMap<String, HashMap<String, OwnedValue>> = HashMap::new();
+        let mut wifi = HashMap::new();
+        wifi.insert(
+            "ssid".into(),
+            OwnedValue::try_from(Value::from(vec![0x48u8, 0xff, 0xfe, 0x69])).unwrap(),
+        );
+        conn.insert("802-11-wireless".into(), wifi);
+        assert_eq!(map_ssid(&conn).as_deref(), Some("H\u{fffd}\u{fffd}i"));
+    }
+
+    #[test]
+    fn test_build_secret_reply_map_shapes() {
+        let mut vals = HashMap::new();
+        vals.insert("psk".to_string(), SecretString::from_string("Pass12345".into()));
+        let m = build_secret_reply_map("802-11-wireless-security", vals);
+        let inner = &m["802-11-wireless-security"];
+        assert_eq!(<&str>::try_from(&inner["psk"]).ok(), Some("Pass12345"));
+
+        let mut vvals = HashMap::new();
+        vvals.insert("password".to_string(), SecretString::from_string("vpn".into()));
+        let vm = build_secret_reply_map("vpn", vvals);
+        assert!(vm["vpn"].contains_key("secrets"));
+        assert!(build_secret_reply_map("vpn", HashMap::new())["vpn"].contains_key("secrets"));
     }
 
     #[test]

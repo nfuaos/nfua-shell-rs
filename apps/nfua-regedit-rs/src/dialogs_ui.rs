@@ -15,7 +15,10 @@ use nfua_common_rs::shm_surface::{
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::window_geom;
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_common_rs::xkb;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::RwLock;
 use std::time::Duration;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -44,6 +47,10 @@ pub struct DialogCtx<'a> {
     pub wm_icon: &'a [u32],
     pub on_parent_expose: &'a mut dyn FnMut(),
 }
+
+/// Number of this crate's own modal dialogs open right now (their loops block on the X socket, so
+/// a quit signal cannot reach them; the signal handler ends the process at once instead).
+pub static MODAL_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
 /// Helper that creates a centered, zero-flicker transient modal dialog window and cleans up on Drop.
 struct ModalWindow<'a> {
@@ -122,6 +129,7 @@ impl<'a> ModalWindow<'a> {
         }
         let mut surf = ShmSurface::new(ctx.conn);
         surf.ensure_size(ctx.conn, w, h);
+        MODAL_DEPTH.fetch_add(1, Ordering::SeqCst);
         Ok(Self {
             conn: ctx.conn,
             win: zfw.window,
@@ -145,6 +153,7 @@ impl<'a> ModalWindow<'a> {
 
 impl Drop for ModalWindow<'_> {
     fn drop(&mut self) {
+        MODAL_DEPTH.fetch_sub(1, Ordering::SeqCst);
         self.surf.release(self.conn);
         let _ = self.conn.free_gc(self.gc);
         let _ = self.conn.destroy_window(self.win);
@@ -342,18 +351,68 @@ fn draw_group_box(
     draw_txt(surf, text_eng, tx, y + asc, title, 11.5, scale, FontRole::UiRegular, pal.text);
 }
 
-/// Convert X11 KeyPress into a printable ASCII/Unicode char using `PhysicalKeys`.
-pub fn keysym_to_char(ks: u32) -> Option<char> {
-    if (0x20..=0x7e).contains(&ks) {
-        return char::from_u32(ks);
+/// The full keyboard map (every layout group, AltGr level) used to decode typed text.
+/// `PhysicalKeys` only knows the first layout group: typing with a second layout (Ukrainian)
+/// active would give Latin letters.
+static TEXT_KEYMAP: RwLock<Option<(xkb::CoreKeymap, u16)>> = RwLock::new(None);
+
+/// Read (or re-read after an XKB keymap change) the full keyboard map of `conn`.
+pub fn load_text_keymap(conn: &RustConnection) {
+    let map = xkb::CoreKeymap::from_connection(conn);
+    let l3 = xkb::level3_mask(conn, &map);
+    if let Ok(mut g) = TEXT_KEYMAP.write() {
+        *g = (!map.is_empty()).then_some((map, l3));
     }
-    if (0x0100_0000..=0x0110_ffff).contains(&ks) {
-        return char::from_u32(ks - 0x0100_0000);
+}
+
+/// The character one key press types (active layout group, Shift / Caps / AltGr levels), via
+/// `nfua_common_rs::xkb`; falls back to the first group when no full map was read.
+pub fn typed_char(pkeys: &PhysicalKeys, detail: u8, state: KeyButMask) -> Option<char> {
+    match TEXT_KEYMAP.read() {
+        Ok(g) => typed_char_with(g.as_ref(), pkeys, detail, state),
+        Err(_) => typed_char_with(None, pkeys, detail, state),
     }
-    None
+}
+
+fn typed_char_with(
+    map: Option<&(xkb::CoreKeymap, u16)>,
+    pkeys: &PhysicalKeys,
+    detail: u8,
+    state: KeyButMask,
+) -> Option<char> {
+    if let Some((map, l3)) = map {
+        return xkb::keysym_to_char(map.lookup_with_level3(detail, u16::from(state), *l3));
+    }
+    xkb::keysym_to_char(pkeys.shifted_keysym(detail, state.contains(KeyButMask::SHIFT)))
 }
 
 /// Handle common editing keys on a `TextInput` (returns `true` if modified/handled).
+/// Alt (Mod1) chords are commands (menu / dialog mnemonics), never text. AltGr is Mod5 and still types.
+pub fn is_alt_chord(state: KeyButMask) -> bool {
+    state.contains(KeyButMask::MOD1)
+}
+
+/// Find dialog mnemonics: Alt+K Keys, Alt+V Values, Alt+D Data, Alt+W Match whole string, Alt+N Find Next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindMnemonic {
+    Keys,
+    Values,
+    Data,
+    Whole,
+    FindNext,
+}
+
+pub fn find_mnemonic(base_ks: u32) -> Option<FindMnemonic> {
+    match base_ks | 0x20 {
+        0x6b => Some(FindMnemonic::Keys),
+        0x76 => Some(FindMnemonic::Values),
+        0x64 => Some(FindMnemonic::Data),
+        0x77 => Some(FindMnemonic::Whole),
+        0x6e => Some(FindMnemonic::FindNext),
+        _ => None,
+    }
+}
+
 pub fn handle_text_input_key(
     input: &mut TextInput,
     detail: u8,
@@ -363,6 +422,9 @@ pub fn handle_text_input_key(
     conn: &RustConnection,
     win: Window,
 ) -> bool {
+    if is_alt_chord(state) {
+        return false;
+    }
     let ctrl = state.contains(KeyButMask::CONTROL);
     let shift = state.contains(KeyButMask::SHIFT);
     let ks = pkeys.shifted_keysym(detail, shift);
@@ -424,7 +486,7 @@ pub fn handle_text_input_key(
             true
         }
         _ => {
-            if let Some(ch) = keysym_to_char(ks) {
+            if let Some(ch) = typed_char(pkeys, detail, state) {
                 let mut buf = [0u8; 4];
                 input.insert_str(ch.encode_utf8(&mut buf));
                 true
@@ -955,7 +1017,7 @@ pub fn show_edit_value_dialog(
                         .unwrap_or(line.len());
                     let cx = data_rect.0 + pad + text.measure_width(&line[..b], 12.0, scale, FontRole::UiRegular);
                     modal.surf.fill_rect(
-                        cx.clamp(data_rect.0 + pad, data_rect.0 + data_rect.2 - pad),
+                        cx.clamp(data_rect.0 + pad, (data_rect.0 + data_rect.2 - pad).max(data_rect.0 + pad)),
                         ly,
                         px1,
                         lh,
@@ -1455,7 +1517,7 @@ fn handle_multi_key(
             true
         }
         _ => {
-            if let Some(ch) = keysym_to_char(ks) {
+            if let Some(ch) = typed_char(pkeys, detail, state) {
                 let b = char_byte(&lines[*row], *col);
                 let mut buf = [0u8; 4];
                 lines[*row].insert_str(b, ch.encode_utf8(&mut buf));
@@ -1658,6 +1720,30 @@ pub fn show_find_dialog(ctx: &mut DialogCtx<'_>, initial: &FindOptions) -> Optio
                             whole,
                         });
                     }
+                    continue;
+                }
+                if is_alt_chord(k.state) {
+                    match find_mnemonic(ctx.pkeys.group0_keysym(k.detail)) {
+                        Some(FindMnemonic::Keys) => keys = !keys,
+                        Some(FindMnemonic::Values) => values = !values,
+                        Some(FindMnemonic::Data) => data = !data,
+                        Some(FindMnemonic::Whole) => whole = !whole,
+                        Some(FindMnemonic::FindNext) => {
+                            if !what.text.trim().is_empty() && (keys || values || data) {
+                                return Some(FindOptions {
+                                    text: what.text.trim().to_string(),
+                                    keys,
+                                    values,
+                                    data,
+                                    whole,
+                                });
+                            }
+                            continue;
+                        }
+                        None => continue,
+                    }
+                    paint(&mut modal, ctx.text, ctx.pal, &what, keys, values, data, whole, hovered_btn);
+                    modal.present();
                     continue;
                 }
                 if handle_text_input_key(
@@ -2281,5 +2367,46 @@ pub fn show_import_preview_dialog(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod qa_tests {
+    use super::*;
+
+    #[test]
+    fn alt_chords_never_type_into_text_fields() {
+        // Manual QA 2026-12-03: Alt+M in the Find dialog typed "m" ("general" became "generalm").
+        assert!(is_alt_chord(KeyButMask::MOD1));
+        assert!(is_alt_chord(KeyButMask::MOD1 | KeyButMask::SHIFT));
+        assert!(!is_alt_chord(KeyButMask::SHIFT));
+        assert!(!is_alt_chord(KeyButMask::MOD5), "AltGr still types");
+        assert!(!is_alt_chord(KeyButMask::from(0u16)));
+    }
+
+    #[test]
+    fn text_fields_type_in_the_active_layout_group() {
+        // Keycode 42 = the `g` key of a `us,ua` keymap: g G Cyrillic_ghe Cyrillic_GHE.
+        let map = (xkb::CoreKeymap::from_parts(42, 4, vec![0x67, 0x47, 0x06c7, 0x06e7]), xkb::DEFAULT_LEVEL3_MASK);
+        let pk = PhysicalKeys::default();
+        let st = |bits: u16| KeyButMask::from(bits);
+        assert_eq!(typed_char_with(Some(&map), &pk, 42, st(0)), Some('g'));
+        assert_eq!(typed_char_with(Some(&map), &pk, 42, st(1)), Some('G'));
+        assert_eq!(typed_char_with(Some(&map), &pk, 42, st(1 << 13)), Some('г'));
+        assert_eq!(typed_char_with(Some(&map), &pk, 42, st((1 << 13) | 1)), Some('Г'));
+        // Unknown keys and no map at all never panic or type junk.
+        assert_eq!(typed_char_with(Some(&map), &pk, 9, st(0)), None);
+        assert_eq!(typed_char_with(Some(&map), &pk, 255, st(0xffff)), None);
+        assert_eq!(typed_char_with(None, &pk, 42, st(0)), None);
+    }
+
+    #[test]
+    fn find_dialog_access_keys() {
+        assert_eq!(find_mnemonic('k' as u32), Some(FindMnemonic::Keys));
+        assert_eq!(find_mnemonic('V' as u32), Some(FindMnemonic::Values));
+        assert_eq!(find_mnemonic('d' as u32), Some(FindMnemonic::Data));
+        assert_eq!(find_mnemonic('w' as u32), Some(FindMnemonic::Whole));
+        assert_eq!(find_mnemonic('n' as u32), Some(FindMnemonic::FindNext));
+        assert_eq!(find_mnemonic('m' as u32), None);
     }
 }

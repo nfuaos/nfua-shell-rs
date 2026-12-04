@@ -273,21 +273,6 @@ pub fn draw_text_clipped_vcenter(
     let baseline = y + (h + ascent - descent) / 2;
     let bw = surf.width();
     let bh = surf.height();
-    let layout = text.layout_line(s, logical_px, scale, role);
-    let buf = surf.pixels_mut();
-    let (cr, cg, cb) = rgb;
-
-    for g in &layout.glyphs {
-        let gx0 = x + g.x_phys + g.left_phys;
-        if gx0 >= clip.x1() {
-            break;
-        }
-        if gx0 + g.width_phys as i32 <= clip.x {
-            continue;
-        }
-        // Use draw_line_bgra when fully vertically inside clip; otherwise clipped pixel loop
-        let _ = (bw, bh, cr, cg, cb, buf.len());
-    }
 
     // Fast path when vertically unclipped
     if y >= clip.y && y + h <= clip.y1() && x >= clip.x {
@@ -307,44 +292,59 @@ pub fn draw_text_clipped_vcenter(
         return;
     }
 
-    // General clipped path (handles scroll clipping on top/bottom/left/right)
-    let tmp_h = h.max(1) as u32;
-    let tmp_w = (layout.width_phys + 8).max(1) as u32;
+    // General clipped path (handles scroll clipping on top/bottom/left/right).
+    // The glyphs are drawn into a scratch strip that starts as a copy of the real
+    // background, so anti-aliased edge pixels blend against the same colour as on
+    // the fast path (a zeroed strip blended them against black: dark halos that
+    // made partly scrolled rows look bold on light backgrounds).
+    let layout_w = text.layout_line(s, logical_px, scale, role).width_phys;
+    let tmp_h = h.max(1);
+    let tmp_w = (layout_w + 8).max(1);
+    let stride = bw as usize;
+    let in_dst = |dx: i32, dy: i32| dx >= 0 && dx < bw as i32 && dy >= 0 && dy < bh as i32;
     let mut tmp = vec![0u8; (tmp_w * tmp_h * 4) as usize];
+    {
+        let dst = surf.pixels();
+        for row in 0..tmp_h {
+            for col in 0..tmp_w {
+                let (dx, dy) = (x + col, y + row);
+                if !in_dst(dx, dy) {
+                    continue;
+                }
+                let soff = (row as usize * tmp_w as usize + col as usize) * 4;
+                let doff = (dy as usize * stride + dx as usize) * 4;
+                tmp[soff..soff + 4].copy_from_slice(&dst[doff..doff + 4]);
+            }
+        }
+    }
     let local_base = (h + ascent - descent) / 2;
     text.draw_line_bgra(
         &mut tmp,
-        tmp_w,
-        tmp_h,
+        tmp_w as u32,
+        tmp_h as u32,
         0,
         local_base,
-        tmp_w as i32,
+        tmp_w,
         s,
         logical_px,
         scale,
         role,
         rgb,
     );
-    let stride = bw as usize;
     let dst = surf.pixels_mut();
-    for row in 0..tmp_h as i32 {
+    for row in 0..tmp_h {
         let dy = y + row;
-        if dy < clip.y || dy >= clip.y1() || dy < 0 || dy >= bh as i32 {
+        if dy < clip.y || dy >= clip.y1() {
             continue;
         }
-        for col in 0..tmp_w as i32 {
+        for col in 0..tmp_w {
             let dx = x + col;
-            if dx < clip.x || dx >= clip.x1() || dx < 0 || dx >= bw as i32 {
+            if dx < clip.x || dx >= clip.x1() || !in_dst(dx, dy) {
                 continue;
             }
             let soff = (row as usize * tmp_w as usize + col as usize) * 4;
-            if tmp[soff + 3] == 0 {
-                continue;
-            }
             let doff = (dy as usize * stride + dx as usize) * 4;
-            dst[doff] = tmp[soff];
-            dst[doff + 1] = tmp[soff + 1];
-            dst[doff + 2] = tmp[soff + 2];
+            dst[doff..doff + 3].copy_from_slice(&tmp[soff..soff + 3]);
             dst[doff + 3] = 255;
         }
     }
@@ -534,5 +534,52 @@ mod tests {
         assert!((nice_max(105.0, 100.0) - 120.0).abs() < 1e-6);
         assert!((nice_max(28.0 * 1024.0 * 1024.0, 100.0) - 30.0 * 1_000_000.0).abs() < 1e-3);
         assert!((nice_max(1.01, 1.0) - 1.2).abs() < 1e-6);
+    }
+
+    /// Text clipped at the top / bottom of a table (a partly scrolled row) must look
+    /// exactly like the same text drawn unclipped: no dark anti-aliasing halo from a
+    /// black scratch buffer (light theme rows used to look bold).
+    #[test]
+    fn test_clipped_text_blends_against_real_background() {
+        use nfua_common_rs::text::TextMode;
+        let Some(mut text) = TextEngine::new(None) else {
+            return; // no fonts on this machine: nothing to compare
+        };
+        text.set_mode(TextMode::Smooth);
+        let (w, h) = (400i32, 40i32);
+        let white = (255u8, 255u8, 255u8);
+        let ink = (0u8, 0u8, 0u8);
+        let s = "2.1.330 719783 24,866";
+
+        let mut full = ShmSurface::new_offscreen(w as u32, h as u32);
+        full.fill_rect(0, 0, w, h, white);
+        let all = ClipRect { x: 0, y: 0, w, h };
+        draw_text_clipped_vcenter(&mut full, &mut text, 4, 2, 36, all, s, 12.0, 2.0, FontRole::UiRegular, ink);
+
+        // Same text, but the row's bottom 6 px fall outside the clip -> general path.
+        let mut part = ShmSurface::new_offscreen(w as u32, h as u32);
+        part.fill_rect(0, 0, w, h, white);
+        let clip = ClipRect { x: 0, y: 0, w, h: 32 };
+        draw_text_clipped_vcenter(&mut part, &mut text, 4, 2, 36, clip, s, 12.0, 2.0, FontRole::UiRegular, ink);
+
+        let (a, b) = (full.pixels(), part.pixels());
+        let mut grey = 0usize;
+        for yy in 0..32usize {
+            for xx in 0..w as usize {
+                let o = (yy * w as usize + xx) * 4;
+                assert_eq!(&a[o..o + 3], &b[o..o + 3], "pixel ({xx},{yy}) differs between clipped and unclipped text");
+                if a[o] != 0 && a[o] != 255 {
+                    grey += 1;
+                }
+            }
+        }
+        assert!(grey > 0, "smooth mode should produce anti-aliased edge pixels");
+        // Below the clip the background is untouched.
+        for yy in 32..h as usize {
+            for xx in 0..w as usize {
+                let o = (yy * w as usize + xx) * 4;
+                assert_eq!(&b[o..o + 3], &[255, 255, 255]);
+            }
+        }
     }
 }

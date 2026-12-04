@@ -267,10 +267,13 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// What a new window gets, given what works here.
-    fn pick(choice: Choice, glx: bool, present: bool) -> Self {
+    /// What a new window gets, given what works here. `copy_first` (see
+    /// [`crate::config::WmConfig::prefers_copy`]) turns `auto` into plain copies for windows that
+    /// flicker under Present on this driver.
+    fn pick(choice: Choice, glx: bool, present: bool, copy_first: bool) -> Self {
         match choice {
             Choice::Glx if glx => Self::Glx,
+            Choice::Auto if copy_first => Self::Copy,
             Choice::Auto | Choice::Present if present => Self::Present,
             _ => Self::Copy,
         }
@@ -364,21 +367,26 @@ impl Engine {
 
     /// Redirect `win`. `inner` is the client area inside `frame`, `counter` the followed frame counter as
     /// `(extended, value)`. The client counts as not embedding until [`Redirect::set_embedded`].
+    /// `copy_first` asks `auto` for plain copies (see [`Backend::pick`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn engage(
         &mut self, x: &Ewmh, win: Window, frame: Window, inner: Rect, counter: Option<(bool, i64)>, now: Instant,
+        copy_first: bool,
     ) -> Option<Redirect> {
         if !self.composite {
             return None;
         }
-        self.manual(x, win, frame, inner, counter, now).or_else(|| {
+        self.manual(x, win, frame, inner, counter, now, copy_first).or_else(|| {
             let how = Update::AUTOMATIC;
             composite::redirect_window(&x.conn, win, how).ok()?.check().ok()?;
             Some(Redirect { win, mode: Mode::Automatic, size: (inner.w, inner.h), manual: None })
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn manual(
         &mut self, x: &Ewmh, win: Window, frame: Window, inner: Rect, counter: Option<(bool, i64)>, now: Instant,
+        copy_first: bool,
     ) -> Option<Redirect> {
         if !self.damage {
             return None;
@@ -394,11 +402,17 @@ impl Engine {
         };
         // Starting OpenGL takes a moment: before the window is touched.
         let presenter = self.presenter();
-        let backend = Backend::pick(self.choice, presenter.is_some(), self.present);
+        let backend = Backend::pick(self.choice, presenter.is_some(), self.present, copy_first);
         // Refused when another client already redirects this window itself.
         composite::redirect_window(c, win, Update::MANUAL).ok()?.check().ok()?;
+        let ids = (|| Some((c.generate_id().ok()?, c.generate_id().ok()?, c.generate_id().ok()?)))();
+        let Some((back, gc, damage)) = ids else {
+            let _ = composite::unredirect_window(c, win, Update::MANUAL);
+            return None;
+        };
+        // Created on the way, so a failure further down can give it back.
+        let made_colormap = std::cell::Cell::new(None);
         let parts = || -> Result<Manual, Box<dyn std::error::Error>> {
-            let (back, gc, damage) = (c.generate_id()?, c.generate_id()?, c.generate_id()?);
             // No background and kept contents: a resize never blanks what is on the screen.
             // The target sits below the client. A manually redirected window does not clip what is
             // behind it, and the frame's own background never shows through on exposure.
@@ -413,6 +427,7 @@ impl Engine {
                 // Another visual than the parent's needs both of its own.
                 let map = c.generate_id()?;
                 c.create_colormap(ColormapAlloc::NONE, map, x.root, visual)?;
+                made_colormap.set(Some(map));
                 aux = aux.colormap(map).border_pixel(0);
                 Some(map)
             };
@@ -451,6 +466,14 @@ impl Engine {
                 Some(r)
             }
             Err(_) => {
+                // Whatever got created goes again (the server reports and drops the names it never saw);
+                // otherwise a client that vanished at the wrong moment leaves them until the WM exits.
+                let _ = damage::destroy(c, damage);
+                let _ = c.free_gc(gc);
+                let _ = c.destroy_window(back);
+                if let Some(map) = made_colormap.get() {
+                    let _ = c.free_colormap(map);
+                }
                 let _ = composite::unredirect_window(c, win, Update::MANUAL);
                 None
             }
@@ -1184,11 +1207,16 @@ mod tests {
     #[test]
     fn the_backend_falls_back_to_plain_copies() {
         use Choice::*;
-        let pick = |choice| [(true, true), (false, true), (false, false)].map(|(g, p)| Backend::pick(choice, g, p).name());
+        let pick = |choice| [(true, true), (false, true), (false, false)].map(|(g, p)| Backend::pick(choice, g, p, false).name());
         assert_eq!(pick(Auto), ["present", "present", "copy"], "OpenGL only on request");
         assert_eq!(pick(Glx), ["glx", "copy", "copy"]);
         assert_eq!(pick(Copy), ["copy"; 3]);
         assert_eq!(pick(Present), ["present", "present", "copy"]);
+        // A window that flickers under Present on this driver: `auto` copies, explicit choices stay.
+        let first = |choice| [(true, true), (false, true), (false, false)].map(|(g, p)| Backend::pick(choice, g, p, true).name());
+        assert_eq!(first(Auto), ["copy"; 3]);
+        assert_eq!(first(Glx), ["glx", "copy", "copy"]);
+        assert_eq!(first(Present), ["present", "present", "copy"]);
         assert_eq!(redirect(true).backend(), Some(Backend::Present));
         assert_eq!(redirect(false).backend(), Some(Backend::Copy));
     }

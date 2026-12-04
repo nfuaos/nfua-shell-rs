@@ -601,15 +601,71 @@ impl Runner {
                 Ok(())
             });
         }
-        match cmd.output() {
-            Ok(out) => (
-                out.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ),
+        match cmd.spawn() {
+            Ok(child) => wait_with_timeout(child, RUN_TIMEOUT),
             Err(e) => (-1, String::new(), e.to_string()),
         }
     }
+}
+
+/// Same limit as the original's `run(timeout=15)`: a stuck `systemctl` or quit command must
+/// never freeze the window or the CLI.
+const RUN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Collect a child's output, killing its whole session (it is a `setsid` leader, so its
+/// process group id is its own pid) once `limit` passes. The child is always reaped.
+fn wait_with_timeout(mut child: std::process::Child, limit: Duration) -> (i32, String, String) {
+    use std::io::Read;
+    use std::sync::mpsc;
+    fn drain<R: Read + Send + 'static>(r: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        if let Some(mut r) = r {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = r.read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+        }
+        rx
+    }
+    let out_rx = drain(child.stdout.take());
+    let err_rx = drain(child.stderr.take());
+    let deadline = Instant::now() + limit;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() >= deadline => {
+                timed_out = true;
+                let pid = child.id() as libc::pid_t;
+                if pid > 0 {
+                    // SAFETY: signals only our own child's process group (pgid == its pid).
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
+            Err(_) => break child.wait().ok(),
+        }
+    };
+    // A daemon the command forked may keep the pipes open and EOF would never come: give the
+    // readers only a short grace after the command itself has ended.
+    let grace = Instant::now() + Duration::from_millis(1000);
+    let take = |rx: &mpsc::Receiver<Vec<u8>>| -> String {
+        let left = grace.saturating_duration_since(Instant::now());
+        rx.recv_timeout(left)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    };
+    let out = take(&out_rx);
+    let err = take(&err_rx);
+    if timed_out {
+        return (-1, out, "timed out".into());
+    }
+    (status.and_then(|s| s.code()).unwrap_or(-1), out, err)
 }
 
 // ---------------------------------------------------------------------------
@@ -1215,7 +1271,7 @@ impl Engine {
                     match_alt: Vec::new(),
                     match_prefix: Vec::new(),
                     stop_units: Vec::new(),
-                    off_means: "This entry is not started at login.".into(),
+                    off_means: "It is no longer started when you sign in.".into(),
                     confirm: None,
                     warn: None,
                     warn_on: None,
@@ -1286,7 +1342,7 @@ impl Engine {
                     match_alt: Vec::new(),
                     match_prefix: Vec::new(),
                     stop_units: Vec::new(),
-                    off_means: "This entry is not started at login.".into(),
+                    off_means: "It is no longer started when you sign in.".into(),
                     confirm: None,
                     warn: None,
                     warn_on: None,
@@ -2502,5 +2558,49 @@ impl Engine {
             let _ = libconfig::atomic_write_json(&self.p.costs_file, obj);
         }
         data
+    }
+}
+
+#[cfg(test)]
+mod run_timeout_tests {
+    use super::*;
+
+    fn sh(script: &str) -> std::process::Child {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: same `setsid` as `Runner::run`, so the timeout kills the whole group.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        cmd.spawn().unwrap()
+    }
+
+    #[test]
+    fn output_and_exit_code_are_collected() {
+        let (rc, out, err) = wait_with_timeout(sh("echo hi; echo oops >&2; exit 3"), Duration::from_secs(5));
+        assert_eq!((rc, out.as_str(), err.as_str()), (3, "hi\n", "oops\n"));
+    }
+
+    #[test]
+    fn hung_command_is_killed_and_reaped() {
+        let t0 = Instant::now();
+        let (rc, _, err) = wait_with_timeout(sh("sleep 30"), Duration::from_millis(200));
+        assert_eq!((rc, err.as_str()), (-1, "timed out"));
+        assert!(t0.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn forked_daemon_holding_the_pipe_does_not_block() {
+        let t0 = Instant::now();
+        // The background `sleep` keeps stdout open after the shell itself exits.
+        let (rc, _, _) = wait_with_timeout(sh("sleep 3 & exit 0"), Duration::from_secs(10));
+        assert_eq!(rc, 0);
+        assert!(t0.elapsed() < Duration::from_millis(2500), "{:?}", t0.elapsed());
     }
 }

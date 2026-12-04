@@ -770,6 +770,15 @@ impl TarStream {
         }
     }
 
+    /// Read what is left and let the decompressor check its own checksum: TAR has none for the
+    /// data, so a damaged `.tar.gz` would otherwise give damaged files without a word.
+    fn rest_is_sound(&mut self) -> bool {
+        match self {
+            Self::Plain(_) => true,
+            Self::Packed(r, _) => io::copy(r, &mut io::sink()).is_ok() && self.finished_well(),
+        }
+    }
+
     /// The decompressor is done: did it like the file?
     fn finished_well(&mut self) -> bool {
         match self {
@@ -999,14 +1008,14 @@ fn read_tar(path: &Path) -> Result<ArchiveIndex, String> {
 // 7z and RAR listing
 // ---------------------------------------------------------------------------
 
-fn tool(bin: &Path) -> Command {
+pub(crate) fn tool(bin: &Path) -> Command {
     let mut c = Command::new(bin);
     // Names come and go as UTF-8 whatever the session's language is.
     c.env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).stderr(Stdio::null());
     c
 }
 
-fn find_7z() -> Result<PathBuf, String> {
+pub(crate) fn find_7z() -> Result<PathBuf, String> {
     fs_ops::find_nfua_binary(&["7z", "7zz", "7za"]).ok_or_else(|| "This archive needs '7z', which is not installed.".into())
 }
 
@@ -1346,7 +1355,7 @@ fn extract_tar(archive: &Path, wanted: &Wanted, tree: &mut OutTree) -> Result<()
         }
         nth += 1;
     }
-    Ok(())
+    if tar.src.rest_is_sound() { Ok(()) } else { Err(tar_damaged(())) }
 }
 
 fn extract_7z(archive: &Path, wanted: &Wanted, tree: &mut OutTree) -> Result<(), String> {
@@ -1512,13 +1521,13 @@ pub fn extract_members(
 // Staging: previews and the clipboard
 // ---------------------------------------------------------------------------
 
-fn unique_name(tag: &str) -> String {
+pub(crate) fn unique_name(tag: &str) -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     format!("{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
 }
 
 /// Create `dir` for this user alone. Refuses a link or somebody else's folder.
-fn private_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn private_dir(dir: &Path) -> Result<(), String> {
     if let Some(up) = dir.parent() {
         fs::create_dir_all(up).map_err(|e| format!("{}: {e}", up.display()))?;
     }
@@ -1536,7 +1545,7 @@ fn test_stage() -> PathBuf {
 }
 
 /// The session's private folder for `need` more bytes: in memory when small, else on the disk.
-fn stage_root(need: u64) -> Result<PathBuf, String> {
+pub(crate) fn stage_root(need: u64) -> Result<PathBuf, String> {
     static PRUNED: OnceLock<()> = OnceLock::new();
     let (run, cache) = if cfg!(test) {
         (test_stage().join("run"), test_stage().join("cache"))
@@ -1629,6 +1638,20 @@ pub enum ArchiveTask {
     /// Put the selection on the clipboard.
     Copy,
     ExtractTo(PathBuf),
+    /// Copy these files into the folder `inner_dir`, each under the name at the same position in
+    /// `names`; `cut` moves the originals to the Recycle Bin after.
+    Add { inner_dir: String, sources: Vec<PathBuf>, names: Vec<String>, cut: bool },
+    /// Remove the members.
+    Delete,
+    /// A new empty folder in `inner_dir`.
+    NewFolder(String),
+}
+
+impl ArchiveTask {
+    /// Changes the archive itself.
+    pub fn writes(&self) -> bool {
+        matches!(self, Self::Add { .. } | Self::Delete | Self::NewFolder(_))
+    }
 }
 
 pub struct ArchiveJob {
@@ -1646,8 +1669,18 @@ impl ArchiveJob {
             ArchiveTask::ExtractTo(d) => d.clone(),
             ArchiveTask::Open => PathBuf::from("a temporary folder"),
             ArchiveTask::Copy => PathBuf::from("the clipboard"),
+            _ => archive.clone(),
         };
-        let handle = Arc::new(FileJobHandle::new(JobKind::Extract, &[archive.clone()], &dest));
+        let kind = match &task {
+            ArchiveTask::Add { .. } | ArchiveTask::NewFolder(_) => JobKind::CompressZip,
+            ArchiveTask::Delete => JobKind::Delete,
+            _ => JobKind::Extract,
+        };
+        let shown = match &task {
+            ArchiveTask::Add { sources, .. } => sources.clone(),
+            _ => vec![archive.clone()],
+        };
+        let handle = Arc::new(FileJobHandle::new(kind, &shown, &dest));
         let result = Arc::new(Mutex::new(None));
         let (h, r, t, a, m) = (handle.clone(), result.clone(), task.clone(), archive.clone(), members.clone());
         std::thread::spawn(move || {
@@ -1659,6 +1692,15 @@ impl ArchiveJob {
                     .map(|p| Extracted { top: vec![p], files: 1, skipped: 0 }),
                 ArchiveTask::Copy => extract_for_clipboard(&a, &m, &h),
                 ArchiveTask::ExtractTo(dest) => extract_members(&a, &m, dest, false, &h),
+                ArchiveTask::Add { inner_dir, sources, names, .. } => {
+                    let items: Vec<(PathBuf, String)> = sources.iter().cloned().zip(names.iter().cloned()).collect();
+                    crate::archive_write::add_to_archive(&a, inner_dir, &items, &h).map(changed)
+                }
+                ArchiveTask::Delete => crate::archive_write::delete_from_archive(&a, &m, &h)
+                    .map(|n| Extracted { top: Vec::new(), files: n, skipped: 0 }),
+                ArchiveTask::NewFolder(inner_dir) => {
+                    crate::archive_write::new_folder_in_archive(&a, inner_dir, &h).map(|n| changed(vec![n]))
+                }
             };
             if let Ok(mut slot) = r.lock() {
                 *slot = Some(res);
@@ -1688,6 +1730,11 @@ impl ArchiveJob {
         }
         true
     }
+}
+
+/// The members a change produced, as `top` (paths relative to the archive).
+fn changed(members: Vec<String>) -> Extracted {
+    Extracted { files: members.len(), top: members.into_iter().map(PathBuf::from).collect(), skipped: 0 }
 }
 
 /// Sorted content of a folder inside an archive. `None`: still being read.

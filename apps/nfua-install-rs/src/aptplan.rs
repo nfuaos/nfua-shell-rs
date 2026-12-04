@@ -125,11 +125,12 @@ pub fn critical_packages<'a, I: IntoIterator<Item = &'a str>>(names: I) -> Vec<S
 
 /// True when running inside an automation / agent session (fail-closed read-only gate).
 pub fn is_automation_session() -> bool {
-    for (k, v) in env::vars() {
+    // `vars_os`: `env::vars()` panics on a non-UTF-8 name or value, and this is the safety gate.
+    for (k, v) in env::vars_os() {
         if v.is_empty() {
             continue;
         }
-        let up = k.to_ascii_uppercase();
+        let up = k.to_string_lossy().to_ascii_uppercase();
         if up.starts_with("CLAUDE")
             || up == "NFUA_AUTOMATION"
             || up == "NFUA_TEST_NO_ROOT"

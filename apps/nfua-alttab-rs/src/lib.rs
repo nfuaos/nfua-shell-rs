@@ -18,6 +18,7 @@ mod layout;
 mod rawkeys;
 mod render;
 mod windows;
+mod xtext;
 
 use crate::grab::{any_key_down, ActiveKeyboardGrab, PassiveGrabs, MOD_ALT, MOD_CTRL, MOD_SHIFT};
 use crate::layout::{
@@ -45,6 +46,7 @@ use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_common_rs::xkb::{self, CoreKeymap};
 use serde_json::{json, Map, Value};
 use std::env;
 use std::fs;
@@ -463,6 +465,9 @@ struct TaskViewState {
     mode: ThemeMode,
     desk_bg: (u8, u8, u8),
     pending_thumbs: Vec<Window>,
+    /// Last pointer position over the overlay (physical px), so a relayout can re-hit-test the
+    /// hover instead of keeping a stale (or out-of-range) tile index.
+    last_ptr: Option<(i32, i32)>,
 }
 
 /// Build the right-click context menu for any Task View window card (1:1 `taskview.py` parity):
@@ -508,123 +513,32 @@ pub fn build_tv_desktop_menu(desk_count: usize) -> Vec<MenuItem> {
     items
 }
 
-fn tv_keysym_to_char(sym: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&sym) {
-        return char::from_u32(sym);
-    }
-    if (0x0100_0000..=0x0110_ffff).contains(&sym) {
-        return char::from_u32(sym - 0x0100_0000);
-    }
-    // Ukrainian / Cyrillic legacy X11 keysyms
-    let c = match sym {
-        0x06a4 => 'є',
-        0x06b4 => 'Є',
-        0x06a6 => 'і',
-        0x06b6 => 'І',
-        0x06a7 => 'ї',
-        0x06b7 => 'Ї',
-        0x06ad => 'ґ',
-        0x06bd => 'Ґ',
-        0x06c0 => 'ю',
-        0x06c1 => 'а',
-        0x06c2 => 'б',
-        0x06c3 => 'ц',
-        0x06c4 => 'д',
-        0x06c5 => 'е',
-        0x06c6 => 'ф',
-        0x06c7 => 'г',
-        0x06c8 => 'х',
-        0x06c9 => 'и',
-        0x06ca => 'й',
-        0x06cb => 'к',
-        0x06cc => 'л',
-        0x06cd => 'м',
-        0x06ce => 'н',
-        0x06cf => 'о',
-        0x06d0 => 'п',
-        0x06d1 => 'я',
-        0x06d2 => 'р',
-        0x06d3 => 'с',
-        0x06d4 => 'т',
-        0x06d5 => 'у',
-        0x06d6 => 'ж',
-        0x06d7 => 'в',
-        0x06d8 => 'ь',
-        0x06d9 => 'ы',
-        0x06da => 'з',
-        0x06db => 'ш',
-        0x06dc => 'э',
-        0x06dd => 'щ',
-        0x06de => 'ч',
-        0x06df => 'ъ',
-        0x06e0 => 'Ю',
-        0x06e1 => 'А',
-        0x06e2 => 'Б',
-        0x06e3 => 'Ц',
-        0x06e4 => 'Д',
-        0x06e5 => 'Е',
-        0x06e6 => 'Ф',
-        0x06e7 => 'Г',
-        0x06e8 => 'Х',
-        0x06e9 => 'И',
-        0x06ea => 'Й',
-        0x06eb => 'К',
-        0x06ec => 'Л',
-        0x06ed => 'М',
-        0x06ee => 'Н',
-        0x06ef => 'О',
-        0x06f0 => 'П',
-        0x06f1 => 'Я',
-        0x06f2 => 'Р',
-        0x06f3 => 'С',
-        0x06f4 => 'Т',
-        0x06f5 => 'У',
-        0x06f6 => 'Ж',
-        0x06f7 => 'В',
-        0x06f8 => 'Ь',
-        0x06f9 => 'Ы',
-        0x06fa => 'З',
-        0x06fb => 'Ш',
-        0x06fc => 'Э',
-        0x06fd => 'Щ',
-        0x06fe => 'Ч',
-        0x06ff => 'Ъ',
-        _ => return None,
-    };
-    Some(c)
+/// Lazily loaded layout-aware keymap for the Task View inline rename field (shared
+/// `nfua_common_rs::xkb` rules: XKB group, AltGr levels 3/4, Caps Lock on letters only).
+/// Dropped on every keymap change and reloaded on the next typed character.
+#[derive(Default)]
+struct TvKeymap {
+    map: Option<(CoreKeymap, u16)>,
 }
 
-fn decode_tv_char(conn: &RustConnection, kc: u8, state: KeyButMask) -> Option<char> {
-    let min_kc = conn.setup().min_keycode;
-    if kc < min_kc {
-        return None;
+impl TvKeymap {
+    fn invalidate(&mut self) {
+        self.map = None;
     }
-    let rep = conn.get_keyboard_mapping(kc, 1).ok()?.reply().ok()?;
-    let per = rep.keysyms_per_keycode as usize;
-    if per == 0 || rep.keysyms.is_empty() {
-        return None;
+
+    fn decode(&mut self, conn: &RustConnection, kc: u8, state: KeyButMask) -> Option<char> {
+        let (map, l3) = self.map.get_or_insert_with(|| {
+            let map = CoreKeymap::from_connection(conn);
+            let l3 = xkb::level3_mask(conn, &map);
+            (map, l3)
+        });
+        decode_tv_char(map, *l3, kc, u16::from(state))
     }
-    let shift = state.contains(KeyButMask::SHIFT);
-    let caps = state.contains(KeyButMask::LOCK);
-    let group = ((u16::from(state) >> 13) & 3) as usize;
-    let base_col = if group * 2 < per && rep.keysyms.get(group * 2).copied().unwrap_or(0) != 0 {
-        group * 2
-    } else {
-        0
-    };
-    let mut sym = rep.keysyms.get(base_col).copied().unwrap_or(0);
-    if shift {
-        let shifted = rep.keysyms.get(base_col + 1).copied().unwrap_or(0);
-        if shifted != 0 {
-            sym = shifted;
-        }
-    }
-    let ch = tv_keysym_to_char(sym)?;
-    if caps && !shift && ch.is_alphabetic() {
-        ch.to_uppercase().next().or(Some(ch))
-    } else {
-        Some(ch)
-    }
+}
+
+/// Printable character typed by `kc` under `state`, or `None` for function / control keys.
+fn decode_tv_char(map: &CoreKeymap, level3_mask: u16, kc: u8, state: u16) -> Option<char> {
+    xkb::keysym_to_char(map.lookup_with_level3(kc, state, level3_mask)).filter(|c| !c.is_control())
 }
 
 enum SessionKind {
@@ -640,6 +554,9 @@ struct ActiveSession<'a> {
     grab_retry_at: Option<Instant>,
     /// Whether Task View state file (`nfua-alttab-taskview.state`) is owned by this session.
     write_tv_state: bool,
+    /// X input focus before the popup took it; handed back on close so a cancelled Task View or
+    /// sticky Alt+Tab never leaves the desktop without a focused window.
+    prev_focus: Window,
 }
 
 impl ActiveSession<'_> {
@@ -730,6 +647,17 @@ fn tv_hit_test(tv: &TaskViewState, px: i32, py: i32, scale: f32) -> Option<TvHov
     None
 }
 
+/// Re-hit-test the hover after a relayout from a pointer position in root coordinates (the
+/// popup may have moved / shrunk, so window-relative event coords are stale). Returns whether
+/// the hover changed.
+fn alttab_rehover(s: &mut AltTabState, root_x: i32, root_y: i32, scale: f32) -> bool {
+    let (nh, nhc) = alttab_hit_test(s, root_x - s.origin_x, root_y - s.origin_y, scale);
+    let changed = (nh, nhc) != (s.hover, s.hover_close);
+    s.hover = nh;
+    s.hover_close = nhc;
+    changed
+}
+
 fn alttab_hit_test(s: &AltTabState, px: i32, py: i32, scale: f32) -> (Option<usize>, bool) {
     let lx = ((px as f32) / scale).floor() as i32;
     let ly = ((py as f32) / scale).floor() as i32;
@@ -778,6 +706,9 @@ fn rebuild_tv_layout(
         tv.sel = 0;
     } else {
         tv.sel = tv.sel.min(tv.grid_wins.len() - 1);
+    }
+    if !tv.drag.as_ref().is_some_and(|d| d.active) {
+        tv.hover = tv.last_ptr.and_then(|(x, y)| tv_hit_test(tv, x, y, scale));
     }
 }
 
@@ -943,6 +874,7 @@ fn start_alttab<'a>(
         return false;
     }
     let t0 = Instant::now();
+    let prev_focus = current_input_focus(c);
     let wins = if let Some(ref sn) = snap {
         trk.enumerate(c, true, pwin)
             .into_iter()
@@ -1038,6 +970,7 @@ fn start_alttab<'a>(
         grab,
         grab_retry_at,
         write_tv_state: false,
+        prev_focus,
     });
     true
 }
@@ -1063,6 +996,7 @@ fn start_taskview<'a>(
         return false;
     }
     let t0 = Instant::now();
+    let prev_focus = current_input_focus(c);
     let area = trk.workarea_rect(c);
     let desk_count = trk.desktop_count(c) as usize;
     let cur_desk = (trk.current_desktop(c) as usize).min(desk_count.saturating_sub(1));
@@ -1099,6 +1033,7 @@ fn start_taskview<'a>(
         mode,
         desk_bg,
         pending_thumbs: Vec::new(),
+        last_ptr: None,
     };
     rebuild_tv_layout(&mut tv, text, trk, sc, cfg.font_px);
 
@@ -1135,8 +1070,25 @@ fn start_taskview<'a>(
         grab,
         grab_retry_at,
         write_tv_state: write_state,
+        prev_focus,
     });
     true
+}
+
+/// Current X input focus window (`0` = None, `1` = PointerRoot, or on any error).
+fn current_input_focus(c: &RustConnection) -> Window {
+    c.get_input_focus()
+        .ok()
+        .and_then(|ck| ck.reply().ok())
+        .map(|r| r.focus)
+        .unwrap_or(0)
+}
+
+/// Whether closing a session should give the input focus back to `prev`: only when the popup
+/// still holds it (an activation already moved it elsewhere otherwise) and `prev` is a real
+/// window (not None / PointerRoot / the root / the popup itself).
+fn should_restore_focus(prev: Window, now: Window, pwin: Window, root: Window) -> bool {
+    now == pwin && prev > 1 && prev != root && prev != pwin
 }
 
 fn close_session(
@@ -1153,6 +1105,7 @@ fn close_session(
     let mut was_tv = false;
     let mut write_tv_state = false;
     let mut keep_minimized = std::collections::HashSet::new();
+    let mut prev_focus: Window = 0;
     if let Some(mut s) = sess_opt.take() {
         was_tv = s.is_taskview();
         write_tv_state = s.write_tv_state;
@@ -1176,6 +1129,17 @@ fn close_session(
             }
         }
         s.grab.release();
+        prev_focus = s.prev_focus;
+    }
+    // Hand the input focus back before unmapping: the popup took it with revert-to PointerRoot,
+    // so without this a cancelled Task View / sticky Alt+Tab left no window focused.
+    if should_restore_focus(prev_focus, current_input_focus(c), pwin, root)
+        && c.get_window_attributes(prev_focus)
+            .ok()
+            .and_then(|ck| ck.reply().ok())
+            .is_some_and(|a| a.map_state == x11rb::protocol::xproto::MapState::VIEWABLE)
+    {
+        let _ = c.set_input_focus(InputFocus::PARENT, prev_focus, CURRENT_TIME);
     }
     if was_tv && write_tv_state {
         write_taskview_state("closed");
@@ -1289,6 +1253,11 @@ fn run_daemon(mode: RunMode) -> i32 {
     });
 
     let mut pkeys = PhysicalKeys::from_connection(&conn);
+    // XKB-aware connection: the server then reports the active layout group in key states, so
+    // the Task View rename field types the current layout (e.g. Ukrainian), not always group 1.
+    // An XKB-aware client gets XKB NewKeyboard / Map notifies instead of core MappingNotify.
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
+    let mut tv_keymap = TvKeymap::default();
     let mut passive_grabs = if is_oneshot {
         PassiveGrabs::detect_only(&conn, &pkeys)
     } else {
@@ -1470,10 +1439,15 @@ fn run_daemon(mode: RunMode) -> i32 {
             }
         }
 
-        let timeout_ms: libc::c_int = match next_deadline {
+        let mut timeout_ms: libc::c_int = match next_deadline {
             None => -1,
             Some(dl) => dl.saturating_duration_since(now).as_millis().min(30_000) as libc::c_int,
         };
+        // Events already read into memory during a reply wait never make the socket readable.
+        let _ = conn.flush();
+        if raw_keys.has_queued(&conn) {
+            timeout_ms = 0;
+        }
 
         let mut pfds = vec![
             libc::pollfd {
@@ -2063,7 +2037,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                                 tv.rename = Some((r_idx, buf));
                                                 tv_dirty = true;
                                             } else if !ctrl && !alt && !super_m {
-                                                if let Some(ch) = decode_tv_char(&conn, kp.detail, kp.state) {
+                                                if let Some(ch) = tv_keymap.decode(&conn, kp.detail, kp.state) {
                                                     if !ch.is_control() && buf.chars().count() < 100 {
                                                         buf.push(ch);
                                                     }
@@ -2579,6 +2553,30 @@ fn run_daemon(mode: RunMode) -> i32 {
                                                             false,
                                                             false,
                                                         );
+                                                        // The pointer did not move but the panel shrank
+                                                        // and re-centred: hover whatever card is now
+                                                        // under it.
+                                                        if alttab_rehover(
+                                                            at,
+                                                            br.root_x as i32,
+                                                            br.root_y as i32,
+                                                            scale,
+                                                        ) {
+                                                            present_alttab(
+                                                                at,
+                                                                &mut surface,
+                                                                &mut text_engine,
+                                                                &mut tracker,
+                                                                &conn,
+                                                                popup_win,
+                                                                popup_gc,
+                                                                depth,
+                                                                scale,
+                                                                cfg.font_px,
+                                                                false,
+                                                                false,
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             } else if br.detail == 1 {
@@ -2594,6 +2592,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                 SessionKind::TaskView(tv) => {
                                     let ex = br.event_x as i32;
                                     let ey = br.event_y as i32;
+                                    tv.last_ptr = Some((ex, ey));
                                     let hit = tv_hit_test(tv, ex, ey, scale);
                                     let pressed = tv.pressed.take();
 
@@ -3102,6 +3101,11 @@ fn run_daemon(mode: RunMode) -> i32 {
                         }
                     }
                     Event::MappingNotify(m) => keymap_changed |= m.request != Mapping::POINTER,
+                    Event::Unknown(ref raw)
+                        if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
+                    {
+                        keymap_changed = true;
+                    }
                     Event::PropertyNotify(pn) => {
                         if pn.window == root {
                             if pn.atom == tracker.atoms.net_active_window {
@@ -3202,6 +3206,9 @@ fn run_daemon(mode: RunMode) -> i32 {
                                                     lay = center_layout_in_area(lay, mw, mh);
                                                 }
                                                 at.layout = lay;
+                                                // Tile indices shifted: never keep a stale hover.
+                                                at.hover = None;
+                                                at.hover_close = false;
                                                 present_alttab(
                                                     at,
                                                     &mut surface,
@@ -3216,6 +3223,35 @@ fn run_daemon(mode: RunMode) -> i32 {
                                                     false,
                                                     false,
                                                 );
+                                                let ptr = conn
+                                                    .query_pointer(root)
+                                                    .ok()
+                                                    .and_then(|ck| ck.reply().ok());
+                                                if at.shown
+                                                    && ptr.is_some_and(|p| {
+                                                        alttab_rehover(
+                                                            at,
+                                                            p.root_x as i32,
+                                                            p.root_y as i32,
+                                                            scale,
+                                                        )
+                                                    })
+                                                {
+                                                    present_alttab(
+                                                        at,
+                                                        &mut surface,
+                                                        &mut text_engine,
+                                                        &mut tracker,
+                                                        &conn,
+                                                        popup_win,
+                                                        popup_gc,
+                                                        depth,
+                                                        scale,
+                                                        cfg.font_px,
+                                                        false,
+                                                        false,
+                                                    );
+                                                }
                                             }
                                         }
                                         SessionKind::TaskView(tv) => {
@@ -3333,6 +3369,7 @@ fn run_daemon(mode: RunMode) -> i32 {
         }
 
         if keymap_changed {
+            tv_keymap.invalidate();
             pkeys = PhysicalKeys::from_connection(&conn);
             if is_oneshot {
                 passive_grabs.refresh_keys_only(&conn, &pkeys);
@@ -3382,6 +3419,11 @@ fn run_daemon(mode: RunMode) -> i32 {
                         }
                     }
                     SessionKind::TaskView(tv) => {
+                        tv.last_ptr = if pointer_left {
+                            None
+                        } else {
+                            latest_motion.map(|(mx, my)| (mx as i32, my as i32)).or(tv.last_ptr)
+                        };
                         if let Some((mx, my)) = latest_motion {
                             let mx_i = mx as i32;
                             let my_i = my as i32;
@@ -4487,6 +4529,139 @@ fn __nfua_orig_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Core keymap `us,ua` (8 columns: G1L1 G1L2 G2L1 G2L2 G1L3 G1L4 G2L3 G2L4), keycodes 8..:
+    /// 10 = `1 ! 1 !`, 38 = `a A ф Ф`, 42 = `g G п П` + AltGr `ґ Ґ` in group 2, 23 = Tab,
+    /// 50 = `ы` / `э` legacy keysyms (must never type), 65 = space.
+    fn us_ua_keymap() -> CoreKeymap {
+        let per = 8usize;
+        let mut syms = vec![0u32; per * 70];
+        let mut set = |kc: usize, cols: &[u32]| {
+            let base = (kc - 8) * per;
+            syms[base..base + cols.len()].copy_from_slice(cols);
+        };
+        set(10, &[0x31, 0x21, 0x31, 0x21]);
+        set(38, &[0x61, 0x41, 0x06c6, 0x06e6]);
+        set(42, &[0x67, 0x47, 0x06d0, 0x06f0, 0, 0, 0x06ad, 0x06bd]);
+        set(23, &[0xff09, 0xfe20]);
+        set(50, &[0x06d9, 0x06f9, 0x06dc, 0x06fc]);
+        set(65, &[0x20, 0x20]);
+        CoreKeymap::from_parts(8, per, syms)
+    }
+
+    #[test]
+    fn task_view_rename_types_the_active_layout_with_altgr_and_caps() {
+        const SHIFT: u16 = 1;
+        const LOCK: u16 = 2;
+        const MOD5: u16 = 0x80;
+        const G2: u16 = 1 << 13;
+        let map = us_ua_keymap();
+        let d = |kc, st| decode_tv_char(&map, MOD5, kc, st);
+        assert_eq!(d(38, 0), Some('a'));
+        assert_eq!(d(38, SHIFT), Some('A'));
+        // Ukrainian group (bits 13-14, only reported to an XKB-aware client).
+        assert_eq!(d(38, G2), Some('ф'));
+        assert_eq!(d(38, G2 | SHIFT), Some('Ф'));
+        assert_eq!(d(38, G2 | LOCK), Some('Ф'));
+        assert_eq!(d(38, G2 | LOCK | SHIFT), Some('ф'));
+        assert_eq!(d(42, G2), Some('п'));
+        // AltGr + г → ґ, Shift + AltGr + г → Ґ (the old decoder ignored AltGr).
+        assert_eq!(d(42, G2 | MOD5), Some('ґ'));
+        assert_eq!(d(42, G2 | MOD5 | SHIFT), Some('Ґ'));
+        // Caps Lock leaves digits / punctuation alone.
+        assert_eq!(d(10, LOCK), Some('1'));
+        assert_eq!(d(10, SHIFT), Some('!'));
+        assert_eq!(d(65, 0), Some(' '));
+    }
+
+    #[test]
+    fn task_view_rename_ignores_function_keys_unknown_codes_and_non_ukrainian_letters() {
+        let map = us_ua_keymap();
+        assert_eq!(decode_tv_char(&map, 0x80, 23, 0), None, "Tab");
+        assert_eq!(decode_tv_char(&map, 0x80, 23, 1), None, "ISO_Left_Tab");
+        assert_eq!(decode_tv_char(&map, 0x80, 0, 0), None, "below min keycode");
+        assert_eq!(decode_tv_char(&map, 0x80, 255, 0), None, "past the table");
+        assert_eq!(decode_tv_char(&map, 0x80, 69, 0), None, "unmapped key");
+        // Legacy Cyrillic keysyms outside the Ukrainian alphabet never type.
+        assert_eq!(decode_tv_char(&map, 0x80, 50, 0), None);
+        assert_eq!(decode_tv_char(&map, 0x80, 50, 1), None);
+        assert_eq!(decode_tv_char(&map, 0x80, 50, 1 << 13), None);
+        // An empty keymap (server refused GetKeyboardMapping) types nothing and never panics.
+        let empty = CoreKeymap::default();
+        assert_eq!(decode_tv_char(&empty, 0, 38, 0), None);
+    }
+
+    #[test]
+    fn hot_close_glyph_stays_readable_on_red_in_every_palette() {
+        fn lum((r, g, b): (u8, u8, u8)) -> f64 {
+            let ch = |c: u8| {
+                let c = f64::from(c) / 255.0;
+                if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+        }
+        fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+            let (x, y) = (lum(a), lum(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        }
+        for pal in [&crate::layout::ALT_TAB_DARK, &crate::layout::TASKVIEW_DARK, &crate::layout::TASKVIEW_LIGHT] {
+            assert!(contrast(pal.close_x_hot, pal.close_hot) >= 4.5);
+            assert!(contrast(pal.close_x_hot, pal.close_hot) >= contrast(pal.close_x, pal.close_hot) - 0.01);
+            assert!(contrast(pal.text, pal.bg) >= 7.0);
+            assert!(contrast(pal.dim, pal.bg) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn closing_a_focused_popup_hands_focus_back_to_the_previous_window() {
+        let (root, pwin, prev) = (0x100, 0x2000001, 0x400012);
+        // QA repro: Task View / sticky Alt+Tab took focus; Esc left the desktop unfocused.
+        assert!(should_restore_focus(prev, pwin, pwin, root));
+        // An activation already moved focus elsewhere: leave it alone.
+        assert!(!should_restore_focus(prev, 0x600012, pwin, root));
+        // Nothing real to go back to.
+        for bad in [0, 1, root, pwin] {
+            assert!(!should_restore_focus(bad, pwin, pwin, root), "prev={bad:#x}");
+        }
+    }
+
+    #[test]
+    fn hover_follows_the_card_that_slides_under_the_pointer_after_a_close() {
+        let sizes = [(1200, 800), (400, 300), (1200, 800)];
+        let layout = compute_layout(&sizes, 1920, 1080, 180);
+        let now = Instant::now();
+        let mut at = AltTabState {
+            wins: Vec::new(),
+            layout,
+            workarea: (0, 0, 3840, 2160),
+            sel: 0,
+            sticky: false,
+            shown: true,
+            hover: Some(1),
+            hover_close: true,
+            pressed: None,
+            origin_x: 500,
+            origin_y: 700,
+            opened_at: now,
+            show_at: now,
+            snap: None,
+            pending_thumbs: Vec::new(),
+        };
+        let scale = 2.0;
+        // Pointer (root coords) over the middle of tile 0's picture, not on its close button.
+        let t0 = at.layout.tiles[0].clone();
+        let rx = at.origin_x + (t0.tx + t0.tw / 2) * 2;
+        let ry = at.origin_y + (t0.ty + t0.th / 2) * 2;
+        assert!(alttab_rehover(&mut at, rx, ry, scale));
+        assert_eq!((at.hover, at.hover_close), (Some(0), false));
+        // Same position again: no change reported.
+        assert!(!alttab_rehover(&mut at, rx, ry, scale));
+        // The popup re-centred (origin moved): window-relative coords would be stale, root
+        // coords minus the new origin are not. Pointer now outside every card.
+        at.origin_x += 4000;
+        assert!(alttab_rehover(&mut at, rx, ry, scale));
+        assert_eq!((at.hover, at.hover_close), (None, false));
+    }
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|v| (*v).to_string()).collect()

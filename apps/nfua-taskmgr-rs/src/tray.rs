@@ -236,10 +236,24 @@ pub struct TrayHandle {
     wake_rx: RawFd,
     wake_tx: RawFd,
     worker: Option<JoinHandle<()>>,
+    /// Wakes the worker when the icon / tooltip changed or on shutdown (it
+    /// sleeps on this instead of polling every 120 ms).
+    notify: mpsc::Sender<()>,
     last_cpu_drawn: f32,
     last_draw_at: Instant,
     last_tip: String,
     service_name: String,
+}
+
+/// How often the worker re-checks the StatusNotifierWatcher owner: quickly while
+/// not registered (the taskbar may still be starting), slowly once registered
+/// (only a taskbar restart changes the owner).
+fn watcher_recheck_interval(registered: bool) -> Duration {
+    if registered {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(2)
+    }
 }
 
 impl TrayHandle {
@@ -260,6 +274,7 @@ impl TrayHandle {
             dirty_tip: false,
         }));
         let (tx, rx) = mpsc::channel();
+        let (notify, notify_rx) = mpsc::channel::<()>();
         let stop = Arc::new(AtomicBool::new(false));
 
         let shared_t = Arc::clone(&shared);
@@ -276,6 +291,7 @@ impl TrayHandle {
                 };
                 let Ok(builder) = BusBuilder::session() else { return };
                 let Ok(builder) = builder.name(svc_t.as_str()) else { return };
+                let builder = builder.allow_name_replacements(false).replace_existing_names(false);
                 let Ok(builder) = builder.serve_at("/StatusNotifierItem", obj) else { return };
                 let Ok(conn) = builder.build() else { return };
 
@@ -300,7 +316,7 @@ impl TrayHandle {
                 let mut last_reg_try = Instant::now();
 
                 while !stop_t.load(Ordering::Relaxed) {
-                    if last_reg_try.elapsed() >= Duration::from_secs(2) {
+                    if last_reg_try.elapsed() >= watcher_recheck_interval(registered) {
                         last_reg_try = Instant::now();
                         let cur_owner = query_watcher_owner(&conn);
                         if !registered || (cur_owner.is_some() && cur_owner != watcher_owner) {
@@ -333,11 +349,24 @@ impl TrayHandle {
                         }
                     }
 
-                    thread::sleep(Duration::from_millis(120));
+                    // Sleep until the next change / shutdown, or the next watcher re-check.
+                    let wait = watcher_recheck_interval(registered).saturating_sub(last_reg_try.elapsed());
+                    match notify_rx.recv_timeout(wait.max(Duration::from_millis(10))) {
+                        Ok(()) => while notify_rx.try_recv().is_ok() {},
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
                 // Dropping `conn` automatically unregisters our D-Bus bus name!
             })
-            .ok()?;
+            .ok();
+        let Some(worker) = worker else {
+            unsafe {
+                libc::close(wake_rx);
+                libc::close(wake_tx);
+            }
+            return None;
+        };
 
         Some(Self {
             shared,
@@ -346,6 +375,7 @@ impl TrayHandle {
             wake_rx,
             wake_tx,
             worker: Some(worker),
+            notify,
             last_cpu_drawn: -100.0,
             last_draw_at: Instant::now() - Duration::from_secs(10),
             last_tip: initial_tip,
@@ -381,10 +411,12 @@ impl TrayHandle {
         if !tip_changed && !icon_due {
             return;
         }
+        let mut changed = false;
         if let Ok(mut g) = self.shared.lock() {
             if tip_changed {
                 g.tooltip = tip.to_string();
                 g.dirty_tip = true;
+                changed = true;
                 self.last_tip = tip.to_string();
             }
             if icon_due {
@@ -392,10 +424,14 @@ impl TrayHandle {
                 if next_px != g.pixmaps {
                     g.pixmaps = next_px;
                     g.dirty_icon = true;
+                    changed = true;
                 }
                 self.last_cpu_drawn = cpu_pct;
                 self.last_draw_at = Instant::now();
             }
+        }
+        if changed {
+            let _ = self.notify.send(());
         }
     }
 }
@@ -403,6 +439,7 @@ impl TrayHandle {
 impl Drop for TrayHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        let _ = self.notify.send(());
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }

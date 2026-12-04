@@ -403,3 +403,20 @@ fn load_status(
 
     (Some(data), sessions, open_files, String::new())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_ini_survives_garbage() {
+        assert!(parse_ini("").is_empty());
+        assert!(parse_ini("key=value before any section\n[\n]\n").is_empty());
+        let s = parse_ini("[]\n[a]\n=\nNoEquals\n Path = /x = y \n[ü]\nk=\u{fffd}\n");
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0].0, "");
+        assert_eq!(s[1].1.get("path").map(String::as_str), Some("/x = y"));
+        assert_eq!(s[1].1.get("").map(String::as_str), Some(""));
+        assert_eq!(s[2].0, "ü");
+    }
+}

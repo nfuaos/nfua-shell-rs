@@ -46,7 +46,7 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
-use crate::capture::{OcrOutcome, RawFrame};
+use crate::capture::{is_agent_env_key, OcrOutcome, RawFrame};
 use crate::draw::{
     DragButton, HintAction, OverlayMode, OverlayRenderState, PxRect,
 };
@@ -494,6 +494,38 @@ fn list_window_rects(conn: &RustConnection, root: Window, skip: &[Window]) -> Ve
     out
 }
 
+/// Every window this process owns, so window-capture mode never offers our own
+/// overlay, editor, post-capture bar, toast or pinned snips as a target.
+fn own_windows(
+    ov_win: Window,
+    clip_win: Window,
+    editor_win: &Option<EditorWin>,
+    post_bar: &Option<PostBarWin>,
+    toast_win: &Option<ToastState>,
+    pinned_wins: &[PinnedWin],
+) -> Vec<Window> {
+    let mut skip = vec![ov_win, clip_win];
+    skip.extend(editor_win.as_ref().map(|e| e.zfw.window));
+    skip.extend(post_bar.as_ref().map(|b| b.win));
+    skip.extend(toast_win.as_ref().map(|t| t.win));
+    skip.extend(pinned_wins.iter().map(|p| p.win));
+    skip
+}
+
+/// Poll timeout (ms) for the main loop: the time until the earliest pending deadline,
+/// rounded up, or `-1` (sleep until an event) when nothing is due. `tick_ms` is a fixed
+/// fast tick for states that must poll the server (overlay / countdown keymap) or a
+/// worker (OCR).
+fn poll_timeout_ms(now: Instant, tick_ms: Option<i32>, deadlines: &[Option<Instant>]) -> i32 {
+    let mut best: Option<i32> = tick_ms;
+    for d in deadlines.iter().flatten() {
+        let ms = d.saturating_duration_since(now).as_micros().div_ceil(1000);
+        let ms = ms.min(i32::MAX as u128) as i32;
+        best = Some(best.map_or(ms, |b| b.min(ms)));
+    }
+    best.unwrap_or(-1)
+}
+
 fn hovered_window_rect(windows: &[PxRect], px: i32, py: i32, scr_w: i32, scr_h: i32) -> Option<PxRect> {
     for &r in windows {
         if r.contains(px, py) {
@@ -867,19 +899,14 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         prev_keymap = km.keys;
                     }
                     if req.mode == OverlayMode::Window {
-                        let mut skip = vec![ov_win, clip_win];
-                        if let Some(ref e) = editor_win {
-                            skip.push(e.zfw.window);
-                        }
-                        if let Some(ref b) = post_bar {
-                            skip.push(b.win);
-                        }
-                        if let Some(ref t) = toast_win {
-                            skip.push(t.win);
-                        }
-                        for pw in &pinned_wins {
-                            skip.push(pw.win);
-                        }
+                        let skip = own_windows(
+                            ov_win,
+                            clip_win,
+                            &editor_win,
+                            &post_bar,
+                            &toast_win,
+                            &pinned_wins,
+                        );
                         let wins = list_window_rects(&conn, root, &skip);
                         win_hover = hovered_window_rect(&wins, px, py, scr_w as i32, scr_h as i32);
                         cached_windows = Some(wins);
@@ -1118,7 +1145,15 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                 }
                 HintAction::WindowMode => {
                     overlay_mode = OverlayMode::Window;
-                    let wins = list_window_rects(&conn, root, &[ov_win, clip_win]);
+                    let skip = own_windows(
+                        ov_win,
+                        clip_win,
+                        &editor_win,
+                        &post_bar,
+                        &toast_win,
+                        &pinned_wins,
+                    );
+                    let wins = list_window_rects(&conn, root, &skip);
                     win_hover = hovered_window_rect(&wins, pos.0, pos.1, scr_w as i32, scr_h as i32);
                     cached_windows = Some(wins);
                     need_full_repaint = true;
@@ -1177,6 +1212,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
         // 1. Drain X11 events (coalescing MotionNotify for 160 Hz zero-lag drag!)
         let mut latest_ov_motion: Option<(i32, i32)> = None;
         let mut latest_ed_motion: Option<(i32, i32)> = None;
+        let mut ed_canvas_dirty = false;
         let mut latest_bar_motion: Option<(i32, i32)> = None;
         let mut latest_pin_motion: Option<(Window, i32, i32, i32, i32)> = None;
 
@@ -1221,6 +1257,21 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         }
                     }
                 }
+                Event::DestroyNotify(e) => {
+                    // Editor killed from outside (xkill, WM force-close): drop its state so
+                    // later events / --status never touch a dead window id.
+                    if editor_win.as_ref().is_some_and(|ed| ed.zfw.window == e.window) {
+                        if let Some(ed_owned) = editor_win.take() {
+                            ed_owned.forget(&conn);
+                            if !daemon_mode {
+                                instance_lock.take();
+                                standalone_delivered_at = Some(Instant::now());
+                                standalone_clip_lost = false;
+                            }
+                            shm_surface::trim_heap();
+                        }
+                    }
+                }
                 Event::ConfigureNotify(e) => {
                     if let Some(ref mut ed) = editor_win {
                         if e.window == ed.zfw.window {
@@ -1238,7 +1289,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             if let Some(ed_owned) = editor_win.take() {
                                 let quality = setting_i64(&settings, "png_quality", 80);
                                 if let Ok(png) = capture::encode_bgra_png(
-                                    &ed_owned.composited,
+                                    &ed_owned.canvas.composited,
                                     ed_owned.img_w,
                                     0,
                                     0,
@@ -1262,8 +1313,16 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                 Event::MotionNotify(m) => {
                     if m.event == ov_win && overlay_open {
                         latest_ov_motion = Some((m.root_x as i32, m.root_y as i32));
-                    } else if editor_win.as_ref().is_some_and(|e| e.zfw.window == m.event) {
-                        latest_ed_motion = Some((m.event_x as i32, m.event_y as i32));
+                    } else if let Some(ed) = editor_win.as_mut().filter(|e| e.zfw.window == m.event) {
+                        if ed.is_drawing() {
+                            // Every point counts while drawing (curves stay curves);
+                            // only the present is coalesced to once per batch.
+                            if ed.extend_stroke(m.event_x as i32, m.event_y as i32) {
+                                ed_canvas_dirty = true;
+                            }
+                        } else {
+                            latest_ed_motion = Some((m.event_x as i32, m.event_y as i32));
+                        }
                     } else if post_bar.as_ref().is_some_and(|b| b.win == m.event) {
                         latest_bar_motion = Some((m.event_x as i32, m.event_y as i32));
                     } else if pinned_wins.iter().any(|p| p.win == m.event) {
@@ -1337,23 +1396,24 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                                 );
                             }
                         }
-                    } else if let Some(ref mut ed) = editor_win {
-                        if kp.event == ed.zfw.window {
+                    } else if let Some(ed) = editor_win.as_mut().filter(|e| e.zfw.window == kp.event) {
+                        {
                             let ctrl = (kp.state.bits() & 0x04) != 0;
+                            let shift = (kp.state.bits() & 0x01) != 0;
                             let sym = phys_keys.group0_keysym(kp.detail);
-                            let act = ed.handle_key(sym, ctrl, &conn, &mut text_engine);
+                            let act = ed.handle_key(sym, ctrl, shift, &conn, &mut text_engine);
                             if act != EditorAction::None {
                                 match act {
                                     EditorAction::Save { open_in_paint } => {
                                         if let Some(ed_owned) = editor_win.take() {
-                                            let bgra = ed_owned.composited.clone();
+                                            let bgra = ed_owned.canvas.composited.clone();
                                             let (iw, ih) = (ed_owned.img_w, ed_owned.img_h);
                                             ed_owned.destroy(&conn);
                                             deliver_capture!(bgra, iw, ih, open_in_paint, Some(false), None);
                                         }
                                     }
                                     EditorAction::CopyText => {
-                                        let base = ed.base_bgra.clone();
+                                        let base = ed.canvas.base.clone();
                                         let (iw, ih) = (ed.img_w, ed.img_h);
                                         start_ocr!(base, iw, ih, true);
                                     }
@@ -1361,7 +1421,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                                         if let Some(ed_owned) = editor_win.take() {
                                             let quality = setting_i64(&settings, "png_quality", 80);
                                             if let Ok(png) = capture::encode_bgra_png(
-                                                &ed_owned.composited,
+                                                &ed_owned.canvas.composited,
                                                 ed_owned.img_w,
                                                 0,
                                                 0,
@@ -1445,8 +1505,8 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                                 }
                             }
                         }
-                    } else if let Some(ref mut ed) = editor_win {
-                        if bp.event == ed.zfw.window {
+                    } else if let Some(ed) = editor_win.as_mut().filter(|e| e.zfw.window == bp.event) {
+                        {
                             let act = ed.handle_button_press(
                                 bp.event_x as i32,
                                 bp.event_y as i32,
@@ -1457,14 +1517,14 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             match act {
                                 EditorAction::Save { open_in_paint } => {
                                     if let Some(ed_owned) = editor_win.take() {
-                                        let bgra = ed_owned.composited.clone();
+                                        let bgra = ed_owned.canvas.composited.clone();
                                         let (iw, ih) = (ed_owned.img_w, ed_owned.img_h);
                                         ed_owned.destroy(&conn);
                                         deliver_capture!(bgra, iw, ih, open_in_paint, Some(false), None);
                                     }
                                 }
                                 EditorAction::CopyText => {
-                                    let base = ed.base_bgra.clone();
+                                    let base = ed.canvas.base.clone();
                                     let (iw, ih) = (ed.img_w, ed.img_h);
                                     start_ocr!(base, iw, ih, true);
                                 }
@@ -1650,12 +1710,15 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                                 }
                             }
                         }
-                    } else if let Some(ref mut ed) = editor_win {
-                        if br.event == ed.zfw.window {
-                            ed.handle_button_release(br.detail);
-                        }
+                    } else if let Some(ed) = editor_win.as_mut().filter(|e| e.zfw.window == br.event) {
+                        ed.handle_button_release(br.detail, br.event_x as i32, br.event_y as i32, &conn);
                     } else if let Some(idx) = pinned_wins.iter().position(|p| p.win == br.event) {
-                        pinned_wins[idx].handle_button_release(br.detail);
+                        pinned_wins[idx].handle_button_release(
+                            br.detail,
+                            br.root_x as i32,
+                            br.root_y as i32,
+                            &conn,
+                        );
                     }
                 }
                 _ => {}
@@ -1696,6 +1759,11 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                 }
             }
         }
+        if ed_canvas_dirty {
+            if let Some(ref mut ed) = editor_win {
+                ed.present_canvas(&conn);
+            }
+        }
         if let Some((ex, ey)) = latest_ed_motion {
             if let Some(ref mut ed) = editor_win {
                 ed.handle_motion(ex, ey, &conn, &mut text_engine, &mut cursors);
@@ -1717,7 +1785,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
             if ed.check_clip_timer() {
                 let quality = setting_i64(&settings, "png_quality", 80);
                 if let Ok(png) = capture::encode_bgra_png(
-                    &ed.composited,
+                    &ed.canvas.composited,
                     ed.img_w,
                     0,
                     0,
@@ -2141,6 +2209,8 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         }
                         if let Some(ref ed) = editor_win {
                             st.insert("editor_theme".into(), ed.theme_info());
+                            st.insert("editor_strokes".into(), json!(ed.canvas.stroke_count()));
+                            st.insert("editor_can_redo".into(), json!(ed.canvas.can_redo()));
                         }
                         st
                     },
@@ -2394,19 +2464,26 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
         }
 
         // Zero idle wakeups when hidden! 6ms poll during active overlay!
-        let timeout_ms = if overlay_open {
-            6
-        } else if countdown_until.is_some()
-            || countdown_shoot_at.is_some()
-            || ocr_rx.is_some()
-            || editor_win.as_ref().is_some_and(|e| e.clip_dirty_at.is_some())
-        {
-            25
-        } else if toast_win.is_some() || post_bar.is_some() {
-            100
+        // Zero idle wakeups otherwise: toast / post-bar expiry, the editor's live
+        // clipboard update and the post-hide shot wake exactly at their deadline
+        // (a hovered post bar has no deadline and sleeps until the next event).
+        let tick = if overlay_open {
+            Some(6) // R12 keymap / pointer polling while the overlay is up
+        } else if countdown_until.is_some() || ocr_rx.is_some() {
+            Some(25) // countdown Esc keymap poll, OCR worker result
         } else {
-            -1
+            None
         };
+        let timeout_ms = poll_timeout_ms(
+            Instant::now(),
+            tick,
+            &[
+                countdown_shoot_at,
+                toast_win.as_ref().map(|t| t.expires_at),
+                post_bar.as_ref().and_then(|b| b.expires_at),
+                editor_win.as_ref().and_then(|e| e.clip_dirty_at),
+            ],
+        );
 
         let pfds = [
             libc::pollfd {
@@ -2534,19 +2611,8 @@ fn handle_overlay_key(
             } else {
                 *overlay_mode = OverlayMode::Window;
                 if cached_windows.is_none() {
-                    let mut skip = vec![ov_win, clip_win];
-                    if let Some(ref e) = editor_win {
-                        skip.push(e.zfw.window);
-                    }
-                    if let Some(ref b) = post_bar {
-                        skip.push(b.win);
-                    }
-                    if let Some(ref t) = toast_win {
-                        skip.push(t.win);
-                    }
-                    for pw in pinned_wins {
-                        skip.push(pw.win);
-                    }
+                    let skip =
+                        own_windows(ov_win, clip_win, editor_win, post_bar, toast_win, pinned_wins);
                     *cached_windows = Some(list_window_rects(conn, root, &skip));
                 }
                 if let Some(ref wins) = cached_windows {
@@ -2787,13 +2853,6 @@ fn busy_status_fields(reply: &str) -> Vec<&'static str> {
     busy
 }
 
-fn is_agent_env_key(k: &str) -> bool {
-    k.starts_with("CLAUDE")
-        || k.starts_with("ANTIGRAVITY_")
-        || k.starts_with("AGY_")
-        || k == "SNIP_READY_FILE"
-        || k == "SNIP_LAUNCHER"
-}
 
 fn read_proc_env(pid: u32) -> Option<Vec<(String, String)>> {
     let raw = fs::read(format!("/proc/{pid}/environ")).ok()?;
@@ -3374,6 +3433,101 @@ mod tests {
         env::remove_var("CLAUDECODE_TEST_VAR");
         env::remove_var("ANTIGRAVITY_TEST_VAR");
         env::remove_var("AGY_TEST_VAR");
+    }
+
+    #[test]
+    fn test_poll_timeout_sleeps_forever_when_idle_and_wakes_at_deadlines() {
+        let now = Instant::now();
+        assert_eq!(poll_timeout_ms(now, None, &[None, None]), -1, "idle = no wakeups");
+        assert_eq!(poll_timeout_ms(now, Some(6), &[None]), 6);
+        let d = now + Duration::from_millis(1800);
+        assert_eq!(poll_timeout_ms(now, None, &[Some(d)]), 1800, "toast: one wakeup");
+        assert_eq!(poll_timeout_ms(now, Some(25), &[Some(d)]), 25, "tick wins when sooner");
+        let soon = now + Duration::from_micros(300);
+        assert_eq!(poll_timeout_ms(now, None, &[Some(d), Some(soon)]), 1, "rounded up, never 0 early");
+        let past = now - Duration::from_millis(5);
+        assert_eq!(poll_timeout_ms(now, None, &[Some(past)]), 0);
+    }
+
+    #[test]
+    fn test_ocr_large_output_does_not_deadlock_on_full_pipe() {
+        // A fake `tesseract` that prints 200 KB (> 64 KiB pipe buffer) and exits. Before the
+        // reader thread, it blocked on write forever and the OCR always ended "timed out".
+        use std::os::unix::fs::PermissionsExt;
+        let dir = env::temp_dir().join(format!("nfua-snip-ocr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("tesseract");
+        fs::write(
+            &fake,
+            "#!/bin/sh\ncat >/dev/null\nhead -c 200000 /dev/zero | tr '\\0' 'a'\necho\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let old_path = env::var_os("PATH").unwrap_or_default();
+        let mut parts = vec![dir.clone()];
+        parts.extend(env::split_paths(&old_path));
+        env::set_var("PATH", env::join_paths(parts).unwrap());
+        env::set_var("SNIP_OCR_TIMEOUT_MS", "5000");
+        let img = [0xffu8; 4 * 8 * 8];
+        let t0 = Instant::now();
+        let out = capture::run_ocr(&img, 8, 8, "eng");
+        env::set_var("PATH", &old_path);
+        env::remove_var("SNIP_OCR_TIMEOUT_MS");
+        let _ = fs::remove_dir_all(&dir);
+        match out {
+            capture::OcrOutcome::Text(t) => assert_eq!(t.len(), 200_000),
+            other => panic!("expected the full text, got {other:?}"),
+        }
+        assert!(t0.elapsed() < Duration::from_secs(4), "must not wait for the timeout");
+    }
+
+    #[test]
+    fn test_file_prefix_cannot_escape_save_dir() {
+        assert_eq!(capture::sanitize_file_prefix("Snip"), "Snip");
+        assert_eq!(capture::sanitize_file_prefix("../../etc/x"), "_._.._etc_x");
+        assert_eq!(capture::sanitize_file_prefix(".hidden"), "_hidden");
+        assert_eq!(capture::sanitize_file_prefix("a\0b\nc"), "a_b_c");
+        assert_eq!(capture::sanitize_file_prefix(""), "Snip");
+        assert_eq!(capture::sanitize_file_prefix("Знімок"), "Знімок");
+        let dir = env::temp_dir().join(format!("nfua-snip-prefix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let p = capture::write_new_snip_file(&dir, "../escape", b"x").unwrap();
+        assert_eq!(p.parent(), Some(dir.as_path()), "file stays inside save_dir");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_corrupt_config_falls_back_to_defaults() {
+        let keys = key_table();
+        let dir = env::temp_dir().join(format!("nfua-snip-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cases: [&[u8]; 7] = [
+            b"",
+            b"{",
+            b"null",
+            b"[1,2]",
+            b"{\"marker_width\": \"huge\", \"png_quality\": -5, \"save_dir\": 7}",
+            b"\xff\xfe\x00 not utf-8",
+            b"{\"default_delay\": 99999999999999999999}",
+        ];
+        for (i, raw) in cases.iter().enumerate() {
+            let f = dir.join(format!("settings{i}.json"));
+            fs::write(&f, raw).unwrap();
+            let eff = keys.effective(&config::read(&f));
+            let mw = setting_i64(&eff, "marker_width", 4);
+            assert!((1..=20).contains(&mw), "marker_width {mw} from case {i}");
+            let q = setting_i64(&eff, "png_quality", 80);
+            assert!((0..=100).contains(&q), "png_quality {q} from case {i}");
+            let d = setting_i64(&eff, "default_delay", 0);
+            assert!((0..=30).contains(&d), "default_delay {d} from case {i}");
+            assert!(!effective_save_dir(&eff).as_os_str().is_empty());
+        }
+        // Missing file and missing folder behave like an empty config.
+        let eff = keys.effective(&config::read(&dir.join("nope/settings.json")));
+        assert_eq!(setting_str(&eff, "file_prefix", "?"), "Snip");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

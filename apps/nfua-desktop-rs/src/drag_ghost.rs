@@ -49,7 +49,7 @@ impl GhostBadge {
             Self::OpenInApp => Some("Open in app"),
             Self::Copy => Some("Copy"),
             Self::Move => Some("Move"),
-            Self::Trash => Some("Move to Trash"),
+            Self::Trash => Some("Move to Recycle Bin"),
         }
     }
 }
@@ -627,7 +627,7 @@ impl DragGhostPopup {
             }
         }
 
-        // Contextual micro-pill at bottom ("Open in app" / "Copy" / "Move" / "Move to Trash")
+        // Contextual micro-pill at bottom ("Open in app" / "Copy" / "Move" / "Move to Recycle Bin")
         if let Some(label) = badge_label {
             let px = (w - pill_w) / 2;
             let py = pad + icon_px + pill_gap;
@@ -721,6 +721,6 @@ mod tests {
         assert_eq!(GhostBadge::OpenInApp.label(), Some("Open in app"));
         assert_eq!(GhostBadge::Copy.label(), Some("Copy"));
         assert_eq!(GhostBadge::Move.label(), Some("Move"));
-        assert_eq!(GhostBadge::Trash.label(), Some("Move to Trash"));
+        assert_eq!(GhostBadge::Trash.label(), Some("Move to Recycle Bin"));
     }
 }

@@ -646,7 +646,7 @@ pub fn check_presets(items: &[Preset]) -> Result<Vec<Preset>, String> {
         if name.is_empty() || name.chars().count() > 32 {
             return Err(format!("preset {}: a name of 1 to 32 characters", i + 1));
         }
-        let low = name.to_ascii_lowercase();
+        let low = name.to_lowercase();
         if !names.insert(low) {
             return Err(format!("two presets are called {name}"));
         }
@@ -656,7 +656,12 @@ pub fn check_presets(items: &[Preset]) -> Result<Vec<Preset>, String> {
             p.id.trim().to_string()
         };
         if ids.contains(&pid) {
-            pid = format!("{pid}-{}", i + 1);
+            let base = pid.clone();
+            let mut n = i + 1;
+            while ids.contains(&pid) {
+                pid = format!("{base}-{n}");
+                n += 1;
+            }
         }
         ids.insert(pid.clone());
         let colour = normalize_hex(&p.colour).unwrap_or_else(|| "#6b6b6b".into());
@@ -690,6 +695,15 @@ pub fn check_presets(items: &[Preset]) -> Result<Vec<Preset>, String> {
         });
     }
     Ok(out)
+}
+
+/// Largest picture file the wheel will try to decode as a preset icon.
+pub const ICON_FILE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A preset picture is only decoded when it is a regular file of sane size, so a config
+/// pointing at a FIFO, a device or a huge file can never hang or bloat the wheel.
+pub fn icon_file_loadable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= ICON_FILE_MAX_BYTES)
 }
 
 fn parse_presets_json(arr: &[Value]) -> Result<Vec<Preset>, String> {
@@ -842,10 +856,10 @@ pub fn save_presets(items: &[Preset]) -> Result<Vec<Preset>, String> {
 }
 
 pub fn find_preset<'a>(items: &'a [Preset], name: &str) -> Option<&'a Preset> {
-    let n = name.trim().to_ascii_lowercase();
+    let n = name.trim().to_lowercase();
     for (i, p) in items.iter().enumerate() {
-        if n == p.id.to_ascii_lowercase()
-            || n == p.name.to_ascii_lowercase()
+        if n == p.id.to_lowercase()
+            || n == p.name.to_lowercase()
             || n == (i + 1).to_string()
         {
             return Some(p);
@@ -1120,7 +1134,12 @@ pub fn kv_update(
     if changes.is_empty() {
         return Ok(false);
     }
-    let orig = fs::read_to_string(path).ok();
+    let orig = match fs::read_to_string(path) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // Unreadable or not UTF-8: never replace the user's file with a fresh one.
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
     let t = match orig {
         Some(s) => s,
         None => {
@@ -1522,7 +1541,7 @@ impl Ctx {
             self.vrr_cache = Some(v);
             return v;
         }
-        // Safe read-only default on fixed-refresh systems (e.g. G-SYNC off)
+        // Safe read-only default on fixed-refresh systems (e.g. VRR off)
         self.vrr_cache = Some(false);
         false
     }
@@ -1985,7 +2004,7 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
                 step.when.push(WHEN_LIVE_MH.into());
                 if value.as_str() == Some("auto") && !ctx.vrr_active() {
                     step.notes.push(
-                        "refresh - 3 applies only when VRR / FreeSync / G-SYNC is active; left uncapped on fixed refresh"
+                        "refresh - 3 applies only when variable refresh rate (VRR) is active; left uncapped on fixed refresh"
                             .into(),
                     );
                 }
@@ -3526,6 +3545,105 @@ pub fn show_feedback(ctx: &Ctx, title: &str, line: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    fn chaos_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nfua-presets-chaos-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).expect("temp dir");
+        d
+    }
+
+    #[test]
+    fn test_kv_update_never_clobbers_non_utf8_file() {
+        let dir = chaos_dir("kv");
+        let p = dir.join("MangoHud.conf");
+        let junk = b"fps_limit=60\n\xff\xfe user line\n".to_vec();
+        fs::write(&p, &junk).expect("write");
+        let mut ch = BTreeMap::new();
+        ch.insert("fps_limit".to_string(), Some("120".to_string()));
+        assert!(kv_update(&p, "env", &ch, None).is_err(), "unreadable file must be refused");
+        assert_eq!(fs::read(&p).expect("read"), junk, "user file left untouched");
+        assert!(kv_read(&p, "env").is_empty());
+        assert!(kv_read(&dir.join("missing.conf"), "env").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_env_line_edge_cases() {
+        assert_eq!(parse_env_line("=x"), None);
+        assert_eq!(parse_env_line("   "), None);
+        assert_eq!(parse_env_line("# A=1"), None);
+        assert_eq!(parse_env_line("1A=1"), None);
+        assert_eq!(parse_env_line("A B=1"), None);
+        assert_eq!(parse_env_line("Ж=1"), None);
+        assert_eq!(parse_env_line("A=\""), Some(("A", "\"")));
+        assert_eq!(parse_env_line(" fps_limit = '60' "), Some(("fps_limit", "60")));
+    }
+
+    #[test]
+    fn test_check_presets_dedups_colliding_ids() {
+        let mut items = default_presets();
+        items[0].id = "a".into();
+        items[1].id = "a".into();
+        items[2].id = "a-2".into();
+        let ok = check_presets(&items).expect("valid");
+        let ids: HashSet<&str> = ok.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids.len(), ok.len(), "ids stay unique: {ok:?}");
+    }
+
+    #[test]
+    fn test_parse_presets_json_rejects_malformed() {
+        assert!(parse_presets_json(&[]).is_err());
+        let not_obj = vec![json!(1), json!("x"), json!(null)];
+        assert!(parse_presets_json(&not_obj).is_err());
+        let too_many: Vec<Value> = (0..64).map(|i| json!({"name": format!("p{i}")})).collect();
+        assert!(parse_presets_json(&too_many).is_err());
+        let long_name = vec![
+            json!({"name": "x".repeat(33)}),
+            json!({"name": "b"}),
+            json!({"name": "c", "restore": true}),
+        ];
+        assert!(parse_presets_json(&long_name).is_err());
+        let bad_icon_file = vec![
+            json!({"name": "a", "icon_file": "x\0y"}),
+            json!({"name": "b"}),
+            json!({"name": "c"}),
+        ];
+        assert!(parse_presets_json(&bad_icon_file).is_err());
+        // Wrong types fall back to defaults instead of panicking.
+        let odd_types = vec![
+            json!({"name": "a", "colour": 5, "icon": [], "show_text": "yes", "restore": 1}),
+            json!({"name": "b", "id": {}}),
+            json!({"name": "c"}),
+        ];
+        let ok = parse_presets_json(&odd_types).expect("wrong field types fall back");
+        assert_eq!(ok[0].colour, "#6b6b6b");
+        assert_eq!(ok[0].icon, "presets.custom");
+    }
+
+    #[test]
+    fn test_icon_file_loadable_refuses_odd_files() {
+        let dir = chaos_dir("icon");
+        let png = dir.join("pic.png");
+        fs::write(&png, b"not really a png").expect("write");
+        let empty = dir.join("empty.png");
+        fs::write(&empty, b"").expect("write");
+        assert!(icon_file_loadable(&png));
+        assert!(!icon_file_loadable(&empty));
+        assert!(!icon_file_loadable(&dir), "directory");
+        assert!(!icon_file_loadable(&dir.join("missing.png")));
+        assert!(!icon_file_loadable(Path::new("/dev/zero")), "device never decoded");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validate_logo_patterns_value_garbage() {
+        assert!(validate_logo_patterns_value(&json!(null)).is_err());
+        assert!(validate_logo_patterns_value(&json!([1, 2])).is_err());
+        assert!(validate_logo_patterns_value(&json!({"version": "x"})).is_err());
+        let r = validate_logo_patterns_value(&json!({"patterns": [{"id": "../x", "squares": "no"}]}));
+        assert!(r.is_err());
+    }
+
     #[test]
     fn test_glow_colour_matches_python() {
         let defs = default_presets();
@@ -3658,5 +3776,21 @@ mod tests {
         });
         let errs = validate_logo_patterns_value(&bad).unwrap_err();
         assert_eq!(errs.len(), 2);
+    }
+
+    #[test]
+    fn test_cyrillic_names_match_case_insensitively() {
+        let mut items = default_presets();
+        items[0].name = "Тиша".into();
+        items[0].id = String::new();
+        items[1].name = "тиша".into();
+        let err = check_presets(&items).unwrap_err();
+        assert!(err.contains("two presets are called"), "{err}");
+
+        items[1].name = "Гра".into();
+        let ok = check_presets(&items).unwrap();
+        let found = find_preset(&ok, "ТИША").expect("upper-case Cyrillic finds the preset");
+        assert_eq!(found.name, "Тиша");
+        assert!(find_preset(&ok, "гРА").is_some());
     }
 }

@@ -52,6 +52,7 @@ use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
+use nfua_common_rs::xkb::{self, keysym_to_char, CoreKeymap};
 use crate::fmt_util::{fmt_datetime, fmt_int, fmt_size, fmt_vtime};
 use crate::repo::{ChildEntry, Repo, ResticRepo, VersionRow};
 use crate::settings::{APP, DAYS, DAY_NAMES, DISPLAY_NAME, MY_FILES, SETTINGS_EXTRA, VERSION};
@@ -632,6 +633,56 @@ enum WorkerMsg {
     },
     RestoreDone(Result<Map<String, Value>, String>),
     DeleteDone(Result<(), String>),
+    FilterResults {
+        ver_name: String,
+        needle: String,
+        rows: Vec<ui::FlatTreeRow>,
+    },
+}
+
+/// Generation of the newest restore-filter search; older searches stop early.
+static FILTER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Start (or cancel) the whole-snapshot search when the filter text or snapshot changed since
+/// the last request. `last` remembers the (version, needle) pair already asked for.
+fn sync_filter_search(
+    state: &mut AppState,
+    last: &mut Option<(String, String)>,
+    wtx: &Sender<WorkerMsg>,
+    wake_fd: RawFd,
+) -> bool {
+    let needle = state.restore_needle();
+    let ver = state.current_version().cloned();
+    let want = match (&ver, needle.is_empty()) {
+        (Some(v), false) => Some((v.name.clone(), needle.clone())),
+        _ => None,
+    };
+    if *last == want {
+        return false;
+    }
+    *last = want.clone();
+    let gen = FILTER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let (Some((ver_name, needle)), Some(sn)) = (want, ver) else {
+        state.filter_hits = None;
+        state.filter_searching = false;
+        return true;
+    };
+    state.filter_searching = true;
+    let s = state.settings.clone();
+    let tx = wtx.clone();
+    thread::spawn(move || {
+        let Ok(target) = runner::where_target(&s) else {
+            send_worker(&tx, wake_fd, WorkerMsg::FilterResults { ver_name, needle, rows: Vec::new() });
+            return;
+        };
+        let mut rp = Repo::open(s, target);
+        let mut children = |rel: &str| rp.children(&sn, rel).unwrap_or_default();
+        let keep_going = || FILTER_GEN.load(Ordering::SeqCst) == gen;
+        if let Some(rows) = ui::search_snapshot(&needle, &mut children, &keep_going) {
+            send_worker(&tx, wake_fd, WorkerMsg::FilterResults { ver_name, needle, rows });
+        }
+    });
+    true
 }
 
 fn send_worker(tx: &Sender<WorkerMsg>, wake_fd: RawFd, msg: WorkerMsg) {
@@ -695,7 +746,11 @@ fn run_gui(
     };
     let mut icons = IconLoader::new();
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
-    let phys_keys = PhysicalKeys::from_connection(&conn);
+    let mut phys_keys = PhysicalKeys::from_connection(&conn);
+    // XKB-aware connection: KeyPress state then carries the active layout group, so typed text
+    // follows the Ukrainian layout (shared with the modal dialogs on this connection).
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
+    let mut tkeys = CoreKeymap::from_connection(&conn);
 
     let geom_store = WindowGeomStore::for_app(APP).ok();
     let def_w = ((DEFAULT_W_LOG as f32) * scale).round() as u32;
@@ -756,6 +811,7 @@ fn run_gui(
     };
     let wake_fd = wake.write_fd;
     let (wtx, wrx): (Sender<WorkerMsg>, Receiver<WorkerMsg>) = mpsc::channel();
+    let mut filter_req: Option<(String, String)> = None;
 
     // Start single-instance Unix socket server unless --standalone
     let mut ipc_server = if !standalone {
@@ -805,8 +861,17 @@ fn run_gui(
     let mut need_paint = false;
 
     while running && !UI_QUIT.load(Ordering::SeqCst) {
-        // 1. Drain X11 events
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        // 1. Drain X11 events. A broken connection (X server gone) ends the app: otherwise
+        // poll() kept returning at once on the hung-up socket and the loop spun at 100% CPU.
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(_) => {
+                    running = false;
+                    break;
+                }
+            };
             match ev {
                 Event::Expose(e) if e.window == win.window && e.count == 0 => {
                     need_paint = true;
@@ -967,12 +1032,23 @@ fn run_gui(
                         &pal,
                         scale,
                         &phys_keys,
+                        &tkeys,
                         kp.detail,
                         kp.state,
                         &wtx,
                         wake_fd,
                     );
                     need_paint = true;
+                }
+                Event::MappingNotify(m) if m.request != x11rb::protocol::xproto::Mapping::POINTER => {
+                    phys_keys = PhysicalKeys::from_connection(&conn);
+                    tkeys = CoreKeymap::from_connection(&conn);
+                }
+                Event::Unknown(ref raw)
+                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
+                {
+                    phys_keys = PhysicalKeys::from_connection(&conn);
+                    tkeys = CoreKeymap::from_connection(&conn);
                 }
                 _ => {}
             }
@@ -989,6 +1065,14 @@ fn run_gui(
                 WorkerMsg::VersionsLoaded { versions, why } => {
                     apply_versions_loaded(&mut state, versions, why, &wtx, wake_fd);
                     need_paint = true;
+                }
+                WorkerMsg::FilterResults { ver_name, needle, rows } => {
+                    let current = state.current_version().map(|v| v.name.clone());
+                    if current.as_deref() == Some(ver_name.as_str()) && state.restore_needle() == needle {
+                        state.filter_searching = false;
+                        state.filter_hits = Some((ver_name, needle, rows));
+                        need_paint = true;
+                    }
                 }
                 WorkerMsg::TreeRootLoaded { ver_name, kids } => {
                     if state.current_version().map(|v| v.name.as_str()) == Some(ver_name.as_str()) {
@@ -1217,6 +1301,10 @@ fn run_gui(
             }
         }
 
+        if sync_filter_search(&mut state, &mut filter_req, &wtx, wake_fd) {
+            need_paint = true;
+        }
+
         if need_paint && running {
             layout = ui::render(&mut surf, &mut text, &mut state, &pal, scale);
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
@@ -1397,8 +1485,14 @@ fn apply_versions_loaded(
     wake_fd: RawFd,
 ) {
     let prev_name = state.current_version().map(|v| v.name.clone());
+    let prev_table = state.table_selected_version().map(|v| v.name.clone());
     state.versions = versions;
     state.versions_ready = true;
+    // The history table selection follows its version, not its row number (a new or deleted
+    // backup shifts the rows); a version that is gone leaves nothing selected.
+    state.table_selected = prev_table
+        .as_deref()
+        .and_then(|pn| state.versions.iter().position(|v| v.name == pn));
     let next_idx = prev_name
         .as_deref()
         .and_then(|pn| state.versions.iter().position(|v| v.name == pn))
@@ -1488,7 +1582,9 @@ fn update_preview(state: &mut AppState, wtx: &Sender<WorkerMsg>, wake_fd: RawFd)
     let Some(sn) = state.current_version().cloned() else {
         return;
     };
-    let rel = state.tree_selected.iter().next().cloned().unwrap();
+    let Some(rel) = state.tree_selected.iter().next().cloned() else {
+        return;
+    };
     let flat = state.visible_tree_rows();
     let Some(row) = flat.iter().find(|r| r.rel == rel).cloned() else {
         return;
@@ -2010,11 +2106,7 @@ fn handle_click(
                             ],
                         ),
                     ],
-                    _ => vec![
-                        MenuItem::action("shortcuts", "Keyboard Shortcuts").with_shortcut("F1"),
-                        MenuItem::Separator,
-                        MenuItem::action("about", &format!("About {DISPLAY_NAME}")),
-                    ],
+                    _ => help_menu_items(),
                 };
                 let (rx, ry, _rw, rh) = layout.menubar_rects[idx];
                 let screen_rects: Vec<(i32, i32, i32, i32)> = layout
@@ -2042,6 +2134,9 @@ fn handle_click(
                     idx,
                 );
                 state.active_menu = None;
+                // The menu grabbed the pointer, so no MotionNotify cleared the menubar hover:
+                // without this the title stayed highlighted after a pick until the next hover.
+                state.hover_hit = None;
                 match outcome {
                     MenuOutcome::SwitchMenu(next) => {
                         idx = next;
@@ -2583,7 +2678,7 @@ fn handle_click(
             state.table_selected = Some(idx);
         }
         UiHit::BtnInspectVersion => {
-            if let Some(idx) = state.table_selected {
+            if let Some(idx) = state.table_selected_index() {
                 state.page = Page::Restore;
                 state.restore_filter.clear();
                 pick_version(state, idx, wtx, wake_fd);
@@ -2594,7 +2689,7 @@ fn handle_click(
                 show_warn(conn, screen_num, win, surf, text, state, pal, scale, gate);
                 return;
             }
-            let Some(idx) = state.table_selected else {
+            let Some(idx) = state.table_selected_index() else {
                 show_warn(
                     conn,
                     screen_num,
@@ -2776,33 +2871,17 @@ fn run_restore_files_action(
             return;
         }
     };
-    let what = match conflict.as_str() {
-        "replace" => format!(
-            "{} replace the file that is there",
-            plan.get("replaced").and_then(Value::as_u64).unwrap_or(0)
-        ),
-        "skip" => format!(
-            "{} skipped (a file is there)",
-            plan.get("skipped").and_then(Value::as_u64).unwrap_or(0)
-        ),
-        _ => format!(
-            "{} kept beside the file that is there",
-            plan.get("both").and_then(Value::as_u64).unwrap_or(0)
-        ),
-    };
     let dest_label = to_dir
         .as_ref()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| "their original place".to_string());
     let body = format!(
-        "Restore {} item{} from {} to {}?\n\n{} files come back, {}, {} are the same already.",
+        "Restore {} item{} from {} to {}?\n\n{}",
         items.len(),
         if items.len() == 1 { "" } else { "s" },
         fmt_vtime(sn.time, &sn.name),
         dest_label,
-        plan.get("new").and_then(Value::as_u64).unwrap_or(0),
-        what,
-        plan.get("same").and_then(Value::as_u64).unwrap_or(0)
+        restore_plan_summary(&plan, &conflict),
     );
     let mut repaint = || {
         let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -2972,6 +3051,46 @@ fn run_restore_settings_action(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Character a key press types into a text field: the active layout's keysym (all XKB
+/// groups, legacy Cyrillic keysyms included), nothing while Ctrl is held.
+fn typed_char(tkeys: &CoreKeymap, detail: u8, state: u16, ctrl: bool) -> Option<char> {
+    if ctrl {
+        return None;
+    }
+    keysym_to_char(tkeys.lookup(detail, state))
+}
+
+/// Second paragraph of the restore confirmation, with singular / plural forms
+/// ("1 file comes back", "1 is the same already"; it used to say "1 files come back").
+fn restore_plan_summary(plan: &Map<String, Value>, conflict: &str) -> String {
+    let n = |k: &str| plan.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let new = n("new");
+    let same = n("same");
+    let what = match conflict {
+        "replace" => {
+            let r = n("replaced");
+            format!("{r} {} the file that is there", if r == 1 { "replaces" } else { "replace" })
+        }
+        "skip" => format!("{} skipped (a file is there)", n("skipped")),
+        _ => format!("{} kept beside the file that is there", n("both")),
+    };
+    format!(
+        "{new} {} back, {what}, {same} {} the same already.",
+        if new == 1 { "file comes" } else { "files come" },
+        if same == 1 { "is" } else { "are" },
+    )
+}
+
+/// Help menu. F1 opens About (see `handle_key` and the shortcuts list), so the F1 hint sits on
+/// About; it used to sit on Keyboard Shortcuts, which F1 never opened.
+fn help_menu_items() -> Vec<MenuItem> {
+    vec![
+        MenuItem::action("shortcuts", "Keyboard Shortcuts"),
+        MenuItem::Separator,
+        MenuItem::action("about", &format!("About {DISPLAY_NAME}")).with_shortcut("F1"),
+    ]
+}
+
 fn handle_key(
     conn: &RustConnection,
     screen_num: usize,
@@ -2982,6 +3101,7 @@ fn handle_key(
     pal: &Palette,
     scale: f32,
     phys: &PhysicalKeys,
+    tkeys: &CoreKeymap,
     detail: u8,
     mods: KeyButMask,
     wtx: &Sender<WorkerMsg>,
@@ -2991,6 +3111,9 @@ fn handle_key(
     let shift = mods.contains(KeyButMask::SHIFT);
     let g0 = phys.group0_keysym(detail);
     let sym = phys.shifted_keysym(detail, shift);
+    // Text typed into the fields follows the active layout (Ukrainian included); shortcuts
+    // keep using the group-0 keysym so Ctrl+B / F5 work in every layout.
+    let typed = typed_char(tkeys, detail, u16::from(mods), ctrl);
 
     if ctrl && (g0 == b'b' as u32 || g0 == b'B' as u32) {
         if state.can_backup_now() {
@@ -3022,11 +3145,9 @@ fn handle_key(
         } else if sym == XK_BACKSPACE {
             state.restore_filter.pop();
             state.tree_scroll = 0;
-        } else if (0x20..=0x7e).contains(&sym) {
-            if let Some(ch) = char::from_u32(sym) {
-                state.restore_filter.push(ch);
-                state.tree_scroll = 0;
-            }
+        } else if let Some(ch) = typed {
+            state.restore_filter.push(ch);
+            state.tree_scroll = 0;
         }
         return;
     }
@@ -3042,11 +3163,9 @@ fn handle_key(
         } else if sym == XK_BACKSPACE {
             state.versions_filter.pop();
             state.table_scroll = 0;
-        } else if (0x20..=0x7e).contains(&sym) {
-            if let Some(ch) = char::from_u32(sym) {
-                state.versions_filter.push(ch);
-                state.table_scroll = 0;
-            }
+        } else if let Some(ch) = typed {
+            state.versions_filter.push(ch);
+            state.table_scroll = 0;
         }
         return;
     }
@@ -3067,10 +3186,8 @@ fn handle_key(
             }
         } else if sym == XK_BACKSPACE {
             state.exclude_input.pop();
-        } else if (0x20..=0x7e).contains(&sym) {
-            if let Some(ch) = char::from_u32(sym) {
-                state.exclude_input.push(ch);
-            }
+        } else if let Some(ch) = typed {
+            state.exclude_input.push(ch);
         }
         return;
     }
@@ -3325,5 +3442,232 @@ mod tests {
         assert_eq!(PAGES[2], ("schedule", "Schedule"));
         assert_eq!(PAGES[3], ("restore", "Restore files"));
         assert_eq!(PAGES[4], ("versions", "Older versions"));
+    }
+
+    // ---- Batch-2 manual QA regressions (Xvfb 200%) ----
+
+    fn qa_version(name: &str) -> VersionRow {
+        VersionRow {
+            name: name.to_string(),
+            id: name.to_string(),
+            short_id: None,
+            time: None,
+            status: "ok".to_string(),
+            files: 1,
+            bytes: 1,
+            bytes_new: 1,
+            warnings: 0,
+            mode: None,
+            path: None,
+            home: None,
+        }
+    }
+
+    fn qa_entry(name: &str, is_dir: bool) -> ChildEntry {
+        ChildEntry {
+            name: name.to_string(),
+            is_dir,
+            size: 4,
+            mtime: None,
+        }
+    }
+
+    #[test]
+    fn qa_f1_hint_sits_on_the_item_f1_opens() {
+        let items = help_menu_items();
+        let f1: Vec<&str> = items
+            .iter()
+            .filter_map(|it| match it {
+                MenuItem::Action { id, shortcut, .. } if shortcut.as_deref() == Some("F1") => {
+                    Some(id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(f1, vec!["about"]);
+    }
+
+    #[test]
+    fn qa_typed_text_follows_the_ukrainian_layout() {
+        // keycode 42: [g G] in group 1, [п П] in group 2 (legacy Cyrillic keysyms).
+        let km = CoreKeymap::from_parts(42, 4, vec![0x67, 0x47, 0x06d0, 0x06f0]);
+        let g2 = 1u16 << 13;
+        assert_eq!(typed_char(&km, 42, 0, false), Some('g'));
+        assert_eq!(typed_char(&km, 42, g2, false), Some('п'));
+        assert_eq!(typed_char(&km, 42, g2 | 1, false), Some('П'));
+        // Ctrl+key is a shortcut, never text.
+        assert_eq!(typed_char(&km, 42, g2 | 4, true), None);
+        // Before the fix only 0x20..=0x7e was accepted: ї / є were dropped.
+        assert_eq!(keysym_to_char(0x06a7), Some('ї'));
+        assert_eq!(keysym_to_char(0x06a4), Some('є'));
+    }
+
+    #[test]
+    fn qa_long_path_after_words_wraps_inside_the_panel() {
+        // 10 px per char, 200 px wide: 20 chars per line.
+        let mut m = |t: &str| t.chars().count() as i32 * 10;
+        let text = "Goes back to: /tmp/sandbox/home/someone/Documents/Звіт за грудень.txt";
+        let lines = ui::wrap_lines_with(text, 200, &mut m);
+        assert!(lines.iter().all(|l| l.chars().count() <= 20), "{lines:?}");
+        assert_eq!(lines[0], "Goes back to:");
+        assert_eq!(lines.concat().replace(' ', ""), text.replace(' ', ""));
+        // Short text keeps word wrapping unchanged.
+        assert_eq!(ui::wrap_lines_with("a bb ccc", 200, &mut m), vec!["a bb ccc"]);
+        assert_eq!(ui::wrap_lines_with("x\n\ny", 200, &mut m), vec!["x", "", "y"]);
+    }
+
+    #[test]
+    fn qa_restore_filter_searches_unopened_folders_and_cyrillic_case() {
+        let mut tree: std::collections::HashMap<&str, Vec<ChildEntry>> = Default::default();
+        tree.insert("", vec![qa_entry("home", true)]);
+        tree.insert("home", vec![qa_entry("Pictures", true), qa_entry("Documents", true)]);
+        tree.insert("home/Pictures", vec![qa_entry("photo_1.jpg", false), qa_entry("cat.jpg", false)]);
+        tree.insert("home/Documents", vec![qa_entry("Звіт за грудень.txt", false)]);
+        let mut children = |rel: &str| tree.get(rel).cloned().unwrap_or_default();
+        let go = || true;
+        let rows = ui::search_snapshot("photo_1", &mut children, &go).unwrap();
+        assert_eq!(rows.iter().map(|r| r.rel.as_str()).collect::<Vec<_>>(), vec!["home/Pictures/photo_1.jpg"]);
+        let rows = ui::search_snapshot("звіт", &mut children, &go).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].rel, "home/Documents/Звіт за грудень.txt");
+        // A newer search cancels this one.
+        let stop = || false;
+        assert!(ui::search_snapshot("photo", &mut children, &stop).is_none());
+    }
+
+    #[test]
+    fn qa_visible_tree_rows_use_whole_snapshot_hits_only_for_current_text() {
+        let mut st = AppState::new(BackupSettings::default(), None);
+        st.versions = vec![qa_version("2026-12-04_003126")];
+        st.selected_version = Some(0);
+        st.restore_filter = "ЗВІТ".to_string();
+        assert_eq!(st.restore_needle(), "звіт");
+        let row = ui::FlatTreeRow {
+            rel: "home/Documents/Звіт.txt".into(),
+            label: "Звіт.txt".into(),
+            depth: 0,
+            is_dir: false,
+            expanded: false,
+            size: 4,
+            mtime: None,
+        };
+        st.filter_hits = Some(("2026-12-04_003126".into(), "звіт".into(), vec![row]));
+        assert_eq!(st.visible_tree_rows().len(), 1);
+        // Stale hits (other text) are not shown.
+        st.restore_filter = "other".to_string();
+        assert!(st.visible_tree_rows().is_empty());
+    }
+
+    #[test]
+    fn qa_hidden_history_row_is_never_the_delete_target() {
+        let mut st = AppState::new(BackupSettings::default(), None);
+        st.versions = vec![qa_version("2026-12-04_003126"), qa_version("2026-12-04_003125")];
+        st.table_selected = Some(1);
+        assert_eq!(st.table_selected_index(), Some(1));
+        st.versions_filter = "003126".to_string();
+        assert_eq!(st.visible_versions(), vec![0]);
+        assert_eq!(st.table_selected_index(), None);
+        assert!(st.table_selected_version().is_none());
+        st.versions_filter.clear();
+        assert_eq!(st.table_selected_version().map(|v| v.name.as_str()), Some("2026-12-04_003125"));
+    }
+
+
+    // ---- Wave 2 Diamond regressions ----
+
+    #[test]
+    fn w2_restore_summary_uses_singular_and_plural() {
+        let plan = |new: u64, same: u64, replaced: u64| -> Map<String, Value> {
+            let mut m = Map::new();
+            m.insert("new".into(), json!(new));
+            m.insert("same".into(), json!(same));
+            m.insert("replaced".into(), json!(replaced));
+            m.insert("skipped".into(), json!(1));
+            m.insert("both".into(), json!(2));
+            m
+        };
+        assert_eq!(
+            restore_plan_summary(&plan(1, 1, 1), "replace"),
+            "1 file comes back, 1 replaces the file that is there, 1 is the same already."
+        );
+        assert_eq!(
+            restore_plan_summary(&plan(3, 0, 2), "replace"),
+            "3 files come back, 2 replace the file that is there, 0 are the same already."
+        );
+        assert_eq!(
+            restore_plan_summary(&plan(0, 2, 0), "skip"),
+            "0 files come back, 1 skipped (a file is there), 2 are the same already."
+        );
+        assert_eq!(
+            restore_plan_summary(&plan(1, 0, 0), "keep_both"),
+            "1 file comes back, 2 kept beside the file that is there, 0 are the same already."
+        );
+        // A malformed plan (missing / wrong-typed counts) still reads as zeros, never panics.
+        let mut bad = Map::new();
+        bad.insert("new".into(), json!("lots"));
+        bad.insert("same".into(), json!(-4));
+        assert_eq!(
+            restore_plan_summary(&bad, "replace"),
+            "0 files come back, 0 replace the file that is there, 0 are the same already."
+        );
+    }
+
+    #[test]
+    fn w2_snapshots_in_the_same_minute_show_seconds() {
+        let at = |t: Option<f64>| VersionRow { time: t, ..qa_version("v") };
+        let base = 1_764_806_400.0; // a whole minute
+        let vs = vec![at(Some(base + 25.0)), at(Some(base + 26.0)), at(Some(base + 3600.0)), at(None)];
+        assert!(ui::snapshot_needs_seconds(&vs, 0));
+        assert!(ui::snapshot_needs_seconds(&vs, 1));
+        assert!(!ui::snapshot_needs_seconds(&vs, 2));
+        assert!(!ui::snapshot_needs_seconds(&vs, 3), "no time: label is the name");
+        assert!(!ui::snapshot_needs_seconds(&vs, 99), "out of range is harmless");
+        assert!(!ui::snapshot_needs_seconds(&[], 0));
+        let odd = vec![at(Some(f64::NAN)), at(Some(f64::NAN)), at(Some(-5.0)), at(Some(-5.0))];
+        for i in 0..odd.len() {
+            assert!(!ui::snapshot_needs_seconds(&odd, i));
+        }
+    }
+
+    #[test]
+    fn w2_corrupt_settings_values_fall_back_or_clamp() {
+        let table = settings::key_table();
+        let raw: Map<String, Value> = serde_json::from_str(
+            r#"{"keep_last": 99999999999, "keep_daily": -3, "keep_weekly": "x",
+                "keep_monthly": null, "wait_minutes": 1e30, "schedule": "every-second",
+                "schedule_day": 7, "excludes": "not-a-list", "theme": ["dark"],
+                "target": 12, "my_files": [1, null, "Documents"]}"#,
+        )
+        .unwrap();
+        let eff = table.effective(&raw);
+        let int = |k: &str| eff.get(k).and_then(Value::as_i64);
+        let kl = int("keep_last").unwrap_or(10);
+        assert!((1..=1000).contains(&kl), "keep_last {kl}");
+        for (k, lo, hi) in [("keep_daily", 0, 3650), ("keep_weekly", 0, 520), ("keep_monthly", 0, 1200), ("wait_minutes", 0, 1440)] {
+            if let Some(v) = int(k) {
+                assert!((lo..=hi).contains(&v), "{k} {v}");
+            }
+        }
+        assert_ne!(eff.get("schedule").and_then(Value::as_str), Some("every-second"));
+        // Garbage in every field never panics and is never trusted as-is.
+        let empty = table.effective(&Map::new());
+        assert_eq!(empty.get("keep_last").and_then(Value::as_i64), Some(10));
+    }
+
+    #[test]
+    fn w2_shared_xkb_keymap_keeps_altgr_and_caps_for_text_fields() {
+        // `us,ua`: group 2's AltGr level packed into columns 4/5 (г → ґ).
+        let km = CoreKeymap::from_parts(10, 6, vec![0x75, 0x55, 0x06c7, 0x06e7, 0x06ad, 0x06bd]);
+        let g2 = 1u16 << 13;
+        assert_eq!(typed_char(&km, 10, 0, false), Some('u'));
+        assert_eq!(typed_char(&km, 10, g2, false), Some('г'));
+        assert_eq!(typed_char(&km, 10, g2 | 0x80, false), Some('ґ'));
+        assert_eq!(typed_char(&km, 10, g2 | 0x80 | 1, false), Some('Ґ'));
+        // Caps Lock capitalises Ukrainian letters; Caps+Shift goes back to lower case.
+        assert_eq!(typed_char(&km, 10, g2 | 2, false), Some('Г'));
+        assert_eq!(typed_char(&km, 10, g2 | 2 | 1, false), Some('г'));
+        // Unknown keycodes and an empty keymap type nothing.
+        assert_eq!(typed_char(&km, 200, g2, false), None);
+        assert_eq!(typed_char(&CoreKeymap::default(), 10, 0, false), None);
     }
 }

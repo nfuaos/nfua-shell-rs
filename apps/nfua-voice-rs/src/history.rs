@@ -127,9 +127,11 @@ pub fn parse_line(line: &str) -> Option<HistoryEntry> {
 }
 
 pub fn read_from(path: &Path, limit: usize) -> Vec<HistoryEntry> {
-    let Ok(raw) = fs::read_to_string(path) else {
+    // Lossy: one corrupt / non-UTF-8 byte in the log must not hide the whole history.
+    let Ok(bytes) = fs::read(path) else {
         return Vec::new();
     };
+    let raw = String::from_utf8_lossy(&bytes);
     let mut out = Vec::new();
     for line in raw.lines() {
         if let Some(e) = parse_line(line) {
@@ -176,5 +178,46 @@ mod tests {
         .unwrap();
         assert_eq!(e3.say, "Volume down 10%");
         assert!(e3.dry_run);
+    }
+
+    #[test]
+    fn test_parse_line_malformed_never_panics() {
+        let bad = [
+            "",
+            "[",
+            "[2026-11-19 11:30:00",
+            "[2026-11-19 11:30:00]",
+            "[2026-11-19 11:30:0Ж] heard 'x' -> OK: y",
+            "[ЖЖЖЖЖЖЖЖЖЖЖ] heard 'x' -> OK: y",
+            "[2026-11-19 11:30:00] heard 'x' -> MAYBE: y",
+            "[2026-11-19 11:30:00] heard 'x -> OK: y",
+            "[2026-11-19 11:30:00] heard ' -> OK: y",
+            "[2026-11-19 11:30:00] heard 'x\\' -> OK: y",
+            "[2026-11-19 11:30:00] heard 'x' in ms [] -> OK: y",
+            "[2026-11-19 11:30:00] whispered 'x' -> OK: y",
+        ];
+        for line in bad {
+            let _ = parse_line(line);
+        }
+        assert!(parse_line("[2026-11-19 11:30:00] heard 'x' -> MAYBE: y").is_none());
+        let e = parse_line("[2026-11-19 11:30:00] heard 'гучніше' [uk] -> OK: Гучність 60%").unwrap();
+        assert_eq!(e.heard, "гучніше");
+    }
+
+    #[test]
+    fn test_read_from_survives_corrupt_log() {
+        let dir = std::env::temp_dir().join(format!("nfua-voice-hist-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("voice.log");
+        let mut bytes = b"[2026-11-19 11:30:00] heard 'open paint' -> OK: Opening Paint\n".to_vec();
+        bytes.extend_from_slice(b"\xff\xfe garbage \x00 line\n[2026-11-19 11:3");
+        bytes.extend_from_slice(b"\n[2026-11-19 11:31:00] heard 'mute' -> NO: Nothing to mute\n");
+        fs::write(&path, &bytes).unwrap();
+        let got = read_from(&path, 10);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].heard, "mute");
+        assert_eq!(read_from(&path, 1).len(), 1);
+        assert!(read_from(&dir.join("missing.log"), 10).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

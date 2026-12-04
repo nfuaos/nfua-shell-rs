@@ -6,6 +6,7 @@ mod sched;
 mod theme_ts;
 mod ui;
 mod units;
+mod wake;
 
 use nfua_common_rs::cli;
 use nfua_common_rs::config;
@@ -229,7 +230,11 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 fn __nfua_orig_main() {
-    let mut args: Vec<String> = env::args().skip(1).collect();
+    // `env::args()` panics on a non-UTF-8 argument; decode lossily instead.
+    let mut args: Vec<String> = env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     let embed = match strip_embed_args(&mut args) {
         Ok(e) => e,
         Err(e) => {

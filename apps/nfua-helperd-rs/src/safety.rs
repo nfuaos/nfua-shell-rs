@@ -725,4 +725,42 @@ mod tests {
         assert_eq!(unescape("/media/My\\040Disk"), "/media/My Disk");
         assert_eq!(unescape("/a\\b"), "/a\\b");
     }
+
+    /// Hostile text of every kind: each check answers (mostly "no"), none panics.
+    #[test]
+    fn hostile_inputs_never_panic() {
+        let r = crate::testing::temp_root("safety-hostile");
+        let cfg = r.config();
+        let long = "a".repeat(70_000);
+        let samples = [
+            "", " ", "-", ":", "/", "..", "../../etc/shadow", "\0", "\u{0}", "a\nb", "é", "\u{202e}x",
+            "\u{feff}", "💥", "-rf", "$(id)", "`id`", "a;b", "a|b", "--", "::", "/::/", "0", "65536", "1-",
+            "-1", "99999999999999999999", "1:0", "a/b/../c", "/sys/devices/../../etc", long.as_str(),
+        ];
+        for s in samples {
+            let _ = check_package(s);
+            let _ = check_sysctl_key(s);
+            let _ = check_grub("GRUB_TIMEOUT", s);
+            let _ = check_hostname(s);
+            let _ = check_env_name(s);
+            let _ = check_env_value("X", s);
+            let _ = env_risk(s, Some(s));
+            let _ = check_protocol(s);
+            let _ = check_ports(s, "tcp");
+            let _ = check_address(s);
+            let _ = check_iface(s);
+            let _ = check_rule_name(s);
+            let _ = check_note(s, "note", 10);
+            let _ = check_backup_name(s);
+            let _ = device_path(&cfg, s);
+        }
+        // Shell and path syntax is refused where a value reaches a sourced file or a path.
+        for s in ["$(id)", "`id`", "a\nb"] {
+            assert!(check_grub("GRUB_TIMEOUT", s).is_err() && check_env_value("X", s).is_err());
+        }
+        for s in ["/devices/../../etc", "/sys/devices/a/../../x", "/devices/a\nb"] {
+            assert!(device_path(&cfg, s).is_err());
+        }
+        assert!(check_package(&long).is_err() && check_hostname(&long).is_err());
+    }
 }

@@ -2,9 +2,8 @@
 //! fsync'd undo journal, batch rollback, export/import, and depth-first search.
 
 use crate::guards::{self, GuardLevel, Rule};
-use crate::stores::{
-    self, AppsStore, DconfStore, DconfSystem, StoreError, XfconfDefaults, XfconfStore,
-};
+use crate::nfua_config::{NfuaConfigStore, APPS_KEY};
+use crate::stores::{self, AppsStore, DconfStore, DconfSystem, StoreError};
 use crate::values::{BadValue, Val};
 use nfua_common_rs::paths::{self, XdgKind};
 use serde::{Deserialize, Serialize};
@@ -31,8 +30,8 @@ pub type RegOp = (KeyPath, String, Option<Val>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreId {
-    Xfconf,
-    XfconfDefaults,
+    Nfua,
+    NfuaSystem,
     Dconf,
     DconfSystem,
     Apps,
@@ -41,8 +40,8 @@ pub enum StoreId {
 impl StoreId {
     pub fn id_str(self) -> &'static str {
         match self {
-            Self::Xfconf => "xfconf",
-            Self::XfconfDefaults => "xfconf-defaults",
+            Self::Nfua => "nfua",
+            Self::NfuaSystem => "nfua-system",
             Self::Dconf => "dconf",
             Self::DconfSystem => "dconf-system",
             Self::Apps => "apps",
@@ -51,8 +50,8 @@ impl StoreId {
 
     pub fn note(self) -> &'static str {
         match self {
-            Self::Xfconf => "xfconf: Xfce settings, live",
-            Self::XfconfDefaults => "Xfce system defaults",
+            Self::Nfua => "NFUA OS settings file",
+            Self::NfuaSystem => "NFUA OS system defaults",
             Self::Dconf => "dconf user database",
             Self::DconfSystem => "dconf system databases",
             Self::Apps => "the app's own options, changed through its --set",
@@ -60,7 +59,7 @@ impl StoreId {
     }
 
     pub fn writable(self) -> bool {
-        matches!(self, Self::Xfconf | Self::Dconf | Self::Apps)
+        matches!(self, Self::Nfua | Self::Dconf | Self::Apps)
     }
 
     pub fn atomic_many(self) -> bool {
@@ -119,7 +118,7 @@ pub fn computer_path_text(path: &[String]) -> String {
     }
 }
 
-/// Parse `'Computer\HKCU\Software/Xfce'` -> `["HKEY_CURRENT_USER", "Software", "Xfce"]`.
+/// Parse `'Computer\HKCU\Software/NFUA'` -> `["HKEY_CURRENT_USER", "Software", "NFUA"]`.
 pub fn parse_path(text: &str) -> KeyPath {
     let t = text.trim().trim_matches('"').trim();
     let replaced = t.replace('/', "\\");
@@ -205,7 +204,27 @@ pub struct JournalEntry {
     pub applied: Option<Vec<usize>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: this thread's own journal (each test runs on its own thread, so parallel tests never
+    /// see each other's changes, and no test ever writes the real journal).
+    pub static TEST_JOURNAL: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_journal_path() -> Option<PathBuf> {
+    Some(TEST_JOURNAL.with(|j| j.borrow().clone()).unwrap_or_else(|| {
+        env::temp_dir()
+            .join(format!("nfua-regedit-test-journal-{}", std::process::id()))
+            .join("changes.jsonl")
+    }))
+}
+
 pub fn journal_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = test_journal_path() {
+        return p;
+    }
     if let Ok(over) = env::var("NFUA_REGEDIT_JOURNAL") {
         if !over.is_empty() {
             return PathBuf::from(over);
@@ -316,9 +335,12 @@ fn journal_append(val: &serde_json::Value, sync: bool) -> io::Result<()> {
 pub fn journal_read() -> Vec<JournalEntry> {
     let mut entries: Vec<JournalEntry> = Vec::new();
     let mut by_id: HashMap<u64, usize> = HashMap::new();
-    let Ok(raw) = fs::read_to_string(journal_path()) else {
+    // Lossy: one damaged byte (a crash mid-write, disk trouble) must not hide the whole journal,
+    // which would block Undo and restart the change numbers at #1.
+    let Ok(bytes) = fs::read(journal_path()) else {
         return entries;
     };
+    let raw = String::from_utf8_lossy(&bytes);
     for line in raw.lines() {
         let Ok(d) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -516,8 +538,8 @@ pub enum FindHit {
 // ====================================================================== Registry
 
 pub struct Registry {
-    pub xfconf: XfconfStore,
-    pub xfdefaults: XfconfDefaults,
+    pub nfua: NfuaConfigStore,
+    pub nfua_sys: NfuaConfigStore,
     pub dconf: DconfStore,
     pub dconf_sys: DconfSystem,
     pub apps: AppsStore,
@@ -528,8 +550,8 @@ pub struct Registry {
 impl Registry {
     pub fn new() -> Self {
         Self {
-            xfconf: XfconfStore::new(),
-            xfdefaults: XfconfDefaults::new(),
+            nfua: NfuaConfigStore::user(),
+            nfua_sys: NfuaConfigStore::system(),
             dconf: DconfStore::new(),
             dconf_sys: DconfSystem::new(),
             apps: AppsStore::new(),
@@ -549,15 +571,18 @@ impl Registry {
     }
 
     pub fn is_mount_root(path: &[String]) -> bool {
-        if path.len() != 3 {
-            return false;
+        match path.len() {
+            3 => {
+                (path[0] == HKCU
+                    && path[1] == "Software"
+                    && matches!(path[2].as_str(), "dconf" | SHELL_KEY))
+                    || (path[0] == HKLM
+                        && path[1] == "SOFTWARE"
+                        && matches!(path[2].as_str(), "dconf" | SHELL_KEY))
+            }
+            4 => path[0] == HKCU && path[1] == "Software" && path[2] == SHELL_KEY && path[3] == APPS_KEY,
+            _ => false,
         }
-        (path[0] == HKCU
-            && path[1] == "Software"
-            && matches!(path[2].as_str(), "Xfce" | "dconf" | SHELL_KEY))
-            || (path[0] == HKLM
-                && path[1] == "SOFTWARE"
-                && matches!(path[2].as_str(), "Xfce" | "dconf"))
     }
 
     pub fn resolve(&self, path: &[String]) -> Option<(StoreId, Vec<String>)> {
@@ -565,10 +590,14 @@ impl Registry {
             return None;
         }
         let store = match (path[0].as_str(), path[1].as_str(), path[2].as_str()) {
-            (HKCU, "Software", "Xfce") => StoreId::Xfconf,
+            (HKCU, "Software", SHELL_KEY) => {
+                if path.get(3).map(String::as_str) == Some(APPS_KEY) {
+                    return Some((StoreId::Apps, path[4..].to_vec()));
+                }
+                StoreId::Nfua
+            }
             (HKCU, "Software", "dconf") => StoreId::Dconf,
-            (HKCU, "Software", SHELL_KEY) => StoreId::Apps,
-            (HKLM, "SOFTWARE", "Xfce") => StoreId::XfconfDefaults,
+            (HKLM, "SOFTWARE", SHELL_KEY) => StoreId::NfuaSystem,
             (HKLM, "SOFTWARE", "dconf") => StoreId::DconfSystem,
             _ => return None,
         };
@@ -576,8 +605,8 @@ impl Registry {
     }
 
     pub fn refresh(&mut self) {
-        self.xfconf.refresh();
-        self.xfdefaults.refresh();
+        self.nfua.refresh();
+        self.nfua_sys.refresh();
         self.dconf.refresh();
         self.dconf_sys.refresh();
         self.apps.refresh();
@@ -591,20 +620,25 @@ impl Registry {
             return vec!["Software".to_string()];
         }
         if path.len() == 2 && path[0] == HKCU && path[1] == "Software" {
-            let mut v = vec!["dconf".to_string(), SHELL_KEY.to_string(), "Xfce".to_string()];
-            v.sort_by_key(|a| a.to_lowercase());
-            return v;
+            return vec!["dconf".to_string(), SHELL_KEY.to_string()];
         }
         if path.len() == 1 && path[0] == HKLM {
             return vec!["SOFTWARE".to_string()];
         }
         if path.len() == 2 && path[0] == HKLM && path[1] == "SOFTWARE" {
-            return vec!["dconf".to_string(), "Xfce".to_string()];
+            return vec!["dconf".to_string(), SHELL_KEY.to_string()];
         }
         let mut names = if let Some((sid, sub)) = self.resolve(path) {
             match sid {
-                StoreId::Xfconf => self.xfconf.keys(&sub),
-                StoreId::XfconfDefaults => self.xfdefaults.keys(&sub),
+                StoreId::Nfua => {
+                    let mut k = self.nfua.keys(&sub);
+                    // The live app options sit next to the settings files (only when there are any).
+                    if sub.is_empty() && !self.apps.keys(&[]).is_empty() {
+                        k.push(APPS_KEY.to_string());
+                    }
+                    k
+                }
+                StoreId::NfuaSystem => self.nfua_sys.keys(&sub),
                 StoreId::Dconf => self.dconf.keys(&sub),
                 StoreId::DconfSystem => self.dconf_sys.keys(&sub),
                 StoreId::Apps => self.apps.keys(&sub),
@@ -624,17 +658,17 @@ impl Registry {
         names
     }
 
-    /// The user opens this key: stores that wait for that may start their service now. `true` when the
-    /// key has to be read again.
-    pub fn open_by_user(&mut self, path: &[String]) -> bool {
-        matches!(self.resolve(path), Some((StoreId::Xfconf, _))) && self.xfconf.allow_start()
+    pub fn has_children(&mut self, path: &[String]) -> bool {
+        !self.keys(path).is_empty()
     }
 
-    pub fn has_children(&mut self, path: &[String]) -> bool {
-        if matches!(self.resolve(path), Some((StoreId::Xfconf, ref sub)) if sub.is_empty()) {
-            return self.xfconf.may_have_keys();
+    /// Read the store behind `path` now, so read-only checks know its settings files.
+    fn load_store(&mut self, path: &[String]) {
+        match self.resolve(path) {
+            Some((StoreId::Nfua, _)) => self.nfua.load(),
+            Some((StoreId::NfuaSystem, _)) => self.nfua_sys.load(),
+            _ => {}
         }
-        !self.keys(path).is_empty()
     }
 
     pub fn values(&mut self, path: &[String]) -> BTreeMap<String, Val> {
@@ -642,8 +676,8 @@ impl Registry {
             return BTreeMap::new();
         };
         match sid {
-            StoreId::Xfconf => self.xfconf.values(&sub),
-            StoreId::XfconfDefaults => self.xfdefaults.values(&sub),
+            StoreId::Nfua => self.nfua.values(&sub),
+            StoreId::NfuaSystem => self.nfua_sys.values(&sub),
             StoreId::Dconf => self.dconf.values(&sub),
             StoreId::DconfSystem => self.dconf_sys.values(&sub),
             StoreId::Apps => self.apps.values(&sub),
@@ -662,8 +696,8 @@ impl Registry {
             return false;
         };
         match sid {
-            StoreId::Xfconf => self.xfconf.has_key(&sub),
-            StoreId::XfconfDefaults => self.xfdefaults.has_key(&sub),
+            StoreId::Nfua => self.nfua.has_key(&sub),
+            StoreId::NfuaSystem => self.nfua_sys.has_key(&sub),
             StoreId::Dconf => self.dconf.has_key(&sub),
             StoreId::DconfSystem => self.dconf_sys.has_key(&sub),
             StoreId::Apps => self.apps.has_key(&sub),
@@ -698,8 +732,8 @@ impl Registry {
     pub fn store_error(&self, path: &[String]) -> Option<&str> {
         let (sid, _) = self.resolve(path)?;
         match sid {
-            StoreId::Xfconf => self.xfconf.error.as_deref(),
-            StoreId::XfconfDefaults => self.xfdefaults.error.as_deref(),
+            StoreId::Nfua => self.nfua.error.as_deref(),
+            StoreId::NfuaSystem => self.nfua_sys.error.as_deref(),
             StoreId::Dconf => self.dconf.error.as_deref(),
             StoreId::DconfSystem => self.dconf_sys.error.as_deref(),
             StoreId::Apps => self.apps.error.as_deref(),
@@ -712,7 +746,10 @@ impl Registry {
         }
         let Some((sid, sub)) = self.resolve(path) else {
             if path.first().map(String::as_str) == Some(HKLM) {
-                return Some(self.xfdefaults.why_readonly.clone());
+                return Some(
+                    "HKEY_LOCAL_MACHINE holds the system-wide defaults: read-only (they would need root, which the Registry Editor never uses)."
+                        .into(),
+                );
             }
             return Some(
                 "This key is part of the registry's own layout; open one of the keys below it."
@@ -721,10 +758,18 @@ impl Registry {
         };
         if !sid.writable() {
             return Some(match sid {
-                StoreId::XfconfDefaults => self.xfdefaults.why_readonly.clone(),
+                StoreId::NfuaSystem => self
+                    .nfua_sys
+                    .readonly_reason(&sub)
+                    .unwrap_or_else(|| "This part of the registry is read-only.".into()),
                 StoreId::DconfSystem => self.dconf_sys.why_readonly.clone(),
                 _ => "This part of the registry is read-only.".into(),
             });
+        }
+        if sid == StoreId::Nfua {
+            if let Some(why) = self.nfua.readonly_reason(&sub) {
+                return Some(why);
+            }
         }
         if sid == StoreId::Apps && sub.len() != 1 {
             return Some("Open one app's key to change its options.".into());
@@ -733,6 +778,17 @@ impl Registry {
             return Some("dconf-service is not installed: dconf is read-only here.".into());
         }
         None
+    }
+
+    /// Why an import of `ops` cannot change anything: every key it touches is read-only here.
+    /// `None` when at least one row could be written.
+    pub fn import_blocked_reason(&self, ops: &[RegOp]) -> Option<String> {
+        let mut first = None;
+        for (p, _, _) in ops {
+            let why = self.readonly_reason(p)?;
+            first.get_or_insert(why);
+        }
+        first
     }
 
     pub fn canonical(&self, path: &[String], name: Option<&str>) -> String {
@@ -798,11 +854,11 @@ impl Registry {
     ) -> Result<(), StoreError> {
         match sid {
             StoreId::Dconf => self.dconf.set_many(ops),
-            StoreId::Xfconf => {
+            StoreId::Nfua => {
                 for (sub, name, val) in ops {
                     match val {
-                        None => self.xfconf.delete(sub, name)?,
-                        Some(v) => self.xfconf.set(sub, name, v)?,
+                        None => self.nfua.delete(sub, name)?,
+                        Some(v) => self.nfua.set(sub, name, v)?,
                     }
                 }
                 Ok(())
@@ -816,7 +872,12 @@ impl Registry {
                 }
                 Ok(())
             }
-            StoreId::XfconfDefaults => Err(StoreError(self.xfdefaults.why_readonly.clone())),
+            StoreId::NfuaSystem => Err(StoreError(
+                self.nfua_sys
+                    .why_readonly
+                    .clone()
+                    .unwrap_or_else(|| "read-only".into()),
+            )),
             StoreId::DconfSystem => Err(StoreError(self.dconf_sys.why_readonly.clone())),
         }
     }
@@ -830,7 +891,9 @@ impl Registry {
         force_warn: bool,
         force_red: bool,
     ) -> Result<JournalEntry, RegError> {
-        self.xfconf.allow_start();
+        for (p, _, _) in ops {
+            self.load_store(p);
+        }
         let warns = self.check(ops)?;
         if let Some(&red) = warns.iter().find(|r| r.is_red()) {
             if !force_red {
@@ -976,12 +1039,8 @@ impl Registry {
         )
     }
 
-    pub fn check_name(&self, path: &[String], name: &str) -> Result<(), RegError> {
-        let why = match self.resolve(path).map(|(sid, _)| sid) {
-            Some(StoreId::Xfconf) => stores::check_xfconf_name(name),
-            _ => stores::check_generic_name(name),
-        };
-        if let Some(msg) = why {
+    pub fn check_name(&self, _path: &[String], name: &str) -> Result<(), RegError> {
+        if let Some(msg) = stores::check_generic_name(name) {
             return Err(RegError::Refused(msg, None));
         }
         Ok(())
@@ -989,14 +1048,9 @@ impl Registry {
 
     pub fn next_value_name(&mut self, path: &[String]) -> String {
         let have = self.values(path);
-        let xf = matches!(self.resolve(path), Some((StoreId::Xfconf, _)));
         let mut n = 1usize;
         loop {
-            let cand = if xf {
-                format!("New_Value_{n}")
-            } else {
-                format!("New Value #{n}")
-            };
+            let cand = format!("New Value #{n}");
             if !have.contains_key(&cand) {
                 return cand;
             }
@@ -1081,14 +1135,9 @@ impl Registry {
     }
 
     pub fn new_key(&mut self, path: &[String], name: Option<&str>) -> Result<KeyPath, RegError> {
-        let is_xf_root = path.len() == 3
-            && path[0] == HKCU
-            && path[1] == "Software"
-            && path[2] == "Xfce";
+        self.load_store(path);
         if let Some(why) = self.readonly_reason(path) {
-            if !(is_xf_root && self.readonly.is_none()) {
-                return Err(RegError::Refused(why, None));
-            }
+            return Err(RegError::Refused(why, None));
         }
         if matches!(self.resolve(path), Some((StoreId::Apps, _))) {
             return Err(RegError::Refused(
@@ -1100,14 +1149,9 @@ impl Registry {
         let chosen = match name {
             Some(n) => n.to_string(),
             None => {
-                let xf = matches!(self.resolve(path), Some((StoreId::Xfconf, _)));
                 let mut n = 1usize;
                 loop {
-                    let cand = if xf {
-                        format!("New_Key_{n}")
-                    } else {
-                        format!("New Key #{n}")
-                    };
+                    let cand = format!("New Key #{n}");
                     if !existing.contains(&cand) {
                         break cand;
                     }
@@ -1128,6 +1172,20 @@ impl Registry {
         Ok(full)
     }
 
+    /// A settings file's own key (and the folders above it) belong to the app that owns the file.
+    fn refuse_file_root(&mut self, path: &[String], verb: &str) -> Result<(), RegError> {
+        if let Some((StoreId::Nfua, sub)) = self.resolve(path) {
+            self.nfua.load();
+            if self.nfua.is_file_root(&sub) {
+                return Err(RegError::Refused(
+                    format!("This key is a whole settings file of an app: it cannot be {verb} here (change or delete its values instead)."),
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn key_ops_delete(&mut self, path: &[String]) -> Vec<RegOp> {
         self.subtree_values(path)
             .into_iter()
@@ -1136,6 +1194,7 @@ impl Registry {
     }
 
     fn key_check(&mut self, path: &[String]) -> Result<Option<&'static Rule>, RegError> {
+        self.load_store(path);
         if let Some(why) = self.readonly_reason(path) {
             return Err(RegError::Refused(why, None));
         }
@@ -1165,6 +1224,7 @@ impl Registry {
                 None,
             ));
         }
+        self.refuse_file_root(path, "deleted")?;
         let ops = self.key_ops_delete(path);
         self.key_check(path)?;
         self.pending
@@ -1194,6 +1254,7 @@ impl Registry {
                 None,
             ));
         }
+        self.refuse_file_root(path, "renamed")?;
         let old_name = &path[path.len() - 1];
         if new_name == old_name {
             return Ok(None);
@@ -1241,7 +1302,6 @@ impl Registry {
         let Some(e) = entry.or_else(journal_last_undoable) else {
             return Ok((None, Vec::new(), Vec::new()));
         };
-        self.xfconf.allow_start();
         let rows: Vec<JournalRow> = match &e.applied {
             Some(indices) => indices
                 .iter()
@@ -1255,9 +1315,7 @@ impl Registry {
             let path = parse_path(&row.path);
             let cur = self.get(&path, &row.name);
             let cur_t = cur.as_ref().map(Val::to_text);
-            let is_xf_del = matches!(self.resolve(&path), Some((StoreId::Xfconf, _)))
-                && row.new.is_none();
-            if cur_t != row.new && !is_xf_del {
+            if cur_t != row.new {
                 changed.push(row.clone());
             }
             let old_val = match &row.old {
@@ -1301,8 +1359,6 @@ impl Registry {
     // ------------------------------------------------------------ Export / Import
 
     pub fn export_text(&mut self, path: &[String]) -> String {
-        // An export without the keys of a sleeping store would look complete.
-        self.xfconf.allow_start();
         let mut lines = vec![
             HEADER.to_string(),
             format!(
@@ -1351,7 +1407,6 @@ impl Registry {
                 "This is not a Registry Editor export (the first line must be \"{HEADER}\")."
             )));
         }
-        self.xfconf.allow_start();
         let mut ops = Vec::new();
         let mut problems = Vec::new();
         let mut cur: Option<KeyPath> = None;
@@ -1536,37 +1591,199 @@ fn parse_quoted_name_eq(line: &str) -> Option<(String, &str)> {
     None
 }
 
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::values::GVal;
     use std::os::unix::fs::PermissionsExt;
 
-    #[test]
-    fn test_parse_path() {
-        assert_eq!(
-            parse_path("Computer\\HKCU/software\\Xfce"),
-            vec!["HKEY_CURRENT_USER", "software", "Xfce"]
-        );
-        assert_eq!(
-            parse_path("hklm\\SOFTWARE\\Xfce"),
-            vec!["HKEY_LOCAL_MACHINE", "SOFTWARE", "Xfce"]
-        );
+    /// A private NFUA settings folder + journal for one test (removed on drop).
+    pub(crate) struct Sandbox {
+        pub root: PathBuf,
+        pub dir: PathBuf,
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            TEST_JOURNAL.with(|j| *j.borrow_mut() = None);
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A registry over a private settings folder (wm, session, power, calc, theme.json) and a
+    /// private journal; never the real `~/.config/nfua`, never the real journal.
+    pub(crate) fn sandbox(tag: &str) -> (Registry, Sandbox) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = env::temp_dir().join(format!(
+            "nfua-regedit-reg-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("nfua");
+        for d in ["wm", "session", "power", "calc"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        fs::write(
+            root.join("wm/config.json"),
+            r#"{"selective_composite_auto": false, "general": {"theme": "Plain", "focus_hint": true}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("session/config.json"),
+            r#"{"window_manager": "nfua-wm", "gtk_theme_dark": "Dark", "services": ["taskbar", "desktop"]}"#,
+        )
+        .unwrap();
+        fs::write(root.join("power/config.json"), r#"{"sleep_after": 0, "plan": "balanced"}"#).unwrap();
+        fs::write(
+            root.join("calc/settings.json"),
+            r#"{"precision": 12, "view": {"mode": "standard", "history_open": false}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("theme.json"), r#"{"mode": "dark"}"#).unwrap();
+        TEST_JOURNAL.with(|j| *j.borrow_mut() = Some(dir.join("journal").join("changes.jsonl")));
+        let mut reg = Registry::new();
+        reg.readonly = None;
+        reg.nfua = NfuaConfigStore::with_roots(vec![root.clone()], None);
+        (reg, Sandbox { root, dir })
+    }
+
+    fn file_json(sb: &Sandbox, rel: &str) -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(sb.root.join(rel)).unwrap()).unwrap()
     }
 
     #[test]
-    fn test_export_import_parse() {
-        let mut reg = Registry::new();
-        let text = format!(
-            "{HEADER}\n[HKEY_CURRENT_USER\\Software\\Xfce\\demo\\types]\n\"a\"=s:'hello'\n\"b\"=i:-5\n\"gone\"=-\n"
+    fn test_parse_path() {
+        assert_eq!(
+            parse_path("Computer\\HKCU/software\\NFUA"),
+            vec!["HKEY_CURRENT_USER", "software", "NFUA"]
         );
-        let (ops, probs) = reg.import_plan(&text).unwrap();
+        assert_eq!(
+            parse_path("hklm\\SOFTWARE\\NFUA"),
+            vec!["HKEY_LOCAL_MACHINE", "SOFTWARE", "NFUA"]
+        );
+        assert!(parse_path("").is_empty());
+        assert!(parse_path("\\\\//").is_empty());
+    }
+
+    #[test]
+    fn legacy_desktop_settings_are_not_mounted_anywhere() {
+        let (mut reg, _sb) = sandbox("mounts");
+        assert_eq!(reg.keys(&parse_path("HKCU\\Software")), vec!["dconf", "NFUA"]);
+        assert_eq!(reg.keys(&parse_path("HKLM\\SOFTWARE")), vec!["dconf", "NFUA"]);
+        for p in ["HKCU\\Software\\Xfce", "HKLM\\SOFTWARE\\Xfce"] {
+            let path = parse_path(p);
+            assert!(reg.resolve(&path).is_none(), "{p}");
+            assert!(!reg.exists(&path), "{p}");
+            assert_eq!(reg.find_path(&path).1.as_deref(), Some("Xfce"));
+        }
+        assert!(Registry::is_mount_root(&parse_path("HKCU\\Software\\NFUA")));
+        assert!(Registry::is_mount_root(&parse_path("HKLM\\SOFTWARE\\NFUA")));
+        assert!(!Registry::is_mount_root(&parse_path("HKCU\\Software\\Xfce")));
+        for sid in [StoreId::Nfua, StoreId::NfuaSystem, StoreId::Dconf, StoreId::DconfSystem, StoreId::Apps] {
+            let text = format!("{} {}", sid.id_str(), sid.note()).to_ascii_lowercase();
+            assert!(!text.contains("xf"), "{text}");
+        }
+    }
+
+    #[test]
+    fn nfua_settings_files_show_as_nested_keys_and_typed_values() {
+        let (mut reg, _sb) = sandbox("browse");
+        let nfua = parse_path("HKCU\\Software\\NFUA");
+        assert_eq!(reg.keys(&nfua), vec!["calc", "power", "session", "theme", "wm"]);
+        assert_eq!(reg.keys(&parse_path("HKCU\\Software\\NFUA\\wm")), vec!["config"]);
+        let gen = parse_path("HKCU\\Software\\NFUA\\wm\\config\\general");
+        let vals = reg.values(&gen);
+        assert_eq!(vals["theme"].reg_type(), "REG_SZ");
+        assert_eq!(vals["focus_hint"].reg_type(), "REG_DWORD");
+        let sess = reg.values(&parse_path("HKCU\\Software\\NFUA\\session\\config"));
+        assert_eq!(sess["services"].reg_type(), "REG_MULTI_SZ");
+        assert_eq!(sess["services"].data_text(), "taskbar desktop");
+        // Case-insensitive address bar, as for the other stores.
+        assert_eq!(reg.find_path(&parse_path("hkcu\\software\\nfua\\WM\\Config\\GENERAL")), (gen, None));
+        // Read-only where no settings file is.
+        assert!(reg.readonly_reason(&nfua).is_some());
+        assert!(reg.readonly_reason(&parse_path("HKCU\\Software\\NFUA\\wm")).is_some());
+        assert!(reg.readonly_reason(&parse_path("HKCU\\Software\\NFUA\\calc\\settings")).is_none());
+        // No live app options here: no Apps key.
+        assert!(!reg.keys(&nfua).contains(&APPS_KEY.to_string()));
+    }
+
+    #[test]
+    fn modify_rename_delete_and_undo_nested_json_values() {
+        let (mut reg, sb) = sandbox("cycle");
+        let view = parse_path("HKCU\\Software\\NFUA\\calc\\settings\\view");
+        let top = parse_path("HKCU\\Software\\NFUA\\calc\\settings");
+        let before = file_json(&sb, "calc/settings.json");
+
+        reg.set_value(&top, "precision", Val::of_gval(GVal::Int32(20)), "Modify", true, false).unwrap();
+        assert_eq!(file_json(&sb, "calc/settings.json")["precision"], json!(20));
+        reg.rename_value(&view, "mode", "kind", false).unwrap();
+        let after = file_json(&sb, "calc/settings.json");
+        assert_eq!(after["view"]["kind"], json!("standard"));
+        assert!(after["view"].get("mode").is_none());
+        let name = reg.new_value(&view, Val::default_for("as"), false).unwrap();
+        assert_eq!(name, "New Value #1");
+        assert_eq!(file_json(&sb, "calc/settings.json")["view"]["New Value #1"], json!([]));
+        // New key: shown at once, written with its first value.
+        let made = reg.new_key(&top, None).unwrap();
+        assert_eq!(made.last().map(String::as_str), Some("New Key #1"));
+        assert!(reg.keys(&top).contains(&"New Key #1".to_string()));
+        reg.set_value(&made, "x", Val::of_gval(GVal::Str("y".into())), "Modify", true, false).unwrap();
+        assert_eq!(file_json(&sb, "calc/settings.json")["New Key #1"]["x"], json!("y"));
+        // Delete key: the whole object goes.
+        reg.delete_key(&view, false).unwrap();
+        assert!(file_json(&sb, "calc/settings.json").get("view").is_none());
+        assert!(!reg.keys(&top).contains(&"view".to_string()));
+
+        // Undo, newest first, back to the original file content.
+        for _ in 0..5 {
+            reg.undo(None, false).unwrap();
+        }
+        assert_eq!(file_json(&sb, "calc/settings.json"), before);
+        assert!(matches!(reg.undo(None, false), Err(RegError::Refused(m, _)) if m.contains("no change")));
+        // The journal is owner-only.
+        let jp = journal_path();
+        assert_eq!(fs::metadata(&jp).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn settings_files_and_folders_keep_their_layout() {
+        let (mut reg, sb) = sandbox("layout");
+        for p in ["HKCU\\Software\\NFUA\\calc\\settings", "HKCU\\Software\\NFUA\\calc"] {
+            let path = parse_path(p);
+            assert!(matches!(reg.delete_key(&path, true), Err(RegError::Refused(_, _))), "{p}");
+            assert!(matches!(reg.rename_key(&path, "other", true), Err(RegError::Refused(_, _))), "{p}");
+        }
+        assert!(matches!(reg.new_key(&parse_path("HKCU\\Software\\NFUA\\calc"), None), Err(RegError::Refused(_, _))));
+        assert!(matches!(
+            reg.set_value(&parse_path("HKCU\\Software\\NFUA\\calc"), "x", Val::default_for("s"), "Modify", true, true),
+            Err(RegError::Refused(_, _))
+        ));
+        assert!(sb.root.join("calc/settings.json").is_file());
+        assert!(!sb.root.join("calc/other.json").exists());
+    }
+
+    #[test]
+    fn test_export_import_round_trip() {
+        let (mut reg, sb) = sandbox("export");
+        let top = parse_path("HKCU\\Software\\NFUA\\calc\\settings");
+        let text = reg.export_text(&top);
+        assert!(text.starts_with(HEADER));
+        assert!(text.contains("[HKEY_CURRENT_USER\\Software\\NFUA\\calc\\settings\\view]"));
+        // Nothing changed yet: importing the export is a no-op.
+        assert!(reg.import_plan(&text).unwrap().0.is_empty());
+        let edit = format!(
+            "{HEADER}\n[HKEY_CURRENT_USER\\Software\\NFUA\\calc\\settings\\view]\n\"mode\"=s:'scientific'\n\"history_open\"=-\n\"gone\"=-\n"
+        );
+        let (ops, probs) = reg.import_plan(&edit).unwrap();
         assert!(probs.is_empty());
-        assert_eq!(ops.len(), 2); // "gone" is None and doesn't exist so skipped
-        assert_eq!(ops[0].1, "a");
-        assert_eq!(ops[0].2, Some(Val::of_gval(GVal::Str("hello".into()))));
-        assert_eq!(ops[1].1, "b");
-        assert_eq!(ops[1].2, Some(Val::of_gval(GVal::Int32(-5))));
+        assert_eq!(ops.len(), 2); // "gone" does not exist: skipped
+        reg.import_text(&edit, "Import test", false).unwrap();
+        let after = file_json(&sb, "calc/settings.json");
+        assert_eq!(after["view"], json!({"mode": "scientific"}));
     }
 
     #[test]
@@ -1582,80 +1799,106 @@ mod tests {
         let sym = dir.join("sym.reg");
         std::os::unix::fs::symlink(dir.join("victim"), &sym).unwrap();
         assert!(write_export_file(&sym, "bad").is_err());
+        assert!(write_export_file(Path::new("/nonexistent-dir/x.reg"), "x").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_hklm_and_fixed_keys_readonly_and_guards_enforced() {
-        let mut reg = Registry::new();
-        reg.readonly = None; // test store-level readonly regardless of outer env
+        let (mut reg, sb) = sandbox("guards");
+        let sys = sb.dir.join("system");
+        fs::create_dir_all(sys.join("wm")).unwrap();
+        fs::write(sys.join("wm/config.json"), r#"{"selective_composite_auto": true}"#).unwrap();
+        reg.nfua_sys = NfuaConfigStore::with_roots(vec![sys.clone()], Some("system defaults: read-only".into()));
 
-        // HKLM and layout roots are always read-only
-        for p in [
-            vec![],
-            vec![HKCU.into()],
-            vec![HKCU.into(), "Software".into()],
-            vec![HKLM.into(), "SOFTWARE".into()],
-            vec![HKLM.into(), "SOFTWARE".into(), "Xfce".into(), "xsettings".into(), "Net".into()],
-            vec![HKLM.into(), "SOFTWARE".into(), "dconf".into()],
-        ] {
-            assert!(reg.readonly_reason(&p).is_some(), "expected readonly for {p:?}");
+        for p in ["", "HKCU", "HKCU\\Software", "HKLM\\SOFTWARE", "HKLM\\SOFTWARE\\NFUA\\wm\\config", "HKLM\\SOFTWARE\\dconf"] {
+            assert!(reg.readonly_reason(&parse_path(p)).is_some(), "expected read-only for {p:?}");
         }
-
-        // HKLM write must return Refused
-        let hklm_p = vec![
-            HKLM.into(),
-            "SOFTWARE".into(),
-            "Xfce".into(),
-            "xsettings".into(),
-            "Net".into(),
-        ];
+        let hklm = parse_path("HKLM\\SOFTWARE\\NFUA\\wm\\config");
+        assert_eq!(reg.values(&hklm).len(), 1);
         assert!(matches!(
-            reg.set_value(&hklm_p, "ThemeName", Val::of_gval(GVal::Str("x".into())), "Modify", true, true),
+            reg.set_value(&hklm, "selective_composite_auto", Val::of_gval(GVal::Bool(false)), "Modify", true, true),
             Err(RegError::Refused(_, _))
         ));
+        assert_eq!(fs::read_to_string(sys.join("wm/config.json")).unwrap(), r#"{"selective_composite_auto": true}"#);
 
-        // Critical guard returns NeedsConfirm without force_red
-        let xfwm_gen = vec![
-            HKCU.into(),
-            "Software".into(),
-            "Xfce".into(),
-            "xfwm4".into(),
-            "general".into(),
-        ];
+        let wm = parse_path("HKCU\\Software\\NFUA\\wm\\config");
+        let sess = parse_path("HKCU\\Software\\NFUA\\session\\config");
+        let power = parse_path("HKCU\\Software\\NFUA\\power\\config");
+        let t = Val::of_gval(GVal::Bool(true));
+        // Critical (typed) without force_red: needs confirmation, nothing written.
         assert!(matches!(
-            reg.set_value(&xfwm_gen, "use_compositing", Val::of_gval(GVal::Bool(true)), "Modify", true, false),
+            reg.set_value(&wm, "selective_composite_auto", t.clone(), "Modify", true, false),
             Err(RegError::NeedsConfirm(_, r)) if r.level == GuardLevel::Critical
         ));
-
-        // Danger guard returns NeedsConfirm without force_red
         assert!(matches!(
-            reg.set_value(&xfwm_gen, "vblank_mode", Val::of_gval(GVal::Str("auto".into())), "Modify", true, false),
+            reg.set_value(&sess, "window_manager", Val::of_gval(GVal::Str("x".into())), "Modify", true, false),
+            Err(RegError::NeedsConfirm(_, r)) if r.level == GuardLevel::Critical
+        ));
+        // Danger (red Yes / No).
+        assert!(matches!(
+            reg.set_value(&power, "sleep_after", Val::of_gval(GVal::Int32(5)), "Modify", true, false),
             Err(RegError::NeedsConfirm(_, r)) if r.level == GuardLevel::Danger
         ));
-
-        // Warn guard returns Refused when force_warn=false
+        // Warn (yellow) refused without force_warn.
         assert!(matches!(
-            reg.set_value(&xfwm_gen, "theme", Val::of_gval(GVal::Str("NFUA".into())), "Modify", false, false),
+            reg.set_value(&sess, "gtk_theme_dark", Val::of_gval(GVal::Str("x".into())), "Modify", false, false),
             Err(RegError::Refused(_, Some(r))) if r.level == GuardLevel::Warn
         ));
+        assert_eq!(file_json(&sb, "wm/config.json")["selective_composite_auto"], json!(false));
+        assert_eq!(file_json(&sb, "power/config.json")["sleep_after"], json!(0));
+        // With confirmation it goes through.
+        reg.set_value(&power, "sleep_after", Val::of_gval(GVal::Int32(5)), "Modify", true, true).unwrap();
+        assert_eq!(file_json(&sb, "power/config.json")["sleep_after"], json!(5));
+        // Whole-key guards see the worst value inside.
+        assert_eq!(reg.guard_key(&parse_path("HKCU\\Software\\NFUA\\wm")).map(|r| r.level), Some(GuardLevel::Critical));
+        assert_eq!(reg.guard_key(&parse_path("HKCU\\Software\\NFUA\\calc")), None);
+    }
+
+    #[test]
+    fn read_only_session_never_writes() {
+        let (mut reg, sb) = sandbox("ro");
+        reg.readonly = Some("Started read-only (test).".into());
+        let top = parse_path("HKCU\\Software\\NFUA\\calc\\settings");
+        let before = fs::read_to_string(sb.root.join("calc/settings.json")).unwrap();
+        assert!(matches!(
+            reg.set_value(&top, "precision", Val::of_gval(GVal::Int32(1)), "Modify", true, true),
+            Err(RegError::Refused(_, _))
+        ));
+        assert!(reg.delete_key(&parse_path("HKCU\\Software\\NFUA\\calc\\settings\\view"), true).is_err());
+        assert!(reg.new_key(&top, None).is_err());
+        assert_eq!(fs::read_to_string(sb.root.join("calc/settings.json")).unwrap(), before);
+        assert!(journal_read().is_empty());
+    }
+
+    #[test]
+    fn live_app_options_sit_under_their_own_apps_key() {
+        let (mut reg, _sb) = sandbox("apps");
+        let mut t = crate::stores::TreeNode::default();
+        t.put(&["Clock".to_string(), "seconds".to_string()], Val::of_gval(GVal::Bool(true)));
+        reg.apps.set_fake(t);
+        let nfua = parse_path("HKCU\\Software\\NFUA");
+        assert!(reg.keys(&nfua).contains(&APPS_KEY.to_string()));
+        let apps = parse_path("HKCU\\Software\\NFUA\\Apps");
+        assert_eq!(reg.resolve(&apps).map(|r| r.0), Some(StoreId::Apps));
+        assert!(Registry::is_mount_root(&apps));
+        assert_eq!(reg.keys(&apps), vec!["Clock"]);
+        let clock = parse_path("HKCU\\Software\\NFUA\\Apps\\Clock");
+        assert_eq!(reg.values(&clock).len(), 1);
+        assert!(reg.readonly_reason(&apps).is_some());
+        assert!(reg.delete_key(&clock, true).is_err());
+        assert!(reg.new_key(&clock, None).is_err());
     }
 
     #[test]
     fn test_journal_lifecycle_partial_blocks_undo() {
-        let dir = std::env::temp_dir().join(format!("nfua-regedit-jnl-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let jp = dir.join("changes.jsonl");
-        let prev = env::var_os("NFUA_REGEDIT_JOURNAL");
-        env::set_var("NFUA_REGEDIT_JOURNAL", &jp);
-
+        let (_reg, sb) = sandbox("jnl");
         let e1 = journal_add(
             "Modify",
             vec![JournalRow {
-                path: "HKEY_CURRENT_USER\\Software\\Xfce\\demo\\k".into(),
+                path: "HKEY_CURRENT_USER\\Software\\NFUA\\demo\\k".into(),
                 name: "v".into(),
-                store: "xfconf:demo/k/v".into(),
+                store: "nfua:demo/k/v".into(),
                 old: Some("i:1".into()),
                 new: Some("i:2".into()),
             }],
@@ -1684,51 +1927,66 @@ mod tests {
         journal_note_undo(e3.id, 99).unwrap();
         assert_eq!(journal_last_undoable().map(|e| e.id), Some(e1.id));
 
+        // Garbage lines (truncated write, binary junk) are skipped, not fatal.
+        let jp = journal_path();
+        let mut f = fs::OpenOptions::new().append(true).open(&jp).unwrap();
+        f.write_all(b"{\"id\": 9, \"rows\": [tru\n\xff\xfe\n[]\n").unwrap();
+        drop(f);
+        assert_eq!(journal_last_undoable().map(|e| e.id), Some(e1.id));
+
         // Verify permissions 0700 on dir, 0600 on file
-        let dmode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let dmode = fs::metadata(sb.dir.join("journal")).unwrap().permissions().mode() & 0o777;
         let fmode = fs::metadata(&jp).unwrap().permissions().mode() & 0o777;
         assert_eq!(dmode, 0o700);
         assert_eq!(fmode, 0o600);
-
-        match prev {
-            Some(v) => env::set_var("NFUA_REGEDIT_JOURNAL", v),
-            None => env::remove_var("NFUA_REGEDIT_JOURNAL"),
-        }
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_import_rejects_bad_header_and_reports_line_errors() {
-        let mut reg = Registry::new();
+        let (mut reg, _sb) = sandbox("badimport");
         assert!(reg.import_plan("REGEDIT4\n").is_err());
+        assert!(reg.import_plan("").is_err());
         let bad = format!(
-            "{HEADER}\n[HKEY_CURRENT_USER\\Software\\Xfce\\demo]\n\"x\"=q:99999999\nnot a line\n"
+            "{HEADER}\n[HKEY_CURRENT_USER\\Software\\NFUA\\calc\\settings]\n\"x\"=q:99999999\nnot a line\n[NOWHERE\\x]\n\"y\"=s:'z'\n"
         );
         let (_ops, probs) = reg.import_plan(&bad).unwrap();
-        assert_eq!(probs.len(), 2);
+        assert_eq!(probs.len(), 4, "{probs:?}");
     }
 
     #[test]
-    fn settings_daemon_sleeps_until_the_user_opens_its_key() {
-        let key = |p: &str| parse_path(p);
-        let xfce = key("HKCU\\Software\\Xfce");
-        let mut reg = Registry::new();
-        reg.xfconf.set_running(|| false);
-        reg.xfconf.wait_for_user();
-        // What the window does on its own: draw the tree, restore the last key, answer --status, search.
-        assert!(reg.has_children(&xfce), "expander without asking");
-        assert!(reg.xfconf.error.is_none(), "not even tried");
-        let (found, _) = reg.find_path(&key("HKCU\\Software\\Xfce\\xsettings\\Net"));
-        assert_eq!(found, xfce);
-        assert!(reg.keys(&xfce).is_empty() && reg.values(&xfce).is_empty());
-        assert!(reg.store_error(&xfce).unwrap().contains("not running"));
-        assert!(reg.has_children(&xfce));
-        // Other keys do not wake it, its own does, once.
-        assert!(!reg.open_by_user(&key("HKCU\\Software")));
-        assert!(!reg.open_by_user(&key("HKCU\\Software\\dconf")));
-        assert!(reg.keys(&xfce).is_empty());
-        assert!(reg.open_by_user(&xfce));
-        assert!(reg.xfconf.error.is_none(), "read again on the next access");
-        assert!(!reg.open_by_user(&xfce));
+    fn find_searches_nfua_settings_keys_values_and_data() {
+        let (mut reg, _sb) = sandbox("find");
+        match reg.find("focus_hint", &[], Some((&[], None)), true, true, true, false) {
+            Some(FindHit::Value(p, n)) => {
+                assert_eq!(p, parse_path("HKCU\\Software\\NFUA\\wm\\config\\general"));
+                assert_eq!(n, "focus_hint");
+            }
+            other => panic!("expected a value hit, got {other:?}"),
+        }
+        let general = parse_path("HKCU\\Software\\NFUA\\wm\\config\\general");
+        let hit = reg.find("balanced", &[], Some((&general, Some("theme"))), false, false, true, true);
+        assert_eq!(hit, None, "power comes before wm: searching on from wm finds nothing later");
+        let hit = reg.find("balanced", &[], None, false, false, true, true);
+        assert_eq!(hit, Some(FindHit::Value(parse_path("HKCU\\Software\\NFUA\\power\\config"), "plan".into())));
+        assert!(matches!(reg.find("view", &[], None, true, false, false, true), Some(FindHit::Key(_))));
+    }
+
+    #[test]
+    fn import_of_only_read_only_keys_is_refused_up_front() {
+        // Manual QA 2026-12-03: a read-only window offered "Import" for a file that changes only
+        // read-only keys, then said "Not all data was successfully written" (nothing was).
+        let (mut reg, _sb) = sandbox("roimport");
+        reg.load_store(&parse_path("HKCU\\Software\\NFUA"));
+        let hklm = parse_path("HKLM\\SOFTWARE\\NFUA\\wm\\config");
+        let hkcu = parse_path("HKCU\\Software\\NFUA\\wm\\config");
+        let v = Some(Val::of_gval(GVal::Bool(true)));
+        let only_hklm: Vec<RegOp> = vec![(hklm.clone(), "a".into(), v.clone())];
+        assert!(reg.import_blocked_reason(&only_hklm).is_some());
+        let mixed: Vec<RegOp> = vec![(hklm, "a".into(), v.clone()), (hkcu.clone(), "b".into(), v.clone())];
+        assert_eq!(reg.import_blocked_reason(&mixed), None);
+        assert_eq!(reg.import_blocked_reason(&[]), None);
+        reg.readonly = Some("Started read-only (test).".into());
+        let why = reg.import_blocked_reason(&[(hkcu, "b".into(), v)]).unwrap();
+        assert!(why.contains("read-only"), "{why}");
     }
 }

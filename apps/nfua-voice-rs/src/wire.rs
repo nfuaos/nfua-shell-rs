@@ -18,7 +18,6 @@ pub fn layout_to_lang(layout: &str) -> Option<&'static str> {
     match layout.trim().to_ascii_lowercase().as_str() {
         "us" | "gb" => Some("en"),
         "ua" => Some("uk"),
-        "ru" => Some("ru"),
         "de" => Some("de"),
         "pl" => Some("pl"),
         "fr" => Some("fr"),
@@ -391,5 +390,7 @@ mod tests {
         assert_eq!(layout_to_lang("ua"), Some("uk"));
         assert_eq!(layout_to_lang("de"), Some("de"));
         assert_eq!(layout_to_lang("xx"), None);
+        // Zero-Russian rule: a Russian layout never selects a Russian speech model.
+        assert_eq!(layout_to_lang("ru"), None);
     }
 }

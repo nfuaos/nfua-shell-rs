@@ -36,6 +36,15 @@ fn lock_is_live(d: u32) -> bool {
     false
 }
 
+/// True when `/tmp/.X{d}-lock` names `pid`, i.e. this very Xvfb owns the display.
+/// Parallel tests may both spawn `Xvfb :d`; only the lock owner may use (and later clean up) it.
+fn lock_owned_by(d: u32, pid: u32) -> bool {
+    fs::read_to_string(format!("/tmp/.X{d}-lock"))
+        .ok()
+        .and_then(|t| t.trim().parse::<u32>().ok())
+        == Some(pid)
+}
+
 struct XvfbGuard {
     disp_num: u32,
     disp: String,
@@ -78,11 +87,12 @@ impl XvfbGuard {
             let dl = Instant::now() + Duration::from_secs(3);
             let mut ready = false;
             while Instant::now() < dl {
-                if sock.exists() {
-                    ready = true;
+                if child.try_wait().ok().flatten().is_some() {
+                    // Lost the race for this display (parallel test): its socket belongs to someone else.
                     break;
                 }
-                if child.try_wait().ok().flatten().is_some() {
+                if sock.exists() && lock_owned_by(d, child.id()) {
+                    ready = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(25));

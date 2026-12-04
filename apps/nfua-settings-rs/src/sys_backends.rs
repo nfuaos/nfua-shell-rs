@@ -228,6 +228,23 @@ pub fn xfconf_set_int(channel: &str, prop: &str, val: i64) -> Result<String, Str
     Ok(format!("Updated {channel} {prop} = {v}."))
 }
 
+pub fn xfconf_set_string(channel: &str, prop: &str, val: &str) -> Result<String, String> {
+    if backends::is_sandboxed() {
+        return Ok(format!(
+            "Dry-run: would run xfconf-query -c {channel} -p {prop} -n -t string -s {val}"
+        ));
+    }
+    let Some((rc, out, err)) =
+        xfconf_query(&["-c", channel, "-p", prop, "-n", "-t", "string", "-s", val])
+    else {
+        return Err(NO_XFCONF.into());
+    };
+    if rc != 0 {
+        return Err(format!("xfconf-query failed: {}", last_line(&err, &out, rc)));
+    }
+    Ok(format!("Updated {channel} {prop} = {val}."))
+}
+
 pub fn xfconf_set_double(channel: &str, prop: &str, val: f64) -> Result<String, String> {
     let v = format!("{val:.6}");
     if backends::is_sandboxed() {
@@ -626,7 +643,7 @@ pub fn load_mouse_state() -> MouseState {
             if let Ok(val) = serde_json::from_str::<Value>(&out) {
                 if let Some(s) = val.get("settings") {
                     st.scroll_enabled = s.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                    st.scroll_lines = s.get("lines").and_then(Value::as_i64).unwrap_or(3).clamp(1, 10);
+                    st.scroll_lines = s.get("lines").and_then(Value::as_i64).unwrap_or(3).clamp(1, 20);
                     st.scroll_modifier_once = s
                         .get("modifier_once")
                         .and_then(Value::as_bool)
@@ -722,6 +739,14 @@ pub fn set_mouse_speed_notch(notch: i64, adaptive: bool) -> Result<String, Strin
     }
     let spd_s = format!("{speed:.6}");
     for m in &mice {
+        if let Some(raw_prof) = m.props.get(PROFILE_PROP) {
+            let count = raw_prof.split(',').count().clamp(2, prof_ints.len());
+            let mut xargs = vec!["set-prop".to_string(), m.id.clone(), PROFILE_PROP.to_string()];
+            for &pv in &prof_ints[..count] {
+                xargs.push(pv.to_string());
+            }
+            let _ = run_capture_owned("xinput", &xargs);
+        }
         let _ = run_capture("xinput", &["set-prop", &m.id, SPEED_PROP, &spd_s]);
     }
     keep_in_session("pointer_speed", json!(clamped))?;
@@ -785,6 +810,23 @@ fn gtk3_ini_path() -> PathBuf {
     paths::xdg_base(XdgKind::Config).join("gtk-3.0/settings.ini")
 }
 
+/// GTK settings files that carry `gtk-enable-primary-paste` (GTK 3 and GTK 4 read their own).
+pub const PRIMARY_PASTE_INI_DIRS: [&str; 2] = ["gtk-3.0", "gtk-4.0"];
+
+/// Write `gtk-enable-primary-paste=0/1` into both `gtk-3.0/settings.ini` and
+/// `gtk-4.0/settings.ini` under the config root `cfg_root` (other keys are kept).
+pub fn write_primary_paste_ini_files(cfg_root: &Path, on: bool) -> Result<(), String> {
+    for dir in PRIMARY_PASTE_INI_DIRS {
+        update_ini_key(
+            &cfg_root.join(dir).join("settings.ini"),
+            "Settings",
+            "gtk-enable-primary-paste",
+            if on { "1" } else { "0" },
+        )?;
+    }
+    Ok(())
+}
+
 /// What programs go by: XSETTINGS, then their own file, then the toolkit's default.
 fn session_middle_paste(session_conf: &Path, gtk3_ini: &Path) -> bool {
     let published = config::read(session_conf)
@@ -811,7 +853,7 @@ fn set_session_middle_paste(session_conf: &Path, on: bool) -> Result<(), String>
 pub fn set_mouse_middle_paste(on: bool) -> Result<String, String> {
     if backends::is_sandboxed() {
         return Ok(format!(
-            "Dry-run: would set /Gtk/EnablePrimaryPaste={on} and gtk-3.0/settings.ini"
+            "Dry-run: would set /Gtk/EnablePrimaryPaste={on} and gtk-3.0/gtk-4.0 settings.ini"
         ));
     }
     if xfconf_in_use() {
@@ -819,7 +861,7 @@ pub fn set_mouse_middle_paste(on: bool) -> Result<String, String> {
     } else {
         set_session_middle_paste(&session_conf_path(), on)?;
     }
-    update_ini_key(&gtk3_ini_path(), "Settings", "gtk-enable-primary-paste", if on { "1" } else { "0" })?;
+    write_primary_paste_ini_files(&paths::xdg_base(XdgKind::Config), on)?;
     Ok(format!(
         "Middle-click paste {}.",
         if on { "enabled" } else { "disabled" }
@@ -1271,6 +1313,26 @@ pub struct GpuPowerLimitState {
     pub helper_ready: bool,
 }
 
+/// `current, default, min, max` watts from one `nvidia-smi --format=csv,noheader,nounits` line.
+/// Fields are positional: a `[N/A]` / `[Not Supported]` column or a non-finite, negative or
+/// inverted min/max range makes the whole reading unusable (no shifted columns, and the
+/// slider's `clamp(min, max)` can never see `min > max`).
+pub fn parse_gpu_power_csv(line: &str) -> Option<[f64; 4]> {
+    let mut vals = [0.0f64; 4];
+    let mut parts = line.split(',');
+    for v in &mut vals {
+        let f = parts.next()?.trim().parse::<f64>().ok()?;
+        if !f.is_finite() || f < 0.0 {
+            return None;
+        }
+        *v = f;
+    }
+    if vals[2] > vals[3] || vals[2].ceil() > vals[3].floor() {
+        return None;
+    }
+    Some(vals)
+}
+
 pub fn load_gpu_power_limit() -> Option<GpuPowerLimitState> {
     if !sys_root("/proc/driver/nvidia/version").is_file() {
         return None;
@@ -1286,13 +1348,7 @@ pub fn load_gpu_power_limit() -> Option<GpuPowerLimitState> {
         return None;
     }
     let line = out.lines().find(|l| !l.trim().is_empty())?;
-    let vals: Vec<f64> = line
-        .split(',')
-        .filter_map(|s| s.trim().parse::<f64>().ok())
-        .collect();
-    if vals.len() < 4 {
-        return None;
-    }
+    let vals = parse_gpu_power_csv(line)?;
     let unit_txt = read_sys("/etc/systemd/system/gpu-power-limit.service");
     let boot_w = unit_txt.lines().find_map(|l| {
         let l = l.trim();
@@ -3393,6 +3449,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gpu_power_csv_is_positional_and_never_inverted() {
+        assert_eq!(parse_gpu_power_csv("240.00, 285.00, 100.00, 320.00"), Some([240.0, 285.0, 100.0, 320.0]));
+        // `[N/A]` used to be skipped, shifting max into min and panicking the slider clamp.
+        assert_eq!(parse_gpu_power_csv("[N/A], 285.00, 300.00, 320.00, 99"), None);
+        assert_eq!(parse_gpu_power_csv("240, [Not Supported], 100, 320"), None);
+        assert_eq!(parse_gpu_power_csv("240, 285, 320, 100"), None, "min > max");
+        assert_eq!(parse_gpu_power_csv("240, 285, 100.4, 100.6"), None, "no whole watt inside");
+        assert_eq!(parse_gpu_power_csv("240, 285, NaN, 320"), None);
+        assert_eq!(parse_gpu_power_csv("240, 285, -5, 320"), None);
+        assert_eq!(parse_gpu_power_csv("240, 285, 100"), None, "truncated");
+        assert_eq!(parse_gpu_power_csv(""), None);
+        assert_eq!(parse_gpu_power_csv("garbage\u{fffd}"), None);
+    }
+
+    #[test]
     fn own_window_manager_reports_visual_effects_without_xfconf() {
         let wm = WmInfo { name: "nfua-wm".into(), composited: true };
         let v = load_visual_effects_for(&wm);
@@ -3478,6 +3549,28 @@ mod tests {
         in_session(own, || assert!(nfua_session() && !load_a11y_keyboard().until_sign_out));
         in_session(session::Facts { old_session: true, ..own }, || assert!(!nfua_session()));
         in_session(session::Facts::default(), || assert!(!nfua_session() && load_a11y_keyboard().until_sign_out));
+    }
+
+    #[test]
+    fn middle_paste_syncs_gtk3_and_gtk4_settings_ini() {
+        let dir = env::temp_dir().join(format!("nfua-settings-paste-gtk4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("gtk-4.0")).unwrap();
+        // Existing GTK4 file keeps its other keys
+        fs::write(dir.join("gtk-4.0/settings.ini"), "[Settings]\ngtk-theme-name=Adwaita\n").unwrap();
+        write_primary_paste_ini_files(&dir, false).unwrap();
+        for sub in PRIMARY_PASTE_INI_DIRS {
+            let t = fs::read_to_string(dir.join(sub).join("settings.ini")).unwrap();
+            assert!(t.contains("gtk-enable-primary-paste=0"), "{sub}: {t}");
+        }
+        let g4 = fs::read_to_string(dir.join("gtk-4.0/settings.ini")).unwrap();
+        assert!(g4.contains("gtk-theme-name=Adwaita"));
+        write_primary_paste_ini_files(&dir, true).unwrap();
+        for sub in PRIMARY_PASTE_INI_DIRS {
+            let t = fs::read_to_string(dir.join(sub).join("settings.ini")).unwrap();
+            assert!(t.contains("gtk-enable-primary-paste=1") && !t.contains("gtk-enable-primary-paste=0"));
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -557,12 +557,14 @@ fn resize_bgra_bilinear(src: &BgraImage, dst_w: u32, dst_h: u32) -> BgraImage {
     }
 }
 
-fn box_blur_bgra(img: &mut BgraImage, radius: usize) {
-    if radius == 0 {
-        return;
-    }
+pub(crate) fn box_blur_bgra(img: &mut BgraImage, radius: usize) {
     let w = img.w as usize;
     let h = img.h as usize;
+    // `w as isize - 1` would make `clamp(0, -1)` panic on an empty image, and a
+    // short buffer would index out of bounds: leave such images untouched.
+    if radius == 0 || w == 0 || h == 0 || img.data.len() < w * h * 4 {
+        return;
+    }
     let mut tmp = vec![0u8; img.data.len()];
     let r = radius as isize;
     let span = (2 * radius + 1) as u32;
@@ -730,9 +732,12 @@ fn oct_sdf(px: f32, py: f32, half: f32, chamfer: f32) -> f32 {
     d_box.max(d_diag)
 }
 
-fn point_in_poly(px: f32, py: f32, pts: &[(f32, f32)]) -> bool {
+pub(crate) fn point_in_poly(px: f32, py: f32, pts: &[(f32, f32)]) -> bool {
     let mut inside = false;
     let n = pts.len();
+    if n < 3 {
+        return false;
+    }
     let mut j = n - 1;
     for i in 0..n {
         let (xi, yi) = pts[i];

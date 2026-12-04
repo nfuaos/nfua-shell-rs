@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 
 use nfua_common_rs::paths;
 
-pub const GATE_TEXT: &str = "Started from a automation session (agent-session variables): Backup and Restore only shows and plans here. To back up, restore or change the schedule, open it yourself.";
+pub const GATE_TEXT: &str = "Started from an automation session (agent-session variables): Backup and Restore only shows and plans here. To back up, restore or change the schedule, open it yourself.";
 
 const DEFAULT_AGENT_PREFIXES: &[&str] = &["CLAUDE", "ANTIGRAVITY_", "AGY_"];
 

@@ -9,7 +9,8 @@ use std::env;
 use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -492,14 +493,20 @@ impl EventStore {
         }
     }
 
-    pub fn format_details_text(&self, idx: usize, log_name: &str, kind: LogKind) -> String {
-        let ev = &self.events[idx];
+    /// Computer name shown for an event: the host recorded in the event (saved
+    /// logs can come from another machine), the local name only when missing.
+    pub fn host_display(&self, idx: usize) -> String {
         let host = self.host(idx);
-        let host_disp = if host.is_empty() {
+        if host.is_empty() {
             local_hostname()
         } else {
             host.to_string()
-        };
+        }
+    }
+
+    pub fn format_details_text(&self, idx: usize, log_name: &str, kind: LogKind) -> String {
+        let ev = &self.events[idx];
+        let host_disp = self.host_display(idx);
         let mut out = vec![
             format!("Log Name:      {log_name}"),
             format!("Source:        {}", self.source(idx)),
@@ -1036,6 +1043,34 @@ pub enum LoaderMsg {
 pub struct LogLoader {
     stop: Arc<AtomicBool>,
     pub rx: mpsc::Receiver<LoaderMsg>,
+    /// Write end of the stop pipe: `stop()` / drop closes it, which wakes the live tailer's
+    /// `poll(2)` at once (so it can wait without a timeout tick while idle).
+    wake: Mutex<Option<OwnedFd>>,
+}
+
+/// A close-on-exec pipe `(read, write)`; `None` if the process is out of descriptors.
+fn wake_pipe() -> Option<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element array; on success both fds are fresh and owned here.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: just created by pipe2, owned by nobody else.
+    unsafe { Some((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+}
+
+/// Spawn options shared by every `journalctl` child: the child gets SIGTERM if the thread
+/// that started it dies (process exit included), so a `--follow` tailer never outlives the
+/// viewer as an orphan.
+fn die_with_parent(cmd: &mut Command) {
+    // SAFETY: `prctl` is async-signal-safe and touches no Rust state in the forked child.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
 }
 
 fn should_tail_spec(spec: &LogSpec, boot_id: Option<&str>) -> bool {
@@ -1062,6 +1097,10 @@ impl LogLoader {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let (tx, rx) = mpsc::channel();
+        let (wake_rd, wake_wr) = match wake_pipe() {
+            Some((r, w)) => (Some(r), Some(w)),
+            None => (None, None),
+        };
 
         thread::spawn(move || {
             let res = match spec.kind {
@@ -1087,7 +1126,7 @@ impl LogLoader {
                     Ok(()) => {
                         let _ = tx.send(LoaderMsg::Done);
                         if should_tail_spec(&spec, boot_id.as_deref()) {
-                            tail_journalctl(&spec, &tx, &stop_bg);
+                            tail_journalctl(&spec, &tx, &stop_bg, wake_rd.as_ref());
                         }
                     }
                     Err(e) => {
@@ -1097,11 +1136,15 @@ impl LogLoader {
             }
         });
 
-        Self { stop, rx }
+        Self { stop, rx, wake: Mutex::new(wake_wr) }
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Closing the write end makes the tailer's wake fd readable (EOF / POLLHUP).
+        if let Ok(mut w) = self.wake.lock() {
+            w.take();
+        }
     }
 }
 
@@ -1527,9 +1570,11 @@ fn load_journalctl(
     let mut cmd = Command::new("journalctl");
     cmd.args(build_journalctl_args(spec, boot_id, false, max_events));
 
+    // stderr is never read: a piped one could fill up and stall journalctl.
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
+    die_with_parent(&mut cmd);
 
     let mut child = cmd
         .spawn()
@@ -1581,12 +1626,18 @@ fn load_journalctl(
 /// Live background journal tailer (`journalctl --follow`) pushing new entries cleanly
 /// into `EventStore` without blocking the UI. Polls stdout fd so `stop` terminates
 /// the child process immediately on log switch or shutdown.
-fn tail_journalctl(spec: &LogSpec, tx: &mpsc::Sender<LoaderMsg>, stop: &AtomicBool) {
+fn tail_journalctl(
+    spec: &LogSpec,
+    tx: &mpsc::Sender<LoaderMsg>,
+    stop: &AtomicBool,
+    wake: Option<&OwnedFd>,
+) {
     let mut cmd = Command::new("journalctl");
     cmd.args(build_journalctl_args(spec, None, true, 0));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    die_with_parent(&mut cmd);
 
     let Ok(mut child) = cmd.spawn() else {
         return;
@@ -1612,12 +1663,27 @@ fn tail_journalctl(spec: &LogSpec, tx: &mpsc::Sender<LoaderMsg>, stop: &AtomicBo
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, 120) };
+        let mut pfds = [
+            libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.map_or(-1, |w| w.as_raw_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // With a wake pipe the tailer sleeps until journal output or `stop()`; without one
+        // (fd exhaustion) it falls back to a slow tick that re-checks the stop flag.
+        let timeout = if wake.is_some() { -1 } else { 500 };
+        // SAFETY: two valid pollfds on the stack (a negative fd is ignored by poll).
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout) };
+        let pfd = pfds[0];
+        if pfds[1].revents != 0 {
+            break;
+        }
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -2082,6 +2148,32 @@ fn load_crashes(tx: &mpsc::Sender<LoaderMsg>, stop: &AtomicBool) -> Result<(), S
 // Saved log file loader (.jsonl / .json / .journal)
 // ---------------------------------------------------------------------------
 
+/// Largest saved JSON / JSONL log read into memory.
+const MAX_SAVED_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Read a saved JSON / JSONL log: regular files only (a FIFO or device would block or never
+/// end), at most [`MAX_SAVED_FILE_BYTES`], invalid UTF-8 replaced instead of failing the load.
+fn read_saved_text(path: &Path) -> Result<String, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_SAVED_FILE_BYTES {
+        return Err(format!(
+            "{} is too large ({} MB; the limit is {} MB)",
+            path.display(),
+            meta.len() / (1024 * 1024),
+            MAX_SAVED_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take(MAX_SAVED_FILE_BYTES)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn load_saved_file(
     path: &Path,
     tx: &mpsc::Sender<LoaderMsg>,
@@ -2100,6 +2192,7 @@ fn load_saved_file(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        die_with_parent(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to read journal file: {e}"))?;
@@ -2132,8 +2225,7 @@ fn load_saved_file(
     }
 
     // JSONL or JSON array file
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    let content = read_saved_text(path)?;
     let mut batch = Vec::new();
     let trimmed_all = content.trim_start();
     if trimmed_all.starts_with('[') {
@@ -2595,7 +2687,7 @@ pub fn load_custom_views_from(path: &Path) -> Vec<(String, String, LogSpec, Filt
     let Some(items) = arr else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut out: Vec<(String, String, LogSpec, FilterState)> = Vec::new();
     for item in items {
         let Some(obj) = item.as_object() else { continue };
         let Some(name) = obj.get("name").and_then(Value::as_str).map(str::trim) else {
@@ -2610,6 +2702,14 @@ pub fn load_custom_views_from(path: &Path) -> Vec<(String, String, LogSpec, Filt
             .filter(|k| k.starts_with("custom:") && k.len() > 7)
             .map(String::from)
             .unwrap_or_else(|| format!("custom:{}", out.len() + 1));
+        // A hand-edited or corrupt file can repeat a key; two views must never share one
+        // (the second would silently replace the first's log spec).
+        let mut key = key;
+        let mut n = out.len() + 1;
+        while out.iter().any(|(k, ..)| *k == key) {
+            n += 1;
+            key = format!("custom:dup{n}");
+        }
         let kind = obj
             .get("kind")
             .and_then(Value::as_str)
@@ -3055,5 +3155,79 @@ mod tests {
         assert!(tail_args.contains(&"_SYSTEMD_UNIT=sshd.service".to_string()));
         assert!(tail_args.contains(&"_SYSTEMD_UNIT=nginx.service".to_string()));
         assert!(!tail_args.contains(&"-r".to_string()));
+    }
+
+    #[test]
+    fn test_custom_views_corrupt_and_duplicate_keys_never_collide() {
+        let dir = env::temp_dir().join(format!("nfua-ev-chaos-views-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("views.json");
+        // Missing file, empty, truncated, wrong types: no views, no panic.
+        assert!(load_custom_views_from(&dir.join("missing.json")).is_empty());
+        for junk in ["", "{", "{\"views\": 5}", "[1, null, \"x\"]", "\u{0}\u{1}"] {
+            fs::write(&p, junk).unwrap();
+            assert!(load_custom_views_from(&p).is_empty(), "junk {junk:?}");
+        }
+        // Repeated keys and a key-less view that would generate a taken key.
+        fs::write(
+            &p,
+            r#"{"views":[{"key":"custom:2","name":"A"},{"key":"custom:2","name":"B"},
+                {"name":"C"},{"name":"   "},{"name":"D","levels":[1,2],"kind":7}]}"#,
+        )
+        .unwrap();
+        let v = load_custom_views_from(&p);
+        let names: Vec<&str> = v.iter().map(|x| x.1.as_str()).collect();
+        assert_eq!(names, ["A", "B", "C", "D"]);
+        let keys: HashSet<&str> = v.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(keys.len(), 4, "keys must be unique: {v:?}", v = v.iter().map(|x| &x.0).collect::<Vec<_>>());
+        assert_eq!(v[3].3.levels, [true; 4], "a malformed levels array keeps the default");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_saved_log_rejects_non_files_and_survives_bad_utf8() {
+        let dir = env::temp_dir().join(format!("nfua-ev-chaos-saved-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let (tx, rx) = mpsc::channel();
+        let stop = AtomicBool::new(false);
+        // A directory and a missing path are refused with a message, not a hang or panic.
+        assert!(load_saved_file(&dir, &tx, &stop).is_err());
+        assert!(load_saved_file(&dir.join("nope.jsonl"), &tx, &stop).is_err());
+        // Invalid UTF-8 and garbage lines around one valid event: the event still loads.
+        let p = dir.join("mixed.jsonl");
+        let mut bytes = b"\xff\xfe garbage\n{\"MESSAGE\":\"ok \xc3\x28\",\"PRIORITY\":\"3\",\"__REALTIME_TIMESTAMP\":\"1764669627000000\"}\n{trunc".to_vec();
+        bytes.extend_from_slice(b"\n");
+        fs::write(&p, &bytes).unwrap();
+        load_saved_file(&p, &tx, &stop).expect("lossy load");
+        let mut got = Vec::new();
+        while let Ok(LoaderMsg::Batch(b)) = rx.try_recv() {
+            got.extend(b);
+        }
+        assert_eq!(got.len(), 1, "exactly the one valid line");
+        assert!(got[0].message.starts_with("ok "));
+        // Empty file: nothing, no error.
+        let e = dir.join("empty.jsonl");
+        fs::write(&e, b"").unwrap();
+        assert!(load_saved_file(&e, &tx, &stop).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_loader_stop_closes_the_wake_pipe() {
+        let (r, w) = wake_pipe().expect("pipe");
+        let loader = LogLoader {
+            stop: Arc::new(AtomicBool::new(false)),
+            rx: mpsc::channel().1,
+            wake: Mutex::new(Some(w)),
+        };
+        let mut pfd = libc::pollfd { fd: r.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd.
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0, "idle: not readable");
+        loader.stop();
+        loader.stop(); // idempotent
+        // SAFETY: one valid pollfd.
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 1000) }, 1, "stop() wakes the tailer");
+        assert!(pfd.revents & (libc::POLLHUP | libc::POLLIN) != 0);
+        assert!(loader.stop.load(Ordering::Relaxed));
     }
 }

@@ -449,6 +449,23 @@ fn test_cli_plan_import_dedup_locked_and_verified_delete() {
     assert_eq!(pv3["last_import"], Value::Null);
 }
 
+/// `--status` of the running instance once `ok` holds (or the last answer after 3 s).
+fn wait_status(sb: &Sandbox, disp: &str, ok: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut last = Value::Null;
+    while Instant::now() < deadline {
+        let out = sb.cmd().env("DISPLAY", disp).arg("--status").output().unwrap();
+        if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+            if ok(&v) {
+                return v;
+            }
+            last = v;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    last
+}
+
 #[test]
 fn test_live_x11_gui_ipc_clicks_theme_and_sigterm() {
     let Some(xvfb) = XvfbGuard::start() else {
@@ -542,9 +559,9 @@ fn test_live_x11_gui_ipc_clicks_theme_and_sigterm() {
         conn.xtest_fake_input(5, 1, 0, root, none_x, ctrl_y, 0).unwrap();
         conn.sync().unwrap();
     }
-    std::thread::sleep(Duration::from_millis(120));
-    let st3_out = sb.cmd().env("DISPLAY", &xvfb.disp).arg("--status").output().unwrap();
-    let st3: Value = serde_json::from_slice(&st3_out.stdout).unwrap();
+    // Poll instead of a fixed sleep: under a loaded parallel test run the click can take
+    // longer than a frame to be handled.
+    let st3 = wait_status(&sb, &xvfb.disp, |v| v["selected"] == 0);
     assert_eq!(st3["selected"], 0, "clicking 'None' link should deselect all items: {st3}");
 
     // Now click "All new" around x = wx + 170, y = wy + 166 and verify selected == 5 again!
@@ -579,9 +596,9 @@ fn test_live_x11_gui_ipc_clicks_theme_and_sigterm() {
         conn.xtest_fake_input(5, 1, 0, root, new_x, ctrl_y, 0).unwrap();
         conn.sync().unwrap();
     }
-    std::thread::sleep(Duration::from_millis(120));
-    let st4_out = sb.cmd().env("DISPLAY", &xvfb.disp).arg("--status").output().unwrap();
-    let st4: Value = serde_json::from_slice(&st4_out.stdout).unwrap();
+    // Poll instead of a fixed sleep: under a loaded parallel test run the click can take
+    // longer than a frame to be handled.
+    let st4 = wait_status(&sb, &xvfb.disp, |v| v["selected"] == 5);
     assert_eq!(st4["selected"], 5, "clicking 'All new' link should reselect all 5 items: {st4}");
 
     // Send SIGTERM and verify clean exit in < 1.5s + windows.json persisted

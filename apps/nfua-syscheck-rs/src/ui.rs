@@ -16,13 +16,15 @@ use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, LineServer};
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
-    self, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_SPACE, XK_TAB, XK_UP,
+    self, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_RETURN, XK_SPACE, XK_TAB,
+    XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget};
@@ -32,10 +34,10 @@ use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 
 use serde_json::{json, Map, Value};
 use std::env;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1603,12 +1605,8 @@ impl AppState {
         }
         let mut items = proc.stuck_gpu.clone();
         items.extend(proc.orphans.clone());
+        self.selected_proc_row = reselect_proc_row(&self.proc_items, self.selected_proc_row, &items);
         self.proc_items = items;
-        if let Some(sel) = self.selected_proc_row {
-            if sel >= self.proc_items.len() {
-                self.selected_proc_row = None;
-            }
-        }
         let mut parts = vec![
             format!("{} stuck hidden GPU process(es)", proc.stuck_gpu.len()),
             format!("{} orphaned Wine/Proton helper(s)", proc.orphans.len()),
@@ -1951,6 +1949,94 @@ impl AppState {
         self.data.shell = Some(sh);
         self.last_scan_time = Some(local_hms_now());
     }
+}
+
+/// Keep the selected process row on the same process after a rescan. Rows are matched by
+/// PID and key, never by position: the list can reorder or shrink between scans, and a
+/// stale index would aim "Close Cleanly" at a different process.
+fn reselect_proc_row(
+    old_items: &[ProcFinding],
+    selected: Option<usize>,
+    new_items: &[ProcFinding],
+) -> Option<usize> {
+    let prev = old_items.get(selected?)?;
+    new_items
+        .iter()
+        .position(|it| it.pid == prev.pid && it.key == prev.key)
+}
+
+/// One keyboard page: the visible viewport minus a little overlap for context.
+fn page_step(viewport_h: i32, scale: f32) -> i32 {
+    (viewport_h - px_i(48, scale)).max(px_i(64, scale))
+}
+
+/// Set by SIGTERM / SIGINT / SIGHUP: the event loop exits cleanly (window geometry saved).
+static SIG_STOP: AtomicBool = AtomicBool::new(false);
+/// Write end of the signal self-pipe (-1 until created): wakes the blocking `poll(2)` so a
+/// stop signal ends the app at once even with an infinite idle timeout.
+static SIG_PIPE_W: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_sig_stop(_sig: libc::c_int) {
+    SIG_STOP.store(true, Ordering::Relaxed);
+    let fd = SIG_PIPE_W.load(Ordering::Relaxed);
+    if fd >= 0 {
+        // SAFETY: `write(2)` is async-signal-safe; the pipe is non-blocking.
+        unsafe {
+            libc::write(fd, b"x".as_ptr().cast(), 1);
+        }
+    }
+}
+
+/// Non-blocking close-on-exec pipe `(read, write)`.
+fn owned_pipe() -> Option<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1; 2];
+    // SAFETY: `pipe2` fills two new fds on success.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return None;
+    }
+    // SAFETY: both fds are freshly created and owned here.
+    Some(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Fallback re-check period for theme / font / settings changes when inotify is unavailable.
+const CFG_POLL_MS: u64 = 1000;
+
+/// `poll(2)` timeout for the idle main loop: block forever when every wake source is an fd
+/// (zero idle wakeups); otherwise wake for the screenshot deadline or the fallback config poll.
+fn idle_poll_timeout(shot_mode: bool, have_watch: bool, have_sig_pipe: bool, since_cfg_ms: u64) -> i32 {
+    if shot_mode {
+        100
+    } else if have_watch && have_sig_pipe {
+        -1
+    } else {
+        CFG_POLL_MS.saturating_sub(since_cfg_ms).max(1) as i32
+    }
+}
+
+/// Split the config files to hot-reload into those inotify can watch and whether every one of
+/// them is covered. `FileWatcher` creates a missing parent folder, so a missing folder is only
+/// created (mode 0700) when this session may write there; a read-only (gated) session leaves it
+/// alone and keeps the fallback poll for that file instead.
+fn split_watch_targets(
+    targets: &[PathBuf],
+    may_create: impl Fn(&Path) -> bool,
+) -> (Vec<PathBuf>, bool) {
+    let mut watched = Vec::new();
+    let mut complete = true;
+    for t in targets {
+        let Some(parent) = t.parent() else {
+            complete = false;
+            continue;
+        };
+        let ready = parent.is_dir()
+            || (may_create(t) && nfua_common_rs::paths::create_dir_0700(parent).is_ok());
+        if ready {
+            watched.push(t.clone());
+        } else {
+            complete = false;
+        }
+    }
+    (watched, complete)
 }
 
 fn wake_pipe(fd: libc::c_int) {
@@ -3436,7 +3522,12 @@ fn draw_eac_card(
         rows.push((g, title_h, body, (title_h + body_h).max(badge_h) + row_pad * 2));
     }
     let rows_h: i32 = rows.iter().map(|r| r.3).sum();
-    let card_h = pad_y * 2 + hdr_h + gap + pill_h + gap + note_h + gap + rows_h;
+    // Red warning under the fix (e.g. lockdown with an out-of-tree GPU driver loaded).
+    let warn_text = scan.and_then(eac_warning_text);
+    let warn_h = warn_text.as_deref().map_or(0, |w| {
+        gap + measure_wrapped_height(text, w, inner_w, 11.5, scale, FontRole::UiBold)
+    });
+    let card_h = pad_y * 2 + hdr_h + gap + pill_h + gap + note_h + gap + rows_h + warn_h;
 
     // Draw
     if y + card_h >= clip_y0 && y <= clip_y1 {
@@ -3564,12 +3655,63 @@ fn draw_eac_card(
         }
         cy += row_h;
     }
+    if let Some(w) = warn_text.as_deref() {
+        cy += gap;
+        draw_wrapped_block(
+            surf,
+            text,
+            w,
+            inner_x,
+            cy,
+            inner_w,
+            11.5,
+            scale,
+            FontRole::UiBold,
+            pal.tok.danger,
+            clip_y0,
+            clip_y1,
+        );
+    }
     card_h
+}
+
+/// Extra modal text after the copied fix: the red warning (if any) and the undo command.
+fn eac_copy_footer(scan: &EacScan) -> String {
+    let mut out = String::new();
+    if let Some(w) = scan.fix_warning() {
+        out.push_str("\n\n");
+        out.push_str(w);
+    } else {
+        out.push_str(&format!("\n\nTo undo: {}", eac::BOOT_PARAMS_UNDO_COMMAND));
+    }
+    out
+}
+
+/// Red warning + exact undo command for the EAC fix, when the scan attached one.
+fn eac_warning_text(scan: &EacScan) -> Option<String> {
+    let w = scan.fix_warning()?;
+    Some(w.to_string())
 }
 
 // ---------------------------------------------------------------------------
 // Main C6 Titanium Neon Frame Renderer
 // ---------------------------------------------------------------------------
+
+/// Logical sidebar width floor, and the fixed parts of one nav item around its label:
+/// outer pad 12 + icon inset 13 + icon 17 + gap 9, then gap 6 + dot 7 + dot inset 12 + outer pad 12.
+const SIDEBAR_MIN_W: i32 = 252;
+const NAV_ITEM_CHROME_W: i32 = 12 + 13 + 17 + 9 + 6 + 7 + 12 + 12 + 4; // + 4 rounding slack
+
+/// Sidebar width that fits every nav label in its bold (selected) style, so a selected
+/// tab never clips its last letters into the status dot.
+fn sidebar_width(text: &mut TextEngine, scale: f32) -> i32 {
+    let widest = TABS
+        .iter()
+        .map(|t| text.layout_line(t, 12.0, scale, FontRole::UiBold).width_phys)
+        .max()
+        .unwrap_or(0);
+    px_i(SIDEBAR_MIN_W, scale).max(widest + px_i(NAV_ITEM_CHROME_W, scale))
+}
 
 fn render_frame(
     surf: &mut ShmSurface,
@@ -3590,7 +3732,7 @@ fn render_frame(
     let px1 = px_i(1, scale);
     let r10 = px_i(pal.tok.r_input, scale);
     let r12 = px_i(pal.tok.r_card, scale);
-    let sb_w = px_i(252, scale);
+    let sb_w = sidebar_width(text, scale);
     let btn_h = px_i(30, scale);
 
     // 1. Canvas background (#060709 dark / #f5f6f9 light)
@@ -3857,7 +3999,7 @@ fn render_frame(
 
         match state.active_tab {
             0 => {
-                // Card 0: Anti-Cheat & Fortnite Linux Beta (EAC v2) readiness
+                // Card 0: Anti-Cheat Readiness (Kernel & Boot Security)
                 y += draw_eac_card(
                     surf,
                     text,
@@ -3919,18 +4061,22 @@ fn render_frame(
                     [24, 11, 16, 49],
                     &proc_rows,
                 );
+                // Only offer the row actions when a flagged process is actually selected.
+                let has_sel = state
+                    .selected_proc_row
+                    .is_some_and(|i| i < state.proc_items.len());
                 let foot_btns = [
                     CardBtn {
                         id: HitId::CloseProc,
                         label: "Close Cleanly (SIGTERM)",
                         kind: BtnKind::Danger,
-                        enabled: true,
+                        enabled: has_sel,
                     },
                     CardBtn {
                         id: HitId::IgnoreProc,
                         label: "Ignore App",
                         kind: BtnKind::Secondary,
-                        enabled: true,
+                        enabled: has_sel,
                     },
                 ];
                 let foot_h = measure_btn_row_h(text, &foot_btns, inner_w, scale);
@@ -4280,7 +4426,7 @@ fn render_frame(
                     id: HitId::RestartAudio,
                     label: "Restart Audio Stack",
                     kind: BtnKind::Secondary,
-                    enabled: true,
+                    enabled: state.gate_reason.is_none(),
                 }];
                 let hdr1_h = measure_card_header_h(
                     text,
@@ -4403,7 +4549,7 @@ fn render_frame(
                         id: HitId::FlushDns,
                         label: "Flush DNS Cache",
                         kind: BtnKind::Secondary,
-                        enabled: true,
+                        enabled: state.gate_reason.is_none(),
                     },
                 ];
                 let hdr3_h = measure_card_header_h(
@@ -4695,7 +4841,7 @@ fn render_frame(
                         id: HitId::RestartShellSvc,
                         label: "Restart Failed Shell Service",
                         kind: BtnKind::Secondary,
-                        enabled: true,
+                        enabled: state.gate_reason.is_none(),
                     },
                 ];
                 let hdr1_h = measure_card_header_h(
@@ -5451,13 +5597,27 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
     let mut clipboard = ClipboardManager::new(&conn).ok();
     let pkeys = PhysicalKeys::from_connection(&conn);
 
-    // Self-pipe for waking poll() immediately from worker threads
-    let mut wake_fds = [-1 as libc::c_int; 2];
-    unsafe {
-        libc::pipe2(wake_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC);
+    // Self-pipe for waking poll() immediately from worker threads. Both ends stay open until
+    // the process exits: a worker still finishing a scan must never write into a closed (and
+    // possibly reused) fd number.
+    let wake_pair = owned_pipe();
+    let wake_rd = wake_pair.as_ref().map_or(-1, |(r, _)| r.as_raw_fd());
+    let wake_wr = wake_pair.as_ref().map_or(-1, |(_, w)| w.as_raw_fd());
+    if let Some(pair) = wake_pair {
+        std::mem::forget(pair);
     }
-    let wake_rd = wake_fds[0];
-    let wake_wr = wake_fds[1];
+
+    // Clean SIGTERM / SIGINT / SIGHUP: self-pipe first so no signal is missed while idle.
+    let sig_pipe = owned_pipe();
+    if let Some((_, ref w)) = sig_pipe {
+        SIG_PIPE_W.store(w.as_raw_fd(), Ordering::Relaxed);
+    }
+    unsafe {
+        let handler = on_sig_stop as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGHUP, handler);
+    }
 
     let (tx, rx) = mpsc::channel::<WorkerMsg>();
     let mut state = AppState::new(initial_tab);
@@ -5481,12 +5641,33 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
     let mut fonts_sig = config::signature(&theme::fonts_file());
     let mut cfg_sig = config::signature(&settings::settings_path());
     let mut last_cfg_check = Instant::now();
+    // Theme, fonts and settings changes arrive through inotify (zero idle wakeups); the
+    // 1 s signature poll is only the fallback when inotify is unavailable.
+    let (watch_list, watch_complete) = split_watch_targets(
+        &[
+            theme::theme_file(),
+            theme::fonts_file(),
+            settings::settings_path(),
+        ],
+        safety::can_write_config,
+    );
+    let mut cfg_watch = if watch_list.is_empty() {
+        None
+    } else {
+        FileWatcher::new(&watch_list).ok()
+    };
+    // Keep the fallback poll while any file is unwatched.
+    let watch_all = watch_complete && cfg_watch.is_some();
+    let mut cfg_changed = false;
     let mut dirty = true;
     let shot_deadline = Instant::now() + Duration::from_secs(12);
     let mut visible = true;
     let key_table = settings::key_table();
 
     while !state.closing {
+        if SIG_STOP.load(Ordering::Relaxed) {
+            break;
+        }
         // 1. Drain worker messages
         while let Ok(msg) = rx.try_recv() {
             match msg {
@@ -5634,8 +5815,17 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
             }
         }
 
-        // 3. Hot-reload theme / fonts / settings every 250 ms
-        if last_cfg_check.elapsed() >= Duration::from_millis(250) {
+        // 3. Hot-reload theme / fonts / settings (inotify, or the fallback poll)
+        if let Some(ref mut w) = cfg_watch {
+            if !w.drain_changes().is_empty() {
+                cfg_changed = true;
+            }
+        }
+        if cfg_changed
+            || (!watch_all
+                && last_cfg_check.elapsed() >= Duration::from_millis(CFG_POLL_MS))
+        {
+            cfg_changed = false;
             last_cfg_check = Instant::now();
             let ts = config::signature(&theme::theme_file());
             let fsig = config::signature(&theme::fonts_file());
@@ -5852,16 +6042,16 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                             state.watchdog_combo_open = false;
                             dirty = true;
                         }
-                        XK_PAGE_UP => {
+                        XK_PAGE_UP | XK_PAGE_DOWN | XK_HOME | XK_END => {
                             let max_sc = (state.content_h - state.viewport_h).max(0);
-                            let next = (state.current_scroll() - px_i(220, scale)).clamp(0, max_sc);
-                            state.set_current_scroll(next);
-                            dirty = true;
-                        }
-                        XK_PAGE_DOWN => {
-                            let max_sc = (state.content_h - state.viewport_h).max(0);
-                            let next = (state.current_scroll() + px_i(220, scale)).clamp(0, max_sc);
-                            state.set_current_scroll(next);
+                            let step = page_step(state.viewport_h, scale);
+                            let next = match sym {
+                                XK_PAGE_UP => state.current_scroll() - step,
+                                XK_PAGE_DOWN => state.current_scroll() + step,
+                                XK_HOME => 0,
+                                _ => max_sc,
+                            };
+                            state.set_current_scroll(next.clamp(0, max_sc));
                             dirty = true;
                         }
                         XK_RETURN | XK_SPACE => {
@@ -5905,10 +6095,12 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
             continue;
         }
 
-        // 6. Block cleanly in poll(2) on X11 fd + worker wake pipe + IPC server fds
+        // 6. Block cleanly in poll(2) on X11 fd + worker wake pipe + signal pipe + config
+        //    watcher + IPC server fds
+        let x_fd = conn.stream().as_raw_fd();
         let mut pfds = vec![
             libc::pollfd {
-                fd: conn.stream().as_raw_fd(),
+                fd: x_fd,
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -5918,6 +6110,15 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                 revents: 0,
             },
         ];
+        let sig_rd = sig_pipe.as_ref().map(|(r, _)| r.as_raw_fd());
+        let watch_fd = cfg_watch.as_ref().map(FileWatcher::as_raw_fd);
+        for fd in [sig_rd, watch_fd].into_iter().flatten() {
+            pfds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         if let Some(ref srv) = ipc_server {
             pfds.push(libc::pollfd {
                 fd: srv.listener_fd(),
@@ -5932,13 +6133,28 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                 });
             }
         }
-        unsafe {
-            let _ = libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 100);
+        let timeout_ms = idle_poll_timeout(
+            shot_dir.is_some(),
+            watch_all,
+            sig_pipe.is_some(),
+            last_cfg_check.elapsed().as_millis() as u64,
+        );
+        // SAFETY: `pfds` is a live, correctly sized pollfd array.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if rc > 0 && pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            eprintln!("{APP}: X11 connection closed");
+            break;
         }
         if (pfds[1].revents & libc::POLLIN) != 0 {
             drain_pipe(wake_rd);
         }
+        if let Some(fd) = sig_rd {
+            if pfds.iter().any(|p| p.fd == fd && p.revents & libc::POLLIN != 0) {
+                drain_pipe(fd);
+            }
+        }
     }
+    SIG_PIPE_W.store(-1, Ordering::Relaxed);
 
     // Persist outer window geometry cleanly on exit (zero drift at 200% HiDPI)
     if shot_dir.is_none() {
@@ -5954,14 +6170,9 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
 
     cursors.release(&conn);
     surf.release(&conn);
-    unsafe {
-        if wake_rd >= 0 {
-            libc::close(wake_rd);
-        }
-        if wake_wr >= 0 {
-            libc::close(wake_wr);
-        }
-    }
+    let _ = conn.destroy_window(win.window);
+    let _ = conn.flush();
+    drop(sig_pipe);
     0
 }
 
@@ -6413,12 +6624,15 @@ fn handle_click(
             let Some(cmd) = state.data.eac.as_ref().and_then(EacScan::fix_command) else {
                 return;
             };
-            let msg = if let Some(clip) = clipboard {
+            let mut msg = if let Some(clip) = clipboard {
                 clip.set_text(conn, win_id, cmd.to_string());
                 format!("Copied to clipboard. Close this message, paste the command into a terminal, then restart the PC:\n\n{cmd}")
             } else {
                 format!("The clipboard is not available. Run this in a terminal, then restart the PC:\n\n{cmd}")
             };
+            if let Some(e) = state.data.eac.as_ref() {
+                msg.push_str(&eac_copy_footer(e));
+            }
             show_info_modal(
                 conn,
                 screen_num,
@@ -6528,6 +6742,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_idle_loop_blocks_forever_only_when_every_source_is_an_fd() {
+        assert_eq!(idle_poll_timeout(false, true, true, 0), -1);
+        assert_eq!(idle_poll_timeout(true, true, true, 0), 100);
+        // Fallback poll: wakes at most once a second, never a 0 ms busy spin.
+        assert_eq!(idle_poll_timeout(false, false, true, 0), CFG_POLL_MS as i32);
+        assert_eq!(idle_poll_timeout(false, true, false, 400), 600);
+        assert_eq!(idle_poll_timeout(false, false, false, 5_000), 1);
+        assert_eq!(idle_poll_timeout(false, false, false, u64::MAX), 1);
+    }
+
+    #[test]
+    fn test_config_watch_never_creates_folders_in_a_read_only_session() {
+        let base = std::env::temp_dir().join(format!("nfua-sc-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("theme")).unwrap();
+        let targets = [
+            base.join("theme/theme.json"),
+            base.join("missing/settings.json"),
+            PathBuf::from("/"),
+        ];
+        // Gated: only the existing folder is watched, nothing is created, fallback stays on.
+        let (w, complete) = split_watch_targets(&targets, |_| false);
+        assert_eq!(w, vec![base.join("theme/theme.json")]);
+        assert!(!complete);
+        assert!(!base.join("missing").exists());
+        // Writable: the missing folder is created private (0700) and watched.
+        let (w, complete) = split_watch_targets(&targets[..2], |_| true);
+        assert_eq!(w.len(), 2);
+        assert!(complete);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(base.join("missing")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn test_modern_c6_palette_tokens() {
         let dark = Palette::from_mode(false, "#3898ff");
         assert_eq!(dark.tok.canvas, (0x06, 0x07, 0x09));
@@ -6578,5 +6828,82 @@ mod tests {
         assert_eq!(item.severity, CheckSeverity::Warn);
         assert!(item.detail.contains("Kernel Boot Parameters"));
         assert!(matches!(item.action, Some((HitId::CopyEacFix, ..))));
+        let e = data.eac.as_ref().unwrap();
+        assert!(eac_warning_text(e).is_none());
+        assert!(eac_copy_footer(e).contains(eac::BOOT_PARAMS_UNDO_COMMAND));
+
+        fake.write(
+            "/proc/modules",
+            b"nvidia 14823424 163 - Live 0x0000000000000000 (OE)\n",
+        );
+        data.eac = Some(eac::scan_root(&fake.0, false));
+        let e = data.eac.as_ref().unwrap();
+        let w = eac_warning_text(e).expect("red warning in the card");
+        assert!(w.contains("nvidia") && w.contains(eac::BOOT_PARAMS_UNDO_COMMAND));
+        assert!(eac_copy_footer(e).contains("WARNING"));
+    }
+
+    fn finding(pid: i32, key: &str) -> ProcFinding {
+        ProcFinding {
+            pid,
+            name: key.to_string(),
+            key: key.to_string(),
+            idle_min: 30,
+            cpu_pct: 0.0,
+            wineprefix: None,
+            reasons: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_proc_selection_follows_the_process_across_rescans() {
+        // Regression: the selection was kept by row index, so after a rescan that
+        // reordered the list "Close Cleanly" pointed at a different process.
+        let old = vec![finding(100, "alpha"), finding(200, "beta")];
+        let reordered = vec![finding(300, "gamma"), finding(200, "beta"), finding(100, "alpha")];
+        assert_eq!(reselect_proc_row(&old, Some(1), &reordered), Some(1));
+        assert_eq!(reselect_proc_row(&old, Some(0), &reordered), Some(2));
+        // The selected process is gone: no selection rather than its neighbour.
+        let gone = vec![finding(100, "alpha")];
+        assert_eq!(reselect_proc_row(&old, Some(1), &gone), None);
+        // PID reused by another program: not the same row.
+        let reused = vec![finding(200, "other")];
+        assert_eq!(reselect_proc_row(&old, Some(1), &reused), None);
+        assert_eq!(reselect_proc_row(&old, None, &reordered), None);
+        assert_eq!(reselect_proc_row(&old, Some(9), &reordered), None);
+    }
+
+    #[test]
+    fn test_keyboard_page_step_follows_the_viewport() {
+        assert_eq!(page_step(px_i(600, 2.0), 2.0), px_i(552, 2.0));
+        assert_eq!(page_step(px_i(1000, 1.0), 1.0), 952);
+        // Tiny viewports still move.
+        assert_eq!(page_step(0, 2.0), px_i(64, 2.0));
+    }
+
+    #[test]
+    fn test_sidebar_fits_every_bold_nav_label() {
+        // Regression: the selected (bold) "Storage, Memory & Packages" label was cut
+        // at the status dot at 200 %.
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        for scale in [1.0f32, 1.25, 1.5, 2.0, 3.0] {
+            let sb_w = sidebar_width(&mut text, scale);
+            assert!(sb_w >= px_i(SIDEBAR_MIN_W, scale));
+            // Same geometry as the nav items in render_frame.
+            let pad = px_i(12, scale);
+            let text_x = pad + px_i(13, scale) + px_i(17, scale) + px_i(9, scale);
+            let nav_w = sb_w - pad * 2;
+            let clip_x = pad + nav_w - px_i(12, scale) - px_i(7, scale) - px_i(6, scale);
+            for label in TABS {
+                let w = text.layout_line(label, 12.0, scale, FontRole::UiBold).width_phys;
+                assert!(
+                    text_x + w <= clip_x,
+                    "{label:?} clipped at scale {scale}: {} > {clip_x}",
+                    text_x + w
+                );
+            }
+        }
     }
 }

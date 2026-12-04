@@ -2,7 +2,7 @@
 //!
 //! Features:
 //! - Compact 1-button X11 MIT-SHM UI (`360 x 230` logical px, crisp at 100% & 200% HiDPI)
-//! - Code C Soft Fluent Dark & Light theming via `ModernTokens` + WCAG contrast guards
+//! - Code C soft Dark & Light theming via `ModernTokens` + WCAG contrast guards
 //! - 1-click Start and 1-click Stop & Save (atomic 48 kHz 16-bit mono RIFF/WAVE PCM)
 //! - Real-time RMS audio level meter with peak hold and zero CPU waste while idle
 //! - Instant post-save `Play` (`paplay`/`pw-play`/`aplay`) and `Open` (`nfua-explorer --select`)
@@ -15,13 +15,14 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::config;
 use nfua_common_rs::icon_loader::IconPixmap;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::modern_ui::{
     fill_rounded_rect, fill_rounded_rect_alpha, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
@@ -54,11 +55,16 @@ const DEFAULT_W: f32 = 360.0;
 const DEFAULT_H: f32 = 230.0;
 const MIN_W: f32 = 320.0;
 const MIN_H: f32 = 216.0;
+/// How long a capture child gets to exit after SIGTERM before it is SIGKILLed.
+const STOP_GRACE: Duration = Duration::from_millis(1500);
 const RECORD_CRIMSON: (u8, u8, u8) = (0xe1, 0x1d, 0x48);
 
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_Q_LOWER: u32 = 0x0071;
 const XK_Q_UPPER: u32 = 0x0051;
+
+/// Shown when the recorder child produced no samples (no audio server or no microphone).
+pub const NO_AUDIO_MSG: &str = "No audio — check the microphone and the sound server";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -125,6 +131,16 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
         return paths::home_dir().join(rest);
     }
     PathBuf::from(trimmed)
+}
+
+/// Expand `~` and anchor a relative folder at the current directory, so a persisted
+/// save folder never silently depends on where the app is launched from later.
+pub fn absolute_save_dir(raw: &str) -> PathBuf {
+    let p = expand_user_path(raw);
+    if p.is_absolute() {
+        return p;
+    }
+    std::path::absolute(&p).unwrap_or_else(|_| paths::home_dir().join(p))
 }
 
 /// Shorten a path under `$HOME` to `~/...` for clean UI display.
@@ -311,6 +327,44 @@ pub fn format_elapsed(seconds: f64) -> String {
         format!("{hours}:{mins:02}:{secs:02}.{tenths}")
     } else {
         format!("{mins:02}:{secs:02}.{tenths}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard auto-repeat filter (holding Space must toggle exactly once)
+// ---------------------------------------------------------------------------
+
+/// Filters X11 keyboard auto-repeat for the record toggle keys.
+///
+/// Core X11 auto-repeat delivers `KeyRelease`+`KeyPress` pairs that share one server
+/// timestamp; with detectable auto-repeat only repeated `KeyPress` events arrive. Both
+/// shapes are recognised so a held Space / Enter starts (or stops) exactly once.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KeyRepeatFilter {
+    held: Option<u8>,
+    last_release: Option<(u8, u32)>,
+}
+
+impl KeyRepeatFilter {
+    /// Register a key press; returns `true` only for a genuine (non auto-repeat) press.
+    pub fn press(&mut self, keycode: u8, time: u32) -> bool {
+        let repeat = self.held == Some(keycode) || self.last_release == Some((keycode, time));
+        self.held = Some(keycode);
+        self.last_release = None;
+        !repeat
+    }
+
+    /// Register a key release.
+    pub fn release(&mut self, keycode: u8, time: u32) {
+        if self.held == Some(keycode) {
+            self.held = None;
+        }
+        self.last_release = Some((keycode, time));
+    }
+
+    /// Forget held keys (focus left the window, so their releases go elsewhere).
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -545,7 +599,9 @@ enum BgEvent {
 
 struct ActiveCapture {
     stop_flag: Arc<AtomicBool>,
-    child_pid: Arc<AtomicI32>,
+    /// Capture child pid (0 once the capture thread is about to reap it). Signals are only
+    /// sent while holding this lock, so a reaped and recycled pid can never be hit.
+    child_pid: Arc<Mutex<i32>>,
     latest_rms_bits: Arc<AtomicU32>,
     pcm_bytes: Arc<AtomicU64>,
     handle: Option<thread::JoinHandle<()>>,
@@ -557,10 +613,20 @@ impl ActiveCapture {
         tx: mpsc::Sender<BgEvent>,
         wake: Arc<WakePipe>,
     ) -> Result<Self, String> {
-        fs::create_dir_all(&save_dir)
-            .map_err(|e| format!("Cannot create {}: {e}", save_dir.display()))?;
+        fs::create_dir_all(&save_dir).map_err(|e| save_folder_error(&e))?;
+        // Name the file after the moment recording STARTED (not when it was stopped)
+        let stem = local_recording_stem();
+        let child = spawn_capture_child()?;
+        Self::start_with_child(save_dir, child, stem, tx, wake)
+    }
 
-        let mut child = spawn_capture_child()?;
+    fn start_with_child(
+        save_dir: PathBuf,
+        mut child: Child,
+        stem: String,
+        tx: mpsc::Sender<BgEvent>,
+        wake: Arc<WakePipe>,
+    ) -> Result<Self, String> {
         let pid = child.id() as i32;
         let Some(mut stdout) = child.stdout.take() else {
             terminate_and_reap_child(&mut child);
@@ -589,7 +655,7 @@ impl ActiveCapture {
         };
 
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let child_pid = Arc::new(AtomicI32::new(pid));
+        let child_pid = Arc::new(Mutex::new(pid));
         let latest_rms_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let pcm_bytes = Arc::new(AtomicU64::new(0));
 
@@ -651,8 +717,13 @@ impl ActiveCapture {
                 }
 
                 drop(stdout);
+                // Retire the pid under the lock BEFORE reaping: `request_stop` / the stop
+                // escalation can then never signal a recycled pid.
+                match pid_t.lock() {
+                    Ok(mut g) => *g = 0,
+                    Err(poisoned) => *poisoned.into_inner() = 0,
+                }
                 terminate_and_reap_child(&mut child);
-                pid_t.store(0, Ordering::Release);
                 rms_t.store(0.0f32.to_bits(), Ordering::Relaxed);
 
                 let finish_res = (|| -> Result<PathBuf, String> {
@@ -660,7 +731,7 @@ impl ActiveCapture {
                         return Err(err);
                     }
                     if total_pcm == 0 {
-                        return Err("No audio captured from microphone".to_string());
+                        return Err(NO_AUDIO_MSG.to_string());
                     }
                     let mut raw_file = writer
                         .into_inner()
@@ -678,7 +749,6 @@ impl ActiveCapture {
                         .map_err(|e| format!("Sync failed: {e}"))?;
                     drop(raw_file);
 
-                    let stem = local_recording_stem();
                     let final_path = finalize_unique_temp(&tmp_path, &save_dir, &stem)?;
                     Ok(final_path)
                 })();
@@ -703,21 +773,40 @@ impl ActiveCapture {
         })
     }
 
-    fn request_stop(&self) {
-        self.stop_flag.store(true, Ordering::Release);
-        let pid = self.child_pid.load(Ordering::Acquire);
-        if pid > 0 {
+    fn signal_child(&self, sig: libc::c_int) {
+        let guard = match self.child_pid.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *guard > 0 {
+            // The child is not reaped while the pid is non-zero (see the capture thread).
             unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                libc::kill(*guard as libc::pid_t, sig);
             }
         }
     }
 
+    fn request_stop(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.signal_child(libc::SIGTERM);
+    }
+
+    /// Stop, then join the capture thread. A recorder that ignores SIGTERM (and so never
+    /// closes its stdout) is SIGKILLed after a grace period, so closing the window or a
+    /// SIGTERM to the app can never hang on a stuck audio tool.
     fn stop_and_join(&mut self) {
         self.request_stop();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        let Some(h) = self.handle.take() else {
+            return;
+        };
+        let deadline = Instant::now() + STOP_GRACE;
+        while !h.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
         }
+        if !h.is_finished() {
+            self.signal_child(libc::SIGKILL);
+        }
+        let _ = h.join();
     }
 
     fn current_rms(&self) -> f32 {
@@ -734,6 +823,20 @@ impl Drop for ActiveCapture {
     fn drop(&mut self) {
         self.stop_and_join();
     }
+}
+
+/// Short status-line text for a save-folder failure. The reason comes first so the
+/// one-line status never elides it away; the folder itself is shown in the path bar.
+pub fn save_folder_error(e: &io::Error) -> String {
+    let reason = match e.kind() {
+        io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+        io::ErrorKind::NotFound => "path does not exist".to_string(),
+        io::ErrorKind::ReadOnlyFilesystem => "read-only file system".to_string(),
+        io::ErrorKind::StorageFull => "disk is full".to_string(),
+        io::ErrorKind::NotADirectory => "a part of the path is a file".to_string(),
+        _ => e.to_string(),
+    };
+    format!("Cannot use save folder: {reason}")
 }
 
 fn finalize_unique_temp(tmp_path: &Path, save_dir: &Path, stem: &str) -> Result<PathBuf, String> {
@@ -1174,6 +1277,38 @@ impl UiState {
 #[inline]
 fn sp(logical: f32, scale: f32) -> i32 {
     (logical * scale).round() as i32
+}
+
+/// Elide `text` in the middle (`head…tail`) so it fits `max_w` per `measure`.
+///
+/// Used for the save-folder path: the leaf folder name (the part that tells folders
+/// apart) stays visible. Biased to keep more of the tail. Never panics on tiny widths.
+pub fn elide_middle_with(text: &str, max_w: i32, mut measure: impl FnMut(&str) -> i32) -> String {
+    if measure(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    // Find the largest kept char count k (k < n) whose `head…tail` fits.
+    let build = |k: usize| -> String {
+        let tail = (k + 1) / 2 + k / 4;
+        let tail = tail.min(k);
+        let head = k - tail;
+        let mut out: String = chars[..head].iter().collect();
+        out.push('…');
+        out.extend(chars[n - tail..].iter());
+        out
+    };
+    let (mut lo, mut hi) = (0usize, n.saturating_sub(1));
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if measure(&build(mid)) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    build(lo)
 }
 
 /// Perceptual display level (`0.0..=1.0`) so normal speech animates the VU bar cleanly.
@@ -1634,7 +1769,9 @@ fn render_ui(
     if let Some(eng) = text_engine.as_mut() {
         let (asc, desc, _) = eng.line_metrics(10.8, scale, FontRole::UiRegular);
         let ly = bottom_bar_y + (bottom_bar_h + asc - desc) / 2;
-        let fitted = eng.elide_right(&display_dir, max_path_w, 10.8, scale, FontRole::UiRegular);
+        let fitted = elide_middle_with(&display_dir, max_path_w, |t| {
+            eng.measure_width(t, 10.8, scale, FontRole::UiRegular)
+        });
         surf.draw_text(
             eng,
             path_x,
@@ -1762,6 +1899,8 @@ fn run_gui(theme_override: Option<bool>, cfg_file: &Path) -> i32 {
     let event_mask = EventMask::EXPOSURE
         | EventMask::STRUCTURE_NOTIFY
         | EventMask::KEY_PRESS
+        | EventMask::KEY_RELEASE
+        | EventMask::FOCUS_CHANGE
         | EventMask::BUTTON_PRESS
         | EventMask::BUTTON_RELEASE
         | EventMask::POINTER_MOTION
@@ -1823,6 +1962,9 @@ fn run_gui(theme_override: Option<bool>, cfg_file: &Path) -> i32 {
 
     let theme_path = theme::theme_file();
     let fonts_path = theme::fonts_file();
+    // Theme / font changes arrive through inotify (zero idle wakeups); without inotify
+    // fall back to a 400 ms signature poll.
+    let mut watcher = FileWatcher::new(&[theme_path.clone(), fonts_path.clone()]).ok();
     let mut theme_sig = config::signature(&theme_path);
     let mut fonts_sig = config::signature(&fonts_path);
     let mut last_sig_check = Instant::now();
@@ -1841,6 +1983,7 @@ fn run_gui(theme_override: Option<bool>, cfg_file: &Path) -> i32 {
     let mut need_redraw = false;
 
     let xfd = conn.stream().as_raw_fd();
+    let mut key_repeat = KeyRepeatFilter::default();
 
     let toggle_recording = |st: &mut UiState,
                             capture: &mut Option<ActiveCapture>,
@@ -1923,8 +2066,23 @@ fn run_gui(theme_override: Option<bool>, cfg_file: &Path) -> i32 {
 
         // 2. Drain X11 events
         let mut expose_rects: Vec<(i32, i32, i32, i32)> = Vec::new();
-        while let Ok(Some(event)) = conn.poll_for_event() {
+        loop {
+            let event = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(e) => {
+                    // X server gone (log-out / crash): exit instead of spinning on a dead fd
+                    eprintln!("{APP_NAME}: X11 connection lost: {e}");
+                    running = false;
+                    break;
+                }
+            };
             match event {
+                Event::DestroyNotify(ev) if ev.window == zwin.window => {
+                    running = false;
+                }
+                Event::FocusOut(_) => key_repeat.reset(),
+                Event::KeyRelease(ev) => key_repeat.release(ev.detail, ev.time),
                 Event::Expose(ev) => {
                     expose_rects.push((
                         i32::from(ev.x),
@@ -2018,7 +2176,11 @@ fn run_gui(theme_override: Option<bool>, cfg_file: &Path) -> i32 {
                 Event::KeyPress(ev) => {
                     let sym = phys_keys.group0_keysym(ev.detail);
                     let ctrl = ev.state.contains(KeyButMask::CONTROL);
+                    let genuine = key_repeat.press(ev.detail, ev.time);
                     if sym == XK_SPACE || sym == XK_RETURN || sym == XK_KP_ENTER {
+                        if !genuine {
+                            continue;
+                        }
                         toggle_recording(&mut st, &mut capture, &mut rec_start_t, &bg_tx, &wake);
                         need_redraw = true;
                     } else if sym == XK_ESCAPE
@@ -2072,8 +2234,13 @@ fn run_gui(theme_override: Option<bool>, cfg_file: &Path) -> i32 {
             need_redraw = true;
         }
 
-        // 4. Live theme / font smoothing watcher (every 400 ms)
-        if last_sig_check.elapsed() >= Duration::from_millis(400) {
+        // 4. Live theme / font smoothing watcher (inotify, or a 400 ms poll without it)
+        let watch_hit = watcher
+            .as_mut()
+            .is_some_and(|w| !w.drain_changes().is_empty());
+        if watch_hit
+            || (watcher.is_none() && last_sig_check.elapsed() >= Duration::from_millis(400))
+        {
             last_sig_check = Instant::now();
             let nt = config::signature(&theme_path);
             if nt != theme_sig {
@@ -2103,8 +2270,16 @@ fn run_gui(theme_override: Option<bool>, cfg_file: &Path) -> i32 {
             let _ = conn.flush();
         }
 
-        // 6. Sleep cleanly on X11 FD + wake pipe (0% CPU when idle, ~50 fps when recording)
-        let timeout_ms: libc::c_int = if st.recording { 20 } else { 400 };
+        // 6. Sleep on X11 FD + wake pipe + inotify (no timeout at all when idle with inotify,
+        //    ~50 fps while recording)
+        let timeout_ms: libc::c_int = if st.recording {
+            20
+        } else if watcher.is_some() {
+            -1
+        } else {
+            400
+        };
+        let watch_fd = watcher.as_ref().map_or(-1, FileWatcher::as_raw_fd);
         let mut pfds = [
             libc::pollfd {
                 fd: xfd,
@@ -2116,7 +2291,14 @@ fn run_gui(theme_override: Option<bool>, cfg_file: &Path) -> i32 {
                 events: libc::POLLIN,
                 revents: 0,
             },
+            // A negative fd is ignored by poll(2)
+            libc::pollfd {
+                fd: watch_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
+        let _ = conn.flush();
         unsafe {
             let _ = libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
         }
@@ -2149,6 +2331,7 @@ fn print_help() {
            nfua-recorder --get save_dir        Print configured save folder as JSON\n  \
            nfua-recorder --set save_dir=PATH   Persist default recording folder\n  \
            nfua-recorder --shot FILE           Render a PNG preview and exit\n  \
+           nfua-recorder --shot-state STATE    Preview state: idle|recording|saved\n  \
            nfua-recorder --theme dark|light    Override theme mode\n  \
            nfua-recorder --help                Show this help"
     );
@@ -2244,7 +2427,7 @@ pub fn run_entry(args: &[String]) -> i32 {
             eprintln!("{APP_NAME}: refusing to modify live config from an automated session");
             return 3;
         }
-        let expanded = expand_user_path(cleaned);
+        let expanded = absolute_save_dir(cleaned);
         cfg.save_dir = expanded.to_string_lossy().into_owned();
         if let Err(e) = save_config_to(&cfg_file, &cfg) {
             eprintln!("{APP_NAME}: failed to save config: {e}");
@@ -2307,10 +2490,17 @@ pub fn run_entry(args: &[String]) -> i32 {
     run_gui(theme_override, &cfg_file)
 }
 
+/// Convert OS arguments to `String`s without panicking on invalid UTF-8
+/// (`std::env::args()` would abort the whole app on such an argument).
+pub fn lossy_args<I: IntoIterator<Item = std::ffi::OsString>>(it: I) -> Vec<String> {
+    it.into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+}
+
 /// Standard `nfua-shell-bin` applet entrypoint adapter.
 pub fn __nfua_applet_main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let code = run_entry(&args);
+    let code = run_entry(&lossy_args(env::args_os().skip(1)));
     ExitCode::from(code.clamp(0, 255) as u8)
 }
 
@@ -2480,6 +2670,220 @@ mod tests {
         let p3 = unique_recording_path(&dir, &stem);
         assert_eq!(p3, dir.join("Recording_2026-12-02_22-25-01_3.wav"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_held_space_autorepeat_toggles_once() {
+        const SPACE: u8 = 65;
+        // Core X11 auto-repeat: Press, then Release+Press pairs sharing one timestamp
+        let mut f = KeyRepeatFilter::default();
+        assert!(f.press(SPACE, 1000), "first press must toggle");
+        let mut genuine = 0;
+        for t in (1660u32..3000).step_by(40) {
+            f.release(SPACE, t);
+            if f.press(SPACE, t) {
+                genuine += 1;
+            }
+        }
+        assert_eq!(genuine, 0, "auto-repeat pairs must never toggle again");
+        f.release(SPACE, 3100);
+        assert!(f.press(SPACE, 3500), "a new press after a real release toggles");
+
+        // Detectable auto-repeat: only repeated presses, no releases in between
+        let mut d = KeyRepeatFilter::default();
+        assert!(d.press(SPACE, 10));
+        assert!(!d.press(SPACE, 700));
+        assert!(!d.press(SPACE, 740));
+        d.release(SPACE, 800);
+        assert!(d.press(SPACE, 900));
+
+        // Focus loss drops the held key so the next press is not swallowed
+        let mut g = KeyRepeatFilter::default();
+        assert!(g.press(SPACE, 10));
+        g.reset();
+        assert!(g.press(SPACE, 50));
+
+        // Different keys pressed quickly are both genuine
+        let mut h = KeyRepeatFilter::default();
+        assert!(h.press(SPACE, 10));
+        h.release(SPACE, 20);
+        assert!(h.press(36, 20));
+    }
+
+    #[test]
+    fn test_capture_saves_wav_named_at_start_time() {
+        let dir = unique_test_dir("capture");
+        // 0.1 s of constant non-silent PCM, then EOF (like a stopped recorder)
+        let child = Command::new("/bin/sh")
+            .args(["-c", "head -c 9600 /dev/zero | tr '\\0' '\\100'"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn fake capture child");
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::new(WakePipe::new().expect("wake pipe"));
+        let stem = "Recording_2026-12-04_10-00-00".to_string();
+        let mut cap = ActiveCapture::start_with_child(dir.clone(), child, stem, tx, wake)
+            .expect("start capture");
+        let ev = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("capture finished event");
+        cap.stop_and_join();
+        let BgEvent::RecordingFinished(Ok(path)) = ev else {
+            panic!("capture did not save a file");
+        };
+        // The file keeps the stem chosen when recording started
+        assert_eq!(path, dir.join("Recording_2026-12-04_10-00-00.wav"));
+        let wav = fs::read(&path).expect("read saved wav");
+        assert_eq!(wav.len(), 44 + 9600);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 9600);
+        let leftovers = fs::read_dir(&dir)
+            .expect("list dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".nfua-rec-tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "no temp files left behind");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_folder_error_keeps_reason_visible() {
+        let msg = save_folder_error(&io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(msg, "Cannot use save folder: permission denied");
+        let msg = save_folder_error(&io::Error::from(io::ErrorKind::NotFound));
+        assert_eq!(msg, "Cannot use save folder: path does not exist");
+        // The message never embeds the (possibly long / private) folder path
+        let dir = unique_test_dir("blocked");
+        let file_in_way = dir.join("not_a_dir");
+        fs::write(&file_in_way, b"x").expect("create blocking file");
+        let err = fs::create_dir_all(file_in_way.join("sub")).expect_err("must fail");
+        let msg = save_folder_error(&err);
+        assert!(msg.starts_with("Cannot use save folder: "), "{msg}");
+        assert!(!msg.contains(&*dir.to_string_lossy()), "{msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_corrupt_or_odd_config_falls_back_to_default() {
+        let dir = unique_test_dir("badcfg");
+        let cfg_file = dir.join("config.json");
+        let cases: [&[u8]; 8] = [
+            b"",
+            b"{",
+            b"{\"save_dir\": \"/tmp/x",
+            b"[1, 2, 3]",
+            b"null",
+            b"{\"save_dir\": 42}",
+            b"{\"save_dir\": \"   \"}",
+            b"\xff\xfe\x00garbage",
+        ];
+        for raw in cases {
+            fs::write(&cfg_file, raw).expect("write corrupt config");
+            let cfg = load_config_from(&cfg_file);
+            assert_eq!(PathBuf::from(&cfg.save_dir), default_save_dir(), "{raw:?}");
+        }
+        // A directory where the config file should be: still no panic
+        let as_dir = dir.join("dir_config.json");
+        fs::create_dir_all(&as_dir).expect("mkdir");
+        assert_eq!(PathBuf::from(load_config_from(&as_dir).save_dir), default_save_dir());
+        // Saving over a corrupt file repairs it
+        fs::write(&cfg_file, b"{{{").expect("write corrupt");
+        let fixed = RecorderConfig { save_dir: dir.join("ok").to_string_lossy().into_owned() };
+        save_config_to(&cfg_file, &fixed).expect("repair config");
+        assert_eq!(load_config_from(&cfg_file), fixed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_paths_and_args_edge_cases() {
+        // `~` handling and relative folders are anchored, never left relative
+        assert_eq!(expand_user_path("  ~  "), paths::home_dir());
+        assert_eq!(expand_user_path("~/Voice"), paths::home_dir().join("Voice"));
+        assert!(absolute_save_dir("rel/voice").is_absolute());
+        assert!(absolute_save_dir("~/Voice").is_absolute());
+        assert_eq!(absolute_save_dir("/srv/rec"), PathBuf::from("/srv/rec"));
+        // Invalid UTF-8 arguments are converted instead of panicking
+        use std::os::unix::ffi::OsStringExt;
+        let args = lossy_args([
+            std::ffi::OsString::from("--shot"),
+            std::ffi::OsString::from_vec(vec![b'a', 0xff, b'.', b'p', b'n', b'g']),
+        ]);
+        assert_eq!(args[0], "--shot");
+        assert!(args[1].starts_with('a') && args[1].ends_with(".png"));
+        // Unknown / incomplete flags fail with a usage code, never a panic
+        assert_eq!(run_entry(&["--theme".to_string()]), 2);
+        assert_eq!(run_entry(&["--theme".to_string(), "purple".to_string()]), 2);
+        assert_eq!(run_entry(&["--shot".to_string()]), 2);
+        assert_eq!(run_entry(&["--bogus\u{fffd}".to_string()]), 2);
+        // Zero-length / odd PCM never panics
+        assert_eq!(pcm_s16le_rms(&[0x7f]), 0.0);
+        assert_eq!(encode_wav_s16le(&[0x01], SAMPLE_RATE).len(), 44);
+        assert_eq!(format_elapsed(f64::NAN), "00:00.0");
+        assert_eq!(format_elapsed(-5.0), "00:00.0");
+        assert_eq!(format_elapsed(3725.55), "1:02:05.5");
+        assert_eq!(rms_to_meter_level(f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn test_elide_middle_keeps_leaf_folder() {
+        // 1 px per char
+        let m = |t: &str| t.chars().count() as i32;
+        let path = "~/Документи/Записи/Подкасти/Випуск_12";
+        assert_eq!(elide_middle_with(path, 999, m), path);
+        let e = elide_middle_with(path, 20, m);
+        assert!(m(&e) <= 20, "{e}");
+        assert!(e.contains('…') && e.ends_with("Випуск_12"), "{e}");
+        assert!(e.starts_with("~/"), "{e}");
+        // Tiny or negative widths never panic and stay within budget when possible
+        for w in [-5, 0, 1, 2, 3] {
+            let e = elide_middle_with(path, w, m);
+            assert!(e.contains('…'), "{w}: {e}");
+        }
+        assert_eq!(elide_middle_with("", 0, m), "");
+    }
+
+    #[test]
+    fn test_stop_kills_recorder_that_ignores_sigterm() {
+        let dir = unique_test_dir("stuck");
+        // A hung recorder: ignores SIGTERM and never writes (so stdout never hits EOF
+        // and no SIGPIPE can end it); only the SIGKILL escalation can stop it.
+        let child = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; exec sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stuck capture child");
+        let pid = child.id() as libc::pid_t;
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::new(WakePipe::new().expect("wake pipe"));
+        let mut cap = ActiveCapture::start_with_child(
+            dir.clone(),
+            child,
+            "Recording_stuck".to_string(),
+            tx,
+            wake,
+        )
+        .expect("start capture");
+        thread::sleep(Duration::from_millis(50));
+        let t0 = Instant::now();
+        cap.stop_and_join();
+        assert!(t0.elapsed() < Duration::from_secs(5), "stop must not hang");
+        // Child reaped (no zombie) and its pid retired
+        assert_eq!(*cap.child_pid.lock().expect("pid lock"), 0);
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "capture child {pid} must be gone");
+        assert!(t0.elapsed() >= STOP_GRACE, "escalation path was exercised");
+        match rx.recv_timeout(Duration::from_secs(2)).expect("finish event") {
+            BgEvent::RecordingFinished(Err(e)) => assert_eq!(e, NO_AUDIO_MSG),
+            BgEvent::RecordingFinished(Ok(p)) => panic!("silent child saved {}", p.display()),
+            BgEvent::FolderPicked(_) => panic!("wrong event"),
+        }
+        let leftovers = fs::read_dir(&dir).expect("list dir").count();
+        assert_eq!(leftovers, 0, "failed capture leaves no temp file");
         let _ = fs::remove_dir_all(&dir);
     }
 

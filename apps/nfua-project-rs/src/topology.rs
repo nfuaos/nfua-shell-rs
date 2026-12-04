@@ -252,6 +252,9 @@ fn parse_geom_pos(tok: &str) -> Option<(i32, i32)> {
     Some((x, y))
 }
 
+/// Largest X11 screen coordinate; anything bigger in `xrandr` output is garbage.
+const MAX_X_DIM: u32 = 32767;
+
 fn parse_wh_token(tok: &str) -> Option<(u32, u32, bool)> {
     let (clean, interlaced) = match tok.strip_suffix('i') {
         Some(c) => (c, true),
@@ -260,7 +263,7 @@ fn parse_wh_token(tok: &str) -> Option<(u32, u32, bool)> {
     let (ws, hs) = clean.split_once('x')?;
     let w: u32 = ws.parse().ok()?;
     let h: u32 = hs.parse().ok()?;
-    if w > 0 && h > 0 {
+    if w > 0 && h > 0 && w <= MAX_X_DIM && h <= MAX_X_DIM {
         Some((w, h, interlaced))
     } else {
         None
@@ -601,9 +604,9 @@ fn main_mode_for(o: &OutputInfo, state: &Map<String, Value>) -> Option<(u32, u32
     }
     if let Some(arr) = state.get("main_mode").and_then(Value::as_array) {
         if arr.len() == 3 {
-            let w = arr[0].as_u64()? as u32;
-            let h = arr[1].as_u64()? as u32;
-            let r = arr[2].as_i64()? as i32;
+            let w = u32::try_from(arr[0].as_u64()?).ok()?;
+            let h = u32::try_from(arr[1].as_u64()?).ok()?;
+            let r = i32::try_from(arr[2].as_i64()?).ok()?;
             if offered(o)
                 .iter()
                 .any(|((ow, oh), rs)| (*ow, *oh) == (w, h) && rs.contains(&r))
@@ -691,11 +694,12 @@ pub fn plan_choice(
         let b = best_mode(o)
             .ok_or_else(|| format!("{} offers no mode with a clean refresh rate", o.output))?;
         let e = mk(o, b, x);
-        x += if matches!(e.rotation.as_str(), "left" | "right") {
-            b.1 as i32
+        let step = if matches!(e.rotation.as_str(), "left" | "right") {
+            b.1
         } else {
-            b.0 as i32
+            b.0
         };
+        x = x.saturating_add(i32::try_from(step).unwrap_or(i32::MAX));
         plan.push(e);
     }
     Ok(plan)
@@ -1268,6 +1272,16 @@ fn ensure_vrr_policy_in_metamode(text: &str) -> String {
     out.join(", ")
 }
 
+/// Automated-agent write gate: a session started by an agent (`CLAUDE*`, `NFUA_AUTOMATION`, ...)
+/// may only drive mocked display tools (`NFUA_PROJECT_XRANDR` / `NFUA_PROJECT_NVIDIA_SETTINGS`)
+/// or dry runs; it never changes the real display layout.
+pub fn automation_refuses(tool_is_mocked: bool, in_automation: bool) -> bool {
+    in_automation && !tool_is_mocked
+}
+
+const AUTOMATION_REFUSAL: &str =
+    "Display changes are read-only in an automated session (set NFUA_PROJECT_DRYRUN=1).";
+
 /// Apply `CurrentMetaMode` through `nvidia-settings --assign CurrentMetaMode=...`.
 pub fn exec_nvidia_metamode(metamode: &str) -> Result<(), String> {
     let trimmed = metamode.trim();
@@ -1277,6 +1291,9 @@ pub fn exec_nvidia_metamode(metamode: &str) -> Result<(), String> {
     let safe_meta = ensure_vrr_policy_in_metamode(trimmed);
     if env::var("NFUA_PROJECT_DRYRUN").as_deref() == Ok("1") {
         return Ok(());
+    }
+    if automation_refuses(resolve_nvidia_settings_exe().1, paths::in_automation()) {
+        return Err(AUTOMATION_REFUSAL.into());
     }
     let assign = format!("CurrentMetaMode={safe_meta}");
     let _ = run_nvidia_settings(&["--assign", &assign])?;
@@ -1411,7 +1428,10 @@ fn exec_xrandr(args: &[String]) -> Result<(), String> {
     if env::var("NFUA_PROJECT_DRYRUN").as_deref() == Ok("1") {
         return Ok(());
     }
-    let (exe, _) = resolve_xrandr_exe();
+    let (exe, mocked) = resolve_xrandr_exe();
+    if automation_refuses(mocked, paths::in_automation()) {
+        return Err(AUTOMATION_REFUSAL.into());
+    }
     let out = Command::new(&exe)
         .args(args)
         .env("LC_ALL", "C")
@@ -1544,5 +1564,89 @@ DP-1 disconnected (normal left inverted right x axis y axis)
         assert!(now_args.contains(&"--output".to_string()));
         assert!(now_args.contains(&"HDMI-0".to_string()));
         assert!(now_args.contains(&"--off".to_string()));
+    }
+
+    #[test]
+    fn automation_gate_only_allows_mocked_tools() {
+        assert!(automation_refuses(false, true));
+        assert!(!automation_refuses(true, true));
+        assert!(!automation_refuses(false, false));
+        assert!(!automation_refuses(true, false));
+    }
+
+    #[test]
+    fn malformed_xrandr_output_never_panics() {
+        let cases = [
+            "",
+            "\n\n\n",
+            "HDMI-0",
+            "HDMI-0 connected",
+            "HDMI-0 connected primary 99999999999x1+0+0 normal (normal)",
+            "HDMI-0 connected 3840x2160+-5+x\n  0x0 (0x1) 1MHz *current\n        v: clock Hz",
+            "  3840x2160 (0x1b7) orphan mode before any header\n        v: clock 60.00Hz",
+            "DP-0 connected\n   4294967295x4294967295 60.00*+\n   1920x1080i 60.00*\n   abcxdef 60\n",
+            "DP-0 connected\n  1920x1080 (0x1) 1MHz *current\n        v: height 1080 clock NaNHz\n",
+            "DP-0 connected\n   1920x1080 inf* -60.00 0.00 nan\n",
+            "\u{0}\u{ffff}\u{1F600} connected (\n   ☃x☃ 60",
+        ];
+        for c in cases {
+            let outs = parse_xrandr_verbose(c);
+            let (snap, _) = build_snapshot(outs.clone(), &Map::new());
+            for ch in CHOICES {
+                let _ = plan_choice(ch, &outs, snap.main.as_deref(), &Map::new());
+            }
+            let _ = xrandr_now_args(&outs);
+        }
+        // Absurd sizes are rejected outright.
+        let outs = parse_xrandr_verbose("DP-0 connected\n   4294967295x1 60.00*+\n");
+        assert!(outs[0].modes.is_empty());
+    }
+
+    #[test]
+    fn corrupt_saved_main_mode_is_ignored() {
+        let outs = parse_xrandr_verbose(TWO_MON_VERBOSE);
+        for bad in [
+            json!([1, 2]),
+            json!(["a", "b", "c"]),
+            json!([u64::MAX, 2160, 60]),
+            json!([3840, 2160, i64::MAX]),
+            json!(-1),
+            json!(null),
+        ] {
+            let mut st = Map::new();
+            st.insert("main_mode".into(), bad);
+            st.insert("main".into(), json!("DP-0"));
+            for ch in CHOICES {
+                let _ = plan_choice(ch, &outs, Some("DP-0"), &st);
+            }
+        }
+    }
+
+    #[test]
+    fn extend_with_many_huge_outputs_does_not_overflow() {
+        let mut text = String::new();
+        for i in 0..8 {
+            text.push_str(&format!("OUT-{i} connected\n   32767x32767 60.00*+\n"));
+        }
+        let outs = parse_xrandr_verbose(&text);
+        assert_eq!(outs.len(), 8);
+        let plan = plan_choice("extend", &outs, Some("OUT-0"), &Map::new()).unwrap();
+        for i in 1..plan.len() {
+            assert!(plan[i].x >= plan[i - 1].x);
+        }
+    }
+
+    #[test]
+    fn metamode_and_dpy_parsers_tolerate_garbage() {
+        for t in ["", "{{{", "}}}", ",,,", "a: {", "DPY-0: x {a=b,,=,}", ":: ::"] {
+            let entries = meta_entries(t);
+            for e in &entries {
+                let _ = metamode_dpy(e);
+                let _ = parse_meta_options(e);
+            }
+            let _ = strip_metamode_header(t);
+        }
+        let al = parse_dpy_aliases("[dpy:0] ()\n[dpy:1] )(\n      \n      DPY 1\n");
+        assert!(al.is_empty());
     }
 }

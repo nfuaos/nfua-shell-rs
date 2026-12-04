@@ -35,6 +35,7 @@ use nfua_common_rs::text::{TextEngine, TextMode};
 use nfua_common_rs::theme::{self, FontSmoothing, ThemeCache, ThemeMode, ThemeTarget};
 use nfua_common_rs::window_geom::{self, ZeroFlickerWindow};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_common_rs::xkb;
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -61,10 +62,50 @@ const XK_ESCAPE: u32 = 0xff1b;
 const XK_HOME: u32 = 0xff50;
 const XK_LEFT: u32 = 0xff51;
 const XK_RIGHT: u32 = 0xff53;
+const XK_UP: u32 = 0xff52;
+const XK_DOWN: u32 = 0xff54;
 const XK_END: u32 = 0xff57;
+const XK_KP_UP: u32 = 0xff97;
+const XK_KP_DOWN: u32 = 0xff99;
+const XK_F4: u32 = 0xffc1;
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_CAPS_LOCK: u32 = 0xffe5;
 const XK_DELETE: u32 = 0xffff;
+
+/// Caret blink half-period (must match `DialogState::tick_caret_blink`).
+const CARET_BLINK: Duration = ui::CARET_BLINK;
+/// How often an open dialog re-checks the theme snapshot.
+const THEME_CHECK: Duration = Duration::from_millis(500);
+
+/// Poll timeout for the earliest of `deadlines` (`None` = not armed), rounded up to whole
+/// milliseconds and kept within 1..=1000 so a stale clock can never spin or sleep forever.
+fn next_wake_ms(deadlines: &[Option<Duration>]) -> i32 {
+    let next = deadlines
+        .iter()
+        .flatten()
+        .min()
+        .copied()
+        .unwrap_or(Duration::from_secs(1));
+    let ms = next.as_micros().div_ceil(1000);
+    i32::try_from(ms).unwrap_or(1000).clamp(1, 1000)
+}
+
+/// Block in `poll(2)` until one of `fds` (negative entries are ignored) is readable, a signal
+/// arrives, or `timeout_ms` passes (`-1` = no timeout).
+fn poll_readable(fds: &[i32], timeout_ms: i32) {
+    let mut pfds: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    // SAFETY: `pfds` is a valid, exclusively borrowed array of `pfds.len()` `pollfd` structs.
+    unsafe {
+        libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+    }
+}
 
 static SIG_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -170,13 +211,18 @@ fn cmd_status() -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// X11 Keymap Decoder (group-aware US + Ukrainian + Unicode safe)
+// X11 Keymap Decoder (shared `nfua_common_rs::xkb` rules + keypad / NumLock levels)
 // ---------------------------------------------------------------------------
 
+/// Core keymap of the dialog's X connection. Text decoding goes through the shared
+/// [`xkb::CoreKeymap`] (US + Ukrainian groups, AltGr levels, Caps Lock on letters only); the raw
+/// columns are kept only for the keypad, whose digits live on level 2 behind NumLock.
 struct KeymapTable {
     min_kc: u8,
     per: usize,
     syms: Vec<u32>,
+    core: xkb::CoreKeymap,
+    level3_mask: u16,
 }
 
 impl KeymapTable {
@@ -184,192 +230,106 @@ impl KeymapTable {
         let min_kc = conn.setup().min_keycode;
         let max_kc = conn.setup().max_keycode;
         let count = max_kc.saturating_sub(min_kc).saturating_add(1);
-        if let Ok(cookie) = conn.get_keyboard_mapping(min_kc, count) {
-            if let Ok(rep) = cookie.reply() {
-                return Self {
-                    min_kc,
-                    per: rep.keysyms_per_keycode as usize,
-                    syms: rep.keysyms,
-                };
-            }
+        let (per, syms) = match conn.get_keyboard_mapping(min_kc, count).map(|c| c.reply()) {
+            Ok(Ok(rep)) => (rep.keysyms_per_keycode as usize, rep.keysyms),
+            _ => (0, Vec::new()),
+        };
+        let mut table = Self::from_parts(min_kc, per, syms, xkb::DEFAULT_LEVEL3_MASK);
+        if !table.core.is_empty() {
+            table.level3_mask = xkb::level3_mask(conn, &table.core);
         }
+        table
+    }
+
+    fn from_parts(min_kc: u8, per: usize, syms: Vec<u32>, level3_mask: u16) -> Self {
+        let core = xkb::CoreKeymap::from_parts(min_kc, per, syms.clone());
         Self {
             min_kc,
-            per: 0,
-            syms: Vec::new(),
+            per,
+            syms,
+            core,
+            level3_mask,
         }
     }
 
-    fn group0_keysym(&self, keycode: u8) -> u32 {
-        self.lookup_sym(keycode, 0, false)
-    }
-
-    fn lookup_sym(&self, keycode: u8, group: usize, shifted: bool) -> u32 {
-        if self.per == 0 || keycode < self.min_kc {
+    /// Raw keysym of column `col` (0 when out of range).
+    fn column(&self, keycode: u8, col: usize) -> u32 {
+        if self.per == 0 || keycode < self.min_kc || col >= self.per {
             return 0;
         }
         let base = (keycode - self.min_kc) as usize * self.per;
-        let col = group * 2 + usize::from(shifted);
-        let sym = if col < self.per {
-            self.syms.get(base + col).copied().unwrap_or(0)
-        } else {
-            0
-        };
-        if sym != 0 {
-            return sym;
-        }
-        let col0 = group * 2;
-        if col0 < self.per {
-            let s0 = self.syms.get(base + col0).copied().unwrap_or(0);
-            if s0 != 0 {
-                return s0;
-            }
-        }
-        let fallback_col = usize::from(shifted);
-        if fallback_col < self.per {
-            let sf = self.syms.get(base + fallback_col).copied().unwrap_or(0);
-            if sf != 0 {
-                return sf;
-            }
-        }
-        self.syms.get(base).copied().unwrap_or(0)
+        self.syms.get(base + col).copied().unwrap_or(0)
     }
 
-    fn decode_char(&self, keycode: u8, state: KeyButMask, group: usize) -> Option<char> {
-        let shift = state.contains(KeyButMask::SHIFT);
-        let caps = state.contains(KeyButMask::LOCK);
-        let numlock = state.contains(KeyButMask::MOD2);
-        let base_sym = self.lookup_sym(keycode, group, false);
-        let shifted_sym = self.lookup_sym(keycode, group, true);
-        // X11 keypad keys put navigation keysyms (KP_Insert/KP_End/...) at level 0
-        // and digits/decimal (KP_0..KP_9, KP_Decimal, KP_Separator) at level 1,
-        // selected when NumLock (MOD2) XOR Shift is active.
-        let is_keypad_numlock = matches!(shifted_sym, 0xffb0..=0xffb9 | 0xffae | 0xffac);
-        let is_letter = keysym_to_char(base_sym).is_some_and(char::is_alphabetic);
-        let effective_shift = if is_keypad_numlock {
-            numlock ^ shift
-        } else if is_letter {
-            shift ^ caps
-        } else {
-            shift
-        };
-        let sym = if effective_shift {
-            if shifted_sym != 0 {
-                shifted_sym
+    /// Unshifted keysym of the first group (control keys and Ctrl shortcuts).
+    fn group0_keysym(&self, keycode: u8) -> u32 {
+        self.column(keycode, 0)
+    }
+
+    /// True when Alt (Mod1) is held and Mod1 is not also the AltGr modifier: Alt+key combos
+    /// must never type characters into the password field.
+    fn is_alt_combo(&self, state: u16) -> bool {
+        state & xkb::STATE_MOD1 != 0 && self.level3_mask & xkb::STATE_MOD1 == 0
+    }
+
+    fn decode_char(&self, keycode: u8, state: u16, group: usize) -> Option<char> {
+        // X11 keypad keys put navigation keysyms (KP_Insert/KP_End/...) at level 1 and the
+        // digits / decimal (KP_0..KP_9, KP_Decimal, KP_Separator) at level 2, selected by
+        // NumLock (Mod2) XOR Shift.
+        let kp_level2 = self.column(keycode, 1);
+        if matches!(kp_level2, 0xffb0..=0xffb9 | 0xffae | 0xffac) {
+            let numlock = state & STATE_MOD2 != 0;
+            let shift = state & xkb::STATE_SHIFT != 0;
+            let sym = if numlock ^ shift {
+                kp_level2
             } else {
-                base_sym
-            }
-        } else {
-            base_sym
-        };
-        let ch = keysym_to_char(sym)?;
-        if is_letter && effective_shift && shifted_sym == base_sym {
-            ch.to_uppercase().next()
-        } else {
-            Some(ch)
+                self.column(keycode, 0)
+            };
+            return keysym_to_char(sym);
         }
+        let group_bits = ((group.min(3) as u16) & 0x3) << 13;
+        let st = (state & !(0x3 << 13)) | group_bits;
+        keysym_to_char(self.core.lookup_with_level3(keycode, st, self.level3_mask))
     }
 }
 
+const STATE_MOD2: u16 = 1 << 4;
+
+/// Printable character of a keysym: keypad operators/digits here, everything else (Latin-1,
+/// Unicode, the Ukrainian Cyrillic keysyms) through the shared [`xkb::keysym_to_char`].
 fn keysym_to_char(ks: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&ks) || (0x00a0..=0x00ff).contains(&ks) {
-        return char::from_u32(ks);
-    }
-    if (0x0100_0100..=0x0110_ffff).contains(&ks) {
-        return char::from_u32(ks & 0x00ff_ffff);
-    }
-    // Standard X11 Numpad / Keypad character keysyms
     match ks {
-        0xffb0..=0xffb9 => return char::from_u32(('0' as u32) + (ks - 0xffb0)),
-        0xffae => return Some('.'),
-        0xffac => return Some(','),
-        0xffaa => return Some('*'),
-        0xffab => return Some('+'),
-        0xffad => return Some('-'),
-        0xffaf => return Some('/'),
-        0xffbd => return Some('='),
-        0xff80 => return Some(' '),
-        _ => {}
+        0xffb0..=0xffb9 => char::from_u32(('0' as u32) + (ks - 0xffb0)),
+        0xffae => Some('.'),
+        0xffac => Some(','),
+        0xffaa => Some('*'),
+        0xffab => Some('+'),
+        0xffad => Some('-'),
+        0xffaf => Some('/'),
+        0xffbd => Some('='),
+        0xff80 => Some(' '),
+        _ => xkb::keysym_to_char(ks),
     }
-    // Standard X11 Cyrillic keysyms (including Ukrainian letters)
-    let c = match ks {
-        0x06a4 => 'є',
-        0x06a6 => 'і',
-        0x06a7 => 'ї',
-        0x06ad => 'ґ',
-        0x06b4 => 'Є',
-        0x06b6 => 'І',
-        0x06b7 => 'Ї',
-        0x06bd => 'Ґ',
-        0x06a3 => 'ё',
-        0x06b3 => 'Ё',
-        0x06c0 => 'ю',
-        0x06c1 => 'а',
-        0x06c2 => 'б',
-        0x06c3 => 'ц',
-        0x06c4 => 'д',
-        0x06c5 => 'е',
-        0x06c6 => 'ф',
-        0x06c7 => 'г',
-        0x06c8 => 'х',
-        0x06c9 => 'и',
-        0x06ca => 'й',
-        0x06cb => 'к',
-        0x06cc => 'л',
-        0x06cd => 'м',
-        0x06ce => 'н',
-        0x06cf => 'о',
-        0x06d0 => 'п',
-        0x06d1 => 'я',
-        0x06d2 => 'р',
-        0x06d3 => 'с',
-        0x06d4 => 'т',
-        0x06d5 => 'у',
-        0x06d6 => 'ж',
-        0x06d7 => 'в',
-        0x06d8 => 'ь',
-        0x06d9 => 'ы',
-        0x06da => 'з',
-        0x06db => 'ш',
-        0x06dc => 'э',
-        0x06dd => 'щ',
-        0x06de => 'ч',
-        0x06df => 'ъ',
-        0x06e0 => 'Ю',
-        0x06e1 => 'А',
-        0x06e2 => 'Б',
-        0x06e3 => 'Ц',
-        0x06e4 => 'Д',
-        0x06e5 => 'Е',
-        0x06e6 => 'Ф',
-        0x06e7 => 'Г',
-        0x06e8 => 'Х',
-        0x06e9 => 'И',
-        0x06ea => 'Й',
-        0x06eb => 'К',
-        0x06ec => 'Л',
-        0x06ed => 'М',
-        0x06ee => 'Н',
-        0x06ef => 'О',
-        0x06f0 => 'П',
-        0x06f1 => 'Я',
-        0x06f2 => 'Р',
-        0x06f3 => 'С',
-        0x06f4 => 'Т',
-        0x06f5 => 'У',
-        0x06f6 => 'Ж',
-        0x06f7 => 'В',
-        0x06f8 => 'Ь',
-        0x06f9 => 'Ы',
-        0x06fa => 'З',
-        0x06fb => 'Ш',
-        0x06fc => 'Э',
-        0x06fd => 'Щ',
-        0x06fe => 'Ч',
-        0x06ff => 'Ъ',
-        _ => return None,
-    };
-    Some(c)
+}
+
+/// Identity drop-down key handling: `Toggle` for Alt+Down / F4, `Prev` / `Next` for Up / Down
+/// while the list is open. `None` leaves the key to the password field.
+fn dropdown_key_step(ks: u32, state: u16, dropdown_open: bool) -> Option<ui::IdentityKey> {
+    let down = ks == XK_DOWN || ks == XK_KP_DOWN;
+    let up = ks == XK_UP || ks == XK_KP_UP;
+    if ks == XK_F4 || (down && state & xkb::STATE_MOD1 != 0) {
+        return Some(ui::IdentityKey::Toggle);
+    }
+    if !dropdown_open {
+        return None;
+    }
+    if up {
+        Some(ui::IdentityKey::Prev)
+    } else if down {
+        Some(ui::IdentityKey::Next)
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -620,7 +580,7 @@ impl ActiveDialog {
 
     fn check_theme_and_kbd(&mut self) -> bool {
         let mut dirty = false;
-        if self.last_theme_check.elapsed() >= Duration::from_millis(250) {
+        if self.last_theme_check.elapsed() >= THEME_CHECK {
             self.last_theme_check = Instant::now();
             if self.theme_cache.refresh() {
                 let sm = self.theme_cache.snapshot().font_smoothing;
@@ -644,6 +604,23 @@ impl ActiveDialog {
             dirty = true;
         }
         dirty
+    }
+
+    /// Milliseconds until the next timed event of the open dialog (caret blink, theme check,
+    /// prompt timeout) so the event loop sleeps exactly that long instead of polling at 10 Hz.
+    fn poll_timeout_ms(&self) -> i32 {
+        let blink = if self.state.input_focused && !self.state.busy {
+            Some(CARET_BLINK.saturating_sub(self.state.caret_blink_at.elapsed()))
+        } else {
+            None
+        };
+        let theme = THEME_CHECK.saturating_sub(self.last_theme_check.elapsed());
+        let prompt = if !self.state.demo && self.timeout_sec > 0 {
+            Some(Duration::from_secs(self.timeout_sec).saturating_sub(self.opened_at.elapsed()))
+        } else {
+            None
+        };
+        next_wake_ms(&[blink, Some(theme), prompt])
     }
 
     fn submit_approve(&mut self) -> bool {
@@ -741,6 +718,14 @@ impl ActiveDialog {
                 }
                 Event::MappingNotify(_) => {
                     self.keymap = KeymapTable::from_connection(&self.conn);
+                    // A new keymap may also bring a new layout list (e.g. `us` -> `us,ua`):
+                    // without this the layout pill stays stale and cannot switch.
+                    let root = self.zf.root;
+                    if self.kbd.reload_layouts(&self.conn, root) {
+                        self.state.kbd_label = self.kbd.layout_label();
+                        self.state.caps_on = self.kbd.caps_on();
+                        dirty = true;
+                    }
                 }
                 Event::FocusIn(_) => {
                     if self.kbd.refresh() {
@@ -822,8 +807,8 @@ impl ActiveDialog {
                                     dirty = true;
                                 }
                                 HitTarget::IdentityOption(idx) if !self.state.busy => {
-                                    if idx < self.state.identities.len() {
-                                        self.state.selected_identity = idx;
+                                    if self.state.select_identity(idx) {
+                                        self.state.reset_caret_blink();
                                     }
                                     self.state.dropdown_open = false;
                                     dirty = true;
@@ -900,6 +885,17 @@ impl ActiveDialog {
                         } else if !self.state.busy && self.submit_approve() {
                             dirty = true;
                         }
+                    } else if let Some(step) = dropdown_key_step(
+                        ks,
+                        u16::from(kp.state),
+                        self.state.dropdown_open,
+                    ) {
+                        // Keyboard path into the identity drop-down: Alt+Down / F4 opens or
+                        // closes it, Up / Down pick the previous / next account while it is open.
+                        if self.state.handle_identity_key(step) {
+                            self.state.reset_caret_blink();
+                            dirty = true;
+                        }
                     } else if ks == XK_TAB {
                         self.state.input_focused = true;
                         self.state.reset_caret_blink();
@@ -950,10 +946,12 @@ impl ActiveDialog {
                         self.state.move_end();
                         self.state.reset_caret_blink();
                         dirty = true;
-                    } else if !ctrl {
-                        if let Some(ch) =
-                            self.keymap.decode_char(kp.detail, kp.state, self.kbd.active_group())
-                        {
+                    } else if !ctrl && !self.keymap.is_alt_combo(u16::from(kp.state)) {
+                        if let Some(ch) = self.keymap.decode_char(
+                            kp.detail,
+                            u16::from(kp.state),
+                            self.kbd.active_group(),
+                        ) {
                             let mut buf = [0u8; 4];
                             self.state.insert_text(ch.encode_utf8(&mut buf));
                             self.state.reset_caret_blink();
@@ -1337,37 +1335,21 @@ fn run_daemon(standalone: bool) -> i32 {
             break;
         }
 
-        // 5. Block cleanly in `poll()` until an X11, IPC, KBD, or D-Bus/helper wakeup arrives.
-        let mut pfds = [
-            libc::pollfd {
-                fd: sfd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake_r,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: active.as_ref().map(|d| d.x_fd()).unwrap_or(-1),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: active.as_ref().map(|d| d.kbd_fd()).unwrap_or(-1),
-                events: libc::POLLIN,
-                revents: 0,
-            },
+        // 5. Block cleanly in `poll()` until an X11, IPC (listener AND accepted clients: a
+        //    request split over several reads must wake us too), KBD, or D-Bus/helper wakeup.
+        let mut fds = vec![
+            sfd,
+            wake_r,
+            active.as_ref().map_or(-1, ActiveDialog::x_fd),
+            active.as_ref().map_or(-1, ActiveDialog::kbd_fd),
         ];
-        let timeout_ms = if active.is_some() { 100 } else { -1 };
-        // SAFETY: Valid array of 4 `pollfd` structs.
-        unsafe {
-            libc::poll(pfds.as_mut_ptr(), 4, timeout_ms);
-        }
+        fds.extend(server.client_fds());
+        let timeout_ms = active.as_ref().map_or(-1, ActiveDialog::poll_timeout_ms);
+        poll_readable(&fds, timeout_ms);
     }
 
     stop_flag.store(true, Ordering::SeqCst);
+    dbus_thread.thread().unpark();
     if let Some(d) = active.take() {
         d.request.cancel("Authentication agent shutting down");
         d.close();
@@ -1524,27 +1506,12 @@ fn run_preview(opts: PreviewOpts) -> i32 {
             break;
         }
 
-        let mut pfds = [
-            libc::pollfd {
-                fd: dlg.x_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: dlg.kbd_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: test_srv.as_ref().map(|s| s.listener_fd()).unwrap_or(-1),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // SAFETY: Valid array of 3 `pollfd` structs.
-        unsafe {
-            libc::poll(pfds.as_mut_ptr(), 3, 100);
+        let mut fds = vec![dlg.x_fd(), dlg.kbd_fd()];
+        if let Some(ref srv) = test_srv {
+            fds.push(srv.listener_fd());
+            fds.extend(srv.client_fds());
         }
+        poll_readable(&fds, dlg.poll_timeout_ms());
     }
 
     dlg.close();
@@ -1727,5 +1694,99 @@ mod tests {
             st.get("object_path").and_then(Value::as_str),
             Some(OBJECT_PATH)
         );
+    }
+
+    const G2: u16 = 1 << 13;
+
+    /// Keycodes 10.. with 6 columns (G1L1 G1L2 G2L1 G2L2 G2L3 G2L4, like `us,ua`):
+    /// 10 = a/A/ф/Ф, 11 = u/U/г/Г + AltGr ґ/Ґ, 12 = keypad End/1, 13 = 1/!.
+    fn us_ua_table() -> KeymapTable {
+        KeymapTable::from_parts(
+            10,
+            6,
+            vec![
+                0x61, 0x41, 0x06c6, 0x06e6, 0, 0, //
+                0x75, 0x55, 0x06c7, 0x06e7, 0x06ad, 0x06bd, //
+                0xff9c, 0xffb1, 0, 0, 0, 0, //
+                0x31, 0x21, 0, 0, 0, 0,
+            ],
+            xkb::STATE_MOD5,
+        )
+    }
+
+    #[test]
+    fn test_decode_us_ua_caps_altgr_and_keypad() {
+        let t = us_ua_table();
+        let shift = xkb::STATE_SHIFT;
+        let caps = xkb::STATE_LOCK;
+        assert_eq!(t.decode_char(10, 0, 0), Some('a'));
+        assert_eq!(t.decode_char(10, shift, 0), Some('A'));
+        assert_eq!(t.decode_char(10, caps, 0), Some('A'));
+        assert_eq!(t.decode_char(10, caps | shift, 0), Some('a'));
+        assert_eq!(t.decode_char(10, 0, 1), Some('ф'));
+        assert_eq!(t.decode_char(10, caps, 1), Some('Ф'));
+        // Stale group bits in the core state are replaced by the live XKB group.
+        assert_eq!(t.decode_char(10, G2, 0), Some('a'));
+        // AltGr on the Ukrainian group: г → ґ, Shift+AltGr → Ґ.
+        assert_eq!(t.decode_char(11, 0, 1), Some('г'));
+        assert_eq!(t.decode_char(11, xkb::STATE_MOD5, 1), Some('ґ'));
+        assert_eq!(t.decode_char(11, xkb::STATE_MOD5 | shift, 1), Some('Ґ'));
+        // Caps Lock never touches digits / punctuation.
+        assert_eq!(t.decode_char(13, caps, 0), Some('1'));
+        assert_eq!(t.decode_char(13, shift, 0), Some('!'));
+        // Keypad: NumLock (Mod2) XOR Shift picks the digit; End is not text.
+        assert_eq!(t.decode_char(12, STATE_MOD2, 0), Some('1'));
+        assert_eq!(t.decode_char(12, STATE_MOD2, 1), Some('1'));
+        assert_eq!(t.decode_char(12, 0, 0), None);
+        assert_eq!(t.decode_char(12, STATE_MOD2 | shift, 0), None);
+        // Unknown keycodes / empty keymaps / absurd groups never panic.
+        assert_eq!(t.decode_char(9, 0, 0), None);
+        assert_eq!(t.decode_char(255, 0, 7), None);
+        let empty = KeymapTable::from_parts(8, 0, Vec::new(), 0);
+        assert_eq!(empty.decode_char(10, shift, 0), None);
+        assert_eq!(empty.group0_keysym(10), 0);
+        assert_eq!(t.group0_keysym(11), 0x75);
+    }
+
+    #[test]
+    fn test_alt_combo_is_not_text_unless_alt_is_altgr() {
+        let t = us_ua_table();
+        assert!(t.is_alt_combo(xkb::STATE_MOD1));
+        assert!(!t.is_alt_combo(xkb::STATE_MOD5));
+        assert!(!t.is_alt_combo(0));
+        let alt_is_altgr = KeymapTable::from_parts(10, 2, vec![0x61, 0x41], xkb::STATE_MOD1);
+        assert!(!alt_is_altgr.is_alt_combo(xkb::STATE_MOD1));
+    }
+
+    #[test]
+    fn test_no_russian_only_letters_are_decoded() {
+        // Legacy Cyrillic keysyms of letters outside the Ukrainian alphabet decode to nothing.
+        for ks in [0x06a3, 0x06b3, 0x06d9, 0x06f9, 0x06dc, 0x06fc, 0x06df, 0x06ff] {
+            assert_eq!(keysym_to_char(ks), None, "keysym {ks:#x}");
+        }
+    }
+
+    #[test]
+    fn test_dropdown_key_step() {
+        use crate::ui::IdentityKey;
+        assert_eq!(dropdown_key_step(XK_F4, 0, false), Some(IdentityKey::Toggle));
+        assert_eq!(dropdown_key_step(XK_DOWN, xkb::STATE_MOD1, false), Some(IdentityKey::Toggle));
+        assert_eq!(dropdown_key_step(XK_DOWN, 0, false), None);
+        assert_eq!(dropdown_key_step(XK_DOWN, 0, true), Some(IdentityKey::Next));
+        assert_eq!(dropdown_key_step(XK_KP_UP, 0, true), Some(IdentityKey::Prev));
+        assert_eq!(dropdown_key_step(XK_LEFT, 0, true), None);
+    }
+
+    #[test]
+    fn test_next_wake_ms_bounds() {
+        let ms = Duration::from_millis;
+        assert_eq!(next_wake_ms(&[]), 1000);
+        assert_eq!(next_wake_ms(&[None, None]), 1000);
+        assert_eq!(next_wake_ms(&[Some(ms(530)), Some(ms(500)), None]), 500);
+        // Already due → 1 ms (never 0 = busy spin, never negative = sleep forever).
+        assert_eq!(next_wake_ms(&[Some(Duration::ZERO)]), 1);
+        assert_eq!(next_wake_ms(&[Some(Duration::from_micros(1500))]), 2);
+        assert_eq!(next_wake_ms(&[Some(Duration::from_secs(3600))]), 1000);
+        assert_eq!(next_wake_ms(&[Some(Duration::MAX)]), 1000);
     }
 }

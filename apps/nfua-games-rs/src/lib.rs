@@ -8,6 +8,7 @@
 mod covers;
 mod library;
 mod pe;
+mod pgadb;
 mod setup;
 mod store;
 mod theme_esports;
@@ -60,6 +61,14 @@ fn print_help() {
     );
 }
 
+/// At most `max` characters of `s` (never cuts inside a multi-byte character).
+fn clip_chars(s: &str, max: usize) -> &str {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
 fn cmd_list(args: &[String]) -> i32 {
     let as_json = args.iter().any(|a| a == "--json");
     let show = if args.iter().any(|a| a == "--all") {
@@ -103,11 +112,11 @@ fn cmd_list(args: &[String]) -> i32 {
         };
         println!(
             "{:<28} {:<15} {:<12} {:<12} {:<22} {}",
-            &g.id[..g.id.len().min(28)],
+            clip_chars(&g.id, 28),
             g.source_list_label(),
             pt,
             last,
-            &tool[..tool.len().min(22)],
+            clip_chars(tool, 22),
             g.name
         );
     }
@@ -1095,6 +1104,16 @@ fn __nfua_orig_main() {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn test_clip_chars_never_splits_a_character() {
+        // `--list` used to byte-slice these columns and panicked on non-ASCII names.
+        let tool = "Протон-експериментальний-ґ";
+        assert_eq!(clip_chars(tool, 22).chars().count(), 22);
+        assert_eq!(clip_chars("steam:100", 28), "steam:100");
+        assert_eq!(clip_chars("abcdef", 3), "abc");
+        assert_eq!(clip_chars("", 5), "");
+    }
 
     #[test]
     fn test_vdf_text_and_byte_preserving_edit() {

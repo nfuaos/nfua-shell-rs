@@ -1056,7 +1056,7 @@ pub fn open_benchmarks_window(dry_run: bool) -> i32 {
 
     'evloop: loop {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = crate::next_x_event(&conn) {
             match ev {
                 Event::Expose(_) => {
                     let _ = surf.present(&conn, win.window, win.gc, win.depth);
@@ -1167,6 +1167,9 @@ pub fn open_benchmarks_window(dry_run: bool) -> i32 {
             render_bench_viewer(&mut surf, &mut text_eng, &mut state, &tok, scale);
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
+        }
+        if crate::stop_requested() {
+            break 'evloop;
         }
         let mut pfd = libc::pollfd {
             fd: xfd,

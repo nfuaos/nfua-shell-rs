@@ -10,5 +10,6 @@ nfua-common-rs = { path = "../../crates/nfua-common-rs" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-x11rb.workspace = true
+# `xkb`: announce XKB so key events carry the active layout group (typing Ukrainian).
+x11rb = { workspace = true, features = ["xkb"] }
 zbus.workspace = true

@@ -238,8 +238,8 @@ fn classify_xhci(bdf: &str, pci_map: &BTreeMap<String, PciInfo>) -> (&'static st
             format!("Chipset PCIe switch ({} PCIe hops)", upstream.len()),
         );
     }
-    if upstream.len() == 1 && bdf.len() >= 7 {
-        let bus_prefix = &bdf[..7];
+    // `get` keeps a non-ASCII (corrupt / planted) sysfs name from panicking mid-char.
+    if let (1, Some(bus_prefix)) = (upstream.len(), bdf.get(..7)) {
         for (obdf, oinfo) in pci_map {
             if obdf != bdf && obdf.starts_with(bus_prefix) && oinfo.class.starts_with("0x0604") {
                 return ("chipset", format!("Chipset PCIe switch ({bdf})"));
@@ -432,6 +432,27 @@ fn usb_root_and_hubs(usb_name: &str, usb_all: &BTreeMap<String, UsbInfo>) -> (St
     (ctrl_bdf, hubs)
 }
 
+/// "Manufacturer Product" for a USB device, without repeating the maker when the
+/// product string already starts with it ("Acme" + "Acme Dongle" -> "Acme Dongle").
+fn usb_display_name(mfg: &str, prod: &str) -> String {
+    let (mfg, prod) = (mfg.trim(), prod.trim());
+    if mfg.is_empty() {
+        return prod.to_string();
+    }
+    if prod.is_empty() {
+        return mfg.to_string();
+    }
+    let starts_with_mfg = prod
+        .get(..mfg.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(mfg))
+        && prod[mfg.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+    if starts_with_mfg {
+        prod.to_string()
+    } else {
+        format!("{mfg} {prod}")
+    }
+}
+
 pub fn scan() -> HwAuditScan {
     let mut pci_map = BTreeMap::new();
     for bdf in sysroot::listdir("/sys/bus/pci/devices") {
@@ -462,7 +483,7 @@ pub fn scan() -> HwAuditScan {
             .to_ascii_lowercase();
         let (ic, isc, ipr) = usb_interfaces(name, &usb_entries);
         let (roles, in_names) = usb_input_roles(name);
-        let combined = format!("{mfg} {prod}").trim().to_string();
+        let combined = usb_display_name(&mfg, &prod);
         let label = if !combined.is_empty() {
             combined
         } else if let Some(first) = in_names.first() {
@@ -718,5 +739,26 @@ pub fn scan() -> HwAuditScan {
         usb_peripherals: usb_findings,
         pcie_devices: pcie_findings,
         has_warnings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usb_display_name;
+
+    #[test]
+    fn usb_display_name_does_not_repeat_the_maker() {
+        // Regression: the hardware table showed "Acme Gear Acme Gear HS Dongle".
+        assert_eq!(usb_display_name("Acme Gear", "Acme Gear HS Dongle"), "Acme Gear HS Dongle");
+        assert_eq!(usb_display_name("ACME", "acme Mouse"), "acme Mouse");
+        assert_eq!(usb_display_name("Acme", "Acme"), "Acme");
+        // A product that only shares a prefix with the maker's name keeps both.
+        assert_eq!(usb_display_name("Acme", "Acmetron Pad"), "Acme Acmetron Pad");
+        assert_eq!(usb_display_name("Acme", "Wireless Pad"), "Acme Wireless Pad");
+        assert_eq!(usb_display_name("", " Pad "), "Pad");
+        assert_eq!(usb_display_name(" Acme ", ""), "Acme");
+        assert_eq!(usb_display_name("", ""), "");
+        // Multi-byte names never split inside a character.
+        assert_eq!(usb_display_name("Ключ", "Клавіатура"), "Ключ Клавіатура");
     }
 }

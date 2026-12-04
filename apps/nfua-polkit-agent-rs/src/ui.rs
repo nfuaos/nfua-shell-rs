@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use nfua_common_rs::modern_ui::ModernTokens;
+use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget};
@@ -17,6 +18,63 @@ use crate::icons;
 use crate::secret::SecretBuf;
 
 pub const DIALOG_LOGICAL_W: i32 = 420;
+
+/// Longest polkit message / detail value the dialog lays out (chars). Longer text is cut with an
+/// ellipsis so a hostile or broken caller can never stall the character-by-character wrapper.
+pub const MAX_TEXT_CHARS: usize = 600;
+/// Most detail rows shown in the expander.
+pub const MAX_DETAIL_ROWS: usize = 32;
+
+/// Caret blink half-period.
+pub const CARET_BLINK: std::time::Duration = std::time::Duration::from_millis(530);
+
+/// Keyboard commands for the identity drop-down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityKey {
+    Toggle,
+    Prev,
+    Next,
+}
+
+/// Cut `text` to at most `max_chars` characters, ending with `…` when it was cut.
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        None => text.to_string(),
+        Some(_) => {
+            let keep = max_chars.saturating_sub(1);
+            let end = text.char_indices().nth(keep).map(|(i, _)| i).unwrap_or(text.len());
+            format!("{}…", &text[..end])
+        }
+    }
+}
+
+/// Keep at most [`MAX_DETAIL_ROWS`] * 2 detail entries (lowest keys first, so the result does
+/// not depend on hash order) with keys and values cut to sane lengths.
+fn bound_details(details: HashMap<String, String>) -> HashMap<String, String> {
+    if details.len() <= MAX_DETAIL_ROWS * 2
+        && details
+            .iter()
+            .all(|(k, v)| k.len() <= 128 && v.len() <= MAX_TEXT_CHARS)
+    {
+        return details;
+    }
+    let mut entries: Vec<(String, String)> = details.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+        .into_iter()
+        .take(MAX_DETAIL_ROWS * 2)
+        .map(|(k, v)| (truncate_chars(&k, 128), truncate_chars(&v, MAX_TEXT_CHARS)))
+        .collect()
+}
+
+/// Caret slot (0..=`max_visible`) inside a masked field showing at most `max_visible` dots for a
+/// secret of `count` chars with the cursor at `cursor`: the dots show the tail of the secret,
+/// so moving left from the end walks the caret left instead of pinning it at the right edge.
+pub fn masked_caret_slot(count: usize, cursor: usize, max_visible: usize) -> usize {
+    let cursor = cursor.min(count);
+    let hidden = count.saturating_sub(max_visible);
+    cursor.saturating_sub(hidden).min(max_visible)
+}
 
 /// Height of the password row and the footer buttons.
 const CONTROL_H: f32 = 32.0;
@@ -401,6 +459,10 @@ impl DialogState {
         raw_identities: &[classify::RawIdentity],
         demo: bool,
     ) -> Self {
+        // Bound everything the caller sent before any measuring / wrapping happens.
+        let action_id = truncate_chars(&action_id, 256);
+        let raw_message = truncate_chars(&raw_message, MAX_TEXT_CHARS);
+        let details = bound_details(details);
         let destructive = classify::is_destructive(&action_id, &raw_message, &details);
         let requester = classify::resolve_requester(&details, Path::new("/proc"));
         let identities = classify::resolve_identities(raw_identities);
@@ -413,7 +475,10 @@ impl DialogState {
         } else {
             Some(format!("Command: {}", requester.command_line))
         };
-        let detail_rows = classify::format_details(&action_id, &details, &requester);
+        let mut detail_rows = classify::format_details(&action_id, &details, &requester);
+        detail_rows.truncate(MAX_DETAIL_ROWS);
+        let command_line_label =
+            command_line_label.map(|c| truncate_chars(&c, MAX_TEXT_CHARS));
 
         Self {
             action_id,
@@ -529,7 +594,7 @@ impl DialogState {
             }
             return false;
         }
-        if self.caret_blink_at.elapsed() >= std::time::Duration::from_millis(530) {
+        if self.caret_blink_at.elapsed() >= CARET_BLINK {
             self.caret_blink_at = std::time::Instant::now();
             self.caret_visible = !self.caret_visible;
             return true;
@@ -561,6 +626,45 @@ impl DialogState {
         if !self.secret.is_empty() {
             self.select_all = true;
             self.cursor_pos = self.secret.char_count();
+        }
+    }
+
+    /// Switch the account to authenticate as. A different account drops the typed secret (it was
+    /// meant for the previous account and must never be submitted for another one, e.g. root)
+    /// and the previous account's error. Returns `true` if the selection changed.
+    pub fn select_identity(&mut self, idx: usize) -> bool {
+        if self.busy || idx >= self.identities.len() || idx == self.selected_identity {
+            return false;
+        }
+        self.selected_identity = idx;
+        self.clear_secret();
+        self.error_text.clear();
+        true
+    }
+
+    /// Keyboard control of the identity drop-down (see [`IdentityKey`]). Returns `true` when
+    /// anything visible changed. A different account still goes through
+    /// [`Self::select_identity`], so the typed secret is dropped exactly like a mouse pick.
+    pub fn handle_identity_key(&mut self, key: IdentityKey) -> bool {
+        let n = self.identities.len();
+        if self.busy || n < 2 {
+            return false;
+        }
+        match key {
+            IdentityKey::Toggle => {
+                self.dropdown_open = !self.dropdown_open;
+                true
+            }
+            IdentityKey::Prev | IdentityKey::Next if self.dropdown_open => {
+                let cur = self.selected_identity.min(n - 1);
+                let next = if key == IdentityKey::Next {
+                    (cur + 1).min(n - 1)
+                } else {
+                    cur.saturating_sub(1)
+                };
+                self.select_identity(next)
+            }
+            _ => false,
         }
     }
 
@@ -625,6 +729,20 @@ impl DialogState {
     }
 }
 
+/// First visible character index of a horizontally scrolled single-line field: the first glyph
+/// boundary at or after `want_scroll` px (glyph advances in `widths`). Never returns more than
+/// `widths.len()`.
+pub fn reveal_scroll_start(widths: &[i32], want_scroll: i32) -> usize {
+    let mut acc = 0i32;
+    for (i, w) in widths.iter().enumerate() {
+        if acc >= want_scroll {
+            return i;
+        }
+        acc += w;
+    }
+    widths.len()
+}
+
 /// Word-wrap `text` into lines that fit within `max_w_px` using `TextEngine` metrics.
 pub fn wrap_text(
     eng: &mut TextEngine,
@@ -650,8 +768,14 @@ pub fn wrap_text(
             };
             if eng.measure_width(&cand, logical_px, scale, role) <= max_w {
                 cur = cand;
-            } else if cur.is_empty() {
-                // Break overly long token by characters so it never overflows card/pane width.
+            } else if cur.is_empty()
+                || eng.measure_width(word, logical_px, scale, role) > max_w
+            {
+                // Break overly long token by characters so it never overflows card/pane width,
+                // whether it starts a line or follows other words on the current line.
+                if !cur.is_empty() {
+                    lines.push(std::mem::take(&mut cur));
+                }
                 let mut chunk = String::new();
                 for ch in word.chars() {
                     let mut next = chunk.clone();
@@ -1356,6 +1480,8 @@ pub fn render_dialog(
 
     let text_x = pf.x + s(10.0);
     let text_max_x = pf.x + pf.w - s(10.0);
+    // 1 logical px wide (2 px at 200%): a thicker caret hides the stem of a thin glyph (l, I).
+    let caret_w = s(1.0).max(1);
     let text_y = pf.y + (pf.h - lh12r) / 2 + a12r;
     let text_avail_w = (text_max_x - text_x).max(1);
 
@@ -1391,7 +1517,7 @@ pub fn render_dialog(
         let total_w = eng.measure_width(s_str, 12.0, scale, FontRole::UiRegular);
         let prefix: String = s_str.chars().take(state.cursor_pos).collect();
         let caret_rel = eng.measure_width(&prefix, 12.0, scale, FontRole::UiRegular);
-        let scroll_x = if total_w > text_avail_w {
+        let want_scroll = if total_w > text_avail_w {
             (caret_rel - text_avail_w + s(4.0)).max(0)
         } else {
             0
@@ -1406,22 +1532,22 @@ pub fn render_dialog(
                 pal.accent,
             );
         }
-        // Slice visible suffix when scrolled
-        let visible_str: String = if scroll_x > 0 {
-            let mut acc = 0i32;
-            let mut out = String::new();
-            for ch in s_str.chars() {
-                let mut tmp = [0u8; 4];
-                let cw = eng.measure_width(ch.encode_utf8(&mut tmp), 12.0, scale, FontRole::UiRegular);
-                if acc >= scroll_x {
-                    out.push(ch);
-                }
-                acc += cw;
-            }
-            out
+        // Slice the visible suffix when scrolled. The text is cut at a glyph boundary, so the
+        // caret must be offset by that same boundary (not the raw wanted scroll) to stay between
+        // the right two glyphs.
+        let start_idx = if want_scroll > 0 {
+            let widths: Vec<i32> = s_str
+                .chars()
+                .map(|ch| {
+                    let mut tmp = [0u8; 4];
+                    eng.measure_width(ch.encode_utf8(&mut tmp), 12.0, scale, FontRole::UiRegular)
+                })
+                .collect();
+            reveal_scroll_start(&widths, want_scroll)
         } else {
-            s_str.to_string()
+            0
         };
+        let visible_str: String = s_str.chars().skip(start_idx).collect();
         surf.draw_text(
             eng,
             text_x,
@@ -1434,11 +1560,21 @@ pub fn render_dialog(
             if state.select_all { pal.accent_text } else { pal.field_text },
         );
         if state.input_focused && !state.busy && state.caret_visible {
-            let cx = (text_x + caret_rel - scroll_x).clamp(text_x, text_max_x - 2);
+            let caret_vis = if start_idx > 0 {
+                let between: String = s_str
+                    .chars()
+                    .skip(start_idx)
+                    .take(state.cursor_pos.saturating_sub(start_idx))
+                    .collect();
+                eng.measure_width(&between, 12.0, scale, FontRole::UiRegular)
+            } else {
+                caret_rel
+            };
+            let cx = clamp_len(text_x + caret_vis, text_x, text_max_x - 2);
             surf.fill_rect(
                 cx,
                 pf.y + s(7.0),
-                s(1.5).max(2),
+                caret_w,
                 pf.h - s(14.0),
                 pal.field_text,
             );
@@ -1451,7 +1587,7 @@ pub fn render_dialog(
         let step = sf(8.0).round();
         let max_visible = ((text_avail_w as f32) / step).floor().max(1.0) as usize;
         let vis_count = count.min(max_visible);
-        let vis_cursor = state.cursor_pos.min(vis_count);
+        let vis_cursor = masked_caret_slot(count, state.cursor_pos, max_visible);
 
         if state.select_all {
             let sel_w = ((vis_count as f32) * step).ceil() as i32;
@@ -1480,11 +1616,11 @@ pub fn render_dialog(
         );
         if state.input_focused && !state.busy && state.caret_visible {
             let cx = text_x + ((vis_cursor as f32) * step).round() as i32 + s(1.0);
-            let cx = cx.clamp(text_x, text_max_x - 2);
+            let cx = clamp_len(cx, text_x, text_max_x - 2);
             surf.fill_rect(
                 cx,
                 pf.y + s(7.0),
-                s(1.5).max(2),
+                caret_w,
                 pf.h - s(14.0),
                 pal.field_text,
             );
@@ -1728,6 +1864,7 @@ pub fn render_dialog(
 mod tests {
     use super::*;
     use crate::classify::RawIdentity;
+    use nfua_common_rs::text::TextMode;
 
     #[test]
     fn test_palette_dark_and_light() {
@@ -1829,5 +1966,237 @@ mod tests {
         st.toggle_details();
         compute_layout(&mut st, &mut eng, 2.0);
         assert!(st.layout.height_px > h_collapsed);
+    }
+
+    #[test]
+    fn test_wrap_text_breaks_long_word_after_other_words() {
+        // Regression: a long unbreakable token that FOLLOWED other words was pushed whole and
+        // clipped at the card edge (only a line-leading token was split by characters).
+        let Some(mut eng) = TextEngine::new(None) else {
+            return;
+        };
+        let max_w = 400;
+        let long = "надзвичайно_довгим_словом_без_пробілів_яке_не_вміщується_в_один_рядок";
+        let text = format!("Для застосування змін {long} кінець");
+        let lines = wrap_text(&mut eng, &text, max_w, 12.0, 2.0, FontRole::UiBold);
+        for l in &lines {
+            let w = eng.measure_width(l, 12.0, 2.0, FontRole::UiBold);
+            assert!(w <= max_w, "line {l:?} is {w}px wide, max {max_w}");
+        }
+        // Nothing is lost: every non-space character survives the wrap in order.
+        let joined: String = lines.concat().chars().filter(|c| !c.is_whitespace()).collect();
+        let want: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(joined, want);
+        assert_eq!(lines[0], "Для застосування змін");
+    }
+
+    #[test]
+    fn test_reveal_scroll_start_snaps_to_glyph_boundary() {
+        let w = [10, 10, 10, 10, 10];
+        assert_eq!(reveal_scroll_start(&w, 0), 0);
+        assert_eq!(reveal_scroll_start(&w, 1), 1);
+        assert_eq!(reveal_scroll_start(&w, 10), 1);
+        assert_eq!(reveal_scroll_start(&w, 11), 2);
+        assert_eq!(reveal_scroll_start(&w, 49), 5);
+        assert_eq!(reveal_scroll_start(&w, 500), 5);
+        assert_eq!(reveal_scroll_start(&[], 5), 0);
+    }
+
+    #[test]
+    fn test_revealed_scrolled_caret_sits_between_the_right_glyphs() {
+        // Regression: with a revealed password wider than the field and the caret moved left,
+        // the caret was drawn up to one glyph too far right (text cut at a glyph boundary,
+        // caret offset by the raw scroll amount).
+        let Some(mut eng) = TextEngine::new(None) else {
+            return;
+        };
+        eng.set_mode(TextMode::HardPixel);
+        let scale = 2.0;
+        let mut st = DialogState::new(
+            "io.github.nfuaos.settings.apply".into(),
+            "Apply system settings".into(),
+            HashMap::new(),
+            &[RawIdentity::UnixUser(1000)],
+            true,
+        );
+        let pw = "The quick brown fox jumps over the lazy dog 0123456789 WMWMWM";
+        st.insert_text(pw);
+        st.revealed = true;
+        st.caret_visible = true;
+        st.input_focused = true;
+        for _ in 0..10 {
+            st.move_left();
+        }
+        compute_layout(&mut st, &mut eng, scale);
+        let pal = Palette::resolve(ThemeMode::Dark, "#0078d7");
+        let (w, h) = (st.layout.width_px, st.layout.height_px);
+        let mut surf = ShmSurface::new_offscreen(w, h);
+        render_dialog(&mut surf, &mut eng, &st, &pal, scale);
+
+        let pf = st.layout.password_field;
+        let s = |v: f32| (v * scale).round() as i32;
+        let text_x = pf.x + s(10.0);
+        let avail = pf.w - 2 * s(10.0);
+        // Expected caret position, computed independently of the renderer.
+        let widths: Vec<i32> = pw
+            .chars()
+            .map(|c| eng.measure_width(&c.to_string(), 12.0, scale, FontRole::UiRegular))
+            .collect();
+        let caret_rel: i32 = eng.measure_width(&pw[..st.cursor_pos], 12.0, scale, FontRole::UiRegular);
+        let start = reveal_scroll_start(&widths, caret_rel - avail + s(4.0));
+        assert!(start > 0, "test text must overflow the field");
+        let want_x = text_x + eng.measure_width(&pw[start..st.cursor_pos], 12.0, scale, FontRole::UiRegular);
+
+        // The caret is taller than the glyphs: find it on a row above the cap height.
+        let row_y = (pf.y + s(8.0)) as usize;
+        let stride = w as usize * 4;
+        let px = surf.pixels_mut();
+        let row = &px[row_y * stride..(row_y + 1) * stride];
+        let caret_cols: Vec<i32> = (text_x..pf.x + pf.w - s(10.0))
+            .filter(|&x| {
+                let p = &row[x as usize * 4..x as usize * 4 + 3];
+                p.iter().all(|&v| v == 0xff)
+            })
+            .collect();
+        assert!(!caret_cols.is_empty(), "caret not found");
+        assert_eq!(caret_cols[0], want_x, "caret must sit right after the glyph before the cursor");
+    }
+
+    #[test]
+    fn test_switching_identity_drops_secret_and_stale_error() {
+        // Regression: a password typed for one account stayed in the field after switching to
+        // another account (e.g. root) and would have been submitted for it.
+        let mut st = DialogState::new(
+            "io.github.nfuaos.settings.apply".into(),
+            "Apply system settings".into(),
+            HashMap::new(),
+            &[RawIdentity::UnixUser(1000), RawIdentity::UnixUser(0)],
+            true,
+        );
+        st.insert_text("hunter2");
+        st.error_text = "Incorrect password. Please try again.".into();
+        // Re-selecting the same account keeps everything.
+        assert!(!st.select_identity(0));
+        assert_eq!(st.secret.char_count(), 7);
+        // Out-of-range is ignored.
+        assert!(!st.select_identity(9));
+        assert_eq!(st.selected_identity, 0);
+        // Busy (verifying) never switches.
+        st.busy = true;
+        assert!(!st.select_identity(1));
+        st.busy = false;
+        assert!(st.select_identity(1));
+        assert_eq!(st.selected_identity, 1);
+        assert!(st.secret.is_empty());
+        assert_eq!(st.cursor_pos, 0);
+        assert!(st.error_text.is_empty());
+    }
+
+    #[test]
+    fn test_identity_dropdown_keyboard_path() {
+        let mut st = DialogState::new(
+            "io.github.nfuaos.settings.apply".into(),
+            "Apply system settings".into(),
+            HashMap::new(),
+            &[RawIdentity::UnixUser(1000), RawIdentity::UnixUser(0)],
+            true,
+        );
+        assert_eq!(st.identities.len(), 2);
+        // Up / Down do nothing while the list is closed.
+        assert!(!st.handle_identity_key(IdentityKey::Next));
+        assert_eq!(st.selected_identity, 0);
+        assert!(st.handle_identity_key(IdentityKey::Toggle));
+        assert!(st.dropdown_open);
+        st.insert_text("secret");
+        assert!(st.handle_identity_key(IdentityKey::Next));
+        assert_eq!(st.selected_identity, 1);
+        assert!(st.secret.is_empty(), "keyboard pick must drop the typed secret too");
+        // Clamped at both ends, never wraps or panics.
+        assert!(!st.handle_identity_key(IdentityKey::Next));
+        assert!(st.handle_identity_key(IdentityKey::Prev));
+        assert!(!st.handle_identity_key(IdentityKey::Prev));
+        assert_eq!(st.selected_identity, 0);
+        // Busy: no changes at all.
+        st.busy = true;
+        assert!(!st.handle_identity_key(IdentityKey::Toggle));
+        st.busy = false;
+
+        // A single identity has no drop-down to open.
+        let mut one = DialogState::new(
+            "a.b".into(),
+            "m".into(),
+            HashMap::new(),
+            &[RawIdentity::UnixUser(1000)],
+            true,
+        );
+        assert!(!one.handle_identity_key(IdentityKey::Toggle));
+        assert!(!one.dropdown_open);
+    }
+
+    #[test]
+    fn test_masked_caret_walks_left_in_a_long_secret() {
+        // Fits: the caret sits at the cursor.
+        assert_eq!(masked_caret_slot(5, 3, 34), 3);
+        // Longer than the field: end of secret = right edge, moving left walks the caret left.
+        assert_eq!(masked_caret_slot(50, 50, 34), 34);
+        assert_eq!(masked_caret_slot(50, 40, 34), 24);
+        assert_eq!(masked_caret_slot(50, 16, 34), 0);
+        assert_eq!(masked_caret_slot(50, 0, 34), 0);
+        // Garbage in never panics or leaves the field.
+        assert_eq!(masked_caret_slot(0, 9, 34), 0);
+        assert_eq!(masked_caret_slot(10, 99, 0), 0);
+        assert_eq!(masked_caret_slot(usize::MAX, usize::MAX, 1), 1);
+    }
+
+    #[test]
+    fn test_truncate_chars_is_char_safe() {
+        assert_eq!(truncate_chars("abc", 5), "abc");
+        assert_eq!(truncate_chars("abcde", 5), "abcde");
+        assert_eq!(truncate_chars("abcdef", 5), "abcd…");
+        assert_eq!(truncate_chars("ґїєіґїєі", 4), "ґїє…");
+        assert_eq!(truncate_chars("", 0), "");
+        assert_eq!(truncate_chars("x", 0), "…");
+    }
+
+    #[test]
+    fn test_oversized_polkit_request_is_bounded() {
+        let huge = "x".repeat(200_000);
+        let mut details = HashMap::new();
+        for i in 0..500 {
+            details.insert(format!("key{i:03}"), huge.clone());
+        }
+        details.insert("command-line".into(), huge.clone());
+        let mut st = DialogState::new(huge.clone(), huge.clone(), details, &[], false);
+        assert!(st.action_id.chars().count() <= 256);
+        assert!(st.primary_msg.chars().count() <= MAX_TEXT_CHARS + 64);
+        assert!(st.detail_rows.len() <= MAX_DETAIL_ROWS);
+        assert!(st
+            .detail_rows
+            .iter()
+            .all(|(k, v)| k.chars().count() <= 256 && v.chars().count() <= MAX_TEXT_CHARS + 64));
+        assert!(st
+            .command_line_label
+            .as_ref()
+            .is_none_or(|c| c.chars().count() <= MAX_TEXT_CHARS));
+        // Layout of the bounded text still works (and stays fast) at 200%.
+        if let Some(mut eng) = TextEngine::new(None) {
+            st.details_open = true;
+            let t = std::time::Instant::now();
+            compute_layout(&mut st, &mut eng, 2.0);
+            assert!(st.layout.height_px > 0);
+            assert!(t.elapsed() < std::time::Duration::from_secs(20));
+        }
+    }
+
+    #[test]
+    fn test_empty_and_control_only_request_renders() {
+        let mut st = DialogState::new(String::new(), "\n\n\u{0}".into(), HashMap::new(), &[], true);
+        assert!(!st.identities.is_empty());
+        st.insert_text("\u{0}\n\r\u{7}");
+        assert!(st.secret.is_empty());
+        if let Some(mut eng) = TextEngine::new(None) {
+            compute_layout(&mut st, &mut eng, 1.0);
+            assert!(st.layout.width_px > 0 && st.layout.height_px > 0);
+        }
     }
 }

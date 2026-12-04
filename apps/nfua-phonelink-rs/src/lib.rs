@@ -12,6 +12,7 @@
 mod client;
 mod daemon;
 mod icons;
+mod keytext;
 mod model;
 mod palette;
 mod tls;
@@ -355,6 +356,19 @@ fn __nfua_orig_main() {
                     i += 2;
                 }
                 _ => i += 1,
+            }
+        }
+        // App / sender / text normally arrive in the environment (see `reply_launch_parts`);
+        // the flags stay accepted for manual use.
+        for (val, key) in [
+            (&mut app, model::REPLY_ENV_APP),
+            (&mut title, model::REPLY_ENV_TITLE),
+            (&mut text, model::REPLY_ENV_TEXT),
+        ] {
+            if let Some(v) = model::take_reply_env(key) {
+                if val.is_empty() {
+                    *val = v;
+                }
             }
         }
         if device.is_empty() || reply_id.is_empty() {

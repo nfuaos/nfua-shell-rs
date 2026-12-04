@@ -27,6 +27,69 @@ enum FocusBtn {
     ShutDownNow,
 }
 
+/// One user input on the countdown window, already decoded from X11.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CdInput {
+    /// Escape key or the window manager's close button.
+    Dismiss,
+    /// Tab / Left / Right: move focus between the two buttons.
+    Toggle,
+    /// Enter / KP_Enter / Space on the focused button.
+    Activate,
+    ClickCancel,
+    ClickNow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CdAction {
+    Nothing,
+    Repaint,
+    PowerOff,
+    Quit,
+}
+
+/// Decide what an input does. After a failed power-off the only live control is `Close`
+/// (Escape, the close button, Enter / Space and a click on it all close the window): the
+/// window is always on top, so it must never get stuck there.
+fn cd_step(focus: &mut FocusBtn, failed: bool, input: CdInput) -> CdAction {
+    if failed {
+        *focus = FocusBtn::Cancel;
+    }
+    match input {
+        CdInput::Dismiss | CdInput::ClickCancel => CdAction::Quit,
+        CdInput::ClickNow => {
+            if failed {
+                CdAction::Nothing
+            } else {
+                CdAction::PowerOff
+            }
+        }
+        CdInput::Toggle => {
+            if failed {
+                CdAction::Nothing
+            } else {
+                *focus = match *focus {
+                    FocusBtn::Cancel => FocusBtn::ShutDownNow,
+                    FocusBtn::ShutDownNow => FocusBtn::Cancel,
+                };
+                CdAction::Repaint
+            }
+        }
+        CdInput::Activate => {
+            if !failed && *focus == FocusBtn::ShutDownNow {
+                CdAction::PowerOff
+            } else {
+                CdAction::Quit
+            }
+        }
+    }
+}
+
+/// Shown under "Could not shut down". The raw error (bus addresses, socket paths, polkit
+/// text) only goes to stderr: it is long enough to be cut off at the window edge and may
+/// carry local paths.
+const FAIL_TEXT: &str = "The system did not switch off. Choose Close to keep working.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CountdownOutcome {
     PowerOff,
@@ -41,7 +104,18 @@ fn countdown_seconds() -> u32 {
         .unwrap_or(5)
 }
 
+/// An automation session (CLAUDE* / NFUA_AUTOMATION) never switches the real PC off; only a
+/// hidden test session may go on, and `safe_system_bus` then insists on a private system bus.
+fn power_off_gate(automation: bool, test: bool) -> Result<(), String> {
+    if automation && !test {
+        Err("refused from an automation session (read-only)".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn call_power_off() -> Result<(), String> {
+    power_off_gate(crate::cooling::in_automation(), power::in_test())?;
     let bus = power::safe_system_bus()?;
     power::logind_call_bool(&bus, "PowerOff", false)
 }
@@ -117,6 +191,7 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
     let mut focus = FocusBtn::Cancel; // Focus starts on Cancel (Enter never powers off by accident)
     let mut hover: Option<FocusBtn> = None;
     let mut failed = false;
+    let mut quit = false;
     let mut outcome: Option<CountdownOutcome> = None;
 
     let mut now_rect = (0i32, 0i32, 0i32, 0i32);
@@ -169,7 +244,11 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
             pad_x,
             sub_y + asc_b,
             w - pad_x,
-            "Save your work. Choose Cancel to keep working.",
+            if failed {
+                FAIL_TEXT
+            } else {
+                "Save your work. Choose Cancel to keep working."
+            },
             12.0,
             scale,
             FontRole::UiRegular,
@@ -324,17 +403,31 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
 
     loop {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
-            match ev {
-                Event::Expose(_) => dirty = true,
-                Event::ClientMessage(cm) => {
-                    if cm.data.as_data32()[0] == win.wm_delete_window {
-                        if outcome.is_none() {
-                            outcome = Some(CountdownOutcome::Cancelled);
-                        }
-                        break;
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(e) => {
+                    // The X server is gone (session ending): poll(2) would now report POLLHUP
+                    // at once forever, so leave instead of spinning a core.
+                    eprintln!("countdown: X connection lost: {e}");
+                    if outcome.is_none() {
+                        outcome = Some(CountdownOutcome::Cancelled);
                     }
+                    quit = true;
+                    break;
                 }
+            };
+            let input = match ev {
+                Event::Expose(_) => {
+                    dirty = true;
+                    None
+                }
+                Event::ClientMessage(cm) if cm.data.as_data32()[0] == win.wm_delete_window => {
+                    Some(CdInput::Dismiss)
+                }
+                // Destroyed from outside: nothing is left on screen to answer, so close.
+                Event::DestroyNotify(d) if d.window == win.window => Some(CdInput::Dismiss),
                 Event::MotionNotify(m) => {
                     let next_h = if hit(cancel_rect, m.event_x as i32, m.event_y as i32) {
                         Some(FocusBtn::Cancel)
@@ -356,68 +449,61 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
                         );
                         dirty = true;
                     }
+                    None
                 }
                 Event::ButtonRelease(b) if b.detail == 1 => {
                     let (px, py) = (b.event_x as i32, b.event_y as i32);
                     if hit(cancel_rect, px, py) {
-                        if outcome.is_none() {
-                            outcome = Some(CountdownOutcome::Cancelled);
-                        }
-                        break;
-                    } else if !failed && hit(now_rect, px, py) {
-                        finish_poweroff(&mut failed, &mut outcome);
-                        dirty = true;
+                        Some(CdInput::ClickCancel)
+                    } else if hit(now_rect, px, py) {
+                        Some(CdInput::ClickNow)
+                    } else {
+                        None
                     }
                 }
                 Event::KeyPress(kp) => {
                     if keys.is_keycode(kp.detail, shm_surface::XK_ESCAPE) {
-                        if outcome.is_none() {
-                            outcome = Some(CountdownOutcome::Cancelled);
-                        }
-                        break;
+                        Some(CdInput::Dismiss)
                     } else if keys.is_keycode(kp.detail, shm_surface::XK_TAB)
                         || keys.is_keycode(kp.detail, shm_surface::XK_LEFT)
                         || keys.is_keycode(kp.detail, shm_surface::XK_RIGHT)
                     {
-                        if !failed {
-                            focus = match focus {
-                                FocusBtn::Cancel => FocusBtn::ShutDownNow,
-                                FocusBtn::ShutDownNow => FocusBtn::Cancel,
-                            };
-                            dirty = true;
-                        }
+                        Some(CdInput::Toggle)
                     } else if keys.is_keycode(kp.detail, shm_surface::XK_RETURN)
                         || keys.is_keycode(kp.detail, 0xff8d) // KP_Enter
+                        || keys.is_keycode(kp.detail, shm_surface::XK_SPACE)
                     {
-                        if !failed && focus == FocusBtn::ShutDownNow {
-                            finish_poweroff(&mut failed, &mut outcome);
-                            dirty = true;
-                        } else {
-                            if outcome.is_none() {
-                                outcome = Some(CountdownOutcome::Cancelled);
-                            }
-                            break;
-                        }
-                    } else if keys.is_keycode(kp.detail, shm_surface::XK_SPACE) {
-                        if !failed && focus == FocusBtn::ShutDownNow {
-                            finish_poweroff(&mut failed, &mut outcome);
-                            dirty = true;
-                        } else {
-                            if outcome.is_none() {
-                                outcome = Some(CountdownOutcome::Cancelled);
-                            }
-                            break;
-                        }
+                        Some(CdInput::Activate)
+                    } else {
+                        None
                     }
                 }
-                _ => {}
+                _ => None,
+            };
+            let Some(input) = input else { continue };
+            match cd_step(&mut focus, failed, input) {
+                CdAction::Nothing => {}
+                CdAction::Repaint => dirty = true,
+                CdAction::PowerOff => {
+                    finish_poweroff(&mut failed, &mut outcome);
+                    if failed {
+                        focus = FocusBtn::Cancel;
+                    }
+                    dirty = true;
+                }
+                CdAction::Quit => {
+                    if outcome.is_none() {
+                        outcome = Some(CountdownOutcome::Cancelled);
+                    }
+                    quit = true;
+                }
+            }
+            if quit || matches!(outcome, Some(CountdownOutcome::PowerOff)) {
+                break;
             }
         }
 
-        if matches!(
-            outcome,
-            Some(CountdownOutcome::PowerOff) | Some(CountdownOutcome::Cancelled)
-        ) {
+        if quit || matches!(outcome, Some(CountdownOutcome::PowerOff)) {
             break;
         }
 
@@ -427,6 +513,9 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
                 finish_poweroff(&mut failed, &mut outcome);
                 if matches!(outcome, Some(CountdownOutcome::PowerOff)) {
                     break;
+                }
+                if failed {
+                    focus = FocusBtn::Cancel;
                 }
             } else {
                 left -= 1;
@@ -443,14 +532,15 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
                 focus,
                 hover,
                 failed,
-                &mut now_rect,
+                        &mut now_rect,
                 &mut cancel_rect,
             );
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
         }
 
+        // The failed state only waits for Close / Esc: sleep until X11 wakes us.
         let wait_ms = if failed {
-            250
+            -1
         } else {
             next_tick
                 .saturating_duration_since(Instant::now())
@@ -489,5 +579,54 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
             eprintln!("failed: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_countdown_can_always_be_closed() {
+        // Regression: after a refused PowerOff, Escape / the close button / Close / Enter only
+        // broke the inner event loop, so the always-on-top window could never be closed.
+        for input in [CdInput::Dismiss, CdInput::ClickCancel, CdInput::Activate] {
+            let mut focus = FocusBtn::ShutDownNow;
+            assert_eq!(cd_step(&mut focus, true, input), CdAction::Quit, "{input:?}");
+            assert_eq!(focus, FocusBtn::Cancel);
+        }
+        let mut focus = FocusBtn::Cancel;
+        assert_eq!(cd_step(&mut focus, true, CdInput::ClickNow), CdAction::Nothing);
+        assert_eq!(cd_step(&mut focus, true, CdInput::Toggle), CdAction::Nothing);
+        assert_eq!(focus, FocusBtn::Cancel);
+    }
+
+    #[test]
+    fn countdown_keys_before_failure() {
+        let mut focus = FocusBtn::Cancel;
+        // Enter on the initial focus cancels; it never powers off by accident.
+        assert_eq!(cd_step(&mut focus, false, CdInput::Activate), CdAction::Quit);
+        assert_eq!(cd_step(&mut focus, false, CdInput::Toggle), CdAction::Repaint);
+        assert_eq!(focus, FocusBtn::ShutDownNow);
+        assert_eq!(cd_step(&mut focus, false, CdInput::Activate), CdAction::PowerOff);
+        assert_eq!(cd_step(&mut focus, false, CdInput::ClickNow), CdAction::PowerOff);
+        assert_eq!(cd_step(&mut focus, false, CdInput::Dismiss), CdAction::Quit);
+        assert_eq!(cd_step(&mut focus, false, CdInput::ClickCancel), CdAction::Quit);
+    }
+
+    #[test]
+    fn automation_session_never_powers_off_for_real() {
+        assert!(power_off_gate(true, false).is_err());
+        assert!(power_off_gate(true, true).is_ok());
+        assert!(power_off_gate(false, false).is_ok());
+    }
+
+    #[test]
+    fn failure_text_fits_and_names_no_paths() {
+        // Regression: the raw zbus error was drawn in the dialog, cut off at the edge and
+        // showing a socket path.
+        assert!(FAIL_TEXT.chars().count() <= 64);
+        assert!(!FAIL_TEXT.contains('/'));
+        assert!(FAIL_TEXT.contains("Close"));
     }
 }

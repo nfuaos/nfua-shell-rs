@@ -643,6 +643,11 @@ impl AlertManager {
         self.wake.as_ref().map(|w| w.rx).unwrap_or(-1)
     }
 
+    /// Write end of the wake pipe (for the signal handler), or `-1`.
+    pub fn wake_tx_fd(&self) -> RawFd {
+        self.wake.as_ref().map(|w| w.tx).unwrap_or(-1)
+    }
+
     pub fn drain_wake(&self) {
         if let Some(ref w) = self.wake {
             w.drain();

@@ -13,6 +13,7 @@ mod editor_ui;
 mod engine;
 mod gate;
 mod guard;
+mod keymap;
 mod model;
 mod store;
 mod theme_ui;
@@ -24,7 +25,6 @@ use nfua_common_rs::cli;
 use nfua_common_rs::ipc;
 use nfua_common_rs::theme::{self, ThemeTarget};
 use serde_json::{json, Map, Value};
-use std::path::PathBuf;
 use std::time::Duration;
 
 fn usage_text() -> String {
@@ -370,7 +370,12 @@ fn run_cli(args: &[String]) -> i32 {
             eprintln!("{}: {e}", model::APP);
             return cli::REFUSED;
         }
-        match store::export_bundle(&doc.rules, &PathBuf::from(path)) {
+        let dest = store::expand_user_path(path);
+        if let Err(why) = gate::export_target_allowed(&dest, None) {
+            eprintln!("{}: refused: {why}", model::APP);
+            return cli::REFUSED;
+        }
+        match store::export_bundle(&doc.rules, &dest) {
             Ok(_) => {
                 println!("exported {} rule(s) to {path}", doc.rules.len());
                 return cli::OK;
@@ -389,7 +394,7 @@ fn run_cli(args: &[String]) -> i32 {
         };
         let dry_run = args.iter().any(|a| a == "--dry-run");
         let replace = args.iter().any(|a| a == "--replace");
-        match store::import_file(&PathBuf::from(path), None, replace, dry_run, None) {
+        match store::import_file(&store::expand_user_path(path), None, replace, dry_run, None) {
             Ok((_merged, summary)) => {
                 if !dry_run {
                     let _ = daemon::reload_daemon(Duration::from_millis(400));
@@ -455,6 +460,7 @@ mod tests {
     use crate::model::{MacroStep, Rule};
     use std::collections::HashMap;
     use std::fs;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);

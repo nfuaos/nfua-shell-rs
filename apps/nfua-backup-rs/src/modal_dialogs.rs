@@ -14,7 +14,7 @@ use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::window_geom;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt, EventMask, KeyButMask, PropMode, Window,
+    AtomEnum, ConnectionExt, EventMask, InputFocus, KeyButMask, PropMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -22,6 +22,7 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::drives;
 use crate::fmt_util::fmt_size;
+use nfua_common_rs::xkb::{keysym_to_char, CoreKeymap};
 use crate::settings;
 use crate::theme::Palette;
 use crate::ui::{
@@ -83,12 +84,22 @@ fn create_modal(
     Some(win)
 }
 
-fn keysym_to_char(sym: u32) -> Option<char> {
-    if (0x20..=0x7e).contains(&sym) {
-        char::from_u32(sym)
-    } else {
-        None
+/// Give the dialog the keyboard once it is viewable (its first Expose). Without this the focus
+/// stayed on the main window whenever the window manager did not focus new transients (or
+/// there was none), so Enter / Esc / typing never reached the dialog.
+fn take_focus(conn: &RustConnection, window: Window) -> bool {
+    let _ = conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+    let _ = conn.flush();
+    true
+}
+
+/// Character typed by a key press in a dialog's text field, following the active keyboard
+/// layout (Ukrainian included); nothing while Ctrl is held.
+fn typed_char(tkeys: &CoreKeymap, detail: u8, state: KeyButMask) -> Option<char> {
+    if state.contains(KeyButMask::CONTROL) {
+        return None;
     }
+    keysym_to_char(tkeys.lookup(detail, u16::from(state)))
 }
 
 // =========================================================================
@@ -110,6 +121,7 @@ pub fn show_location_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w, h);
     let phys = PhysicalKeys::from_connection(conn);
+    let tkeys = CoreKeymap::from_connection(conn);
 
     let cands = drives::candidate_drives(&settings::home());
     let mut selected: Option<usize> = if cands.is_empty() { None } else { Some(0) };
@@ -196,6 +208,7 @@ pub fn show_location_dialog(
 
     render_fn(&mut surf, text, selected, &manual_path, manual_focused, hover_idx, hover_ok, hover_cancel);
     let _ = conn.map_window(win.window);
+    let mut focused = false;
     let _ = surf.present(conn, win.window, win.gc, win.depth);
     let _ = conn.flush();
 
@@ -208,7 +221,12 @@ pub fn show_location_dialog(
         let mut need_paint = false;
         match ev {
             Event::Expose(e) if e.window == parent => on_parent_expose(),
-            Event::Expose(e) if e.window == win.window && e.count == 0 => need_paint = true,
+            Event::Expose(e) if e.window == win.window && e.count == 0 => {
+                if !focused {
+                    focused = take_focus(conn, win.window);
+                }
+                need_paint = true;
+            }
             Event::ClientMessage(cm) if cm.window == win.window => {
                 if cm.data.as_data32()[0] == win.wm_delete_window {
                     done = true;
@@ -286,7 +304,7 @@ pub fn show_location_dialog(
                     if sym == XK_BACKSPACE {
                         manual_path.pop();
                         need_paint = true;
-                    } else if let Some(ch) = keysym_to_char(sym) {
+                    } else if let Some(ch) = typed_char(&tkeys, kp.detail, kp.state) {
                         manual_path.push(ch);
                         need_paint = true;
                     }
@@ -389,6 +407,7 @@ pub fn show_type_dialog(
 
     render_fn(&mut surf, text, encrypted, hover_plain, hover_enc, hover_ok, hover_cancel);
     let _ = conn.map_window(win.window);
+    let mut focused = false;
     let _ = surf.present(conn, win.window, win.gc, win.depth);
     let _ = conn.flush();
 
@@ -401,7 +420,12 @@ pub fn show_type_dialog(
         let mut need_paint = false;
         match ev {
             Event::Expose(e) if e.window == parent => on_parent_expose(),
-            Event::Expose(e) if e.window == win.window && e.count == 0 => need_paint = true,
+            Event::Expose(e) if e.window == win.window && e.count == 0 => {
+                if !focused {
+                    focused = take_focus(conn, win.window);
+                }
+                need_paint = true;
+            }
             Event::ClientMessage(cm) if cm.window == win.window => {
                 if cm.data.as_data32()[0] == win.wm_delete_window {
                     done = true;
@@ -483,6 +507,7 @@ pub fn show_password_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w, h);
     let phys = PhysicalKeys::from_connection(conn);
+    let tkeys = CoreKeymap::from_connection(conn);
 
     let mut pw1 = String::new();
     let mut pw2 = String::new();
@@ -572,6 +597,7 @@ pub fn show_password_dialog(
 
     render_fn(&mut surf, text, &pw1, &pw2, focus_field, show_pw, &err_msg, hover_ok, hover_cancel);
     let _ = conn.map_window(win.window);
+    let mut focused = false;
     let _ = surf.present(conn, win.window, win.gc, win.depth);
     let _ = conn.flush();
 
@@ -599,7 +625,12 @@ pub fn show_password_dialog(
         };
         match ev {
             Event::Expose(e) if e.window == parent => on_parent_expose(),
-            Event::Expose(e) if e.window == win.window && e.count == 0 => need_paint = true,
+            Event::Expose(e) if e.window == win.window && e.count == 0 => {
+                if !focused {
+                    focused = take_focus(conn, win.window);
+                }
+                need_paint = true;
+            }
             Event::ClientMessage(cm) if cm.window == win.window => {
                 if cm.data.as_data32()[0] == win.wm_delete_window {
                     done = true;
@@ -659,7 +690,7 @@ pub fn show_password_dialog(
                         pw2.pop();
                     }
                     need_paint = true;
-                } else if let Some(ch) = keysym_to_char(sym) {
+                } else if let Some(ch) = typed_char(&tkeys, kp.detail, kp.state) {
                     if focus_field == 0 {
                         pw1.push(ch);
                     } else {
@@ -707,6 +738,7 @@ pub fn show_folder_input_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w, h);
     let phys = PhysicalKeys::from_connection(conn);
+    let tkeys = CoreKeymap::from_connection(conn);
 
     let mut path_str = initial.to_string();
     let mut err_msg = String::new();
@@ -743,6 +775,7 @@ pub fn show_folder_input_dialog(
 
     render_fn(&mut surf, text, &path_str, &err_msg, hover_ok, hover_cancel);
     let _ = conn.map_window(win.window);
+    let mut focused = false;
     let _ = surf.present(conn, win.window, win.gc, win.depth);
     let _ = conn.flush();
 
@@ -755,7 +788,12 @@ pub fn show_folder_input_dialog(
         let mut need_paint = false;
         match ev {
             Event::Expose(e) if e.window == parent => on_parent_expose(),
-            Event::Expose(e) if e.window == win.window && e.count == 0 => need_paint = true,
+            Event::Expose(e) if e.window == win.window && e.count == 0 => {
+                if !focused {
+                    focused = take_focus(conn, win.window);
+                }
+                need_paint = true;
+            }
             Event::ClientMessage(cm) if cm.window == win.window => {
                 if cm.data.as_data32()[0] == win.wm_delete_window {
                     done = true;
@@ -803,7 +841,7 @@ pub fn show_folder_input_dialog(
                 } else if sym == XK_BACKSPACE {
                     path_str.pop();
                     need_paint = true;
-                } else if let Some(ch) = keysym_to_char(sym) {
+                } else if let Some(ch) = typed_char(&tkeys, kp.detail, kp.state) {
                     path_str.push(ch);
                     need_paint = true;
                 }
@@ -884,6 +922,7 @@ pub fn show_message_dialog(
 
     render_fn(&mut surf, text, hover_ok);
     let _ = conn.map_window(win.window);
+    let mut focused = false;
     let _ = surf.present(conn, win.window, win.gc, win.depth);
     let _ = conn.flush();
 
@@ -895,7 +934,12 @@ pub fn show_message_dialog(
         let mut need_paint = false;
         match ev {
             Event::Expose(e) if e.window == parent => on_parent_expose(),
-            Event::Expose(e) if e.window == win.window && e.count == 0 => need_paint = true,
+            Event::Expose(e) if e.window == win.window && e.count == 0 => {
+                if !focused {
+                    focused = take_focus(conn, win.window);
+                }
+                need_paint = true;
+            }
             Event::ClientMessage(cm) if cm.window == win.window => {
                 if cm.data.as_data32()[0] == win.wm_delete_window {
                     done = true;

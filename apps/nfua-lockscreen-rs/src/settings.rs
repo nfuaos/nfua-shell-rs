@@ -937,7 +937,7 @@ pub fn builtin_layout_label(code: &str) -> Option<&'static str> {
     match code.trim().to_ascii_lowercase().as_str() {
         "us" | "gb" => Some("ENG"),
         "ua" => Some("УКР"),
-        "ru" => Some("РУС"),
+        "ru" => Some("RUS"),
         "de" => Some("DEU"),
         "fr" => Some("FRA"),
         "pl" => Some("POL"),

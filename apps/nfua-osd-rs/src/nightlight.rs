@@ -214,6 +214,33 @@ pub fn write_state(on: bool, s: &OsdSettings) -> Result<(), String> {
     config::atomic_write_json(&state_file(), &map).map_err(|e| e.to_string())
 }
 
+/// Epoch of the next wanted on / off change: an active manual override's `until`, else the
+/// schedule's next edge (`None` when nothing is scheduled).
+pub fn next_change_epoch(s: &OsdSettings) -> Option<i64> {
+    let (_, nxt) = scheduled(s);
+    let st = read_state();
+    let (epoch, _) = local_now_epoch_and_minutes();
+    if st.get("on").and_then(Value::as_bool).is_some() {
+        match st.get("until").and_then(Value::as_f64) {
+            None => return None,
+            Some(u) if u.is_finite() && (epoch as f64) < u => return Some(u as i64),
+            Some(_) => {}
+        }
+    }
+    nxt
+}
+
+/// `poll(2)` timeout while off and settled: 1 s past the next change (so the periodic check
+/// sees it), at least `CHECK_S` after now, and at most one hour (wall-clock jumps and suspend
+/// self-correct).
+fn idle_timeout_ms(next_epoch: i64, now_epoch: i64) -> i32 {
+    let secs = next_epoch
+        .saturating_sub(now_epoch)
+        .saturating_add(1)
+        .clamp(CHECK_S as i64, 3600);
+    (secs * 1000) as i32
+}
+
 /// Determine desired state: `(on, why, next_change_iso)`.
 pub fn wanted(s: &OsdSettings) -> (bool, &'static str, Option<String>) {
     let (sched_on, nxt) = scheduled(s);
@@ -501,6 +528,11 @@ pub fn run_daemon() -> i32 {
         let fading = (engine.level - engine.target).abs() > 1e-4;
         let now = Instant::now();
 
+        // Off and settled: sleep until the next scheduled / manual change (if any), never
+        // forever while a schedule is set (that left the 21:00 turn-on unseen).
+        let settled_off = !fading && engine.level <= 0.0 && engine.target <= 0.0;
+        let idle_next = if settled_off { next_change_epoch(&s) } else { None };
+
         let mut timeout_ms: i32 = if fading {
             let elapsed = now.duration_since(fade_t0).as_secs_f64() * 1000.0;
             let p = if fade_ms <= 0.0 {
@@ -514,8 +546,12 @@ pub fn run_daemon() -> i32 {
                 false,
             );
             STEP_MS as i32
-        } else if engine.level <= 0.0 && engine.target <= 0.0 {
-            -1 // Completely off & settled: zero idle wakeups
+        } else if settled_off {
+            match idle_next {
+                // Completely off, no schedule: zero idle wakeups.
+                None => -1,
+                Some(at) => idle_timeout_ms(at, local_now_epoch_and_minutes().0),
+            }
         } else {
             let rem = Duration::from_secs(CHECK_S)
                 .saturating_sub(now.duration_since(last_check))
@@ -596,7 +632,8 @@ pub fn run_daemon() -> i32 {
             }
         }
 
-        let need_periodic = engine.level > 0.0 && now.duration_since(last_check) >= Duration::from_secs(CHECK_S);
+        let need_periodic = (engine.level > 0.0 || idle_next.is_some())
+            && now.duration_since(last_check) >= Duration::from_secs(CHECK_S);
         if changed || need_periodic {
             last_check = now;
             let old_strength = s.nightlight_strength;
@@ -643,5 +680,23 @@ mod tests {
         assert!((warm.0 - 1.0).abs() < 1e-6);
         assert!(warm.1 < 0.8);
         assert!(warm.2 < 0.45);
+    }
+
+    #[test]
+    fn test_idle_timeout_is_bounded() {
+        assert_eq!(idle_timeout_ms(1_000_100, 1_000_000), 101_000);
+        assert_eq!(idle_timeout_ms(1_000_000, 1_000_000), (CHECK_S as i32) * 1000);
+        assert_eq!(idle_timeout_ms(0, 1_000_000), (CHECK_S as i32) * 1000);
+        assert_eq!(idle_timeout_ms(i64::MAX, i64::MIN), 3_600_000);
+        assert_eq!(idle_timeout_ms(i64::MIN, i64::MAX), (CHECK_S as i32) * 1000);
+    }
+
+    #[test]
+    fn test_parse_hm_rejects_bad_times() {
+        assert_eq!(parse_hm("21:00", 0), 1260);
+        assert_eq!(parse_hm(" 7 : 05 ", 0), 425);
+        for bad in ["", "24:00", "12:60", "-1:00", "ab:cd", "12", "1:2:3", "９:00"] {
+            assert_eq!(parse_hm(bad, 99), 99, "{bad}");
+        }
     }
 }

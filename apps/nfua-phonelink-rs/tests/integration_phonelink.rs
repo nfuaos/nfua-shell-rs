@@ -46,7 +46,43 @@ fn spawn_dbus(rt: &Path) -> (String, ProcGuard) {
     (bus_addr, guard)
 }
 
-fn spawn_xvfb() -> Option<(String, ProcGuard)> {
+/// Xvfb guard: SIGTERM first so the server removes its own `/tmp/.X<N>-lock` and socket.
+/// (A bare SIGKILL left stale locks behind; after five runs every display 340-344 looked
+/// busy and the GUI test silently skipped.)
+struct XvfbGuard {
+    child: Option<Child>,
+    display: u32,
+}
+
+impl Drop for XvfbGuard {
+    fn drop(&mut self) {
+        let Some(mut c) = self.child.take() else { return };
+        let pid = c.id();
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            if c.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+        // Still there (server was killed hard)? Remove only files that name our own pid.
+        let lock = format!("/tmp/.X{}-lock", self.display);
+        let ours = fs::read_to_string(&lock)
+            .map(|t| t.trim() == pid.to_string())
+            .unwrap_or(false);
+        if ours {
+            let _ = fs::remove_file(&lock);
+            let _ = fs::remove_file(format!("/tmp/.X11-unix/X{}", self.display));
+        }
+    }
+}
+
+fn spawn_xvfb() -> Option<(String, XvfbGuard)> {
     for d in 340..=344 {
         let lock = format!("/tmp/.X{d}-lock");
         let sock = format!("/tmp/.X11-unix/X{d}");
@@ -62,7 +98,13 @@ fn spawn_xvfb() -> Option<(String, ProcGuard)> {
             let dl = Instant::now() + Duration::from_secs(3);
             while Instant::now() < dl {
                 if Path::new(&sock).exists() {
-                    return Some((format!(":{d}"), ProcGuard(Some(ch))));
+                    return Some((
+                        format!(":{d}"),
+                        XvfbGuard {
+                            child: Some(ch),
+                            display: d,
+                        },
+                    ));
                 }
                 if ch.try_wait().ok().flatten().is_some() {
                     break;
@@ -99,6 +141,26 @@ fn find_phonelink_window(conn: &RustConnection, root: Window) -> Option<(Window,
     None
 }
 
+/// Ask `sock` for `cmd` until `done` accepts the JSON reply (or 4 s pass); returns the last
+/// reply. A click is handled by the window's event loop some time after XTest injects it, so
+/// one fixed sleep before a single query raced on a busy machine (~1 run in 10 failed).
+fn poll_json(sock: &Path, cmd: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let dl = Instant::now() + Duration::from_secs(4);
+    let mut last = Value::Null;
+    while Instant::now() < dl {
+        if let AskResult::Reply(r) = ipc::ask(sock, cmd, Duration::from_secs(1)) {
+            if let Ok(v) = serde_json::from_str::<Value>(&r) {
+                if done(&v) {
+                    return v;
+                }
+                last = v;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    last
+}
+
 fn xtest_click(conn: &RustConnection, root: Window, rx: i16, ry: i16) {
     let _ = conn.xtest_fake_input(6, 0, 0, root, rx, ry, 0); // MotionNotify
     let _ = conn.flush();
@@ -108,6 +170,8 @@ fn xtest_click(conn: &RustConnection, root: Window, rx: i16, ry: i16) {
     std::thread::sleep(Duration::from_millis(25));
     let _ = conn.xtest_fake_input(5, 1, 0, root, rx, ry, 0); // ButtonRelease 1
     let _ = conn.flush();
+    // Round trip: the server has queued the fake events.
+    let _ = conn.get_input_focus().map(|c| c.reply());
     std::thread::sleep(Duration::from_millis(60));
 }
 
@@ -270,6 +334,12 @@ fn test_phonelink_live_x11_xtest_interactions_200_hidpi() {
     ] {
         let mut s = TcpStream::connect(("127.0.0.1", port)).expect("tcp");
         writeln!(s, "{pkt}").unwrap();
+        // Wait for the daemon's answer so the phone exists before the GUI paints
+        // (fire-and-forget seeding made the sidebar click below flaky).
+        let mut r = BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert!(line.contains("\"ok\":true"), "seed packet rejected: {line}");
     }
 
     // 2. Launch native X11 Phone Link GUI at 200% scale on private Xvfb
@@ -317,19 +387,16 @@ fn test_phonelink_live_x11_xtest_interactions_200_hidpi() {
 
     // 3. Real XTest click on first device row in left sidebar (~x=200, y=135 inside window)
     xtest_click(&conn, root, wx + 200, wy + 135);
-    let AskResult::Reply(st_dev) = ipc::ask(&u_sock, "STATE", Duration::from_secs(2)) else {
-        panic!("STATE after device click");
-    };
-    let j_dev: Value = serde_json::from_str(&st_dev).unwrap();
-    assert_eq!(j_dev["page"], "device", "clicking sidebar phone opens device page");
+    let j_dev = poll_json(&u_sock, "STATE", |v| v["page"] == "device");
+    assert_eq!(
+        j_dev["page"], "device",
+        "clicking sidebar phone opens device page (window {wx},{wy} {ww}x{wh}; state {j_dev})"
+    );
     assert_eq!(j_dev["selected"], "pixel-001");
 
     // 4. Real XTest click on "Ring phone" button inside actions card (3rd button: ~x=1220, y=220)
     xtest_click(&conn, root, wx + 1220, wy + 220);
-    let AskResult::Reply(d_st) = ipc::ask(&d_sock, "STATUS", Duration::from_secs(2)) else {
-        panic!("daemon status after ring");
-    };
-    let dj: Value = serde_json::from_str(&d_st).unwrap();
+    let dj = poll_json(&d_sock, "STATUS", |v| v["rings_sent"].as_u64().unwrap_or(0) >= 1);
     assert!(
         dj["rings_sent"].as_u64().unwrap_or(0) >= 1,
         "clicking Ring phone button must trigger daemon Ring (got {dj})"
@@ -337,10 +404,7 @@ fn test_phonelink_live_x11_xtest_interactions_200_hidpi() {
 
     // 5. Real XTest click on "Settings" link at bottom-left (~x=110, y=1150)
     xtest_click(&conn, root, wx + 110, wy + 1150);
-    let AskResult::Reply(st_set) = ipc::ask(&u_sock, "STATE", Duration::from_secs(2)) else {
-        panic!("STATE after settings click");
-    };
-    let j_set: Value = serde_json::from_str(&st_set).unwrap();
+    let j_set = poll_json(&u_sock, "STATE", |v| v["page"] == "settings");
     assert_eq!(j_set["page"], "settings", "clicking Settings link opens Settings page");
 
     // 6. Send a test file via CLI --send and verify transfer appears!

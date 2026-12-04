@@ -155,7 +155,7 @@ pub fn change_gate() -> Option<String> {
 // Data structs matching `GetState` / `--list --json` / `--scan --json`
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Defaults {
     #[serde(default = "default_drop")]
     pub incoming: String,
@@ -163,6 +163,18 @@ pub struct Defaults {
     pub outgoing: String,
     #[serde(default = "default_drop")]
     pub routed: String,
+}
+
+/// Same values as the per-field serde defaults (ufw's own: deny in, allow out, deny routed), so a
+/// state without a `defaults` object never shows empty policies ("Block outbound" by accident).
+impl Default for Defaults {
+    fn default() -> Self {
+        Self {
+            incoming: default_drop(),
+            outgoing: default_accept(),
+            routed: default_drop(),
+        }
+    }
 }
 
 fn default_drop() -> String {
@@ -536,14 +548,47 @@ pub fn log_change(what: &str, result: &str, detail: &str) {
     let _ = fs::create_dir_all(&dir);
     let log_path = dir.join("changes.log");
     let ts = format_timestamp();
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
-        let clean_detail = detail.replace('\n', " ");
-        if clean_detail.is_empty() {
-            let _ = writeln!(f, "{ts}\t{what}\t{result}");
-        } else {
-            let _ = writeln!(f, "{ts}\t{what}\t{result}\t{clean_detail}");
-        }
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The change history is private to the user (new files only; an existing log keeps its mode).
+        opts.mode(0o600);
     }
+    if let Ok(mut f) = opts.open(log_path) {
+        let _ = f.write_all(format_log_line(&ts, what, result, detail).as_bytes());
+    }
+}
+
+/// One tab-separated `changes.log` line. Tabs, CR and LF inside the fields become spaces, so a
+/// rule name or service message can never forge extra columns or extra log lines.
+pub fn format_log_line(ts: &str, what: &str, result: &str, detail: &str) -> String {
+    fn clean(s: &str) -> String {
+        s.chars()
+            .map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c })
+            .collect()
+    }
+    let detail = clean(detail);
+    if detail.is_empty() {
+        format!("{ts}\t{}\t{}\n", clean(what), clean(result))
+    } else {
+        format!("{ts}\t{}\t{}\t{detail}\n", clean(what), clean(result))
+    }
+}
+
+/// Largest policy file Import accepts (a real export is a few hundred KiB at most).
+pub const POLICY_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a policy file as text, refusing anything over `max_bytes` without loading it.
+pub fn read_text_capped(path: &Path, max_bytes: u64) -> Result<String, String> {
+    use std::io::Read;
+    let f = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    f.take(max_bytes + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("the file is larger than {} MiB", max_bytes / (1024 * 1024)));
+    }
+    String::from_utf8(buf).map_err(|_| "the file is not UTF-8 text".to_string())
 }
 
 fn format_timestamp() -> String {
@@ -2284,24 +2329,24 @@ pub fn group_list(rows: &[RuleRow]) -> Vec<String> {
 pub fn sorted_rule_rows(mut rows: Vec<RuleRow>, col: usize, asc: bool) -> Vec<RuleRow> {
     let key_of = |r: &RuleRow, c: usize| -> String {
         match c {
-            0 => r.name.to_ascii_lowercase(),
-            1 => r.group.to_ascii_lowercase(),
-            2 => r.profile.to_ascii_lowercase(),
-            3 => r.enabled.to_ascii_lowercase(),
-            4 => r.action.to_ascii_lowercase(),
-            5 => r.program.to_ascii_lowercase(),
-            6 => r.local_address.to_ascii_lowercase(),
-            7 => r.remote_address.to_ascii_lowercase(),
-            8 => r.protocol.to_ascii_lowercase(),
-            9 => r.local_port.to_ascii_lowercase(),
-            10 => r.remote_port.to_ascii_lowercase(),
-            11 => r.interface.to_ascii_lowercase(),
-            _ => r.name.to_ascii_lowercase(),
+            0 => r.name.to_lowercase(),
+            1 => r.group.to_lowercase(),
+            2 => r.profile.to_lowercase(),
+            3 => r.enabled.to_lowercase(),
+            4 => r.action.to_lowercase(),
+            5 => r.program.to_lowercase(),
+            6 => r.local_address.to_lowercase(),
+            7 => r.remote_address.to_lowercase(),
+            8 => r.protocol.to_lowercase(),
+            9 => r.local_port.to_lowercase(),
+            10 => r.remote_port.to_lowercase(),
+            11 => r.interface.to_lowercase(),
+            _ => r.name.to_lowercase(),
         }
     };
     rows.sort_by(|a, b| {
-        let ord = (key_of(a, col), a.name.to_ascii_lowercase())
-            .cmp(&(key_of(b, col), b.name.to_ascii_lowercase()));
+        let ord = (key_of(a, col), a.name.to_lowercase())
+            .cmp(&(key_of(b, col), b.name.to_lowercase()));
         if asc { ord } else { ord.reverse() }
     });
     rows
@@ -2561,8 +2606,8 @@ mod tests {
     fn test_address_validation() {
         assert_eq!(check_addresses("any").unwrap(), Vec::<String>::new());
         assert_eq!(
-            check_addresses("10.1.2.5/24, 192.168.1.10/32").unwrap(),
-            vec!["10.1.2.0/24", "192.168.1.10"]
+            check_addresses("10.1.2.5/24, 192.0.2.10/32").unwrap(),
+            vec!["10.1.2.0/24", "192.0.2.10"]
         );
         assert!(check_addresses("not-an-ip").is_err());
     }
@@ -2645,4 +2690,52 @@ tcp   LISTEN 0 128 0.0.0.0:27036 0.0.0.0:* users:((\"game-store\",pid=400,fd=7))
         let res = client.update_app_profile("TestApp", "8080/tcp");
         assert!(res.is_err());
     }
+
+    #[test]
+    fn test_log_line_cannot_forge_columns_or_lines() {
+        let line = format_log_line("2026-12-04 10:00:00", "Rule\tX", "ok\r\nFAKE", "a\nb\tc");
+        assert_eq!(line, "2026-12-04 10:00:00\tRule X\tok  FAKE\ta b c\n");
+        assert_eq!(line.matches('\n').count(), 1);
+        assert_eq!(line.matches('\t').count(), 3);
+        assert_eq!(format_log_line("t", "w", "r", ""), "t\tw\tr\n");
+    }
+
+    #[test]
+    fn test_read_text_capped_refuses_oversized_missing_and_binary_files() {
+        let dir = std::env::temp_dir().join(format!("nfua-firewall-cap-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let ok = dir.join("ok.json");
+        fs::write(&ok, "{\"rules\": []}").unwrap();
+        assert_eq!(read_text_capped(&ok, 64).unwrap(), "{\"rules\": []}");
+        let big = dir.join("big.json");
+        fs::write(&big, vec![b' '; 65]).unwrap();
+        assert!(read_text_capped(&big, 64).is_err(), "one byte over the cap is refused");
+        assert!(read_text_capped(&big, 65).is_ok(), "exactly at the cap is accepted");
+        let bin = dir.join("bin.json");
+        fs::write(&bin, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(read_text_capped(&bin, 64).is_err());
+        assert!(read_text_capped(&dir.join("missing.json"), 64).is_err());
+        assert!(read_text_capped(&dir, 64).is_err(), "a directory is not a policy file");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_truncated_or_garbage_mock_state_json_is_an_error_not_a_panic() {
+        for raw in ["", "{", "[]", "null", "{\"rules\": 5}", "\u{0}garbage"] {
+            let _ = serde_json::from_str::<FirewallState>(raw);
+        }
+        assert!(serde_json::from_str::<FirewallState>("{").is_err());
+    }
+
+    #[test]
+    fn test_missing_defaults_match_ufw_policy_not_empty_strings() {
+        let d = Defaults::default();
+        assert_eq!((d.incoming.as_str(), d.outgoing.as_str(), d.routed.as_str()), ("drop", "accept", "drop"));
+        let st: FirewallState = serde_json::from_str("{}").expect("an empty object is a valid state");
+        assert_eq!(st.defaults.outgoing, "accept", "no defaults object must not read as Block outbound");
+        let partial: Defaults = serde_json::from_str("{\"incoming\": \"reject\"}").unwrap();
+        assert_eq!((partial.incoming.as_str(), partial.outgoing.as_str()), ("reject", "accept"));
+        assert_eq!(demo_mock_state(true).defaults.incoming, "drop");
+    }
 }
+

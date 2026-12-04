@@ -1,22 +1,23 @@
 //! NFUA OS Native Registry Editor (`nfua-regedit-rs`).
 //!
 //! 1:1 drop-in Rust rewrite of `nfua-regedit`: classic regedit tree + value list
-//! split pane over live xfconf (`org.xfce.Xfconf`), dconf (`~/.config/dconf/user` +
-//! `ca.desrt.dconf.Writer`), shell apps (`--status`/`--set`), and read-only HKLM
-//! system defaults, with 3-tier guard warnings, fsync'd undo journal, export/import,
+//! split pane over the NFUA OS JSON settings (`~/.config/nfua`), dconf (`~/.config/dconf/user` +
+//! `ca.desrt.dconf.Writer`), live app options (`--status`/`--set`), and read-only HKLM
+//! system defaults (`/usr/share/nfua`, `/etc/nfua`, `/etc/dconf/db`), with 3-tier guard warnings, fsync'd undo journal, export/import,
 //! search/find, favorites, Dark & Light themes, and strict read-only agent gate.
 
 mod dialogs_ui;
 mod guards;
 mod gvdb;
 mod icons;
+mod nfua_config;
 mod registry;
 mod stores;
 mod ui;
 mod values;
 
 use crate::dialogs_ui::{
-    handle_text_input_key, show_changes_dialog, show_edit_value_dialog, show_find_dialog,
+    handle_text_input_key, is_alt_chord, load_text_keymap, MODAL_DEPTH, show_changes_dialog, show_edit_value_dialog, show_find_dialog,
     show_import_preview_dialog, show_message_dialog, show_prompt_dialog,
     show_remove_favorites_dialog, DialogCtx, ImportRowPreview, MsgKind, MsgOpts, XK_DELETE,
 };
@@ -46,11 +47,13 @@ use nfua_common_rs::theme::{self, ThemeCache, ThemeTarget};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_common_rs::xkb;
 use serde_json::{json, Map, Value as JsonValue};
 use std::env;
 use std::fs;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -60,6 +63,53 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 
+/// Set by SIGTERM / SIGINT: the main loop saves its state and ends.
+static STOP: AtomicBool = AtomicBool::new(false);
+/// Write end of the quit self-pipe (`-1` until made): wakes the main loop's `poll(2)` at once.
+static SIG_WAKE_TX: AtomicI32 = AtomicI32::new(-1);
+static SIG_WAKE_RX: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_quit_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+    // This crate's modal dialogs block on the X socket and cannot see the flag: nothing is being
+    // written while one is open (changes are applied after it closes), so end at once.
+    if MODAL_DEPTH.load(Ordering::SeqCst) > 0 {
+        // SAFETY: _exit(2) is async-signal-safe.
+        unsafe { libc::_exit(0) };
+    }
+    let fd = SIG_WAKE_TX.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let b = 1u8;
+        // SAFETY: write(2) is async-signal-safe; a full non-blocking pipe just drops the byte.
+        unsafe {
+            libc::write(fd, (&b as *const u8).cast(), 1);
+        }
+    }
+}
+
+/// SIGTERM / SIGINT end the window cleanly (state saved, X resources freed) instead of killing it.
+fn install_quit_signals() {
+    let mut fds = [-1; 2];
+    // SAFETY: valid 2-int array; O_CLOEXEC | O_NONBLOCK so children never inherit it and the
+    // handler can never block.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0 {
+        SIG_WAKE_RX.store(fds[0], Ordering::SeqCst);
+        SIG_WAKE_TX.store(fds[1], Ordering::SeqCst);
+    }
+    // SAFETY: installing a plain async-signal-safe handler.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_quit_signal as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+/// How long the idle main loop sleeps at most: only the live theme watcher needs a timer.
+const IDLE_TICK_MS: i32 = 250;
+
 const APP: &str = "nfua-regedit";
 const FILES: &str = "regedit";
 const TITLE: &str = "Registry Editor";
@@ -67,6 +117,7 @@ const TITLE: &str = "Registry Editor";
 const XK_F2: u32 = 0xffbf;
 const XK_F3: u32 = 0xffc0;
 const XK_F5: u32 = 0xffc2;
+const XK_F10: u32 = 0xffc7;
 const XK_PAGE_UP: u32 = 0xff55;
 const XK_PAGE_DOWN: u32 = 0xff56;
 
@@ -84,7 +135,12 @@ Registry Editor (nfua-regedit) over desktop settings stores.
     nfua-regedit --undo [--yes]        undo the newest change not undone yet
     nfua-regedit --changes             print the undo journal, newest first
     nfua-regedit --guards              list protected (critical / danger) and careful (warn) keys
-    nfua-regedit --status | --do refresh | --keys | --quit";
+    nfua-regedit --status | --do refresh | --keys | --quit
+
+Keys: HKEY_CURRENT_USER\\Software\\NFUA = the NFUA OS settings files in ~/.config/nfua (each folder
+and *.json file is a key; live app options under NFUA\\Apps), HKEY_CURRENT_USER\\Software\\dconf =
+the dconf user database; HKEY_LOCAL_MACHINE\\SOFTWARE\\NFUA (/usr/share/nfua, /etc/nfua) and
+HKEY_LOCAL_MACHINE\\SOFTWARE\\dconf (/etc/dconf/db) are read-only.";
 
 fn key_table() -> KeyTable {
     let mut kt = KeyTable::new();
@@ -368,6 +424,8 @@ struct App {
     clip: ClipboardManager,
     cursors: CursorManager,
     pkeys: PhysicalKeys,
+    /// XKB first event code (keymap change notifications), `None` without XKEYBOARD.
+    xkb_event: Option<u8>,
     geom_store: Option<WindowGeomStore>,
 
     theme_cache: ThemeCache,
@@ -404,11 +462,13 @@ impl App {
         let clip = ClipboardManager::new(&conn)?;
         let cursors = CursorManager::new(&conn, screen_num, scale);
         let pkeys = PhysicalKeys::from_connection(&conn);
+        // XKB-aware: key states carry the active layout group, so text fields type Ukrainian too.
+        let xkb_event = xkb::enable_xkb_text_input(&conn);
+        load_text_keymap(&conn);
         let theme_cache = ThemeCache::new();
         let pal = Palette::from_theme(theme_cache.snapshot(), theme_override);
 
         let mut reg = Registry::new();
-        reg.xfconf.wait_for_user();
         let mut ui = UiState::new();
 
         // Load persisted state.json (splitter, columns, favorites, bars, last_key)
@@ -567,6 +627,7 @@ impl App {
             clip,
             cursors,
             pkeys,
+            xkb_event,
             geom_store,
             theme_cache,
             theme_override,
@@ -1013,18 +1074,6 @@ impl App {
                 );
                 return;
             }
-            if sid == StoreId::Xfconf && path.len() <= 3 {
-                self.msg(
-                    title,
-                    "Open a channel key first: xfconf keeps values inside channels.",
-                    MsgKind::Info,
-                    &[("OK", "ok")],
-                    None,
-                    Some("ok"),
-                    None,
-                );
-                return;
-            }
         }
         let next_name = self.reg.next_value_name(&path);
         let rule = self.reg.guard_value(&path, &next_name);
@@ -1203,26 +1252,9 @@ impl App {
             return;
         }
         let warn = guards::worst(rules.iter().copied());
-        let mut detail = warn
+        let detail = warn
             .filter(|r| !r.is_red())
             .map(Rule::text);
-        if let Some((StoreId::Xfconf, sub)) = self.reg.resolve(&path) {
-            let defaults: Vec<&str> = names
-                .iter()
-                .filter(|n| self.reg.xfdefaults.get(&sub, n).is_some())
-                .map(String::as_str)
-                .collect();
-            if !defaults.is_empty() {
-                let back = format!(
-                    "xfconf goes back to the system default for {} (HKEY_LOCAL_MACHINE\\SOFTWARE\\Xfce): the value stays, with the default data.",
-                    defaults.join(", ")
-                );
-                detail = Some(match detail {
-                    Some(d) => format!("{d}\n\n{back}"),
-                    None => back,
-                });
-            }
-        }
         let text = format!(
             "Deleting certain registry values could cause system instability. Are you sure you want to permanently delete {}?",
             if names.len() == 1 {
@@ -1407,24 +1439,19 @@ impl App {
                     None,
                 );
             }
-            Some(FindHit::Key(p)) => {
-                self.ui.focus = PaneFocus::Tree;
-                self.ui.select_key(&mut self.reg, p, None);
-                if let Some(idx) = self.ui.selected_tree_idx() {
-                    let vh = self.layout.tree_viewport_h();
-                    let rh = self.layout.row_h;
-                    self.ui.ensure_tree_visible(idx, vh, rh);
-                }
-                self.repaint();
-            }
-            Some(FindHit::Value(p, name)) => {
-                self.ui.focus = PaneFocus::Values;
-                self.ui.select_key(&mut self.reg, p, Some(&name));
-                if let Some(idx) = self.ui.active_val {
-                    let vh = self.layout.vals_viewport_h();
-                    let rh = self.layout.row_h;
-                    self.ui.ensure_val_visible(idx, vh, rh);
-                }
+            Some(hit) => {
+                let (focus, p, name) = match hit {
+                    FindHit::Key(p) => (PaneFocus::Tree, p, None),
+                    FindHit::Value(p, n) => (PaneFocus::Values, p, Some(n)),
+                };
+                self.ui.focus = focus;
+                self.ui.select_key(&mut self.reg, p, name.as_deref());
+                // The key of a value hit is scrolled into view in the tree as well, not only the value.
+                self.ui.reveal_selection(
+                    self.layout.tree_viewport_h(),
+                    self.layout.vals_viewport_h(),
+                    self.layout.row_h,
+                );
                 self.repaint();
             }
         }
@@ -1717,6 +1744,18 @@ impl App {
             );
             return;
         }
+        if let Some(why) = self.reg.import_blocked_reason(&ops) {
+            self.msg(
+                TITLE,
+                &format!("Cannot import {src}: every key it changes is read-only here. Nothing was written."),
+                MsgKind::Warning,
+                &[("OK", "ok")],
+                Some(&why),
+                Some("ok"),
+                None,
+            );
+            return;
+        }
         let mut preview_rows = Vec::with_capacity(ops.len());
         for (p, n, v) in &ops {
             let old = self.reg.get(p, n);
@@ -1783,7 +1822,7 @@ impl App {
             Err(e) => {
                 self.msg(
                     TITLE,
-                    &format!("Cannot import {src}: Not all data was successfully written to the registry."),
+                    &format!("Cannot import {src}: nothing was written to the registry."),
                     MsgKind::Error,
                     &[("OK", "ok")],
                     Some(&e.to_string()),
@@ -1990,7 +2029,7 @@ impl App {
                 version: "1.0.0",
                 summary: "Browse and edit desktop settings stores in a unified key and value tree.",
                 bullets: &[
-                    "Edit live xfconf channels, dconf user keys, and shell app options under HKEY_CURRENT_USER.",
+                    "Edit NFUA OS settings files, dconf user keys, and live app options under HKEY_CURRENT_USER.",
                     "View package defaults under HKEY_LOCAL_MACHINE (read-only).",
                     "Import and export .reg files, save Favorites, and search keys, values, or data.",
                     "Saves changes to an undo journal first (Edit > Changes) and warns before modifying protected keys.",
@@ -2015,11 +2054,7 @@ impl App {
     fn build_new_submenu(&self) -> MenuItem {
         let path = &self.ui.selected_path;
         let ro = path.is_empty() || self.reg.readonly_reason(path).is_some();
-        let is_xf_root = path.len() == 3
-            && path[0] == registry::HKCU
-            && path[1] == "Software"
-            && path[2] == "Xfce";
-        let can_new_key = !ro || (is_xf_root && self.reg.readonly.is_none());
+        let can_new_key = !ro;
         let mut items = vec![
             MenuItem::action("new_key", "Key").with_enabled(can_new_key),
             MenuItem::Separator,
@@ -2343,15 +2378,13 @@ impl App {
             "about" => self.action_about(),
             "expand" => {
                 let p = self.ui.selected_path.clone();
-                self.reg.open_by_user(&p);
                 self.ui.expanded.insert(p);
                 self.ui.rebuild_tree(&mut self.reg);
                 self.repaint();
             }
             "collapse" => {
                 let p = self.ui.selected_path.clone();
-                self.ui.expanded.remove(&p);
-                self.ui.rebuild_tree(&mut self.reg);
+                self.ui.collapse(&mut self.reg, &p);
                 self.repaint();
             }
             _ => {}
@@ -2383,6 +2416,13 @@ impl App {
                 } else if detail == 5 {
                     self.ui.vals_scroll_y = (self.ui.vals_scroll_y + step).min(max_s);
                 }
+                self.repaint();
+            }
+            // The rows moved under a still pointer: hover follows the row now under it.
+            let (_, tree_h, vals_h) = self.layout.hover_at(&self.ui, x, y);
+            if (tree_h, vals_h) != (self.ui.tree_hover, self.ui.vals_hover) {
+                self.ui.tree_hover = tree_h;
+                self.ui.vals_hover = vals_h;
                 self.repaint();
             }
             return;
@@ -2483,12 +2523,11 @@ impl App {
 
                 if detail == 1 && on_chevron {
                     if row.is_expanded {
-                        self.ui.expanded.remove(&row.path);
+                        self.ui.collapse(&mut self.reg, &row.path);
                     } else {
-                        self.reg.open_by_user(&row.path);
                         self.ui.expanded.insert(row.path.clone());
+                        self.ui.rebuild_tree(&mut self.reg);
                     }
-                    self.ui.rebuild_tree(&mut self.reg);
                     self.repaint();
                     return;
                 }
@@ -2502,19 +2541,18 @@ impl App {
                 self.last_click_pos = (x, y);
                 self.last_click_pane = PaneFocus::Tree;
 
-                let changed_key = self.reg.open_by_user(&row.path) || self.ui.selected_path != row.path;
+                let changed_key = self.ui.selected_path != row.path;
                 if changed_key {
                     self.ui.selected_path = row.path.clone();
                     self.ui.fill_values(&mut self.reg, None);
                 }
                 if is_dbl && row.has_children {
                     if row.is_expanded {
-                        self.ui.expanded.remove(&row.path);
+                        self.ui.collapse(&mut self.reg, &row.path);
                     } else {
-                        self.reg.open_by_user(&row.path);
                         self.ui.expanded.insert(row.path.clone());
+                        self.ui.rebuild_tree(&mut self.reg);
                     }
-                    self.ui.rebuild_tree(&mut self.reg);
                 }
                 self.repaint();
 
@@ -2697,37 +2735,7 @@ impl App {
         }
 
         // Hover updates
-        let next_menu = self
-            .layout
-            .menu_item_rects
-            .iter()
-            .position(|&r| pt_in(r, x, y));
-        let next_tree = if pt_in(self.layout.tree_rect, x, y) {
-            let idx = ((y - (self.layout.tree_rect.1 + px1) + self.ui.tree_scroll_y)
-                / self.layout.row_h) as usize;
-            if idx < self.ui.tree_rows.len() {
-                Some(idx)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let next_vals = if pt_in(self.layout.vals_rect, x, y)
-            && y >= self.layout.vals_rect.1 + px1 + self.layout.vals_header_h
-        {
-            let idx = ((y - (self.layout.vals_rect.1 + px1 + self.layout.vals_header_h)
-                + self.ui.vals_scroll_y)
-                / self.layout.row_h) as usize;
-            if idx < self.ui.value_rows.len() {
-                Some(idx)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
+        let (next_menu, next_tree, next_vals) = self.layout.hover_at(&self.ui, x, y);
         if next_menu != self.ui.hovered_menu
             || next_tree != self.ui.tree_hover
             || next_vals != self.ui.vals_hover
@@ -2772,6 +2780,18 @@ impl App {
                     self.repaint();
                 }
             }
+            return;
+        }
+
+        // Menubar access keys: Alt+F/E/V/A/H, F10 opens File.
+        if !ctrl && is_alt_chord(state) {
+            if let Some(idx) = ui::menubar_mnemonic(base_ks) {
+                self.open_menubar(idx);
+            }
+            return;
+        }
+        if !ctrl && ks == XK_F10 {
+            self.open_menubar(0);
             return;
         }
 
@@ -2895,7 +2915,6 @@ impl App {
                     XK_RIGHT => {
                         let row = self.ui.tree_rows[cur_idx].clone();
                         if row.has_children && !row.is_expanded {
-                            self.reg.open_by_user(&row.path);
                             self.ui.expanded.insert(row.path);
                             self.ui.rebuild_tree(&mut self.reg);
                             self.repaint();
@@ -2911,8 +2930,7 @@ impl App {
                     XK_LEFT => {
                         let row = self.ui.tree_rows[cur_idx].clone();
                         if row.has_children && row.is_expanded && !row.path.is_empty() {
-                            self.ui.expanded.remove(&row.path);
-                            self.ui.rebuild_tree(&mut self.reg);
+                            self.ui.collapse(&mut self.reg, &row.path);
                             self.repaint();
                             return;
                         } else if !row.path.is_empty() {
@@ -2975,10 +2993,15 @@ impl App {
     fn run(mut self, mut ipc_server: Option<LineServer>) {
         let kt = key_table();
         let mut last_theme_check = Instant::now();
+        // First round: answer anything that queued up while the window was starting.
+        let mut ipc_ready = true;
+        // An event x11rb had already buffered (read while waiting for a reply) never makes the
+        // socket readable again: it is taken here before sleeping and handled first next round.
+        let mut carry: Option<Event> = None;
 
         while self.running {
             // Drain all pending X11 events
-            while let Ok(Some(ev)) = self.conn.poll_for_event() {
+            while let Some(ev) = carry.take().or_else(|| self.conn.poll_for_event().ok().flatten()) {
                 match ev {
                     Event::Expose(e) if e.window == self.win && e.count == 0 => {
                         self.present_only();
@@ -3036,12 +3059,23 @@ impl App {
                     Event::KeyPress(k) if k.event == self.win => {
                         self.handle_key_press(k.detail, k.state);
                     }
+                    Event::Unknown(ref raw)
+                        if self.xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
+                    {
+                        // A layout was added or removed: read the keyboard map again.
+                        self.pkeys = PhysicalKeys::from_connection(&self.conn);
+                        load_text_keymap(&self.conn);
+                    }
                     _ => {}
                 }
             }
+            if STOP.load(Ordering::SeqCst) {
+                self.running = false;
+                break;
+            }
 
-            // Poll IPC server
-            if let Some(ref mut srv) = ipc_server {
+            // Serve the IPC socket only when a client knocked (no work while idle).
+            if let Some(ref mut srv) = ipc_server.as_mut().filter(|_| ipc_ready) {
                 let mut should_refresh = false;
                 let mut show_key: Option<String> = None;
                 let mut should_quit = false;
@@ -3100,7 +3134,7 @@ impl App {
             }
 
             // Live theme / font smoothing watcher (every 250ms)
-            if last_theme_check.elapsed() >= Duration::from_millis(250) {
+            if last_theme_check.elapsed() >= Duration::from_millis(IDLE_TICK_MS as u64) {
                 last_theme_check = Instant::now();
                 if self.theme_cache.refresh() {
                     self.pal = Palette::from_theme(self.theme_cache.snapshot(), self.theme_override);
@@ -3113,16 +3147,41 @@ impl App {
                 break;
             }
 
-            // Sleep efficiently via poll() on X11 fd (25ms max for IPC/theme polling)
-            let xfd = self.conn.stream().as_raw_fd();
-            let mut pfd = libc::pollfd {
-                fd: xfd,
+            // Sleep until X, the IPC socket or a quit signal has work, or the theme tick is due.
+            match self.conn.poll_for_event() {
+                Ok(Some(ev)) => {
+                    carry = Some(ev);
+                    ipc_ready = false;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(_) => break, // the X connection is gone
+            }
+            let _ = self.conn.flush();
+            let mut pfds = vec![libc::pollfd {
+                fd: self.conn.stream().as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
-            };
-            // SAFETY: valid pollfd on live X11 connection fd.
-            unsafe {
-                libc::poll(&mut pfd, 1, 25);
+            }];
+            let sig_rx = SIG_WAKE_RX.load(Ordering::SeqCst);
+            if sig_rx >= 0 {
+                pfds.push(libc::pollfd { fd: sig_rx, events: libc::POLLIN, revents: 0 });
+            }
+            let ipc_from = pfds.len();
+            if let Some(srv) = ipc_server.as_ref() {
+                for fd in std::iter::once(srv.listener_fd()).chain(srv.client_fds()) {
+                    pfds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+                }
+            }
+            let wait = IDLE_TICK_MS
+                .saturating_sub(last_theme_check.elapsed().as_millis().min(i32::MAX as u128) as i32)
+                .max(1);
+            // SAFETY: `pfds` is a valid array of `pfds.len()` pollfd structs.
+            let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, wait) };
+            ipc_ready = n > 0 && pfds[ipc_from..].iter().any(|p| p.revents != 0);
+            if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                // The X server went away: nothing left to draw on.
+                self.running = false;
             }
         }
 
@@ -3293,6 +3352,7 @@ fn __nfua_orig_main() {
         ipc_server = None;
     }
 
+    install_quit_signals();
     match App::new(key.as_deref(), theme_override) {
         Ok(app) => app.run(ipc_server),
         Err(e) => {

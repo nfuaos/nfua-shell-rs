@@ -237,7 +237,7 @@ pub fn draw_search_input_text(
             }
             if show_caret {
                 let cw = p(1).clamp(1, 2);
-                let cx = (x + cur_w - scroll_x).clamp(x, max_x - cw);
+                let cx = (x + cur_w - scroll_x).clamp(x, (max_x - cw).max(x));
                 let cy0 = box_y + p(caret_inset_log);
                 let ch = (box_h - p(caret_inset_log * 2)).max(p(10));
                 let caret_col = if cx >= sx0 && cx < sx1 { sel_ink } else { text_color };
@@ -257,7 +257,7 @@ pub fn draw_search_input_text(
             );
             if show_caret {
                 let cw = p(1).clamp(1, 2);
-                let cx = (x + cur_w - scroll_x).clamp(x, max_x - cw);
+                let cx = (x + cur_w - scroll_x).clamp(x, (max_x - cw).max(x));
                 let cy0 = box_y + p(caret_inset_log);
                 let ch = (box_h - p(caret_inset_log * 2)).max(p(10));
                 surf.fill_rect(cx, cy0, cw, ch, text_color);
@@ -663,6 +663,49 @@ pub fn draw_triangle(
         );
     }
     blit_premul_pixmap(surface, (x - ox).round() as i32, (cy - oy).round() as i32, &pm);
+}
+
+/// Down-pointing triangle (expanded tree node) occupying the same box as `draw_triangle`
+/// at the same `x` / `cy`: `2 * size_px` wide, centred on `x + size_px / 2`.
+pub fn triangle_down_points(x: f32, cy: f32, size_px: f32) -> [(f32, f32); 3] {
+    let cx = x + size_px * 0.5;
+    let half_h = size_px * 0.5;
+    [
+        (cx - size_px, cy - half_h),
+        (cx + size_px, cy - half_h),
+        (cx, cy + half_h),
+    ]
+}
+
+pub fn draw_triangle_down(surface: &mut ShmSurface, x: f32, cy: f32, size_px: f32, color: Rgb) {
+    let pad = 2.0f32;
+    let w = ((size_px * 2.0).ceil() as i32 + 4).max(8);
+    let h = (size_px.ceil() as i32 + 4).max(8);
+    let Some(mut pm) = tiny_skia::Pixmap::new(w as u32, h as u32) else {
+        return;
+    };
+    // Local origin: top-left of the pixmap maps to (cx - size - pad, cy - h/2).
+    let ox = x + size_px * 0.5 - size_px - pad;
+    let oy = cy - h as f32 * 0.5;
+    let pts = triangle_down_points(x, cy, size_px);
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(pts[0].0 - ox.round(), pts[0].1 - oy.round());
+    pb.line_to(pts[1].0 - ox.round(), pts[1].1 - oy.round());
+    pb.line_to(pts[2].0 - ox.round(), pts[2].1 - oy.round());
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(color.0, color.1, color.2, 255);
+        paint.anti_alias = true;
+        pm.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+    blit_premul_pixmap(surface, ox.round() as i32, oy.round() as i32, &pm);
 }
 
 /// Classic search box trailing magnifier (distinct ring + handle colors matching `search_icon()`).

@@ -209,7 +209,7 @@ pub fn wrap_lines(
     out
 }
 
-/// Draw a single line of text vertically centered inside `[y, y + h)`.
+/// Draw a single line of text vertically centered inside `[y, y + h)`, eliding with "…".
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_vcenter(
     surf: &mut ShmSurface,
@@ -219,6 +219,28 @@ pub fn draw_text_vcenter(
     h: i32,
     clip_max_x: i32,
     text: &str,
+    logical_px: f32,
+    scale: f32,
+    role: FontRole,
+    color: (u8, u8, u8),
+) -> i32 {
+    // Text wider than its slot ends in "…" instead of being cut mid-letter.
+    let shown = text_engine.elide_right(text, clip_max_x - x, logical_px, scale, role);
+    draw_text_vcenter_clipped(
+        surf, text_engine, x, y, h, clip_max_x, &shown, logical_px, scale, role, color,
+    )
+}
+
+/// Like [`draw_text_vcenter`] but hard-clipped at `clip_max_x` (text fields scroll instead).
+#[allow(clippy::too_many_arguments)]
+fn draw_text_vcenter_clipped(
+    surf: &mut ShmSurface,
+    text_engine: &mut TextEngine,
+    x: i32,
+    y: i32,
+    h: i32,
+    clip_max_x: i32,
+    shown: &str,
     logical_px: f32,
     scale: f32,
     role: FontRole,
@@ -236,7 +258,7 @@ pub fn draw_text_vcenter(
         x,
         baseline,
         clip_max_x,
-        text,
+        shown,
         logical_px,
         scale,
         role,
@@ -685,8 +707,23 @@ pub fn draw_text_field(
     let pad = px(10.0, scale);
     let inner_x = rect.x + pad;
     let clip_x = rect.x + rect.w - pad;
-    let disp = field.display_text();
-    if disp.is_empty() && !field.placeholder.is_empty() {
+    let full = field.display_text();
+    // Scroll horizontally so the caret stays inside the field when the text is wider than it.
+    let cursor = field.cursor.min(full.chars().count());
+    let start = if focused && editable {
+        field_scroll_start(
+            |n| {
+                let pre: String = full.chars().take(n).collect();
+                text_engine.measure_width(&pre, 12.0, scale, FontRole::UiRegular)
+            },
+            cursor,
+            clip_x - inner_x - px(2.0, scale),
+        )
+    } else {
+        0
+    };
+    let disp: String = full.chars().skip(start).collect();
+    if disp.is_empty() && !field.placeholder.is_empty() && full.is_empty() {
         draw_text_vcenter(
             surf,
             text_engine,
@@ -706,7 +743,7 @@ pub fn draw_text_field(
         } else {
             pal.disabled_text
         };
-        draw_text_vcenter(
+        draw_text_vcenter_clipped(
             surf,
             text_engine,
             inner_x,
@@ -722,13 +759,27 @@ pub fn draw_text_field(
     }
 
     if focused && editable {
-        let prefix: String = disp.chars().take(field.cursor).collect();
+        let prefix: String = disp.chars().take(cursor - start).collect();
         let cx = inner_x + text_engine.measure_width(&prefix, 12.0, scale, FontRole::UiRegular);
         if cx < clip_x {
             let ch = (rect.h - px(10.0, scale)).max(px(12.0, scale));
             surf.fill_rect(cx, rect.y + (rect.h - ch) / 2, t, ch, pal.accent);
         }
     }
+}
+
+/// First visible character of a single-line field so the caret at `cursor` fits in `avail`
+/// pixels. `prefix_w(n)` is the width of the first `n` characters.
+pub fn field_scroll_start(mut prefix_w: impl FnMut(usize) -> i32, cursor: usize, avail: i32) -> usize {
+    let caret_w = prefix_w(cursor);
+    if caret_w <= avail {
+        return 0;
+    }
+    let mut start = 0;
+    while start < cursor && caret_w - prefix_w(start) > avail {
+        start += 1;
+    }
+    start
 }
 
 /// Draw a modern rounded checkbox with smooth checkmark.
@@ -967,5 +1018,43 @@ pub fn draw_modal_frame(
     if !pal.light && w > rad * 2 + 4 {
         let spec = mix_rgb(pal.tok.card, (255, 255, 255), 0.12);
         surf.fill_rect(x + rad, y + bw, w - rad * 2, bw, spec);
+    }
+}
+
+#[cfg(test)]
+mod qa_tests {
+    use super::*;
+
+    #[test]
+    fn field_scroll_keeps_the_caret_inside_the_field() {
+        // 10 px per character, 50 px wide field.
+        let w = |n: usize| n as i32 * 10;
+        assert_eq!(field_scroll_start(w, 0, 50), 0);
+        assert_eq!(field_scroll_start(w, 5, 50), 0);
+        // Caret after 12 chars needs the first 7 scrolled out (12 - 7 = 5 chars = 50 px).
+        assert_eq!(field_scroll_start(w, 12, 50), 7);
+        let start = field_scroll_start(w, 40, 50);
+        assert!(w(40) - w(start) <= 50);
+        assert_eq!(start, 35);
+        // Caret back at Home: nothing scrolled.
+        assert_eq!(field_scroll_start(w, 0, 50), 0);
+    }
+
+    #[test]
+    fn long_labels_are_elided_not_cut() {
+        let Some(mut eng) = TextEngine::new(None) else {
+            return;
+        };
+        let name = "A Very Long Display Name That Should Be Elided Somewhere In The UI";
+        let max = px(120.0, 2.0);
+        let shown = eng.elide_right(name, max, 12.5, 2.0, FontRole::UiBold);
+        assert!(shown.ends_with('…'), "{shown}");
+        assert!(eng.measure_width(&shown, 12.5, 2.0, FontRole::UiBold) <= max);
+        // Short Ukrainian text that fits stays untouched.
+        let short = "Олена Ґудзь";
+        assert_eq!(
+            eng.elide_right(short, px(400.0, 2.0), 12.5, 2.0, FontRole::UiBold),
+            short
+        );
     }
 }

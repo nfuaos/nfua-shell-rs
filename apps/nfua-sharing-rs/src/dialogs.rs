@@ -22,11 +22,11 @@ use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN, XK_SPACE, XK_TAB,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme::{ThemeCache, ThemeMode};
+use nfua_common_rs::theme::{self, ThemeCache, ThemeMode};
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use std::collections::{HashMap, HashSet};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -51,6 +51,14 @@ pub struct UiCtx {
     pub icons: IconLoader,
     pub standalone: bool,
     pub shot_path: Option<PathBuf>,
+    /// inotify on `theme.json` + `fonts.json`: theme changes wake the loops instead of a
+    /// `stat()` poll (`None` when inotify is unavailable: then a rate-limited `stat()` poll).
+    theme_watch: Option<FileWatcher>,
+    /// Last fallback `stat()` check (only used without `theme_watch`).
+    last_theme_stat: Instant,
+    /// An event read ahead by [`wait_x11_or_timeout`] (x11rb may already hold events in its
+    /// queue, which a `poll(2)` on the socket can't see).
+    stashed_event: Option<Event>,
 }
 
 impl UiCtx {
@@ -60,7 +68,7 @@ impl UiCtx {
         theme_override: Option<ThemeMode>,
         standalone: bool,
         shot_path: Option<PathBuf>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let scale = shares::env_opt("SCALE")
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
@@ -72,10 +80,11 @@ impl UiCtx {
             .unwrap_or("follow")
             .to_string();
         let theme_cache = ThemeCache::new();
-        let mut text = TextEngine::new(None).expect("freetype/fontconfig text engine");
+        let mut text = TextEngine::new(None)
+            .ok_or_else(|| "cannot start the text engine (FreeType / fontconfig)".to_string())?;
         text.set_mode(theme_cache.snapshot().font_smoothing.into());
         let icons = IconLoader::new();
-        Self {
+        Ok(Self {
             scale,
             theme_override,
             theme_setting,
@@ -84,7 +93,27 @@ impl UiCtx {
             icons,
             standalone,
             shot_path,
-        }
+            theme_watch: FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok(),
+            last_theme_stat: Instant::now(),
+            stashed_event: None,
+        })
+    }
+
+    /// Next X11 event: first the one [`wait_x11_or_timeout`] read ahead, then the queue.
+    pub fn poll_event(&mut self, conn: &RustConnection) -> Option<Event> {
+        self.stashed_event
+            .take()
+            .or_else(|| conn.poll_for_event().ok().flatten())
+    }
+
+    /// Whether the theme files are watched by inotify (loops may then sleep indefinitely).
+    pub fn theme_watched(&self) -> bool {
+        self.theme_watch.is_some()
+    }
+
+    /// File descriptor that becomes readable when `theme.json` / `fonts.json` change.
+    pub fn theme_watch_fd(&self) -> Option<RawFd> {
+        self.theme_watch.as_ref().map(|w| w.as_raw_fd())
     }
 
     pub fn palette(&self) -> Palette {
@@ -96,7 +125,17 @@ impl UiCtx {
     }
 
     pub fn refresh_theme(&mut self) -> bool {
-        if self.theme_cache.refresh() {
+        let check = match self.theme_watch.as_mut() {
+            Some(w) => !w.drain_changes().is_empty(),
+            None => {
+                let due = self.last_theme_stat.elapsed() >= Duration::from_millis(THEME_STAT_MS as u64);
+                if due {
+                    self.last_theme_stat = Instant::now();
+                }
+                due
+            }
+        };
+        if check && self.theme_cache.refresh() {
             self.text
                 .set_mode(self.theme_cache.snapshot().font_smoothing.into());
             return true;
@@ -112,14 +151,73 @@ pub fn spawn_self(args: &[&str]) {
     let _ = paths::spawn_reaped(&mut cmd);
 }
 
-fn wait_x11_or_timeout(conn: &RustConnection, timeout_ms: i32) {
-    let mut pfd = libc::pollfd {
-        fd: conn.stream().as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
+/// Fallback theme `stat()` interval when inotify is unavailable.
+const THEME_STAT_MS: i32 = 1000;
+/// Short tick while a background worker (D-Bus call) is running: an `mpsc` channel has no fd.
+pub const WORKER_POLL_MS: i32 = 40;
+
+/// `poll(2)` timeout for an event loop: `-1` (sleep until an fd wakes us) when nothing is
+/// time-based, the time to the nearest deadline (rounded up, at least 1 ms), a short tick
+/// while a worker runs, and a 1 s cap for the theme `stat()` fallback without inotify.
+pub fn idle_timeout_ms(
+    now: Instant,
+    deadlines: &[Option<Instant>],
+    worker_busy: bool,
+    theme_watched: bool,
+) -> i32 {
+    let mut ms: i32 = -1;
+    let mut take = |v: i32| {
+        if ms < 0 || v < ms {
+            ms = v;
+        }
     };
+    for d in deadlines.iter().flatten() {
+        let left = d.saturating_duration_since(now);
+        let left_ms = left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+        take(left_ms.max(1));
+    }
+    if worker_busy {
+        take(WORKER_POLL_MS);
+    }
+    if !theme_watched {
+        take(THEME_STAT_MS);
+    }
+    ms
+}
+
+/// Sleep until the X11 socket (or, with `watch_theme`, the theme watch — only for loops that
+/// call [`UiCtx::refresh_theme`], which drains it — or one of `extra_fds`) is readable or
+/// `timeout_ms` passes (`-1` = no timeout). Flushes first, and never sleeps while x11rb
+/// already holds an event in its own queue (that event is stashed for [`UiCtx::poll_event`]).
+pub fn wait_x11_or_timeout(
+    conn: &RustConnection,
+    ctx: &mut UiCtx,
+    watch_theme: bool,
+    extra_fds: &[RawFd],
+    timeout_ms: i32,
+) {
+    let _ = conn.flush();
+    if ctx.stashed_event.is_some() {
+        return;
+    }
+    if let Ok(Some(ev)) = conn.poll_for_event() {
+        ctx.stashed_event = Some(ev);
+        return;
+    }
+    let mut pfds = Vec::with_capacity(2 + extra_fds.len());
+    let fds = std::iter::once(conn.stream().as_raw_fd())
+        .chain(ctx.theme_watch_fd().filter(|_| watch_theme))
+        .chain(extra_fds.iter().copied());
+    for fd in fds {
+        pfds.push(libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
+    // SAFETY: `pfds` is a valid, initialised array of `pollfd` for the duration of the call.
     unsafe {
-        libc::poll(&mut pfd, 1, timeout_ms);
+        libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
     }
 }
 
@@ -330,7 +428,7 @@ pub fn show_message_dialog(
     window_geom::raise_and_activate(conn, win.root, win.window);
 
     loop {
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = ctx.poll_event(conn) {
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -383,7 +481,7 @@ pub fn show_message_dialog(
                 _ => {}
             }
         }
-        wait_x11_or_timeout(conn, 50);
+        wait_x11_or_timeout(conn, ctx, false, &[], -1);
     }
 }
 
@@ -555,7 +653,7 @@ pub fn show_protection_off_dialog(
 
     let result;
     'ev: loop {
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = ctx.poll_event(conn) {
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -617,7 +715,7 @@ pub fn show_protection_off_dialog(
                 _ => {}
             }
         }
-        wait_x11_or_timeout(conn, 50);
+        wait_x11_or_timeout(conn, ctx, false, &[], -1);
     }
     surf.release(conn);
     let _ = conn.destroy_window(win.window);
@@ -975,7 +1073,7 @@ pub fn run_password_dialog(
         }
 
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = ctx.poll_event(conn) {
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -1085,7 +1183,8 @@ pub fn run_password_dialog(
                 hover_my,
             );
         }
-        wait_x11_or_timeout(conn, 40);
+        let wait_ms = idle_timeout_ms(Instant::now(), &[finish_at], pending_rx.is_some(), ctx.theme_watched());
+        wait_x11_or_timeout(conn, ctx, true, &[], wait_ms);
     }
 
     pw1.clear_secure();
@@ -1346,7 +1445,7 @@ pub fn run_stop_sharing(
 
     'ev: loop {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = ctx.poll_event(conn) {
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -1440,7 +1539,8 @@ pub fn run_stop_sharing(
         if dirty {
             lay = render(&mut surf, ctx, cur_w, cur_h, hover_mx, hover_my);
         }
-        wait_x11_or_timeout(conn, 50);
+        let wait_ms = idle_timeout_ms(Instant::now(), &[], false, ctx.theme_watched());
+        wait_x11_or_timeout(conn, ctx, true, &[], wait_ms);
     }
 
     surf.release(conn);
@@ -1548,9 +1648,10 @@ pub fn run_network_access(
     let mut turning_on = false;
     let mut turn_on_rx: Option<Receiver<(Option<String>, Option<String>)>> = None;
     let mut fw_warn_after: Option<String> = None;
-    let mut svc_state: Option<ServiceState> = if shares::service_installed()
-        || shares::env_opt("BUS_ADDRESS").is_some()
-    {
+    // Without the system helper the switch can't work: keep the button disabled up front
+    // (as the main window does) instead of failing with "service isn't reachable".
+    let svc_ok = shares::service_installed() || shares::env_opt("BUS_ADDRESS").is_some();
+    let mut svc_state: Option<ServiceState> = if svc_ok {
         dbus_client::get_service_state()
     } else {
         None
@@ -1826,7 +1927,7 @@ pub fn run_network_access(
                         br,
                         lbl,
                         ButtonStyle {
-                            enabled: gate.is_none() && !turning_on,
+                            enabled: gate.is_none() && !turning_on && svc_ok,
                             hovered: br.contains(mx, my),
                             shield: true,
                             ..Default::default()
@@ -2386,7 +2487,7 @@ pub fn run_network_access(
             }
         }
 
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = ctx.poll_event(conn) {
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -2451,6 +2552,7 @@ pub fn run_network_access(
                         } else if lay.turn_on_btn.map_or(false, |r| r.contains(mx, my))
                             && gate.is_none()
                             && !turning_on
+                            && svc_ok
                         {
                             turning_on = true;
                             turn_on_rx = Some(dbus_client::spawn_turn_on_sharing());
@@ -2723,7 +2825,13 @@ pub fn run_network_access(
                 hover_my,
             );
         }
-        wait_x11_or_timeout(conn, 40);
+        let wait_ms = idle_timeout_ms(
+            Instant::now(),
+            &[copy_path_until, copy_ip_until],
+            turn_on_rx.is_some(),
+            ctx.theme_watched(),
+        );
+        wait_x11_or_timeout(conn, ctx, true, &[], wait_ms);
     }
 
     save_dialog_geom(conn, &win, &geom_store, Some("share"), scale);
@@ -3144,7 +3252,7 @@ pub fn run_properties(
                 dirty = true;
             }
         }
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = ctx.poll_event(conn) {
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -3234,7 +3342,9 @@ pub fn run_properties(
         if dirty {
             lay = render(&mut surf, ctx, cur_w, cur_h, &conf, &mine, &verdict, copy_until, hover_mx, hover_my);
         }
-        wait_x11_or_timeout(conn, 60);
+        let wait_ms = idle_timeout_ms(Instant::now(), &[copy_until], false, ctx.theme_watched());
+        let share_fd: Vec<RawFd> = watcher.as_ref().map(|w| w.as_raw_fd()).into_iter().collect();
+        wait_x11_or_timeout(conn, ctx, true, &share_fd, wait_ms);
     }
 
     save_dialog_geom(conn, &win, &geom_store, Some("properties"), scale);
@@ -3473,7 +3583,7 @@ fn run_select_users(
     let mut result: Option<Vec<String>> = None;
     'ev: loop {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = ctx.poll_event(conn) {
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -3569,7 +3679,7 @@ fn run_select_users(
         if dirty {
             lay = render(&mut surf, ctx, cur_w, cur_h, &names, hover_mx, hover_my);
         }
-        wait_x11_or_timeout(conn, 50);
+        wait_x11_or_timeout(conn, ctx, false, &[], -1);
     }
 
     surf.release(conn);
@@ -3833,7 +3943,7 @@ pub fn run_permissions_dialog(
     let mut ok_pressed = false;
     'ev: loop {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = ctx.poll_event(conn) {
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -3942,7 +4052,7 @@ pub fn run_permissions_dialog(
         if dirty {
             lay = render(&mut surf, ctx, cur_w, cur_h, &entries, selected, apply_enabled, hover_mx, hover_my);
         }
-        wait_x11_or_timeout(conn, 50);
+        wait_x11_or_timeout(conn, ctx, false, &[], -1);
     }
 
     surf.release(conn);
@@ -4068,7 +4178,7 @@ fn run_new_share(
     let mut result = None;
     'ev: loop {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = ctx.poll_event(conn) {
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -4186,7 +4296,7 @@ fn run_new_share(
         if dirty {
             lay = render(&mut surf, ctx, cur_w, cur_h, &name_edit, &comment_edit, hover_mx, hover_my);
         }
-        wait_x11_or_timeout(conn, 50);
+        wait_x11_or_timeout(conn, ctx, false, &[], -1);
     }
 
     surf.release(conn);
@@ -4626,7 +4736,7 @@ pub fn run_advanced_sharing(
     let mut accepted = false;
     'ev: loop {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = ctx.poll_event(conn) {
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -4900,7 +5010,8 @@ pub fn run_advanced_sharing(
                 hover_my,
             );
         }
-        wait_x11_or_timeout(conn, 50);
+        let wait_ms = idle_timeout_ms(Instant::now(), &[], false, ctx.theme_watched());
+        wait_x11_or_timeout(conn, ctx, true, &[], wait_ms);
     }
 
     save_dialog_geom(conn, &win, &geom_store, Some("advanced_sharing"), scale);

@@ -3763,7 +3763,7 @@ fn has_not_run_header(p: &Path) -> bool {
 
 /// Strip Python triple-quoted strings (docstrings/multiline literals) and `#`
 /// comments while keeping exact 1-based line numbers for code-scanning checks.
-fn strip_py_comments_and_docstrings(text: &str) -> Vec<String> {
+pub(crate) fn strip_py_comments_and_docstrings(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n);

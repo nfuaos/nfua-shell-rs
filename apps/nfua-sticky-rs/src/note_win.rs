@@ -38,6 +38,8 @@ use crate::x11_util::{self, ClipboardData, CursorKind, HiDpiCursors, X11Atoms};
 pub const TEXT_SAVE_MS: u64 = 400;
 pub const PLACE_SAVE_MS: u64 = 600;
 const HINT_MS: u64 = 1500;
+/// Caret blink half-period (shared by the notes and the list's search box).
+pub const CARET_BLINK_MS: u64 = 530;
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_PAGE_UP: u32 = 0xff55;
 const XK_PAGE_DOWN: u32 = 0xff56;
@@ -89,6 +91,25 @@ enum DragMode {
         orig_h: i32,
     },
     ScrollBar { grab_offset: i32 },
+    /// Button held on the header or a resize edge with a window manager present: the WM
+    /// move / resize starts only once the pointer really moves (see `maybe_start_wm_drag`).
+    /// Starting it on the press itself left the note glued to the pointer after a quick
+    /// click or a touchpad tap (the release had already happened when the WM grabbed).
+    PendingWm { dir: u32, start_rx: i32, start_ry: i32 },
+}
+
+/// Pointer travel (physical px at 1x, scaled by the caller) before a held header / edge press
+/// becomes a window-manager move / resize.
+pub const WM_DRAG_THRESHOLD: i32 = 4;
+
+/// True when a `query_pointer` result lies inside a `w` x `h` window.
+pub fn pointer_inside(same_screen: bool, px: i32, py: i32, w: i32, h: i32) -> bool {
+    same_screen && px >= 0 && py >= 0 && px < w && py < h
+}
+
+/// True once the pointer has left the `threshold` box around the press point.
+pub fn drag_threshold_passed(start: (i32, i32), cur: (i32, i32), threshold: i32) -> bool {
+    (cur.0 - start.0).abs() > threshold || (cur.1 - start.1).abs() > threshold
 }
 
 pub struct NoteWindow {
@@ -832,6 +853,25 @@ impl NoteWindow {
         let _ = self.flush(conn, root, atoms, true, bypass_gate);
     }
 
+    /// Ctrl+C / Ctrl+X / menu Copy, Cut: the selection as plain text plus its formatting as
+    /// HTML (a paste back into a note keeps bold / italic / underline / strike / bullets;
+    /// Ctrl+Shift+V still pastes plain). False when nothing is selected.
+    fn copy_selection(
+        &mut self,
+        conn: &RustConnection,
+        atoms: &X11Atoms,
+        clip: &mut ClipboardData,
+    ) -> bool {
+        let sel = self.doc.selected_text();
+        if sel.is_empty() {
+            return false;
+        }
+        clip.text = sel;
+        clip.html = self.doc.selected_html();
+        x11_util::claim_clipboard(conn, self.win, atoms);
+        true
+    }
+
     pub fn copy_note(
         &mut self,
         conn: &RustConnection,
@@ -974,6 +1014,7 @@ impl NoteWindow {
                 }
                 return false;
             }
+            DragMode::PendingWm { .. } => return false,
             DragMode::None => {}
         }
 
@@ -1023,6 +1064,23 @@ impl NoteWindow {
         self.hov_fmt = new_fmt;
         self.sb_hovered = sb_hov;
         changed
+    }
+
+    /// Re-reads the pointer after a blocking popup (colour picker, menus, confirm dialogs).
+    /// The popup's own event loop swallows this window's Leave / Motion events, so without this
+    /// the button that opened it stayed painted as hovered after the popup closed.
+    pub fn resync_hover(&mut self, conn: &RustConnection, cursors: &mut HiDpiCursors) -> bool {
+        if !matches!(self.drag, DragMode::None) {
+            return false;
+        }
+        let Some(q) = conn.query_pointer(self.win).ok().and_then(|c| c.reply().ok()) else {
+            return false;
+        };
+        let (px, py) = (q.win_x as i32, q.win_y as i32);
+        if !pointer_inside(q.same_screen, px, py, self.w, self.h) {
+            return self.on_leave();
+        }
+        self.update_hover_and_cursor(conn, cursors, px, py, q.root_x as i32, q.root_y as i32)
     }
 
     pub fn on_leave(&mut self) -> bool {
@@ -1205,7 +1263,11 @@ impl NoteWindow {
                     9 => 6,  // BOTTOMLEFT
                     _ => 7,  // LEFT
                 };
-                x11_util::start_wm_moveresize(conn, root, self.win, atoms, root_x, root_y, dir, 1);
+                self.drag = DragMode::PendingWm {
+                    dir,
+                    start_rx: root_x,
+                    start_ry: root_y,
+                };
             } else {
                 self.drag = DragMode::ResizeWindow {
                     edges: ed,
@@ -1223,7 +1285,11 @@ impl NoteWindow {
         // Top strip drag -> move window
         if in_r(self.strip_rect()) {
             if x11_util::has_wm(conn, root) {
-                x11_util::start_wm_moveresize(conn, root, self.win, atoms, root_x, root_y, 8, 1);
+                self.drag = DragMode::PendingWm {
+                    dir: 8,
+                    start_rx: root_x,
+                    start_ry: root_y,
+                };
             } else {
                 self.drag = DragMode::MoveWindow {
                     start_rx: root_x,
@@ -1271,6 +1337,37 @@ impl NoteWindow {
         (false, NoteAction::None)
     }
 
+    /// Hands a held header / edge press over to the window manager once the pointer has moved
+    /// past the drag threshold. Returns true when the WM move / resize was started.
+    pub fn maybe_start_wm_drag(
+        &mut self,
+        conn: &RustConnection,
+        root: Window,
+        atoms: &X11Atoms,
+        root_x: i32,
+        root_y: i32,
+    ) -> bool {
+        let DragMode::PendingWm {
+            dir,
+            start_rx,
+            start_ry,
+        } = self.drag
+        else {
+            return false;
+        };
+        if !drag_threshold_passed(
+            (start_rx, start_ry),
+            (root_x, root_y),
+            self.s(WM_DRAG_THRESHOLD),
+        ) {
+            return false;
+        }
+        self.drag = DragMode::None;
+        // The press point keeps the grab offset exact: the WM catches up the threshold travel.
+        x11_util::start_wm_moveresize(conn, root, self.win, atoms, start_rx, start_ry, dir, 1);
+        true
+    }
+
     pub fn on_button_release(&mut self) {
         self.drag = DragMode::None;
         self.pressed_strip = None;
@@ -1282,6 +1379,7 @@ impl NoteWindow {
         conn: &RustConnection,
         atoms: &X11Atoms,
         pkeys: &PhysicalKeys,
+        tkeys: &x11_util::TextKeys,
         clip: &mut ClipboardData,
         keycode: u8,
         state: KeyButMask,
@@ -1352,21 +1450,13 @@ impl NoteWindow {
                 }
                 0x63 => {
                     // Ctrl+C: Copy selection
-                    let sel = self.doc.selected_text();
-                    if !sel.is_empty() {
-                        clip.text = sel;
-                        clip.html = None;
-                        x11_util::claim_clipboard(conn, self.win, atoms);
+                    if self.copy_selection(conn, atoms, clip) {
                     }
                     return (false, NoteAction::None);
                 }
                 0x78 => {
                     // Ctrl+X: Cut selection
-                    let sel = self.doc.selected_text();
-                    if !sel.is_empty() {
-                        clip.text = sel;
-                        clip.html = None;
-                        x11_util::claim_clipboard(conn, self.win, atoms);
+                    if self.copy_selection(conn, atoms, clip) {
                         self.doc.delete_selection();
                         self.mark_text_dirty();
                         self.ensure_caret_visible();
@@ -1538,7 +1628,7 @@ impl NoteWindow {
         }
 
         if !ctrl && !alt {
-            if let Some(ch) = x11_util::decode_keypress_char(conn, keycode, state) {
+            if let Some(ch) = tkeys.char_for(keycode, state) {
                 self.doc.insert_char(ch);
                 self.mark_text_dirty();
                 self.ensure_caret_visible();
@@ -1680,22 +1770,14 @@ impl NoteWindow {
             }
             "duplicate_note" => NoteAction::DuplicateSelf,
             "cut" => {
-                let sel = self.doc.selected_text();
-                if !sel.is_empty() {
-                    clip.text = sel;
-                    clip.html = None;
-                    x11_util::claim_clipboard(conn, self.win, atoms);
+                if self.copy_selection(conn, atoms, clip) {
                     self.doc.delete_selection();
                     self.mark_text_dirty();
                 }
                 NoteAction::None
             }
             "copy" => {
-                let sel = self.doc.selected_text();
-                if !sel.is_empty() {
-                    clip.text = sel;
-                    clip.html = None;
-                    x11_util::claim_clipboard(conn, self.win, atoms);
+                if self.copy_selection(conn, atoms, clip) {
                 }
                 NoteAction::None
             }
@@ -1751,6 +1833,18 @@ impl NoteWindow {
         }
     }
 
+    /// Earliest instant `tick_timers` has work to do (auto-save, hint expiry, caret blink), or
+    /// `None` when the note is fully idle and the main loop may sleep without a timeout.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let blink = self
+            .focused
+            .then(|| self.last_blink + Duration::from_millis(CARET_BLINK_MS));
+        [self.text_save_at, self.place_save_at, self.hint_until, blink]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
     pub fn tick_timers(
         &mut self,
         conn: &RustConnection,
@@ -1779,7 +1873,7 @@ impl NoteWindow {
                 did_save = self.flush(conn, root, atoms, false, bypass_gate);
             }
         }
-        if self.focused && now.duration_since(self.last_blink) >= Duration::from_millis(530) {
+        if self.focused && now.duration_since(self.last_blink) >= Duration::from_millis(CARET_BLINK_MS) {
             self.caret_visible = !self.caret_visible;
             self.last_blink = now;
             need_repaint = true;

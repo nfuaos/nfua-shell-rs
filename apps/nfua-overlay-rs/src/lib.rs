@@ -71,6 +71,30 @@ extern "C" fn on_sig(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
+/// `true` once a signal, `QUIT`, or a lost X connection asked every loop to end.
+pub(crate) fn stop_requested() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+
+/// Sorts one `poll_for_event()` result: `(event, lost)`. An `Err` means the X server is
+/// gone (logout, crash): its socket stays readable forever, so a loop that treated the
+/// error as "no events" would spin at 100% CPU in state R instead of exiting.
+pub(crate) fn sort_x_poll<E>(r: Result<Option<Event>, E>) -> (Option<Event>, bool) {
+    match r {
+        Ok(ev) => (ev, false),
+        Err(_) => (None, true),
+    }
+}
+
+/// Next queued X event; on a dead X connection raises `STOP` (every loop exits cleanly).
+pub(crate) fn next_x_event(conn: &RustConnection) -> Option<Event> {
+    let (ev, lost) = sort_x_poll(conn.poll_for_event());
+    if lost && !STOP.swap(true, Ordering::SeqCst) {
+        eprintln!("{APP}: X connection lost, exiting");
+    }
+    ev
+}
+
 /// Detect active screen rect `(x, y, w, h)` and refresh rate Hz via RandR (read-only).
 fn query_screen_info(conn: &RustConnection, screen_num: usize) -> ((i32, i32, i32, i32), f32) {
     let screen = &conn.setup().roots[screen_num];
@@ -355,14 +379,7 @@ fn active_game_name(conn: &RustConnection, screen_num: usize) -> String {
                 && !low.contains("nfua-desktop")
                 && !low.contains("nfua-taskbar")
             {
-                let clean: String = cand
-                    .chars()
-                    .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
-                    .collect();
-                let trimmed = clean.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
-                }
+                return capture::safe_game_name(&cand);
             }
         }
     }
@@ -2235,7 +2252,7 @@ fn run_panel_active_session(
         let mut dirty_panel = false;
         let mut latest_motion: Option<(i32, i32)> = None;
 
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = next_x_event(conn) {
             match ev {
                 Event::Expose(ex) if ex.count == 0 => {
                     let depth = conn.setup().roots[res.screen_num].root_depth;
@@ -2512,9 +2529,12 @@ fn run_panel_active_session(
             ) {
                 match pick.as_str() {
                     "toggle_hud" => ctx.execute_action(conn, res, PanelAction::ToggleHud, None),
-                    "hotkeys" => {
-                        ctx.execute_action(conn, res, PanelAction::OpenSettings(None), None)
-                    }
+                    "hotkeys" => ctx.execute_action(
+                        conn,
+                        res,
+                        PanelAction::OpenSettings(Some("hotkeys".to_string())),
+                        None,
+                    ),
                     "about" => {
                         let mut rep2 = || {};
                         dialogs::show_about_dialog(
@@ -2910,7 +2930,7 @@ fn run_daemon(
 
         if let Some((ref conn, ref mut res)) = ui_opt {
             let mut fired_actions: Vec<String> = Vec::new();
-            while let Ok(Some(ev)) = conn.poll_for_event() {
+            while let Some(ev) = next_x_event(conn) {
                 if let Some(ref mut hk) = global_keys {
                     if let Some(act) = hk.handle_event(conn, &ev) {
                         fired_actions.push(act);
@@ -3548,6 +3568,17 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn lost_x_connection_is_reported_not_swallowed() {
+        // An Err from poll_for_event() (X server gone) must be flagged as lost so the
+        // loops exit, instead of reading as "no events" and spinning on a dead socket.
+        let lost: Result<Option<Event>, x11rb::errors::ConnectionError> =
+            Err(x11rb::errors::ConnectionError::UnknownError);
+        assert!(matches!(sort_x_poll(lost), (None, true)));
+        let idle: Result<Option<Event>, ()> = Ok(None);
+        assert!(matches!(sort_x_poll(idle), (None, false)));
+    }
+
+    #[test]
     fn test_settings_defaults_and_key_table() {
         let kt = settings::key_table();
         assert!(kt.get("replay_seconds").is_some());
@@ -3594,6 +3625,30 @@ mod tests {
         assert!(merged.contains("gl_vsync=0"));
         assert!(!merged.contains("fps_limit=60"));
         assert!(merged.contains("gpu_stats"));
+    }
+
+    #[test]
+    fn test_keys_tile_opens_hotkeys_settings_page() {
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        let mut p = PanelState::new(s, None, 60.0);
+        assert_eq!(
+            p.press("settings"),
+            PanelAction::OpenSettings(Some("hotkeys".to_string()))
+        );
+        assert_eq!(
+            settings_win::SettingsPage::from_name(Some("hotkeys")),
+            settings_win::SettingsPage::Hotkeys
+        );
+    }
+
+    #[test]
+    fn test_hotkey_conflict_detection() {
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        assert_eq!(settings::hotkey_conflict(&s, "open_last", "Alt+Z"), Some("panel"));
+        assert_eq!(settings::hotkey_conflict(&s, "open_last", "ALT+f10"), Some("save_replay"));
+        assert_eq!(settings::hotkey_conflict(&s, "panel", "Alt+Z"), None);
+        assert_eq!(settings::hotkey_conflict(&s, "open_last", ""), None);
+        assert_eq!(settings::hotkey_conflict(&s, "open_last", "Ctrl+Shift+Q"), None);
     }
 
     #[test]
@@ -3716,7 +3771,7 @@ mod tests {
     #[test]
     fn test_gpu_compact_text_format() {
         let g = gpu::GpuStats {
-            name: "GeForce RTX 4070 Ti".into(),
+            name: "Example GPU 1000".into(),
             temp: Some(52),
             load: Some(24),
             power: Some(115),
@@ -3724,7 +3779,7 @@ mod tests {
         };
         assert_eq!(
             g.compact_text(),
-            "GeForce RTX 4070 Ti \u{00b7} 52 \u{00b0}C \u{00b7} 24 % \u{00b7} 115 W"
+            "Example GPU 1000 \u{00b7} 52 \u{00b0}C \u{00b7} 24 % \u{00b7} 115 W"
         );
     }
 

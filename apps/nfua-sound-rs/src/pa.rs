@@ -170,16 +170,18 @@ impl Device {
     }
 
     pub fn title(&self, cards: &HashMap<String, Card>) -> String {
-        if self.disabled {
+        // A disabled card has no sink / source: name it after the card's own jack for this
+        // direction, so two disabled cards never both read "Speakers".
+        let p = if self.disabled { self.ports.first() } else { self.port(None) };
+        if self.disabled && p.is_none() {
             return match self.direction {
                 Direction::Playback => "Speakers".to_string(),
                 Direction::Recording => "Microphone".to_string(),
             };
         }
-        let p = self.port(None);
         if let (Some(cn), Some(_)) = (&self.card_name, p) {
             if let Some(card) = cards.get(cn) {
-                if let Some(cp) = card.ports.get(&self.active_port) {
+                if let Some(cp) = p.and_then(|p| card.ports.get(&p.name)) {
                     let pt = cp.port_type.to_ascii_lowercase();
                     if pt == "hdmi" || pt == "displayport" {
                         if let Some(ref prod) = cp.product_name {
@@ -217,13 +219,14 @@ impl Device {
     }
 
     pub fn icon(&self) -> &'static str {
-        if self.disabled {
+        let p = if self.disabled { self.ports.first() } else { self.port(None) };
+        if self.disabled && p.is_none() {
             return match self.direction {
                 Direction::Playback => "speakers",
                 Direction::Recording => "mic",
             };
         }
-        if let Some(p) = self.port(None) {
+        if let Some(p) = p {
             let t = p.port_type.to_ascii_lowercase();
             let mapped = match t.as_str() {
                 "speaker" => Some("speakers"),
@@ -669,6 +672,26 @@ pub fn is_ours(m: &ModuleInfo) -> bool {
         || m.argument.contains("sound.listen=")
 }
 
+/// The card's jack for `dir` (an available one first), named by the ALSA / UCM port naming
+/// (`hdmi-output-0`, `analog-input-mic`, `[Out] Speaker`, `[In] Mic1`).
+pub fn card_port_for(card: &Card, dir: Direction) -> Option<PortInfo> {
+    let fits = |p: &PortInfo| {
+        let n = p.name.to_ascii_lowercase();
+        match dir {
+            Direction::Playback => n.contains("output") || n.starts_with("[out]"),
+            Direction::Recording => n.contains("input") || n.starts_with("[in]"),
+        }
+    };
+    let rank = |p: &PortInfo| match p.availability.as_str() {
+        "available" => 0,
+        "not available" => 2,
+        _ => 1,
+    };
+    let mut ports: Vec<&PortInfo> = card.ports.values().filter(|p| fits(p)).collect();
+    ports.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name)));
+    ports.first().map(|p| (*p).clone())
+}
+
 fn parse_card(v: &Value) -> Option<Card> {
     let obj = v.as_object()?;
     let name = obj.get("name").and_then(Value::as_str).unwrap_or("").to_string();
@@ -970,6 +993,21 @@ pub fn read() -> Result<Snapshot, String> {
             h_inputs.join().unwrap_or_else(|_| Err("sink-inputs thread failed".into())),
         )
     });
+    let mut sn = snapshot_from(info_res, cards_res, sinks_res, sources_res, mods_res, inputs_res)?;
+    sn.routes = routing::load(&routing::routes_path());
+    Ok(sn)
+}
+
+/// Build a [`Snapshot`] from the answers of `pactl -f json info / list cards / list sinks /
+/// list sources / list sink-inputs` and `pactl list short modules` (no routes loaded).
+pub fn snapshot_from(
+    info_res: Result<Value, String>,
+    cards_res: Result<Value, String>,
+    sinks_res: Result<Value, String>,
+    sources_res: Result<Value, String>,
+    mods_res: Result<String, String>,
+    inputs_res: Result<Value, String>,
+) -> Result<Snapshot, String> {
     let info = info_res?;
     let info_obj = info
         .as_object()
@@ -1049,7 +1087,7 @@ pub fn read() -> Result<Snapshot, String> {
                         channels: Vec::new(),
                         spec: String::new(),
                         state: String::new(),
-                        ports: Vec::new(),
+                        ports: card_port_for(c, dir).into_iter().collect(),
                         active_port: String::new(),
                         monitor: String::new(),
                         card_name: Some(c.name.clone()),
@@ -1087,7 +1125,7 @@ pub fn read() -> Result<Snapshot, String> {
         playback,
         recording,
         sink_inputs,
-        routes: routing::load(&routing::routes_path()),
+        routes: routing::Routes::new(),
     })
 }
 

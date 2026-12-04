@@ -1,4 +1,4 @@
-//! Main Device Manager (`devmgmt.msc`) UI state, tree builder, layout, and zero-flicker
+//! Main Device Manager UI state, tree builder, layout, and zero-flicker
 //! MIT-SHM renderer matching `nfua-devmgr/app.py` and `look.py` 1:1 at 100%-200% HiDPI.
 
 use std::collections::HashSet;
@@ -137,6 +137,8 @@ pub struct AppUi {
     pub status_msg: String,
     pub filter_open: bool,
     pub filter_text: String,
+    /// Devices that really match the filter (ancestor rows shown for context are not counted).
+    pub filter_match_count: usize,
     pub hits: LayoutHits,
     pub initialized_expand: bool,
     pub drivers_state: Option<DriversState>,
@@ -177,6 +179,7 @@ impl AppUi {
             status_msg: String::new(),
             filter_open: false,
             filter_text: String::new(),
+            filter_match_count: 0,
             hits: LayoutHits::default(),
             initialized_expand: false,
             drivers_state: None,
@@ -243,6 +246,7 @@ impl AppUi {
 
         let filter_q = self.filter_text.trim().to_ascii_lowercase();
         let filtering = self.filter_open && !filter_q.is_empty();
+        self.filter_match_count = 0;
 
         let matches_dev = |d: &Device| -> bool {
             if !filtering {
@@ -312,6 +316,9 @@ impl AppUi {
                             dev_id: None,
                             tooltip: String::new(),
                         });
+                        if filtering {
+                            self.filter_match_count += filtered.len();
+                        }
                         if is_open {
                             for d in filtered {
                                 self.rows.push(device_row(d, 2, false, false));
@@ -336,6 +343,9 @@ impl AppUi {
                             .collect();
                         if filtered.is_empty() {
                             continue;
+                        }
+                        if filtering {
+                            self.filter_match_count += filtered.len();
                         }
                         let rk = RowKey::Res(kind.clone());
                         let is_open = filtering || self.expanded.contains(&rk);
@@ -406,6 +416,9 @@ impl AppUi {
         let kids = scan.children(&dev.id, self.show_hidden);
         if filtering && !subtree_matches(scan, dev, self.show_hidden, matches_dev) {
             return;
+        }
+        if filtering && matches_dev(dev) {
+            self.filter_match_count += 1;
         }
         let has_kids = !kids.is_empty();
         let rk = RowKey::Dev(dev.id.clone());
@@ -547,6 +560,35 @@ impl AppUi {
         if self.scroll > max_s {
             self.scroll = max_s;
         }
+    }
+
+    /// Recompute menubar / toolbar / row / scrollbar hover for a pointer position in window
+    /// coordinates (`None` = pointer outside the window). Returns true when anything changed.
+    pub fn update_hover(&mut self, pointer: Option<(i32, i32)>) -> bool {
+        let (hm, ht, hr, hs) = match pointer {
+            Some((x, y)) => (
+                self.hits
+                    .menubar_rects
+                    .iter()
+                    .position(|&(rx, ry, rw, rh)| x >= rx && x < rx + rw && y >= ry && y < ry + rh),
+                self.hits
+                    .tool_buttons
+                    .iter()
+                    .position(|b| b.enabled && b.rect.contains(x, y)),
+                self.row_at(x, y),
+                self.hits.scroll_thumb.w > 0 && self.hits.scroll_thumb.contains(x, y),
+            ),
+            None => (None, None, None, false),
+        };
+        let changed = hm != self.hover_menu
+            || ht != self.hover_tool
+            || hr != self.hover_row
+            || hs != self.hover_scroll;
+        self.hover_menu = hm;
+        self.hover_tool = ht;
+        self.hover_row = hr;
+        self.hover_scroll = hs;
+        changed
     }
 
     // -----------------------------------------------------------------------
@@ -734,7 +776,7 @@ impl AppUi {
             let count_txt = if self.filter_text.trim().is_empty() {
                 String::new()
             } else {
-                let n = self.rows.iter().filter(|r| r.dev_id.is_some()).count();
+                let n = self.filter_match_count;
                 format!("{n} match{}", if n == 1 { "" } else { "es" })
             };
             let cw = if count_txt.is_empty() {
@@ -851,7 +893,12 @@ impl AppUi {
         self.hits.tree_rect = Rect::new(0, content_y, w, area_h);
 
         if self.view == ViewMode::Drivers {
+            // The drivers page scrolls freely: keep the menubar, toolbar, filter bar and
+            // status bar pixels intact and drop hit areas that scrolled under them.
+            let saved = save_rows_outside(surf, content_y, sb_y);
             self.render_drivers_view(surf, text, pal, scale, scan, 0, content_y, w, area_h);
+            restore_rows_outside(surf, &saved, content_y, sb_y);
+            clip_hits_to_band(&mut self.drivers_hits, content_y, sb_y);
             return;
         }
 
@@ -947,11 +994,9 @@ impl AppUi {
             let sx = w - sb_w;
             self.hits.scroll_track = Rect::new(sx, content_y, sb_w, area_h);
             surf.fill_rect(sx, content_y, sb_w, area_h, pal.scroll_track);
-            let min_h = px(24, scale);
-            let handle_h = ((area_h as f64 * vis as f64 / self.rows.len() as f64).round() as i32)
-                .clamp(min_h, area_h);
-            let max_s = self.rows.len().saturating_sub(vis).max(1) as f64;
-            let ty = content_y + ((area_h - handle_h) as f64 * (self.scroll as f64 / max_s)).round() as i32;
+            let (thumb_off, handle_h) =
+                scroll_thumb_geom(area_h, vis, self.rows.len(), self.scroll, px(24, scale));
+            let ty = content_y + thumb_off;
             let thumb = Rect::new(sx + b1, ty, (sb_w - 2 * b1).max(2), handle_h);
             self.hits.scroll_thumb = thumb;
             let col = if self.dragging_scroll || self.hover_scroll {
@@ -1102,7 +1147,46 @@ impl AppUi {
                 for dev in &st.devices {
                     let row_h = px(22, scale);
                     let choices_h = (dev.choices.len() as i32 * row_h).max(row_h);
-                    let meta_rows = 3 + usize::from(dev.loaded.is_some()) + usize::from(dev.previous.is_some());
+                    let col2 = bx + px(136, scale);
+                    let val_w = (bx + bw - px(12, scale) - col2).max(px(80, scale));
+                    let mut info_rows: Vec<(&str, String)> = vec![
+                        ("Driver in use:", dev.in_use_label.clone()),
+                        ("Variable refresh:", st.vrr.note.clone()),
+                        ("Kernel builds:", st.dkms.note.clone()),
+                    ];
+                    if let Some(ref ld) = dev.loaded {
+                        let kind = match ld.open {
+                            Some(true) => "open kernel module",
+                            Some(false) => "proprietary kernel module",
+                            None => "loaded",
+                        };
+                        info_rows.insert(1, ("Loaded module:", format!("{} ({kind})", ld.version)));
+                    }
+                    if let Some(ref prev) = dev.previous {
+                        info_rows.push((
+                            "Previous driver:",
+                            format!("{} ({})", prev.label, prev.date),
+                        ));
+                    }
+                    // Long values (the variable-refresh note) wrap instead of running past the box.
+                    let info_lines: Vec<(&str, Vec<String>)> = info_rows
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let mut lines = crate::props_dialog::wrap_lines(
+                                text,
+                                &v,
+                                val_w,
+                                sm_px,
+                                scale,
+                                FontRole::UiRegular,
+                            );
+                            if lines.is_empty() {
+                                lines.push(String::new());
+                            }
+                            (k, lines)
+                        })
+                        .collect();
+                    let meta_rows: usize = info_lines.iter().map(|(_, l)| l.len()).sum();
                     let box_h = px(32, scale)
                         + meta_rows as i32 * px(18, scale)
                         + choices_h
@@ -1129,30 +1213,12 @@ impl AppUi {
                             pal.text,
                         );
                         let mut ry = cy + px(38, scale);
-                        let col2 = bx + px(136, scale);
-                        let mut info_rows: Vec<(&str, String)> = vec![
-                            ("Driver in use:", dev.in_use_label.clone()),
-                            ("Variable refresh:", st.vrr.note.clone()),
-                            ("Kernel builds:", st.dkms.note.clone()),
-                        ];
-                        if let Some(ref ld) = dev.loaded {
-                            let kind = match ld.open {
-                                Some(true) => "open kernel module",
-                                Some(false) => "proprietary kernel module",
-                                None => "loaded",
-                            };
-                            info_rows.insert(1, ("Loaded module:", format!("{} ({kind})", ld.version)));
-                        }
-                        if let Some(ref prev) = dev.previous {
-                            info_rows.push((
-                                "Previous driver:",
-                                format!("{} ({})", prev.label, prev.date),
-                            ));
-                        }
-                        for (k, v) in info_rows {
+                        for (k, lines) in &info_lines {
                             surf.draw_text(text, bx + px(12, scale), ry, col2 - 4, k, sm_px, scale, FontRole::UiRegular, pal.text_dim);
-                            surf.draw_text(text, col2, ry, bx + bw - px(12, scale), &v, sm_px, scale, FontRole::UiRegular, pal.text);
-                            ry += px(18, scale);
+                            for line in lines {
+                                surf.draw_text(text, col2, ry, bx + bw - px(12, scale), line, sm_px, scale, FontRole::UiRegular, pal.text);
+                                ry += px(18, scale);
+                            }
                         }
                         ry += px(4, scale);
                         let sel_pkg = self
@@ -1450,6 +1516,55 @@ fn device_row(d: &Device, depth: usize, has_children: bool, expanded: bool) -> T
     }
 }
 
+/// Tree scrollbar thumb `(offset_from_track_top, height)`. Panic-free on very short windows:
+/// the minimum thumb height is capped to the track (`area_h.max(1)`).
+pub(crate) fn scroll_thumb_geom(area_h: i32, vis: usize, rows: usize, scroll: usize, min_h: i32) -> (i32, i32) {
+    let raw = (area_h.max(0) as f64 * vis as f64 / rows.max(1) as f64).round() as i32;
+    let handle_h = nfua_common_rs::scrollbar::clamp_len(raw, min_h, area_h);
+    let max_s = rows.saturating_sub(vis).max(1) as f64;
+    let off = ((area_h - handle_h).max(0) as f64 * (scroll.min(rows) as f64 / max_s).min(1.0)).round() as i32;
+    (off, handle_h)
+}
+
+/// Copy of the pixel rows above `top` and from `bottom` down (BGRA, stride = width * 4).
+pub(crate) fn save_rows_outside(surf: &ShmSurface, top: i32, bottom: i32) -> (Vec<u8>, Vec<u8>) {
+    let stride = surf.width() as usize * 4;
+    let h = surf.height() as usize;
+    let top = (top.max(0) as usize).min(h);
+    let bottom = (bottom.max(0) as usize).clamp(top, h);
+    let px = surf.pixels();
+    (px[..top * stride].to_vec(), px[bottom * stride..h * stride].to_vec())
+}
+
+/// Put back rows saved by [`save_rows_outside`] (same surface size, same band).
+pub(crate) fn restore_rows_outside(surf: &mut ShmSurface, saved: &(Vec<u8>, Vec<u8>), top: i32, bottom: i32) {
+    let stride = surf.width() as usize * 4;
+    let h = surf.height() as usize;
+    let top = (top.max(0) as usize).min(h);
+    let bottom = (bottom.max(0) as usize).clamp(top, h);
+    let px = surf.pixels_mut();
+    if saved.0.len() == top * stride {
+        px[..top * stride].copy_from_slice(&saved.0);
+    }
+    if saved.1.len() == (h - bottom) * stride {
+        px[bottom * stride..h * stride].copy_from_slice(&saved.1);
+    }
+}
+
+/// Clip every hit rect to the visible band `[top, bottom)`; rects fully outside are dropped.
+pub(crate) fn clip_hits_to_band<T>(hits: &mut Vec<(T, Rect)>, top: i32, bottom: i32) {
+    hits.retain_mut(|(_, r)| {
+        let y0 = r.y.max(top);
+        let y1 = (r.y + r.h).min(bottom);
+        if y1 <= y0 {
+            return false;
+        }
+        r.y = y0;
+        r.h = y1 - y0;
+        true
+    });
+}
+
 fn subtree_matches<F>(scan: &Scan, dev: &Device, show_hidden: bool, matches_dev: &F) -> bool
 where
     F: Fn(&Device) -> bool,
@@ -1467,4 +1582,27 @@ where
 
 fn px(v: i32, scale: f32) -> i32 {
     ((v as f32) * scale).round() as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_short_window_scrollbar_never_panics() {
+        // Normal window: proportional thumb, clamped to the 48 px (24 lpx @ 2x) minimum.
+        let (off, h) = scroll_thumb_geom(800, 20, 100, 0, 48);
+        assert_eq!((off, h), (0, 160));
+        let (off_end, _) = scroll_thumb_geom(800, 20, 100, 80, 48);
+        assert_eq!(off_end, 800 - 160);
+        assert_eq!(scroll_thumb_geom(800, 2, 1000, 0, 48).1, 48);
+        // Very short windows: min_h (48) > area_h used to panic in `clamp`.
+        for area_h in [-5, 0, 1, 10, 47] {
+            let (off, h) = scroll_thumb_geom(area_h, 1, 50, 25, 48);
+            assert!(h >= 1 && h <= area_h.max(1), "area_h={area_h} h={h}");
+            assert!(off >= 0, "area_h={area_h} off={off}");
+        }
+        // Degenerate row counts are harmless too.
+        let _ = scroll_thumb_geom(10, 0, 0, 5, 48);
+    }
 }

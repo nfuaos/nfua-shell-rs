@@ -4,6 +4,7 @@ mod catalog;
 mod cli;
 mod engine;
 mod inifile;
+mod keytext;
 mod profiles;
 mod sysunits;
 mod ui;

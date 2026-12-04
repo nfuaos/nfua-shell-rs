@@ -255,6 +255,14 @@ impl XConn {
         list.first().copied()
     }
 
+    /// True while `win` still exists on the server.
+    pub fn exists(&self, win: Window) -> bool {
+        self.conn
+            .get_window_attributes(win)
+            .ok()
+            .is_some_and(|c| c.reply().is_ok())
+    }
+
     pub fn viewable(&self, win: Window) -> bool {
         self.conn
             .get_window_attributes(win)
@@ -318,7 +326,11 @@ impl XConn {
             .and_then(|r| {
                 let vals: Vec<u32> = r.value32()?.collect();
                 if vals.len() >= 4 {
-                    Some((vals[0] as i32, vals[2] as i32))
+                    // CARD32 from the WM: range-limit so `px - left` can never overflow.
+                    Some((
+                        state::clamp_frame(i64::from(vals[0])),
+                        state::clamp_frame(i64::from(vals[2])),
+                    ))
                 } else {
                     None
                 }
@@ -383,13 +395,6 @@ impl XConn {
                 .height(h),
         );
         self.flush();
-    }
-
-    pub fn is_managed(&self, win: Window) -> bool {
-        match self.query_parent_and_children(win) {
-            Some((parent, _)) => parent != self.root,
-            None => true,
-        }
     }
 
     pub fn client_pos(&self, win: Window) -> Option<(i32, i32)> {
@@ -475,6 +480,35 @@ fn poll_fd_ready_now(fd: RawFd) -> bool {
     rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
 }
 
+/// Point stdin/stdout of the forked background recorder at `/dev/null` so a caller that captured
+/// its output (`$(nfua-window-memory track ... --fork)`) sees EOF as soon as the parent exits
+/// instead of hanging until the tracked window closes. stderr stays (journal / launcher log).
+fn detach_stdio() {
+    // SAFETY: plain libc calls on a path literal and fds we own; failures are harmless.
+    unsafe {
+        let fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        if fd >= 0 {
+            libc::dup2(fd, libc::STDIN_FILENO);
+            libc::dup2(fd, libc::STDOUT_FILENO);
+            if fd > libc::STDERR_FILENO {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+/// Upper bound for `track --timeout` (one day): keeps `Duration`/`Instant` arithmetic panic-free
+/// for absurd values like `1e300` while being far longer than any real app start-up.
+pub const MAX_TRACK_TIMEOUT_SECS: f64 = 86_400.0;
+
+/// Convert a user `--timeout` (seconds, any finite or non-finite `f64`) to a safe `Duration`.
+pub fn track_timeout(secs: f64) -> Duration {
+    if secs.is_nan() || secs <= 0.0 {
+        return Duration::ZERO;
+    }
+    Duration::from_secs_f64(secs.min(MAX_TRACK_TIMEOUT_SECS))
+}
+
 /// One-shot screen size query via pure-Rust X11 (zero subprocesses).
 pub fn query_screen_size() -> Option<(i32, i32)> {
     let x = XConn::connect().ok()?;
@@ -506,14 +540,37 @@ pub fn query_randr_monitors() -> Option<Vec<Rect>> {
 }
 
 /// Pre-map settlement: wait until WM reparents `win`; redo move if client landed off by frame.
-fn premap_settle(x: &mut XConn, win: Window, geo: Spot, frame: Frame, end: Instant) {
-    while Instant::now() < end && !x.is_managed(win) {
-        let _ = x.wait(Some(Duration::from_millis(20)), None);
+///
+/// Event-driven: `win` already has `STRUCTURE_NOTIFY` selected (see `premap_catch`), so the
+/// `ReparentNotify` wakes the `ppoll` at once; there is no fixed-interval polling, even without a
+/// window manager. Returns `false` if `win` was destroyed meanwhile (its `DestroyNotify` must not
+/// be swallowed here, or the caller would wait out the whole `--timeout` for a dead window).
+fn premap_settle(x: &mut XConn, win: Window, geo: Spot, frame: Frame, end: Instant) -> bool {
+    loop {
+        match x.query_parent_and_children(win) {
+            None => return false,
+            Some((parent, _)) if parent != x.root => break,
+            Some(_) => {}
+        }
+        let now = Instant::now();
+        if now >= end {
+            break;
+        }
+        let Ok((events, _)) = x.wait(Some(end - now), None) else {
+            return false;
+        };
+        if events
+            .iter()
+            .any(|ev| matches!(ev, Event::DestroyNotify(e) if e.window == win))
+        {
+            return false;
+        }
     }
     x.sync();
     if x.client_pos(win) != Some((geo.x + frame.left, geo.y + frame.top)) {
         x.move_resize_single(win, geo);
     }
+    true
 }
 
 /// Listen for newly created top-level windows matching `re` and move the first match before the
@@ -575,9 +632,13 @@ fn premap_catch(
                         if re.is_match(&cls) {
                             x.move_resize_single(win, geo);
                             let settle_end = end.min(Instant::now() + Duration::from_secs(2));
-                            premap_settle(x, win, geo, frame, settle_end);
-                            caught = Some(win);
-                            break 'outer;
+                            if premap_settle(x, win, geo, frame, settle_end) {
+                                caught = Some(win);
+                                break 'outer;
+                            }
+                            // Destroyed before it was ever shown: keep listening for the next one.
+                            x.select(win, EventMask::NO_EVENT);
+                            continue;
                         }
                     }
                 }
@@ -670,7 +731,10 @@ fn record(x: &mut XConn, sp: &StatePaths, name: &str, win: Window, mut last: Opt
                             awaiting_extents = false;
                         }
                         if last != Some(cur) {
-                            let _ = state::save_spot(sp, name, cur, Some(frame));
+                            if let Err(e) = state::save_spot(sp, name, cur, Some(frame)) {
+                                // Logged once per distinct text; the next move retries the save.
+                                state::log_error(sp, &format!("could not save spot {name:?}: {e}"));
+                            }
                             last = Some(cur);
                         }
                     }
@@ -814,6 +878,8 @@ pub fn track(sp: &StatePaths, opts: TrackOpts) -> i32 {
         }
         if pid < 0 {
             state::log_error(sp, "fork() failed; continuing in foreground");
+        } else {
+            detach_stdio();
         }
     }
 
@@ -835,7 +901,7 @@ pub fn track(sp: &StatePaths, opts: TrackOpts) -> i32 {
         found
     };
 
-    let timeout = Duration::from_secs_f64(opts.timeout_secs.max(0.0));
+    let timeout = track_timeout(opts.timeout_secs);
     let end = Instant::now() + timeout;
     let mut win: Option<Window> = None;
 
@@ -844,19 +910,25 @@ pub fn track(sp: &StatePaths, opts: TrackOpts) -> i32 {
             let frame = state::load_frame(sp, &opts.name).unwrap_or(Frame { left: 0, top: 0 });
             if let Some(caught) = premap_catch(&mut x, re, g, frame, timeout) {
                 x.select(caught, EventMask::STRUCTURE_NOTIFY);
-                let mut chosen = caught;
-                while Instant::now() < end {
-                    if x.viewable(chosen) {
+                let mut chosen = Some(caught);
+                while let Some(c) = chosen {
+                    if Instant::now() >= end || x.viewable(c) {
                         break;
                     }
                     if let Some(new_w) = find_newest(&mut x, &mut known) {
-                        chosen = new_w;
+                        chosen = Some(new_w);
+                        break;
+                    }
+                    if !x.exists(c) {
+                        // The caught window died unshown: fall through to the normal wait for a
+                        // newer matching window instead of recording a dead one.
+                        chosen = None;
                         break;
                     }
                     let rem = end.saturating_duration_since(Instant::now());
                     let _ = x.wait(Some(rem.min(Duration::from_secs(1))), None);
                 }
-                win = Some(chosen);
+                win = chosen;
             }
         }
     }
@@ -997,4 +1069,31 @@ pub fn restore_live_window(sp: &StatePaths, name: &str, sel: &WindowSelector) ->
     };
     place(&x, win, geo);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_track_timeout_is_panic_free() {
+        assert_eq!(track_timeout(30.0), Duration::from_secs(30));
+        assert_eq!(track_timeout(0.0), Duration::ZERO);
+        assert_eq!(track_timeout(-5.0), Duration::ZERO);
+        assert_eq!(track_timeout(f64::NAN), Duration::ZERO);
+        assert_eq!(track_timeout(f64::NEG_INFINITY), Duration::ZERO);
+        let cap = Duration::from_secs_f64(MAX_TRACK_TIMEOUT_SECS);
+        assert_eq!(track_timeout(1e300), cap);
+        assert_eq!(track_timeout(f64::INFINITY), cap);
+        // The resulting deadline arithmetic must not overflow either.
+        let _ = Instant::now() + track_timeout(f64::MAX);
+    }
+
+    #[test]
+    fn test_connect_without_display_is_an_error_not_a_panic() {
+        // Only checks the DISPLAY-unset branch through a child env, never a real display.
+        if std::env::var_os("DISPLAY").is_none() {
+            assert!(XConn::connect().is_err());
+        }
+    }
 }

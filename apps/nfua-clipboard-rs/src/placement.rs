@@ -110,6 +110,12 @@ pub fn effective_workarea(conn: &RustConnection, screen_num: usize) -> Rect {
     base
 }
 
+/// Top edge for a flyout of height `h` whose top is `y`, moved up just enough to keep its
+/// bottom inside the work area (and never above the work area's top).
+pub fn keep_inside_workarea(y: i32, h: i32, wa: Rect) -> i32 {
+    y.min(wa.y + wa.height - h).max(wa.y)
+}
+
 fn pointer_pos(conn: &RustConnection, root: Window) -> Option<(i32, i32)> {
     let rep = conn.query_pointer(root).ok()?.reply().ok()?;
     Some((i32::from(rep.root_x), i32::from(rep.root_y)))
@@ -233,4 +239,23 @@ pub fn compute_flyout_pos(
 /// Persist the last flyout geometry into `WindowGeomStore` (zero-drift HiDPI persistence).
 pub fn save_flyout_geom(store: &WindowGeomStore, x: i32, y: i32, w: u32, h: u32, scale: f32) {
     let _ = store.save("flyout", SavedGeom::new(x, y, w, h, false, scale));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_growing_tray_flyout_stays_on_screen() {
+        let wa = Rect { x: 0, y: 0, width: 3840, height: 2160 };
+        // Small tray flyout flush on the bottom edge grows from 256 to 1040 px (Restore).
+        assert_eq!(keep_inside_workarea(1904, 1040, wa), 1120);
+        // A flyout that still fits keeps its top edge.
+        assert_eq!(keep_inside_workarea(560, 1040, wa), 560);
+        assert_eq!(keep_inside_workarea(1904, 256, wa), 1904);
+        // Taller than the work area: pinned to the top, never above it.
+        assert_eq!(keep_inside_workarea(500, 2400, wa), 0);
+        let top_bar = Rect { x: 0, y: 80, width: 3840, height: 2080 };
+        assert_eq!(keep_inside_workarea(40, 300, top_bar), 80);
+    }
 }

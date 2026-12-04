@@ -36,6 +36,11 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
+/// Logical width of the Add / Edit Macro Step dialog: wide enough for the full `Insert:` chip row.
+const STEP_DIALOG_W: i32 = 620;
+/// Logical width of the snippet editor dialog.
+const SNIPPET_DIALOG_W: i32 = 620;
+
 fn modal_events() -> EventMask {
     EventMask::EXPOSURE
         | EventMask::KEY_PRESS
@@ -177,6 +182,7 @@ pub fn show_text_prompt(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w, h);
     let keys = PhysicalKeys::from_connection(conn);
+    crate::keymap::reload(conn);
     let mut cursors = CursorManager::new(conn, screen_num, scale);
     let mut input = TextInput::single("", false);
     input.set_text(initial);
@@ -345,6 +351,7 @@ pub fn show_info_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w, h);
     let keys = PhysicalKeys::from_connection(conn);
+    crate::keymap::reload(conn);
     let mut cursors = CursorManager::new(conn, screen_num, scale);
     let mut mouse = (-1i32, -1i32);
 
@@ -490,7 +497,7 @@ pub fn show_step_dialog(
         "Add Macro Step"
     };
     let Ok((win, gc, depth, wm_delete, w, h)) =
-        open_modal_window(conn, screen_num, parent, title, 560, 328, scale)
+        open_modal_window(conn, screen_num, parent, title, STEP_DIALOG_W, 328, scale)
     else {
         return None;
     };
@@ -498,6 +505,7 @@ pub fn show_step_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w, h);
     let keys = PhysicalKeys::from_connection(conn);
+    crate::keymap::reload(conn);
     let mut cursors = CursorManager::new(conn, screen_num, scale);
     let mut wheel = WheelCoalescer::new();
 
@@ -589,18 +597,7 @@ pub fn show_step_dialog(
 
         let paste_box = UiRect::new(inner_x, page_y, inner_w, sc(124.0, scale));
         let chip_y = paste_box.y + paste_box.h + sc(10.0, scale);
-        let chip_h = sc(26.0, scale);
-        let mut cx = inner_x
-            + text_eng.measure_width("Insert:", UI_LPX, scale, FontRole::UiRegular)
-            + sc(8.0, scale);
-        let mut chips = Vec::new();
-        for &v in TEMPLATE_VARS {
-            let tok = format!("{{{v}}}");
-            let cw = text_eng.measure_width(&tok, widgets::CHIP_LPX, scale, FontRole::Mono)
-                + sc(12.0, scale);
-            chips.push((v.to_string(), UiRect::new(cx, chip_y, cw, chip_h)));
-            cx += cw + sc(5.0, scale);
-        }
+        let chips = widgets::chip_row(text_eng, TEMPLATE_VARS, inner_x, chip_y, scale);
 
         let key_box = UiRect::new(ifx, page_y, ifw, row_h);
 
@@ -954,7 +951,9 @@ pub fn show_step_dialog(
 
     let mut result: Option<MacroStep> = None;
 
-    while let Ok(ev) = conn.wait_for_event() {
+    let mut pending_ev: Option<Event> = None;
+    let mut coalesce = crate::ui::PaintCoalescer::default();
+    while let Some(ev) = crate::ui::next_event(conn, &mut pending_ev) {
         let mut dirty = false;
         match ev {
             Event::Expose(e) if e.window == parent => on_parent_expose(),
@@ -1184,7 +1183,7 @@ pub fn show_step_dialog(
             }
             _ => {}
         }
-        if dirty {
+        if coalesce.settle(conn, dirty, &mut pending_ev) {
             paint(
                 &mut surf,
                 text_eng,
@@ -1832,6 +1831,7 @@ pub fn show_macro_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w, h);
     let keys = PhysicalKeys::from_connection(conn);
+    crate::keymap::reload(conn);
     let mut cursors = CursorManager::new(conn, screen_num, scale);
     let mut st = MacroDialogState::new(rule, other_rules, kb_bindings);
     let mut mouse = (-1i32, -1i32);
@@ -1871,7 +1871,9 @@ pub fn show_macro_dialog(
         )
     };
 
-    while let Ok(ev) = conn.wait_for_event() {
+    let mut pending_ev: Option<Event> = None;
+    let mut coalesce = crate::ui::PaintCoalescer::default();
+    while let Some(ev) = crate::ui::next_event(conn, &mut pending_ev) {
         let mut dirty = false;
         match ev {
             Event::Expose(e) if e.window == parent => on_parent_expose(),
@@ -2184,7 +2186,7 @@ pub fn show_macro_dialog(
             }
             _ => {}
         }
-        if dirty {
+        if coalesce.settle(conn, dirty, &mut pending_ev) {
             render_macro_dialog_into(&mut surf, text_eng, pal, &mut st, mouse, scale);
             let _ = surf.present(conn, win, gc, depth);
         }
@@ -2429,16 +2431,7 @@ fn snip_layout(w: i32, h: i32, text_eng: &mut TextEngine, scale: f32) -> SnipLay
     let template_r = UiRect::new(pad, stack_y, w - pad * 2, sc(96.0, scale));
     let chip_y = template_r.y + template_r.h + sc(8.0, scale);
     let chip_h = sc(26.0, scale);
-    let mut cx =
-        pad + text_eng.measure_width("Insert:", UI_LPX, scale, FontRole::UiRegular) + sc(8.0, scale);
-    let mut chips = Vec::new();
-    for &v in TEMPLATE_VARS {
-        let tok = format!("{{{v}}}");
-        let cw = text_eng.measure_width(&tok, widgets::CHIP_LPX, scale, FontRole::Mono)
-            + sc(12.0, scale);
-        chips.push((v.to_string(), UiRect::new(cx, chip_y, cw, chip_h)));
-        cx += cw + sc(5.0, scale);
-    }
+    let chips = widgets::chip_row(text_eng, TEMPLATE_VARS, pad, chip_y, scale);
 
     let phrases_list = UiRect::new(pad, stack_y, w - pad * 2, sc(96.0, scale));
     let phrase_row_h = sc(24.0, scale);
@@ -2734,7 +2727,7 @@ pub fn show_snippet_dialog(
         "New Snippet"
     };
     let Ok((win, gc, depth, wm_delete, w, h)) =
-        open_modal_window(conn, screen_num, parent, title, 620, 624, scale)
+        open_modal_window(conn, screen_num, parent, title, SNIPPET_DIALOG_W, 624, scale)
     else {
         return None;
     };
@@ -2742,6 +2735,7 @@ pub fn show_snippet_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w, h);
     let keys = PhysicalKeys::from_connection(conn);
+    crate::keymap::reload(conn);
     let mut cursors = CursorManager::new(conn, screen_num, scale);
     let mut st = SnippetDialogState::new(rule, other_rules, kb_bindings);
     let mut mouse = (-1i32, -1i32);
@@ -2780,7 +2774,9 @@ pub fn show_snippet_dialog(
         )
     };
 
-    while let Ok(ev) = conn.wait_for_event() {
+    let mut pending_ev: Option<Event> = None;
+    let mut coalesce = crate::ui::PaintCoalescer::default();
+    while let Some(ev) = crate::ui::next_event(conn, &mut pending_ev) {
         let mut dirty = false;
         match ev {
             Event::Expose(e) if e.window == parent => on_parent_expose(),
@@ -3143,7 +3139,7 @@ pub fn show_snippet_dialog(
             }
             _ => {}
         }
-        if dirty {
+        if coalesce.settle(conn, dirty, &mut pending_ev) {
             render_snippet_dialog_into(&mut surf, text_eng, pal, &mut st, mouse, scale);
             let _ = surf.present(conn, win, gc, depth);
         }
@@ -3156,4 +3152,51 @@ pub fn show_snippet_dialog(
     let _ = conn.flush();
     on_parent_expose();
     result
+}
+
+#[cfg(test)]
+mod chip_layout_tests {
+    use super::*;
+
+    fn engine() -> TextEngine {
+        TextEngine::new(None).expect("text engine (fonts) available")
+    }
+
+    #[test]
+    fn chips_show_full_labels_without_ellipsis() {
+        let mut eng = engine();
+        for scale in [1.0f32, 2.0] {
+            for &v in TEMPLATE_VARS {
+                let tok = format!("{{{v}}}");
+                let cw = widgets::chip_width(&mut eng, v, scale);
+                let avail = cw - sc(widgets::BTN_PAD_LPX, scale) * 2;
+                let shown = eng.elide_right(&tok, avail, widgets::CHIP_LPX, scale, FontRole::Mono);
+                assert_eq!(shown, tok, "chip {tok} elided at scale {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn snippet_dialog_chip_row_fits_inside_template_box() {
+        let mut eng = engine();
+        for scale in [1.0f32, 2.0] {
+            let w = sc(SNIPPET_DIALOG_W as f32, scale);
+            let lay = snip_layout(w, sc(624.0, scale), &mut eng, scale);
+            let (_, last) = lay.chips.last().unwrap();
+            assert!(last.x + last.w <= lay.template_r.x + lay.template_r.w, "scale {scale}");
+        }
+    }
+
+    #[test]
+    fn step_dialog_chip_row_fits_inside_page_card() {
+        let mut eng = engine();
+        for scale in [1.0f32, 2.0] {
+            // Same geometry as the step dialog: 14 px outer pad + 12 px card padding per side.
+            let inner_x = sc(14.0, scale) + sc(12.0, scale);
+            let inner_right = sc(STEP_DIALOG_W as f32, scale) - inner_x;
+            let chips = widgets::chip_row(&mut eng, TEMPLATE_VARS, inner_x, 0, scale);
+            let (_, last) = chips.last().unwrap();
+            assert!(last.x + last.w <= inner_right, "scale {scale}: {} > {inner_right}", last.x + last.w);
+        }
+    }
 }

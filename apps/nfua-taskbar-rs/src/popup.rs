@@ -57,6 +57,13 @@ struct PopupColors {
     thumb_bg: Rgb,
 }
 
+/// Extra events of the click-opened flyouts (clock, volume, battery, drives, tray overflow): they
+/// take the keyboard focus while open, so Escape reaches them and a click into another app
+/// (focus moving away) closes them.
+pub fn flyout_key_events() -> EventMask {
+    EventMask::KEY_PRESS | EventMask::FOCUS_CHANGE
+}
+
 fn popup_colors(mode: ThemeMode, flyout_override: Option<Rgb>, accent: Rgb) -> PopupColors {
     if mode == ThemeMode::Dark {
         let bg = flyout_override.unwrap_or((0x2b, 0x2b, 0x2b));
@@ -1515,7 +1522,8 @@ impl TrayOverflowPopup {
                     | EventMask::BUTTON_PRESS
                     | EventMask::BUTTON_RELEASE
                     | EventMask::ENTER_WINDOW
-                    | EventMask::LEAVE_WINDOW,
+                    | EventMask::LEAVE_WINDOW
+                    | flyout_key_events(),
             ) else {
                 return;
             };
@@ -2247,7 +2255,8 @@ impl ClockFlyoutPopup {
                 EventMask::EXPOSURE
                     | EventMask::POINTER_MOTION
                     | EventMask::BUTTON_PRESS
-                    | EventMask::LEAVE_WINDOW,
+                    | EventMask::LEAVE_WINDOW
+                    | flyout_key_events(),
             ) else {
                 return;
             };
@@ -2783,7 +2792,7 @@ impl ClockFlyoutPopup {
                         link_r[1],
                         link_r[3],
                         link_r[0] + link_r[2] - p(4.0),
-                        "Connect Google Calendar (iCal)",
+                        "Connect an online calendar (iCal)",
                         11.0,
                         scale,
                         FontRole::UiRegular,
@@ -2817,7 +2826,7 @@ impl ClockFlyoutPopup {
                         link_r[1],
                         link_r[3],
                         link_r[0] + link_r[2],
-                        "Connect Google Calendar (iCal)",
+                        "Connect an online calendar (iCal)",
                         11.0,
                         scale,
                         FontRole::UiRegular,
@@ -3685,7 +3694,8 @@ impl VolumeFlyoutPopup {
                     | EventMask::POINTER_MOTION
                     | EventMask::BUTTON_PRESS
                     | EventMask::BUTTON_RELEASE
-                    | EventMask::LEAVE_WINDOW,
+                    | EventMask::LEAVE_WINDOW
+                    | flyout_key_events(),
             ) else {
                 return;
             };
@@ -4846,7 +4856,8 @@ impl BatteryFlyoutPopup {
                     | EventMask::POINTER_MOTION
                     | EventMask::BUTTON_PRESS
                     | EventMask::BUTTON_RELEASE
-                    | EventMask::LEAVE_WINDOW,
+                    | EventMask::LEAVE_WINDOW
+                    | flyout_key_events(),
             ) else {
                 return;
             };
@@ -5518,7 +5529,8 @@ impl DrivesFlyoutPopup {
                 EventMask::EXPOSURE
                     | EventMask::POINTER_MOTION
                     | EventMask::BUTTON_PRESS
-                    | EventMask::LEAVE_WINDOW,
+                    | EventMask::LEAVE_WINDOW
+                    | flyout_key_events(),
             ) else {
                 return;
             };

@@ -3,6 +3,7 @@
 //! Renders completely into an offscreen MIT-SHM `ShmSurface` using `CommanderFontEngine`
 //! for zero-flicker uncomposited X11 presentation at 100%-250% HiDPI scaling.
 
+use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::FontRole;
 
@@ -531,7 +532,8 @@ fn compute_pane_layout(
         pl.scrollbar = Rect::new(inner_x + vp_w, list_y, sb_w, list_h);
         let total = pane.entries.len() as f32;
         let frac_vis = (visible_rows as f32 / total).clamp(0.05, 1.0);
-        let thumb_h = ((list_h as f32 * frac_vis).round() as i32).max(sc(18.0, scale));
+        // Minimum grab size, but never taller than the track on a tiny window.
+        let thumb_h = clamp_len((list_h as f32 * frac_vis).round() as i32, sc(18.0, scale), list_h);
         let max_scroll = pane.entries.len().saturating_sub(visible_rows).max(1) as f32;
         let scroll_frac = (pane.scroll_row as f32 / max_scroll).clamp(0.0, 1.0);
         let thumb_y = list_y + ((list_h - thumb_h) as f32 * scroll_frac).round() as i32;
@@ -1481,24 +1483,45 @@ fn render_pane(
             let er = Rect::new(ex, ry, ew, pl.row_h);
             surf.fill_rect(er.x, er.y, er.w, er.h, pal.input_bg);
             surf.stroke_rect(er.x, er.y, er.w, er.h, 1, pal.cursor_border);
-            if ren.sel_all && !ren.text.is_empty() {
-                let tw = text
-                    .measure_width(&ren.text, lpx, scale, panel_role)
-                    .min(er.w - 6);
-                surf.fill_rect(er.x + 3, er.y + 2, tw, er.h - 4, pal.highlight);
+            let tx = er.x + 3;
+            let tmax = er.w - 6;
+            let sel_chars = ren.selection().map(|(_, b)| b).unwrap_or(0);
+            let sel_text: String = ren.text.chars().take(sel_chars).collect();
+            let rest: String = ren.text.chars().skip(sel_chars).collect();
+            let sel_w = if sel_chars > 0 {
+                text.measure_width(&sel_text, lpx, scale, panel_role).min(tmax)
+            } else {
+                0
+            };
+            if sel_w > 0 {
+                surf.fill_rect(tx, er.y + 2, sel_w, er.h - 4, pal.highlight);
+                draw_text_clipped(
+                    surf,
+                    text,
+                    &sel_text,
+                    tx,
+                    er.y + er.h / 2,
+                    tmax,
+                    lpx,
+                    scale,
+                    panel_role,
+                    pal.highlighted_text,
+                );
             }
-            draw_text_clipped(
-                surf,
-                text,
-                &ren.text,
-                er.x + 3,
-                er.y + er.h / 2,
-                er.w - 6,
-                lpx,
-                scale,
-                panel_role,
-                if ren.sel_all { pal.highlighted_text } else { pal.text },
-            );
+            if !rest.is_empty() && sel_w < tmax {
+                draw_text_clipped(
+                    surf,
+                    text,
+                    &rest,
+                    tx + sel_w,
+                    er.y + er.h / 2,
+                    tmax - sel_w,
+                    lpx,
+                    scale,
+                    panel_role,
+                    pal.text,
+                );
+            }
             if !ren.sel_all {
                 let pref: String = ren.text.chars().take(ren.cursor).collect();
                 let cx = er.x + 3 + text.measure_width(&pref, lpx, scale, panel_role);

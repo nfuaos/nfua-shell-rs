@@ -96,7 +96,6 @@ pub fn short_label(code: &str) -> String {
     match code.trim().to_ascii_lowercase().as_str() {
         "us" | "gb" => "EN".into(),
         "ua" => "UA".into(),
-        "ru" => "RU".into(),
         "de" => "DE".into(),
         "fr" => "FR".into(),
         "es" => "ES".into(),
@@ -234,6 +233,15 @@ impl KbdWatcher {
             }
         }
         self.group != prev_g || self.caps != prev_c
+    }
+
+    /// Re-read the configured layout list (after a keymap change such as a new `setxkbmap`
+    /// while the dialog is open) and the current group. Returns `true` if anything changed.
+    pub fn reload_layouts(&mut self, conn: &RustConnection, root: u32) -> bool {
+        let fresh = query_layouts_x11(conn, root);
+        let changed = fresh != self.layouts;
+        self.layouts = fresh;
+        self.refresh() || changed
     }
 
     pub fn set_caps_override(&mut self, on: bool) {

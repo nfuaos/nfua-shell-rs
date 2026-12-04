@@ -32,6 +32,7 @@ use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem};
 use nfua_common_rs::dialogs::{self, AboutInfo};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{InstanceLock, LineServer};
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME,
@@ -65,6 +66,7 @@ use crate::icons::{
     draw_spinner_icon, fill_rounded_rect, fill_rounded_rect_clipped, stroke_rounded_rect,
     stroke_rounded_rect_clipped, AppIcons, SidebarIconKind,
 };
+use nfua_common_rs::xkb::{self, keysym_to_char, CoreKeymap};
 use crate::launch;
 use crate::resolve_setup;
 use crate::rollback::{self, AptHistoryEntry, RollbackSet};
@@ -73,6 +75,8 @@ const DEFAULT_W: i32 = 1040;
 const DEFAULT_H: i32 = 650;
 const MIN_W: i32 = 760;
 const MIN_H: i32 = 480;
+/// The official Epic Games Launcher package (post-install fix + uninstall undo).
+const EPIC_PKG: &str = autofix::EPIC_PKG;
 const SIDEBAR_W: i32 = 196;
 const SCROLLBAR_W_LPX: i32 = 14;
 const PATCH_NOTES_URL: &str = "https://nfuaos.org/patches";
@@ -276,6 +280,50 @@ impl SourceFilter {
             Self::Archive => it.via == "archive" || it.source == "Archive",
             Self::Flathub => it.via == "flathub" || it.source == "Flathub",
         }
+    }
+
+    /// Plain archive packages found by a full (Enter) search are "Archive" items, so they only
+    /// belong under All and Archive.
+    fn shows_archive_packages(self) -> bool {
+        matches!(self, Self::All | Self::Archive)
+    }
+
+    fn label(self) -> &'static str {
+        Self::ALL_VARIANTS
+            .iter()
+            .find(|(f, _)| *f == self)
+            .map(|(_, l)| *l)
+            .unwrap_or("")
+    }
+}
+
+/// `"1 app"` / `"2 apps"`.
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Footer text for an active search. Counts only what the current source filter shows, and
+/// says how many hits the filter hides (the footer used to count hidden rows too, e.g.
+/// "2 results" above a single visible row).
+fn search_status_text(q: &str, full: bool, shown: usize, hidden: usize, filter: SourceFilter) -> String {
+    let hidden_note = if hidden > 0 {
+        format!(" ({} hidden by the {} filter)", plural(hidden, "more", "more"), filter.label())
+    } else {
+        String::new()
+    };
+    if full {
+        if shown == 0 && hidden == 0 {
+            format!("Nothing found for \u{201c}{q}\u{201d}.")
+        } else {
+            format!("{} for \u{201c}{q}\u{201d}{hidden_note}.", plural(shown, "result", "results"))
+        }
+    } else if shown == 0 && hidden == 0 {
+        format!("No curated apps for \u{201c}{q}\u{201d} — press Enter to search archive packages.")
+    } else {
+        format!(
+            "{} matching \u{201c}{q}\u{201d}{hidden_note} — press Enter to also search archive packages.",
+            plural(shown, "app", "apps")
+        )
     }
 }
 
@@ -1199,6 +1247,8 @@ pub(crate) struct AppState {
     pub(crate) search_active: bool,
     pub(crate) search_keys: Vec<String>,
     search_apt_rows: Vec<(String, String, Option<String>)>,
+    /// The active search came from Enter / the Search button (curated + archive packages).
+    search_full: bool,
     selected_key: Option<String>,
     selected_extra: usize,
     scroll_y: i32,
@@ -1321,6 +1371,7 @@ impl AppState {
             search_active: false,
             search_keys: Vec::new(),
             search_apt_rows: Vec::new(),
+            search_full: false,
             selected_key,
             selected_extra: 0,
             scroll_y: 0,
@@ -1562,17 +1613,39 @@ impl AppState {
             return;
         }
         self.search_active = true;
+        self.search_full = false;
         self.search_keys = self.catalog.search_items(&q);
         self.search_apt_rows.clear();
-        let n = self.search_keys.len();
-        if n == 0 {
-            self.status_note = format!("No curated apps for \u{201c}{q}\u{201d} — press Enter to search archive packages.");
+        self.refresh_search_status();
+    }
+
+    /// Curated search hits the current source filter lets through.
+    fn visible_search_keys(&self) -> Vec<String> {
+        self.search_keys
+            .iter()
+            .filter(|k| self.catalog.get(k).is_some_and(|it| self.source_filter.matches(it)))
+            .cloned()
+            .collect()
+    }
+
+    /// Archive package rows shown under the current source filter (capped like the renderers).
+    fn visible_apt_row_count(&self) -> usize {
+        if self.search_active && self.source_filter.shows_archive_packages() {
+            self.search_apt_rows.len().min(30)
         } else {
-            self.status_note = format!(
-                "{n} app{} matching \u{201c}{q}\u{201d} — press Enter to also search archive packages.",
-                if n == 1 { "" } else { "s" }
-            );
+            0
         }
+    }
+
+    /// Re-count the active search after a new query or a source filter change.
+    fn refresh_search_status(&mut self) {
+        if !self.search_active {
+            return;
+        }
+        let q = self.search_text.trim().to_string();
+        let total = self.search_keys.len() + self.search_apt_rows.len().min(30);
+        let shown = self.visible_search_keys().len() + self.visible_apt_row_count();
+        self.status_note = search_status_text(&q, self.search_full, shown, total - shown, self.source_filter);
     }
 
     fn run_search(&mut self) {
@@ -1586,17 +1659,10 @@ impl AppState {
             return;
         }
         self.search_active = true;
+        self.search_full = true;
         self.search_keys = self.catalog.search_items(&q);
         self.search_apt_rows = dpkg::search_apt_packages(&q, &self.inst, 40);
-        let total = self.search_keys.len() + self.search_apt_rows.len();
-        if total == 0 {
-            self.status_note = format!("Nothing found for \u{201c}{q}\u{201d}.");
-        } else {
-            self.status_note = format!(
-                "{total} result{} for \u{201c}{q}\u{201d}.",
-                if total == 1 { "" } else { "s" }
-            );
-        }
+        self.refresh_search_status();
     }
 
     fn ensure_updates_loaded(&mut self) {
@@ -1737,6 +1803,25 @@ impl AppState {
                 } => {
                     if job_id != self.active_job_id {
                         continue;
+                    }
+                    let epic_change = autofix::epic_transition(
+                        self.inst.contains_key(EPIC_PKG),
+                        inst.contains_key(EPIC_PKG),
+                    );
+                    if ok && !aptplan::is_automation_session() {
+                        // Every route (single app, multi-select, bundles) gets the same Epic step;
+                        // the single-app route runs it in its own follow-up right after this.
+                        let own_followup =
+                            matches!(self.pending_after_job, Some(PendingFollowup::ConfigureAndLaunchEpic));
+                        match epic_change {
+                            autofix::EpicTransition::Installed if !own_followup => {
+                                let _ = autofix::epic_post_install_live(&paths::home_dir());
+                            }
+                            autofix::EpicTransition::Removed => {
+                                let _ = autofix::remove_epic_nvidia_override(&paths::home_dir());
+                            }
+                            _ => {}
+                        }
                     }
                     self.inst = inst;
                     self.catalog = catalog;
@@ -2504,13 +2589,7 @@ impl AppState {
             }
             PendingFollowup::ConfigureAndLaunchEpic => {
                 let gpu_note = if !aptplan::is_automation_session() {
-                    match autofix::configure_epic_gpu_rendering(
-                        &paths::home_dir(),
-                        autofix::has_hardware_gpu(),
-                    ) {
-                        Ok(true) => " (GPU rendering enabled)",
-                        _ => "",
-                    }
+                    autofix::epic_post_install_live(&paths::home_dir()).note()
                 } else {
                     ""
                 };
@@ -2518,7 +2597,7 @@ impl AppState {
                     .catalog
                     .items
                     .iter()
-                    .find(|it| it.pkg_id == "epic-games-launcher" && it.installed)
+                    .find(|it| it.pkg_id == EPIC_PKG && it.installed)
                     .cloned()
                 {
                     self.selected_key = Some(epic_item.key.clone());
@@ -3240,7 +3319,7 @@ impl AppState {
                     } else {
                         format!(" ({} older build(s) kept)", r.kept_older.len())
                     };
-                    let text = format!("Installed {} into {}{}", r.name, r.compat_dirs[0].display(), kept_note);
+                    let text = format!("Installed {} into {}{}", r.name, r.compat_dirs.first().map(|d| display_path(d)).unwrap_or_else(|| "Steam".to_string()), kept_note);
                     ge_path = Some(r.path);
                     Ok(text)
                 })
@@ -4070,7 +4149,7 @@ impl AppState {
                         format!(
                             "Installed {} into {} and added to launcher.",
                             res.name,
-                            res.file.display()
+                            display_path(&res.file)
                         ),
                     )
                 }
@@ -4253,7 +4332,7 @@ impl AppState {
                 kind: ModalKind::PathPrompt {
                     kind,
                     text,
-                    error: Some(format!("File not found: {}", expanded.display())),
+                    error: Some(format!("File not found: {}", display_path(&expanded))),
                 },
             });
             return;
@@ -4272,12 +4351,12 @@ impl AppState {
             self.status_note = format!("External link (read-only): {url}");
             return;
         }
-        let _ = Command::new("xdg-open")
+        spawn_reaped(Command::new("xdg-open")
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            );
         self.status_note = format!("Opened {url} in your browser.");
     }
 
@@ -4308,7 +4387,7 @@ impl AppState {
             self.launching_apps.insert(item.key.clone(), (Instant::now(), hold));
             if item.pkg_id == steam::PACKAGES[0] {
                 self.status_note = "Steam is unpacking & starting in the background — first launch takes ~15–30 s, all good!".to_string();
-                let _ = Command::new("notify-send")
+                spawn_reaped(Command::new("notify-send")
                     .args([
                         "-a", "App Installer",
                         "-i", "steam",
@@ -4318,10 +4397,10 @@ impl AppState {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .spawn();
+                    );
             } else if item.pkg_id == "epic-games-launcher" {
                 self.status_note = "Starting Epic Games Store in the background — window will appear shortly...".to_string();
-                let _ = Command::new("notify-send")
+                spawn_reaped(Command::new("notify-send")
                     .args([
                         "-a", "App Installer",
                         "-i", "EpicGamesLauncher",
@@ -4331,7 +4410,7 @@ impl AppState {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .spawn();
+                    );
             } else {
                 self.status_note = launch::note(&item.title, &res);
             }
@@ -4364,6 +4443,44 @@ impl AppState {
     }
 }
 
+/// Show a path with the home folder as `~`, so window text (and every screenshot of it) never
+/// carries the account name. Paths outside the home folder are shown unchanged.
+pub(crate) fn display_path(p: &Path) -> String {
+    display_path_with_home(p, &paths::home_dir())
+}
+
+fn display_path_with_home(p: &Path, home: &Path) -> String {
+    if home.as_os_str().is_empty() || home == Path::new("/") {
+        return p.display().to_string();
+    }
+    match p.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => p.display().to_string(),
+    }
+}
+
+/// Start a fire-and-forget helper (`xdg-open`, `notify-send`) and collect its exit status on a
+/// short-lived thread, so no zombie stays behind while the window is open.
+fn spawn_reaped(cmd: &mut Command) -> bool {
+    match cmd.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Printable character for a key press under its modifier / XKB group `state`, or `None` for
+/// function keys. Unlike the old ASCII-only check this accepts Ukrainian (and any Unicode) text.
+/// `level3_mask` is the live AltGr modifier (see [`xkb::level3_mask`]).
+fn typed_char(tkeys: &CoreKeymap, level3_mask: u16, keycode: u8, state: u16) -> Option<char> {
+    keysym_to_char(tkeys.lookup_with_level3(keycode, state, level3_mask))
+}
+
 /// Word-wrap text into lines that fit inside `max_w` physical pixels.
 fn wrap_lines(
     text: &mut TextEngine,
@@ -4393,14 +4510,25 @@ fn wrap_lines(
                 format!("{cur} {word}")
             };
             let w = text.measure_width(&cand, lpx, scale, role);
-            if w <= max_w || cur.is_empty() {
+            if w <= max_w {
                 cur = cand;
-            } else {
-                out.push(cur);
+                continue;
+            }
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
                 if out.len() >= max_lines {
                     return out;
                 }
-                cur = word.to_string();
+            }
+            // A single token wider than the line (URL, host name, path) is broken into pieces
+            // instead of running past the edge, where it used to be clipped silently.
+            let mut pieces = break_long_word(word, max_w, |t| text.measure_width(t, lpx, scale, role));
+            cur = pieces.pop().unwrap_or_default();
+            for piece in pieces {
+                out.push(piece);
+                if out.len() >= max_lines {
+                    return out;
+                }
             }
         }
         if !cur.is_empty() && out.len() < max_lines {
@@ -4409,6 +4537,38 @@ fn wrap_lines(
         if out.len() >= max_lines {
             break;
         }
+    }
+    out
+}
+
+/// Split one over-wide token into pieces that each fit `max_w` (as measured by `measure`).
+/// Prefers to break right after a `.`, `/`, `-`, `_` or `?` when one falls in the second half of
+/// a piece, so host names and paths stay readable; otherwise breaks at the last fitting char.
+fn break_long_word(word: &str, max_w: i32, mut measure: impl FnMut(&str) -> i32) -> Vec<String> {
+    let chars: Vec<char> = word.chars().collect();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let rest: String = chars[start..].iter().collect();
+        if measure(&rest) <= max_w {
+            out.push(rest);
+            break;
+        }
+        // Longest prefix that fits (always at least one char, so the loop advances).
+        let mut end = start + 1;
+        while end < chars.len() {
+            let cand: String = chars[start..=end].iter().collect();
+            if measure(&cand) > max_w {
+                break;
+            }
+            end += 1;
+        }
+        let min_break = start + (end - start) / 2;
+        if let Some(pos) = (min_break..end).rev().find(|&i| matches!(chars[i], '.' | '/' | '-' | '_' | '?')) {
+            end = pos + 1;
+        }
+        out.push(chars[start..end].iter().collect());
+        start = end;
     }
     out
 }
@@ -6619,14 +6779,14 @@ fn render_browse_page(
             .map(|(_, l)| *l)
             .unwrap_or("Apps");
         if st.source_filter == SourceFilter::All {
-            format!("{shown} apps in {cname}.")
+            format!("{} in {cname}.", plural(shown, "app", "apps"))
         } else {
             let sname = SourceFilter::ALL_VARIANTS
                 .iter()
                 .find(|(f, _)| *f == st.source_filter)
                 .map(|(_, l)| *l)
                 .unwrap_or("");
-            format!("{shown} {sname} apps in {cname}.")
+            format!("{} in {cname}.", plural(shown, &format!("{sname} app"), &format!("{sname} apps")))
         }
     };
     let (sta, std_d, _) = text.line_metrics(pt(8.5), scale, FontRole::UiRegular);
@@ -6704,13 +6864,15 @@ fn render_browse_cards(
 
     let mut cur_y = 0i32;
 
-    if sections.is_empty() && (!st.search_active || st.search_apt_rows.is_empty()) {
+    if sections.is_empty() && st.visible_apt_row_count() == 0 {
         let empty_h = s(128);
         let ey = vp_y + s(24);
         if ey + empty_h <= vp_bot {
             fill_rounded_rect(surf, area_x, ey, area_w, empty_h, s(10), pal.card);
             stroke_rounded_rect(surf, area_x, ey, area_w, empty_h, s(10), s(1).max(1), pal.card_border);
-            let msg = if st.search_active {
+            let msg = if st.search_active && st.search_full {
+                "Nothing found under this source filter. Pick All sources or reset filters."
+            } else if st.search_active {
                 "No matching apps found. Press Enter to search archive packages or clear filters."
             } else {
                 "No apps match the current category and source filter."
@@ -7096,7 +7258,7 @@ fn render_browse_cards(
             }
             cur_y += s(6);
         }
-        if !st.search_apt_rows.is_empty() {
+        if st.visible_apt_row_count() > 0 {
             let draw_y = vp_y + cur_y - st.scroll_y;
             if draw_y >= vp_y && draw_y + hh <= vp_bot {
                 surf.draw_text(
@@ -7104,7 +7266,7 @@ fn render_browse_cards(
                     area_x + s(2),
                     draw_y + ha,
                     area_x + area_w,
-                    &format!("Archive packages ({})", st.search_apt_rows.len()),
+                    &format!("Archive packages ({})", st.visible_apt_row_count()),
                     pt(10.0),
                     scale,
                     FontRole::UiBold,
@@ -7279,11 +7441,7 @@ fn render_browse_table(
         .filter(|k| st.catalog.get(k).is_some_and(|it| st.source_filter.matches(it)))
         .collect();
 
-    let apt_rows_count = if st.search_active {
-        st.search_apt_rows.len().min(30)
-    } else {
-        0
-    };
+    let apt_rows_count = st.visible_apt_row_count();
 
     let row_h = s(36);
     let body_top = y + hdr_h + s(1);
@@ -7450,8 +7608,8 @@ fn render_browse_table(
     }
 
     // Archive APT package rows when full search is active
-    if st.search_active {
-        for (a_idx, (pkg, summ, iver)) in st.search_apt_rows.iter().take(30).enumerate() {
+    if apt_rows_count > 0 {
+        for (a_idx, (pkg, summ, iver)) in st.search_apt_rows.iter().take(apt_rows_count).enumerate() {
             let row_idx = keys.len() + a_idx;
             if ry >= body_top && ry + row_h <= body_bot {
                 let hov = st.is_hovered(inner_x, ry, row_w, row_h);
@@ -8759,7 +8917,7 @@ fn render_sources_page(
             surf.draw_text(text, htx, tile_y + (tile_sz + ha - hd) / 2 - s(6), mx + card_w - s(120), "AppImages", pt(11.0), scale, FontRole::UiBold, pal.text);
             let ai_sub = elide_text(
                 text,
-                &format!("Stored in {} with menu entries (unsandboxed).", dpkg::appimages_folder().display()),
+                &format!("Stored in {} with menu entries (unsandboxed).", display_path(&dpkg::appimages_folder())),
                 pt(8.4),
                 scale,
                 FontRole::UiRegular,
@@ -8815,7 +8973,7 @@ fn render_sources_page(
                         let nvis = elide_text(text, &a.name, pt(8.8), scale, FontRole::UiBold, s(134));
                         surf.draw_text(text, tbl_x + s(32), rb, tbl_x + s(170), &nvis, pt(8.8), scale, FontRole::UiBold, pal.text);
                         surf.draw_text(text, tbl_x + s(176), rb, tbl_x + s(264), &a.version, pt(8.6), scale, FontRole::UiRegular, pal.text_dim);
-                        let fvis = elide_text(text, &a.file, pt(8.6), scale, FontRole::UiRegular, (tbl_w - s(282)).max(s(40)));
+                        let fvis = elide_text(text, &display_path(Path::new(&a.file)), pt(8.6), scale, FontRole::UiRegular, (tbl_w - s(282)).max(s(40)));
                         surf.draw_text(text, tbl_x + s(270), rb, tbl_x + tbl_w - s(10), &fvis, pt(8.6), scale, FontRole::UiRegular, pal.text_dim);
                         hits.push(HitRect {
                             x: tbl_x + s(2),
@@ -9174,6 +9332,24 @@ fn apply_shot_demo_modal(st: &mut AppState, kind: &str) {
     }
 }
 
+/// Theme signature poll interval when inotify is unavailable.
+const THEME_FALLBACK_POLL: Duration = Duration::from_millis(400);
+
+/// `poll(2)` timeout of the main loop: 16 ms (~60 Hz) only while a progress bar or launch
+/// spinner animates, a short tick while IPC clients are connected (the line server expires idle
+/// clients by time), the theme fallback poll without inotify, otherwise sleep until an fd fires.
+pub(crate) fn idle_poll_timeout_ms(animating: bool, no_inotify: bool, ipc_clients: bool) -> libc::c_int {
+    if animating {
+        16
+    } else if ipc_clients {
+        100
+    } else if no_inotify {
+        THEME_FALLBACK_POLL.as_millis() as libc::c_int
+    } else {
+        -1
+    }
+}
+
 /// Run the native X11 App Installer window with full toolkit integration.
 pub fn run_ui(opts: LaunchOpts) -> i32 {
     let t0 = Instant::now();
@@ -9218,14 +9394,22 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
         }
     }
 
-    let pkeys = PhysicalKeys::from_connection(&conn);
+    let mut pkeys = PhysicalKeys::from_connection(&conn);
+    // XKB-aware connection: the active layout group arrives in the KeyPress state, so typed
+    // text follows the US / Ukrainian layout switch.
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
+    let mut tkeys = CoreKeymap::from_connection(&conn);
+    let mut l3_mask = xkb::level3_mask(&conn, &tkeys);
     let mut theme_cache = ThemeCache::new();
     let snap = theme_cache.snapshot().clone();
     let mut dark = snap.apps_mode != ThemeMode::Light;
     let mut accent = theme::hex_to_rgb(&snap.accent).unwrap_or((0, 120, 215));
     let mut pal = Palette::from_theme(dark, accent);
 
-    let mut text = TextEngine::new(None).expect("TextEngine");
+    let Some(mut text) = TextEngine::new(None) else {
+        eprintln!("nfua-install-rs: no usable UI font found");
+        return 1;
+    };
     text.set_mode(match snap.font_smoothing {
         FontSmoothing::Off => TextMode::HardPixel,
         FontSmoothing::On => TextMode::Smooth,
@@ -9330,6 +9514,12 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
     let mut running = true;
     let mut last_theme_check = Instant::now();
     let mut last_anim_paint = Instant::now();
+    // inotify on theme.json / fonts.json: zero idle wakeups. Without inotify the old 400 ms
+    // signature poll stays as the fallback.
+    let mut theme_watcher = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+    let mut theme_dirty = false;
+    // An event pulled off the queue by the pre-sleep check, handled on the next pass.
+    let mut pending_ev: Option<Event> = None;
 
     while running && !STOP.load(Ordering::SeqCst) {
         let mut need_redraw = false;
@@ -9344,8 +9534,13 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
             need_redraw = true;
         }
 
-        // Live theme.json / fonts.json reload
-        if last_theme_check.elapsed() >= Duration::from_millis(400) {
+        // Live theme.json / fonts.json reload (inotify, or every 400 ms without it)
+        let theme_due = if theme_watcher.is_some() {
+            std::mem::take(&mut theme_dirty)
+        } else {
+            last_theme_check.elapsed() >= THEME_FALLBACK_POLL
+        };
+        if theme_due {
             last_theme_check = Instant::now();
             if theme_cache.refresh() {
                 let ns = theme_cache.snapshot().clone();
@@ -9428,8 +9623,35 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
         }
 
         // Drain X11 events
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let next = match pending_ev.take() {
+                Some(ev) => Ok(Some(ev)),
+                None => conn.poll_for_event(),
+            };
+            let ev = match next {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(e) => {
+                    // The X server went away: quit instead of spinning on a hung-up socket.
+                    eprintln!("nfua-install-rs: X11 connection lost: {e}");
+                    running = false;
+                    break;
+                }
+            };
             match ev {
+                Event::MappingNotify(m) if m.request != x11rb::protocol::xproto::Mapping::POINTER => {
+                    // Layout reconfigured (setxkbmap, new keyboard): re-read both key tables.
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    tkeys = CoreKeymap::from_connection(&conn);
+                    l3_mask = xkb::level3_mask(&conn, &tkeys);
+                }
+                Event::Unknown(ref raw)
+                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
+                {
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    tkeys = CoreKeymap::from_connection(&conn);
+                    l3_mask = xkb::level3_mask(&conn, &tkeys);
+                }
                 Event::Expose(ex) if ex.count == 0 => {
                     need_redraw = true;
                 }
@@ -9610,7 +9832,7 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                             }
                         } else {
                             items.push(MenuItem::action("refresh_view", "Reload catalog").with_shortcut("F5"));
-                            items.push(MenuItem::action("toggle_view", "Toggle Cards / Table"));
+                            items.push(MenuItem::action("toggle_view", "Toggle Cards / List"));
                             items.push(MenuItem::Separator);
                             items.push(MenuItem::action("about", "About App Installer").with_shortcut("F1"));
                         }
@@ -9772,6 +9994,7 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                             HitAction::SourceFilter(sf) => {
                                 st.source_filter = sf;
                                 st.scroll_y = 0;
+                                st.refresh_search_status();
                             }
                             HitAction::Category(cid) => {
                                 st.active_cat = cid.to_string();
@@ -10096,9 +10319,9 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                 }
                 Event::KeyPress(kp) => {
                     let ctrl = kp.state.contains(KeyButMask::CONTROL);
-                    let shift = kp.state.contains(KeyButMask::SHIFT);
-                    let ks = pkeys.shifted_keysym(kp.detail, shift);
                     let base_ks = pkeys.group0_keysym(kp.detail);
+                    // Layout-aware printable character (US, Ukrainian, Caps Lock, AltGr).
+                    let typed = typed_char(&tkeys, l3_mask, kp.detail, u16::from(kp.state));
 
                     if st.modal.is_some() {
                         if matches!(
@@ -10141,13 +10364,16 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                                         need_redraw = true;
                                     }
                                 }
-                                _ if !ctrl && (0x20..=0x7e).contains(&ks) => {
-                                    if let Some(ModalState {
-                                        kind: ModalKind::PathPrompt { text, error, .. },
-                                        ..
-                                    }) = &mut st.modal
+                                _ if !ctrl && typed.is_some() => {
+                                    if let (
+                                        Some(ch),
+                                        Some(ModalState {
+                                            kind: ModalKind::PathPrompt { text, error, .. },
+                                            ..
+                                        }),
+                                    ) = (typed, &mut st.modal)
                                     {
-                                        text.push(ks as u8 as char);
+                                        text.push(ch);
                                         *error = None;
                                         need_redraw = true;
                                     }
@@ -10307,9 +10533,9 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                         }
                         XK_LEFT | XK_RIGHT => {}
                         _ => {
-                            if st.page == PageId::Browse && (0x20..=0x7e).contains(&ks) {
+                            if let (PageId::Browse, Some(ch)) = (st.page, typed) {
                                 st.search_focused = true;
-                                st.search_text.push(ks as u8 as char);
+                                st.search_text.push(ch);
                                 st.run_live_filter();
                                 need_redraw = true;
                             }
@@ -10326,32 +10552,42 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
             let _ = conn.flush();
         }
 
-        // Poll X11 fd + background wake pipe + optional IPC socket
-        // Use 16ms (~60Hz) when animating progress modal, 40ms when idle for near-0% CPU.
-        let mut pfds = [
-            libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
-            libc::pollfd {
-                fd: ipc_server.as_ref().map(|s| s.listener_fd()).unwrap_or(-1),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let mut nfds = 1;
+        // Sleep until something happens: X11 events, the background wake pipe, the theme
+        // inotify fd, or the IPC listener / clients. The only timed wakeups left are the progress
+        // animation (16 ms) and, without inotify, the theme fallback poll: idle CPU stays at 0.
+        let mut pfds: Vec<libc::pollfd> = vec![libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 }];
         if wake_fd >= 0 {
-            nfds = 2;
+            pfds.push(libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 });
         }
-        if pfds[2].fd >= 0 {
-            if nfds == 1 {
-                pfds[1] = pfds[2];
-                nfds = 2;
-            } else {
-                nfds = 3;
+        let watch_idx = theme_watcher.as_ref().map(|w| {
+            pfds.push(libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            pfds.len() - 1
+        });
+        let mut ipc_clients = false;
+        if let Some(ref srv) = ipc_server {
+            pfds.push(libc::pollfd { fd: srv.listener_fd(), events: libc::POLLIN, revents: 0 });
+            for cfd in srv.client_fds() {
+                ipc_clients = true;
+                pfds.push(libc::pollfd { fd: cfd, events: libc::POLLIN, revents: 0 });
             }
         }
-        let timeout_ms = if st.is_progress_animating() { 16 } else { 40 };
-        unsafe {
-            libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms);
+        // X11 events already read into x11rb's queue never make the socket readable again.
+        let timeout_ms = if !running {
+            0
+        } else if let Ok(Some(ev)) = conn.poll_for_event() {
+            pending_ev = Some(ev);
+            0
+        } else {
+            idle_poll_timeout_ms(st.is_progress_animating(), theme_watcher.is_none(), ipc_clients)
+        };
+        // SAFETY: `pfds` is a live array of `pfds.len()` initialised pollfd entries.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if rc > 0 {
+            if let (Some(i), Some(w)) = (watch_idx, theme_watcher.as_mut()) {
+                if pfds[i].revents != 0 && !w.drain_changes().is_empty() {
+                    theme_dirty = true;
+                }
+            }
         }
     }
 
@@ -10420,6 +10656,158 @@ mod tests {
     use super::*;
     use crate::aptplan::PlanEntry;
 
+    // ---- Batch-2 manual-QA regressions -------------------------------------------------
+
+    /// Two keycodes (min 10), 4 columns: [us lower, us upper, ua lower, ua upper], like `us,ua`.
+    fn us_ua_keymap() -> CoreKeymap {
+        CoreKeymap::from_parts(
+            10,
+            4,
+            vec![
+                0x0061, 0x0041, 0x06c6, 0x06e6, // a A ф Ф
+                0x0020, 0x0020, 0x0020, 0x0020, // space
+            ],
+        )
+    }
+
+    #[test]
+    fn qa_ukrainian_letters_reach_the_search_box() {
+        // Before: only ASCII keysyms 0x20..=0x7e were accepted, so the Ukrainian layout typed
+        // nothing at all into the search box or the path prompt.
+        let km = us_ua_keymap();
+        let ua = 1u16 << 13;
+        assert_eq!(typed_char(&km, xkb::DEFAULT_LEVEL3_MASK, 10, 0), Some('a'));
+        assert_eq!(typed_char(&km, xkb::DEFAULT_LEVEL3_MASK, 10, 1), Some('A'));
+        assert_eq!(typed_char(&km, xkb::DEFAULT_LEVEL3_MASK, 10, ua), Some('ф'));
+        assert_eq!(typed_char(&km, xkb::DEFAULT_LEVEL3_MASK, 10, ua | 1), Some('Ф'));
+        assert_eq!(typed_char(&km, xkb::DEFAULT_LEVEL3_MASK, 10, ua | 2), Some('Ф'), "Caps Lock");
+        assert_eq!(typed_char(&km, xkb::DEFAULT_LEVEL3_MASK, 11, ua), Some(' '));
+        // Single Ukrainian layout with Unicode keysyms (ґ, ї) as some keymaps ship them.
+        let single = CoreKeymap::from_parts(10, 2, vec![0x0100_0491, 0x0100_0490, 0x06a7, 0x06b7]);
+        assert_eq!(typed_char(&single, xkb::DEFAULT_LEVEL3_MASK, 10, 0), Some('ґ'));
+        assert_eq!(typed_char(&single, xkb::DEFAULT_LEVEL3_MASK, 10, 1), Some('Ґ'));
+        assert_eq!(typed_char(&single, xkb::DEFAULT_LEVEL3_MASK, 11, 0), Some('ї'));
+        assert_eq!(typed_char(&single, xkb::DEFAULT_LEVEL3_MASK, 11, 1), Some('Ї'));
+        // Function keys never become text.
+        let fkeys = CoreKeymap::from_parts(10, 1, vec![0xff0d, 0xff08, 0xff1b]);
+        for kc in 10..13 {
+            assert_eq!(typed_char(&fkeys, xkb::DEFAULT_LEVEL3_MASK, kc, 0), None);
+        }
+        // Backspace removes a whole Cyrillic char, not a byte.
+        let mut q = String::from("Відео");
+        q.pop();
+        assert_eq!(q, "Віде");
+    }
+
+    #[test]
+    fn qa_long_tokens_wrap_instead_of_being_clipped() {
+        // 10 px per char, 200 px line = 20 chars.
+        let measure = |t: &str| t.chars().count() as i32 * 10;
+        let host = "launcher-public-service-prod06.ol.example.com";
+        let parts = break_long_word(host, 200, measure);
+        assert!(parts.len() >= 3, "{parts:?}");
+        assert_eq!(parts.concat(), host, "no character may be lost");
+        for p in &parts {
+            assert!(measure(p) <= 200, "{p:?} overflows");
+        }
+        // Breaks after a separator in the second half of a piece when one is there.
+        assert!(parts[0].ends_with('-') || parts[0].ends_with('.'), "{parts:?}");
+        // No separators at all: hard break by width, still lossless.
+        let blob = "x".repeat(55);
+        let parts = break_long_word(&blob, 200, measure);
+        assert_eq!(parts.iter().map(String::len).collect::<Vec<_>>(), vec![20, 20, 15]);
+        // Narrower than one char: one char per piece, the loop still ends.
+        let parts = break_long_word("abc", 5, measure);
+        assert_eq!(parts, vec!["a", "b", "c"]);
+        // Fits already: untouched.
+        assert_eq!(break_long_word("short", 200, measure), vec!["short"]);
+    }
+
+    #[test]
+    fn qa_search_footer_counts_only_rows_the_source_filter_shows() {
+        // Before: Flathub filter + Enter search for "lutris" showed 1 row under "2 results".
+        assert_eq!(
+            search_status_text("lutris", true, 1, 1, SourceFilter::Flathub),
+            "1 result for \u{201c}lutris\u{201d} (1 more hidden by the Flathub filter)."
+        );
+        assert_eq!(
+            search_status_text("lutris", true, 2, 0, SourceFilter::All),
+            "2 results for \u{201c}lutris\u{201d}."
+        );
+        assert_eq!(
+            search_status_text("zzz", true, 0, 0, SourceFilter::All),
+            "Nothing found for \u{201c}zzz\u{201d}."
+        );
+        assert!(search_status_text("obs", false, 1, 0, SourceFilter::All).starts_with("1 app matching"));
+        assert!(search_status_text("obs", false, 0, 1, SourceFilter::Official)
+            .starts_with("0 apps matching \u{201c}obs\u{201d} (1 more hidden by the Official filter)"));
+        // Archive packages from a full search only belong under All / Archive.
+        assert!(SourceFilter::All.shows_archive_packages());
+        assert!(SourceFilter::Archive.shows_archive_packages());
+        assert!(!SourceFilter::Official.shows_archive_packages());
+        assert!(!SourceFilter::Flathub.shows_archive_packages());
+        assert_eq!(plural(1, "app", "apps"), "1 app");
+        assert_eq!(plural(0, "app", "apps"), "0 apps");
+    }
+
+    #[test]
+    fn qa_search_state_respects_the_source_filter() {
+        let opts = LaunchOpts {
+            page: PageId::Browse,
+            initial_category: None,
+            initial_entry: None,
+            initial_package: None,
+            initial_search: None,
+            initial_select: Vec::new(),
+            initial_file: None,
+            install_ge_proton: false,
+            shot: None,
+            shot_demo: None,
+            standalone: true,
+            cfg_path: std::env::temp_dir().join("nfua-install-qa-filter-cfg.json"),
+            sock_path: std::env::temp_dir().join("nfua-install-qa-filter.sock"),
+            keys: crate::build_key_table(),
+        };
+        let mut st = AppState::new(&opts, 2.0);
+        st.search_text = "lutris".to_string();
+        st.run_live_filter();
+        st.search_full = true;
+        st.search_apt_rows = vec![("lutris".into(), "game manager".into(), None)];
+        st.refresh_search_status();
+        let all_shown = st.visible_search_keys().len() + st.visible_apt_row_count();
+        assert!(all_shown >= 2, "curated Lutris + archive row: {all_shown}");
+        assert!(!st.status_note.contains("hidden"), "{}", st.status_note);
+
+        st.source_filter = SourceFilter::Flathub;
+        st.refresh_search_status();
+        assert_eq!(st.visible_apt_row_count(), 0);
+        for k in st.visible_search_keys() {
+            assert!(st.catalog.get(&k).is_some_and(|it| SourceFilter::Flathub.matches(it)), "{k}");
+        }
+        assert!(st.status_note.contains("hidden by the Flathub filter"), "{}", st.status_note);
+        // Host catalogs differ (some add Flathub hits), so compare with what is really visible.
+        let shown = st.visible_search_keys().len();
+        let expect = format!("{} for", plural(shown, "result", "results"));
+        assert!(st.status_note.starts_with(&expect), "{} vs {expect}", st.status_note);
+    }
+
+    #[test]
+    fn qa_home_paths_are_shown_with_a_tilde() {
+        let home = Path::new("/home/someone");
+        assert_eq!(display_path_with_home(Path::new("/home/someone/Applications"), home), "~/Applications");
+        assert_eq!(display_path_with_home(Path::new("/home/someone"), home), "~");
+        assert_eq!(
+            display_path_with_home(Path::new("/home/someone2/Applications"), home),
+            "/home/someone2/Applications",
+            "a sibling account with a common prefix is not the home folder"
+        );
+        assert_eq!(display_path_with_home(Path::new("/opt/x"), home), "/opt/x");
+        assert_eq!(display_path_with_home(Path::new("/opt/x"), Path::new("/")), "/opt/x");
+        // The live helper never prints the real home folder.
+        let real = paths::home_dir().join("Applications");
+        assert_eq!(display_path(&real), "~/Applications");
+    }
+
     #[test]
     fn extreme_accents_keep_controls_visible() {
         let accents = [
@@ -10460,6 +10848,57 @@ mod tests {
         for dark in [false, true] {
             assert_eq!(Palette::from_theme(dark, (0, 0x78, 0xd7)).accent, (0, 0x78, 0xd7));
         }
+    }
+
+    // ---- Wave 2 diamond regressions ----------------------------------------------------
+
+    #[test]
+    fn diamond_idle_loop_sleeps_until_an_fd_fires() {
+        // Before: the main loop woke every 40 ms even with nothing to do.
+        assert_eq!(idle_poll_timeout_ms(false, false, false), -1, "idle = block in poll(2)");
+        assert_eq!(idle_poll_timeout_ms(true, false, false), 16, "progress / spinner animation");
+        assert_eq!(idle_poll_timeout_ms(true, true, true), 16, "animation wins");
+        assert_eq!(idle_poll_timeout_ms(false, false, true), 100, "IPC client idle expiry");
+        assert_eq!(idle_poll_timeout_ms(false, true, false), 400, "theme poll without inotify");
+    }
+
+    #[test]
+    fn diamond_shared_xkb_keymap_types_altgr_and_custom_level3_modifier() {
+        // `us,ua` with group 2's third level packed into columns 4/5: AltGr+г = ґ.
+        let km = CoreKeymap::from_parts(10, 6, vec![0x75, 0x55, 0x06c7, 0x06e7, 0x06ad, 0x06bd]);
+        let ua = 1u16 << 13;
+        let mod5 = xkb::DEFAULT_LEVEL3_MASK;
+        assert_eq!(typed_char(&km, mod5, 10, ua | mod5), Some('ґ'));
+        assert_eq!(typed_char(&km, mod5, 10, ua | mod5 | 1), Some('Ґ'));
+        assert_eq!(typed_char(&km, mod5, 10, ua), Some('г'));
+        assert_eq!(typed_char(&km, mod5, 10, 0), Some('u'));
+        // AltGr bound to Mod3 by the modifier map: Mod5 alone no longer selects level 3.
+        let mod3 = 1u16 << 5;
+        assert_eq!(typed_char(&km, mod3, 10, ua | mod3), Some('ґ'));
+        assert_eq!(typed_char(&km, mod3, 10, ua | mod5), Some('г'));
+        // Unknown / out-of-range keycodes never panic and never type.
+        assert_eq!(typed_char(&km, mod5, 0, 0), None);
+        assert_eq!(typed_char(&km, mod5, 255, 0), None);
+        assert_eq!(typed_char(&CoreKeymap::default(), mod5, 10, 0), None);
+    }
+
+    #[test]
+    fn diamond_safety_gate_survives_non_utf8_environment() {
+        use std::os::unix::ffi::OsStrExt;
+        // `env::vars()` panicked on a non-UTF-8 value; the gate must still answer (and stay on).
+        std::env::set_var("NFUA_DIAMOND_INSTALL_BYTES", std::ffi::OsStr::from_bytes(b"\xff\xfe"));
+        std::env::set_var(std::ffi::OsStr::from_bytes(b"CLAUDE_DIAMOND_\xff"), "1");
+        assert!(aptplan::is_automation_session());
+        std::env::remove_var("NFUA_DIAMOND_INSTALL_BYTES");
+        std::env::remove_var(std::ffi::OsStr::from_bytes(b"CLAUDE_DIAMOND_\xff"));
+    }
+
+    #[test]
+    fn diamond_fire_and_forget_helpers_are_reaped_or_fail_cleanly() {
+        assert!(!spawn_reaped(Command::new("/nonexistent/nfua-diamond-helper").stdin(Stdio::null())));
+        assert!(spawn_reaped(
+            Command::new("true").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        ));
     }
 
     fn entry(security: bool) -> PlanEntry {

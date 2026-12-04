@@ -89,6 +89,14 @@ impl FrameLayout {
     pub fn hit_test(&self, x: i32, y: i32) -> Option<&HitBox> {
         self.hits.iter().rev().find(|h| h.rect.contains(x, y))
     }
+
+    /// The hover target for a pointer position in this (freshly rendered) layout.
+    /// Used after wheel / keyboard scrolling and layout shifts, which move content under
+    /// a pointer that did not move, so the highlight follows what is really under it.
+    pub fn hover_at(&self, pointer: Option<(i32, i32)>) -> Option<HitTarget> {
+        let (x, y) = pointer?;
+        self.hit_test(x, y).map(|h| h.target.clone())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -589,6 +597,16 @@ enum ButtonStyle {
     Dismiss,
 }
 
+/// Whether `draw_button` renders this style in the bold UI font; `measure_button` must be
+/// given the same answer or the label is measured too narrow and gets clipped.
+fn button_is_bold(style: ButtonStyle, enabled: bool) -> bool {
+    match style {
+        ButtonStyle::Primary => true,
+        ButtonStyle::Secondary => enabled,
+        ButtonStyle::Header | ButtonStyle::Dismiss => false,
+    }
+}
+
 fn measure_pill(text: &mut TextEngine, label: &str, scale: f32) -> (i32, i32) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let pad_l = s(9);
@@ -775,10 +793,24 @@ fn draw_button(
         stroke_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, rad, bdr_px, bc);
     }
 
-    let (asc, desc, _) = text.line_metrics(12.0, scale, role);
-    let tw = text.measure_width(label, 12.0, scale, role);
+    debug_assert_eq!(
+        matches!(role, FontRole::UiBold),
+        button_is_bold(style, enabled),
+        "measure_button and draw_button must agree on the font"
+    );
     let ico_sz = s(15).max(12) as u32;
     let ico_gap = s(7);
+    let ico_extra = if icon.is_some() { ico_sz as i32 + ico_gap } else { 0 };
+    let label_budget = rect.w - s(28) - ico_extra;
+    let fitted;
+    let label = if text.measure_width(label, 12.0, scale, role) > label_budget {
+        fitted = text.elide_right(label, label_budget, 12.0, scale, role);
+        fitted.as_str()
+    } else {
+        label
+    };
+    let (asc, desc, _) = text.line_metrics(12.0, scale, role);
+    let tw = text.measure_width(label, 12.0, scale, role);
     let content_w = if icon.is_some() {
         ico_sz as i32 + ico_gap + tw
     } else {
@@ -1875,7 +1907,7 @@ fn render_tile_grid(
                     if matches!(t.state.as_str(), WARN | BAD | OFF) && !t.dismissed {
                         let primary = matches!(t.state.as_str(), WARN | BAD);
                         let (btn_w, bh) =
-                            measure_button(text, &fix.label, scale, primary, 72, false);
+                            measure_button(text, &fix.label, scale, true, 72, false);
                         let br = Rect::new(bx, by, btn_w.min(inner_w), bh);
                         let b_hov =
                             state.hovered == Some(&HitTarget::TileFixBtn(area_str.clone()));
@@ -2020,13 +2052,21 @@ fn render_area_page(
 
     let (crumb_asc, crumb_desc, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
     let crumb_y = cy + (btn_h - (crumb_asc + crumb_desc)) / 2 + crumb_asc;
-    let crumb_txt = format!("Security Overview  /  {}", checks::title_of(area));
+    let crumb_full = format!("Security Overview  /  {}", checks::title_of(area));
+    let crumb_max_x = (ref_r.x - s(10)).max(content_x + s(60));
+    let crumb_txt = text.elide_right(
+        &crumb_full,
+        crumb_max_x - content_x,
+        12.0,
+        scale,
+        FontRole::UiRegular,
+    );
     draw_text_clipped(
         surf,
         text,
         content_x,
         crumb_y,
-        (ref_r.x - s(10)).max(content_x + s(60)),
+        crumb_max_x,
         clip_y0,
         clip_y1,
         &crumb_txt,
@@ -2148,7 +2188,14 @@ fn render_area_page(
         if let Some(ref fix) = t.fix {
             let primary = matches!(t.state.as_str(), WARN | BAD) && !t.dismissed;
             let installed = launch::argv_of(fix, state.probe).is_some();
-            let (w, h) = measure_button(text, &fix.label, scale, primary, 92, false);
+            let (w, h) = measure_button(
+                text,
+                &fix.label,
+                scale,
+                button_is_bold(if primary { ButtonStyle::Primary } else { ButtonStyle::Secondary }, installed),
+                92,
+                false,
+            );
             action_btns.push((
                 fix.label.clone(),
                 primary,
@@ -2160,7 +2207,14 @@ fn render_area_page(
         }
         for (idx, m) in t.more.iter().enumerate() {
             let installed = launch::argv_of(m, state.probe).is_some();
-            let (w, h) = measure_button(text, &m.label, scale, false, 92, false);
+            let (w, h) = measure_button(
+                text,
+                &m.label,
+                scale,
+                button_is_bold(ButtonStyle::Secondary, installed),
+                92,
+                false,
+            );
             action_btns.push((
                 m.label.clone(),
                 false,
@@ -2589,6 +2643,8 @@ fn render_area_page(
             let total_rows = wrapped_rows.len();
             let mut ry = cy + dpad_y;
             for (idx, (k, vlines, rh)) in wrapped_rows.into_iter().enumerate() {
+                // Narrow windows cap the key column at half the card: elide, never cut a glyph.
+                let key_txt = text.elide_right(k, max_key_w, 12.0, scale, FontRole::UiRegular);
                 draw_text_clipped(
                     surf,
                     text,
@@ -2597,7 +2653,7 @@ fn render_area_page(
                     val_x - col_gap + s(4),
                     clip_y0,
                     clip_y1,
-                    k,
+                    &key_txt,
                     12.0,
                     scale,
                     FontRole::UiRegular,
@@ -2726,5 +2782,63 @@ mod tests {
         assert_eq!(light.tile_line_hover, (0xc3, 0xca, 0xd8));
         assert_eq!(light.text, (0x17, 0x19, 0x23));
         assert_eq!(light.text_dim, (0x60, 0x67, 0x7a));
+    }
+
+    /// Regression (2026-12-04 manual QA): Secondary buttons were measured in the regular
+    /// font but drawn bold, so "Allow an app through the firewall" was cut off.
+    #[test]
+    fn test_button_measure_font_matches_draw_font() {
+        assert!(button_is_bold(ButtonStyle::Primary, true));
+        assert!(button_is_bold(ButtonStyle::Primary, false));
+        assert!(button_is_bold(ButtonStyle::Secondary, true));
+        assert!(!button_is_bold(ButtonStyle::Secondary, false));
+        assert!(!button_is_bold(ButtonStyle::Header, true));
+        assert!(!button_is_bold(ButtonStyle::Dismiss, true));
+
+        let Some(mut text) = TextEngine::new(None) else {
+            return; // no fonts on this machine: the font rule above is still checked
+        };
+        let label = "Allow an app through the firewall";
+        for scale in [1.0f32, 2.0] {
+            let (w, _) = measure_button(
+                &mut text,
+                label,
+                scale,
+                button_is_bold(ButtonStyle::Secondary, true),
+                92,
+                false,
+            );
+            let bold_w = text.measure_width(label, 12.0, scale, FontRole::UiBold);
+            let pad = ((28.0 * scale).round()) as i32;
+            assert!(w >= bold_w + pad, "scale {scale}: button {w} < bold text {bold_w} + {pad}");
+        }
+    }
+
+    /// Regression (2026-12-04 manual QA): after wheel scrolling the hover highlight stayed
+    /// on the tile that used to be under the (unmoved) pointer.
+    #[test]
+    fn test_hover_follows_fresh_layout() {
+        let mut layout = FrameLayout::default();
+        layout.hits.push(HitBox {
+            rect: Rect::new(0, 0, 100, 100),
+            target: HitTarget::TileBody("account".into()),
+            enabled: true,
+        });
+        layout.hits.push(HitBox {
+            rect: Rect::new(10, 10, 40, 20),
+            target: HitTarget::TileFixBtn("account".into()),
+            enabled: true,
+        });
+        assert_eq!(layout.hover_at(None), None);
+        assert_eq!(layout.hover_at(Some((500, 500))), None);
+        assert_eq!(
+            layout.hover_at(Some((80, 80))),
+            Some(HitTarget::TileBody("account".into()))
+        );
+        // Buttons are hit before the tile body that contains them.
+        assert_eq!(
+            layout.hover_at(Some((20, 20))),
+            Some(HitTarget::TileFixBtn("account".into()))
+        );
     }
 }

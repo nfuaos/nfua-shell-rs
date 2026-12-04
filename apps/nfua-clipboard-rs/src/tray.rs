@@ -3,8 +3,9 @@
 //! Draws a crisp monochrome white clipboard outline glyph (board + top clip + 3 horizontal lines
 //! on a transparent background) at 16x16 and 32x32 in network-order `[A, R, G, B]`, runs on a
 //! lightweight background thread so D-Bus never blocks the X11 UI thread, wakes `libc::poll` via a
-//! non-blocking pipe on click, and automatically re-registers within ~1s whenever
-//! `org.kde.StatusNotifierWatcher` changes owner (e.g. after a taskbar restart).
+//! non-blocking pipe on click, and re-registers as soon as
+//! `org.kde.StatusNotifierWatcher` changes owner (e.g. after a taskbar restart), driven by a
+//! `NameOwnerChanged` subscription instead of polling.
 
 use std::os::fd::RawFd;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -359,7 +360,7 @@ fn query_watcher_owner(conn: &BusConn) -> Option<String> {
             "/org/freedesktop/DBus",
             Some("org.freedesktop.DBus"),
             "GetNameOwner",
-            &("org.kde.StatusNotifierWatcher",),
+            &(WATCHER_NAME,),
         )
         .ok()?;
     let owner: String = rep.body().deserialize().ok()?;
@@ -581,10 +582,52 @@ impl NfuaClipboardIface {
     }
 }
 
+const WATCHER_NAME: &str = "org.kde.StatusNotifierWatcher";
+/// Re-check period used only when the `NameOwnerChanged` subscription is unavailable.
+const FALLBACK_RECHECK: Duration = Duration::from_secs(5);
+
+/// Shared wake flags of the tray worker (guarded by one mutex + condvar).
+#[derive(Debug, Default)]
+struct TrayFlags {
+    /// The owner of `org.kde.StatusNotifierWatcher` changed: re-register.
+    recheck: bool,
+    /// The tray is being dropped: leave the worker loop.
+    stop: bool,
+}
+
+/// Subscribe to `NameOwnerChanged` for the SNI watcher on a helper thread that raises
+/// `TrayFlags::recheck` for each change. The thread ends when the connection is closed.
+/// Returns false when the subscription could not be set up (caller then polls slowly).
+fn spawn_watcher_listener(conn: &BusConn, flags: Arc<(Mutex<TrayFlags>, Condvar)>) -> bool {
+    let Ok(proxy) = zbus::blocking::fdo::DBusProxy::new(conn) else {
+        return false;
+    };
+    let Ok(it) = proxy.receive_name_owner_changed_with_args(&[(0, WATCHER_NAME)]) else {
+        return false;
+    };
+    thread::Builder::new()
+        .name("nfua-clipboard-sniw".into())
+        .spawn(move || {
+            for _sig in it {
+                let (lock, cv) = &*flags;
+                let mut g = match lock.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                if g.stop {
+                    break;
+                }
+                g.recheck = true;
+                cv.notify_all();
+            }
+        })
+        .is_ok()
+}
+
 pub struct ClipboardTray {
     rx: mpsc::Receiver<TrayAction>,
     snap: Arc<Mutex<ClipboardBusSnapshot>>,
-    stop: Arc<(Mutex<bool>, Condvar)>,
+    stop: Arc<(Mutex<TrayFlags>, Condvar)>,
     wake_rx: RawFd,
     wake_tx: RawFd,
     worker: Option<JoinHandle<()>>,
@@ -604,7 +647,7 @@ impl ClipboardTray {
         let (tx, rx) = mpsc::channel();
         let snap = Arc::new(Mutex::new(initial_snap));
         let snap_t = Arc::clone(&snap);
-        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop = Arc::new((Mutex::new(TrayFlags::default()), Condvar::new()));
         let stop_t = Arc::clone(&stop);
 
         let worker = match thread::Builder::new()
@@ -626,6 +669,7 @@ impl ClipboardTray {
                 let Ok(builder) = builder.name(service_name.as_str()) else {
                     return;
                 };
+                let builder = builder.allow_name_replacements(false).replace_existing_names(false);
                 let Ok(builder) = builder.serve_at("/StatusNotifierItem", obj) else {
                     return;
                 };
@@ -646,9 +690,16 @@ impl ClipboardTray {
                 let Ok(conn) = builder.build() else {
                     return;
                 };
-                let _ = conn.request_name("net.local.Clipboard");
-                let _ = conn.request_name("io.github.nfuaos.Clipboard");
+                // DoNotQueue only: never steal the singleton names from a running instance.
+                let flags = zbus::fdo::RequestNameFlags::DoNotQueue.into();
+                let _ = conn.request_name_with_flags("net.local.Clipboard", flags);
+                let _ = conn.request_name_with_flags("io.github.nfuaos.Clipboard", flags);
 
+                // Event-driven watcher tracking: a `NameOwnerChanged` subscription for
+                // `org.kde.StatusNotifierWatcher` wakes this thread only when the taskbar
+                // (re)starts, so the tray costs zero wakeups while idle. Without the
+                // subscription (very old buses) fall back to a slow 5 s re-check.
+                let event_driven = spawn_watcher_listener(&conn, Arc::clone(&stop_t));
                 let mut registered_owner: Option<String> = None;
                 loop {
                     match query_watcher_owner(&conn) {
@@ -667,22 +718,36 @@ impl ClipboardTray {
                     }
 
                     let (lock, cv) = &*stop_t;
-                    let guard = match lock.lock() {
+                    let mut guard = match lock.lock() {
                         Ok(g) => g,
                         Err(e) => e.into_inner(),
                     };
-                    if *guard {
+                    let deadline = std::time::Instant::now() + FALLBACK_RECHECK;
+                    while !guard.stop && !guard.recheck {
+                        if event_driven {
+                            guard = match cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        } else {
+                            let left = deadline.saturating_duration_since(std::time::Instant::now());
+                            if left.is_zero() {
+                                break;
+                            }
+                            guard = match cv.wait_timeout(guard, left) {
+                                Ok((g, _)) => g,
+                                Err(e) => e.into_inner().0,
+                            };
+                        }
+                    }
+                    if guard.stop {
                         break;
                     }
-                    let (guard, _) = match cv.wait_timeout(guard, Duration::from_secs(1)) {
-                        Ok(res) => res,
-                        Err(e) => e.into_inner(),
-                    };
-                    if *guard {
-                        break;
-                    }
+                    guard.recheck = false;
                 }
-                // Dropping `conn` automatically unregisters our D-Bus bus names.
+                // Close the bus connection explicitly: the listener thread holds a clone, so a
+                // plain drop would keep our names (and the socket) alive until it notices.
+                let _ = conn.close();
             }) {
             Ok(h) => h,
             Err(_) => {
@@ -737,7 +802,7 @@ impl Drop for ClipboardTray {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
-            *stopped = true;
+            stopped.stop = true;
             cv.notify_all();
         }
         if let Some(h) = self.worker.take() {

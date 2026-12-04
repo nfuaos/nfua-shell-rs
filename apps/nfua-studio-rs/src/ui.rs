@@ -379,6 +379,8 @@ pub struct StudioView {
     pub menubar_rects: Vec<(i32, i32, i32, i32)>,
     pub hits: Vec<HitBox>,
     pub scroll_regions: Vec<(Rect, &'static str)>,
+    /// Largest scroll offset per scroll region, measured during the last render.
+    pub scroll_max: Vec<(&'static str, i32)>,
 }
 
 impl StudioView {
@@ -453,6 +455,7 @@ impl StudioView {
             menubar_rects: Vec::new(),
             hits: Vec::new(),
             scroll_regions: Vec::new(),
+            scroll_max: Vec::new(),
         };
         v.refresh_live_theme_state();
         v.reload_presets(None);
@@ -716,6 +719,69 @@ impl StudioView {
             .map(|(_, name)| *name)
     }
 
+    /// Record how far a scroll region can scroll: `content_end` is the on-screen y just past
+    /// its content as drawn with offset `scroll` (the end padding already added).
+    fn note_scroll_extent(&mut self, name: &'static str, view: Rect, content_end: i32, scroll: i32) {
+        let max = (content_end + scroll - (view.y + view.h)).max(0);
+        match self.scroll_max.iter_mut().find(|(n, _)| *n == name) {
+            Some(slot) => slot.1 = slot.1.max(max),
+            None => self.scroll_max.push((name, max)),
+        }
+    }
+
+    /// `value` limited to `0..=max` of region `name` (only the lower bound before the first render).
+    pub fn clamp_scroll(&self, name: &str, value: i32) -> i32 {
+        match self.scroll_max.iter().find(|(n, _)| *n == name) {
+            Some(&(_, max)) => value.clamp(0, max),
+            None => value.max(0),
+        }
+    }
+
+    fn scroll_field(&mut self, name: &str) -> Option<&mut i32> {
+        Some(match name {
+            "presets_main" => &mut self.presets_main_scroll,
+            "preset_list" => &mut self.preset_list_scroll,
+            "preset_tree" => &mut self.preset_tree_scroll,
+            "inspector" => &mut self.inspector_scroll,
+            "area_tree" => &mut self.tree_scroll,
+            "icon_grid" => &mut self.grid_scroll,
+            "icon_detail" => &mut self.detail_scroll,
+            _ => return None,
+        })
+    }
+
+    /// Scroll region `name` by `delta` pixels, never past its content. True when it moved.
+    pub fn scroll_by(&mut self, name: &str, delta: i32) -> bool {
+        let Some(cur) = self.scroll_field(name).map(|v| *v) else {
+            return false;
+        };
+        let next = self.clamp_scroll(name, cur + delta);
+        if let Some(v) = self.scroll_field(name) {
+            *v = next;
+        }
+        next != cur
+    }
+
+    /// Pull every scroll offset back inside its content after a render (the window grew, a
+    /// list got shorter...). True when one changed and the frame should be drawn again.
+    pub fn settle_scrolls(&mut self) -> bool {
+        let names: Vec<&'static str> = self.scroll_max.iter().map(|(n, _)| *n).collect();
+        let mut changed = false;
+        for n in names {
+            let cur = self.scroll_field(n).map(|v| *v);
+            if let Some(cur) = cur {
+                let ok = self.clamp_scroll(n, cur);
+                if ok != cur {
+                    if let Some(v) = self.scroll_field(n) {
+                        *v = ok;
+                    }
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     fn push_hit_clipped(&mut self, rect: Rect, clip: Rect, target: HitTarget, enabled: bool) {
         if let Some(inter) = rect.intersect(clip) {
             self.hits.push(HitBox {
@@ -742,6 +808,7 @@ impl StudioView {
         self.hits.clear();
         self.menubar_rects.clear();
         self.scroll_regions.clear();
+        self.scroll_max.clear();
         surf.clear(pal.window);
 
         let mb_h = sc(22);
@@ -1444,7 +1511,9 @@ impl StudioView {
                     );
                 }
             }
+            cy += ((families.len() as i32 + ic_cols - 1) / ic_cols) * (ic_h + igap);
         }
+        self.note_scroll_extent("presets_main", main_r, cy + pad, self.presets_main_scroll);
 
         // ===================================================================
         // RIGHT INSPECTOR DRAWER: Saved Looks + Selected Look & Visual Chips
@@ -1612,6 +1681,7 @@ impl StudioView {
             }
             ry += row_h;
         }
+        self.note_scroll_extent("preset_list", list_r, ry + sc(4), self.preset_list_scroll);
         iy += list_r.h + sc(12);
 
         // Divider between Saved Looks list and Selected Look Inspector
@@ -2047,6 +2117,7 @@ impl StudioView {
                         }
                     }
                 }
+                self.note_scroll_extent("preset_tree", Rect::new(tree_r.x, body_top, tree_r.w, body_bot - body_top), ty + sc(2), self.preset_tree_scroll);
             }
         }
     }
@@ -2952,12 +3023,35 @@ impl StudioView {
         let mut qx = canvas_card.x + sc(10);
         let qy = canvas_card.y + sc(6);
         let qph = sc(22);
-        let (_, _, qlh) = text.line_metrics(10.5, scale, FontRole::UiRegular);
+        let is_active = |eid: &str| {
+            self.canvas.selected == eid
+                || (eid == "title" && (self.canvas.selected == "titletext" || self.canvas.selected == "close"))
+        };
+        // In a narrow window the last tabs (Wallpaper) used to vanish: tighten the padding,
+        // then the font, until the whole row fits.
+        let q_avail = canvas_card.x + canvas_card.w - sc(8) - qx;
+        let mut q_fit = (10.5_f32, sc(16), sc(5));
+        'fit: for size in [10.5_f32, 10.0, 9.5] {
+            let widths: Vec<i32> = quick_els
+                .iter()
+                .map(|&(eid, l)| {
+                    let role = if is_active(eid) { FontRole::UiBold } else { FontRole::UiRegular };
+                    text.measure_width(l, size, scale, role)
+                })
+                .collect();
+            for (pad, gap) in [(sc(16), sc(5)), (sc(12), sc(4)), (sc(8), sc(3))] {
+                q_fit = (size, pad, gap);
+                if pill_row_width(&widths, pad, gap) <= q_avail {
+                    break 'fit;
+                }
+            }
+        }
+        let (q_size, q_pad, q_gap) = q_fit;
+        let (_, _, qlh) = text.line_metrics(q_size, scale, FontRole::UiRegular);
         for &(eid, elbl) in quick_els {
-            let active = self.canvas.selected == eid
-                || (eid == "title" && (self.canvas.selected == "titletext" || self.canvas.selected == "close"));
-            let tw = text.measure_width(elbl, 10.5, scale, if active { FontRole::UiBold } else { FontRole::UiRegular });
-            let pw = tw + sc(16);
+            let active = is_active(eid);
+            let tw = text.measure_width(elbl, q_size, scale, if active { FontRole::UiBold } else { FontRole::UiRegular });
+            let pw = tw + q_pad;
             if qx + pw > canvas_card.x + canvas_card.w - sc(8) {
                 break;
             }
@@ -2974,10 +3068,10 @@ impl StudioView {
             draw_txt(
                 surf,
                 text,
-                pr.x + sc(8),
+                pr.x + q_pad / 2,
                 pr.y + (pr.h - qlh) / 2,
                 elbl,
-                10.5,
+                q_size,
                 scale,
                 if active { FontRole::UiBold } else { FontRole::UiRegular },
                 if active { pal.accent_ink } else { pal.text_dim },
@@ -2987,7 +3081,7 @@ impl StudioView {
                 target: tgt,
                 enabled: true,
             });
-            qx += pw + sc(5);
+            qx += pw + q_gap;
         }
         surf.fill_rect(
             canvas_card.x + b1,
@@ -3079,7 +3173,12 @@ impl StudioView {
             notes.push("Preview only in automation session.".into());
         }
         if !notes.is_empty() {
-            let ntxt = notes.join(" ");
+            // Each note is its own sentence ("Window frames: not installed. Preview only ...").
+            let ntxt = notes
+                .iter()
+                .map(|n| if n.ends_with(['.', '!', '?']) { n.clone() } else { format!("{n}.") })
+                .collect::<Vec<_>>()
+                .join(" ");
             let lines = draw_wrapped_text(
                 surf,
                 text,
@@ -3411,6 +3510,7 @@ impl StudioView {
                 }
             }
         }
+        self.note_scroll_extent("inspector", insp_r, py + sc(10), self.inspector_scroll);
 
         // Bottom Bar Buttons (Undo / Redo / Reload on left; Roll back / Save / Apply to desktop on right)
         let busy = self.live_syncing || self.live_loading;
@@ -3679,6 +3779,7 @@ impl StudioView {
                 }
             }
         }
+        self.note_scroll_extent("area_tree", left_r, ty + sc(10), self.tree_scroll);
 
         // --- CENTER: Search Pill + Segmented Filter + Elevated Icon Grid ---
         let mpad = sc(12);
@@ -3871,6 +3972,13 @@ impl StudioView {
         let tile_h = sc(96);
         let pic_px = sc(32);
 
+        // Tiles scrolled half out of the viewport must not paint over the search bar / count
+        // line above the grid or the margin below it: keep those bands and put them back.
+        let keep_above = draw::SavedBand::save(surf, mid_r.x, mid_r.y, mid_r.w, grid_r.y - mid_r.y);
+        let below_y = grid_r.y + grid_r.h;
+        let keep_below =
+            draw::SavedBand::save(surf, mid_r.x, below_y, mid_r.w, mid_r.y + mid_r.h - below_y);
+
         for (i, slot) in shown_slots.iter().enumerate() {
             let col = i % cols;
             let row = i / cols;
@@ -3966,6 +4074,11 @@ impl StudioView {
             );
             self.push_hit_clipped(tr, grid_r, HitTarget::IconTile(slot.id.clone()), true);
         }
+        keep_above.restore(surf);
+        keep_below.restore(surf);
+        let grid_rows = (shown_slots.len() as i32 + cols as i32 - 1) / cols as i32;
+        let grid_content_h = (grid_rows * (tile_h + tgap) - tgap).max(0);
+        self.note_scroll_extent("icon_grid", grid_r, grid_r.y + grid_content_h - self.grid_scroll, self.grid_scroll);
 
         // --- RIGHT: Modern Icon Detail Inspector ---
         surf.fill_rect(right_r.x, right_r.y, right_r.w, right_r.h, pal.panel);
@@ -3995,6 +4108,7 @@ impl StudioView {
                 FontRole::UiBold,
                 pal.text_dim,
             );
+            self.note_scroll_extent("icon_detail", right_r, dy + sc(40), self.detail_scroll);
             return;
         };
 
@@ -4327,6 +4441,7 @@ impl StudioView {
                 dy += vl * sc(15) + sc(4);
             }
         }
+        self.note_scroll_extent("icon_detail", right_r, dy + sc(16), self.detail_scroll);
     }
 
     // -----------------------------------------------------------------------
@@ -4930,6 +5045,20 @@ impl StudioView {
                     sl_en,
                     pal.line,
                 );
+                if sl_en {
+                    // Hairline outline: the white end of "Lightness" (and pale saturation
+                    // ends) otherwise dissolves into the Light-mode panel.
+                    draw::stroke_rounded_rect(
+                        surf,
+                        sr.x,
+                        track_y,
+                        sr.w,
+                        track_h,
+                        track_h / 2,
+                        scale.round().max(1.0) as i32,
+                        pal.border,
+                    );
+                }
                 let frac = (val / max_v).clamp(0.0, 1.0);
                 let kr = sc(6) as f32;
                 let kx = sr.x as f32 + kr + (sr.w as f32 - kr * 2.0).max(0.0) * frac;
@@ -5459,4 +5588,11 @@ pub fn theme_card_preset(card: &VisualThemeCard) -> Value {
     } else {
         presets::builtin_default()
     }
+}
+
+/// Width of a row of pills with text widths `widths`, horizontal padding `pad` (both sides
+/// together) and `gap` between pills.
+pub(crate) fn pill_row_width(widths: &[i32], pad: i32, gap: i32) -> i32 {
+    let n = widths.len() as i32;
+    widths.iter().sum::<i32>() + pad * n + gap * (n - 1).max(0)
 }

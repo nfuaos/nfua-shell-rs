@@ -3,7 +3,7 @@
 use crate::client::WinType;
 use crate::ewmh::ALL_DESKTOPS;
 use crate::frame::{edge_cursor, Button, Hit};
-use crate::geom::{Extents, Rect, ResizeEdges};
+use crate::geom::{Extents, Rect, ResizeEdges, MAX_DIM};
 use crate::wm::{buttons_of, debug, DragOp, GeomRequest, Leave, Wm, WM_STATE_ICONIC};
 use crate::xi2;
 use nfua_common_rs::xcursor::CursorKind;
@@ -18,6 +18,13 @@ use x11rb::protocol::Event;
 
 /// Two title clicks within this time and distance toggle maximize.
 const DOUBLE_CLICK_MS: u32 = 400;
+
+/// A signed coordinate from a 32-bit client message field, limited to what X can address.
+///
+/// Any client can send these, so extreme values must not overflow the geometry arithmetic.
+pub fn coord(v: u32) -> i32 {
+    (v as i32).clamp(-MAX_DIM, MAX_DIM)
+}
 
 /// What the main loop should do after an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,7 +410,7 @@ impl Wm {
             }
             t if t == a._NET_MOVERESIZE_WINDOW => {
                 // Bits 8..11 say which of x, y, width, height are present, the low byte is the gravity.
-                let given = |i: usize| (d[0] & (0x100 << i) != 0).then_some(d[i + 1] as i32);
+                let given = |i: usize| (d[0] & (0x100 << i) != 0).then_some(coord(d[i + 1]));
                 let gravity = (d[0] & 0xff) as u8;
                 self.request_geometry(win, GeomRequest {
                     x: given(0),
@@ -447,7 +454,7 @@ impl Wm {
     fn on_moveresize(&mut self, win: Window, d: &[u32; 5]) {
         const MOVE: u32 = 8;
         const CANCEL: u32 = 11;
-        let at = (d[0] as i32, d[1] as i32);
+        let at = (coord(d[0]), coord(d[1]));
         let op = match d[2] {
             CANCEL => return self.end_drag(),
             MOVE => DragOp::Move,
@@ -642,5 +649,29 @@ impl Wm {
             }
         }
         self.set_focused_dock(dock);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::frame_origin;
+
+    #[test]
+    fn client_message_coordinates_are_bounded() {
+        assert_eq!(coord(0), 0);
+        assert_eq!(coord(1234), 1234);
+        assert_eq!(coord((-50i32) as u32), -50);
+        assert_eq!(coord(u32::MAX), -1);
+        assert_eq!(coord(0x7fff_ffff), MAX_DIM);
+        assert_eq!(coord(0x8000_0000), -MAX_DIM);
+        // The frame origin math right after it must stay in range for every gravity.
+        let e = Extents { left: 2, right: 2, top: 62, bottom: 2 };
+        for g in 0..=10u8 {
+            for v in [0u32, 0x7fff_ffff, 0x8000_0000, u32::MAX] {
+                let (x, y) = frame_origin(coord(v), coord(v), Gravity::from(g), e);
+                assert!(x.abs() <= MAX_DIM + 100 && y.abs() <= MAX_DIM + 100);
+            }
+        }
     }
 }

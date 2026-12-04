@@ -296,6 +296,9 @@ fn blit_icon_onto_pixmap(pm: &mut Pixmap, rgba: &[u8], iw: u32, ih: u32, dx: i32
     let pm_w = pm.width();
     let pw = pm_w as i32;
     let ph = pm.height() as i32;
+    if (rgba.len() as u64) < u64::from(iw) * u64::from(ih) * 4 {
+        return;
+    }
     let dst = pm.data_mut();
     for sy in 0..ih as i32 {
         let ty = dy + sy;
@@ -771,7 +774,12 @@ pub fn render_wheel_into_surface(
             } else {
                 fpath.clone()
             };
-            if let Some(ic) = icons.load(&expanded, isz_px.max(16)) {
+            let loaded = if crate::model::icon_file_loadable(std::path::Path::new(&expanded)) {
+                icons.load(&expanded, isz_px.max(16))
+            } else {
+                None
+            };
+            if let Some(ic) = loaded {
                 let bx = icon_px_x + (isz_px as i32 - ic.w as i32) / 2;
                 let by = icon_px_y + (isz_px as i32 - ic.h as i32) / 2;
                 blit_icon_onto_pixmap(&mut pm, &ic.rgba, ic.w, ic.h, bx, by);
@@ -1537,4 +1545,22 @@ pub fn draw_circle(
         (cx - c).round() as i32,
         (cy - c).round() as i32,
     );
+}
+
+#[cfg(test)]
+mod chaos_tests {
+    use super::*;
+
+    #[test]
+    fn test_blit_icon_ignores_short_buffers_and_offscreen() {
+        let mut pm = Pixmap::new(8, 8).expect("pixmap");
+        // Claims 4x4 but carries only one pixel: must not index out of bounds.
+        blit_icon_onto_pixmap(&mut pm, &[255, 0, 0, 255], 4, 4, 0, 0);
+        assert!(pm.data().iter().all(|&b| b == 0));
+        let red = [255u8, 0, 0, 255].repeat(16);
+        blit_icon_onto_pixmap(&mut pm, &red, 4, 4, -100, 50);
+        assert!(pm.data().iter().all(|&b| b == 0), "fully off-pixmap blit is a no-op");
+        blit_icon_onto_pixmap(&mut pm, &red, 4, 4, 6, 6);
+        assert_eq!(&pm.data()[(7 * 8 + 7) * 4..(7 * 8 + 7) * 4 + 4], &[255, 0, 0, 255]);
+    }
 }

@@ -215,7 +215,7 @@ impl Encoding {
             Self::Utf32BeNoBom => "UTF-32 BE (no BOM)",
             Self::Cp1251 => "CP1251 (Cyrillic ANSI)",
             Self::Koi8U => "KOI8-U (Ukrainian)",
-            Self::Koi8R => "KOI8-R (Russian)",
+            Self::Koi8R => "KOI8-R (Cyrillic)",
             Self::Cp866 => "CP866 (DOS Cyrillic)",
             Self::Cp1125 => "CP1125 (DOS Ukrainian)",
             Self::Iso8859_5 => "ISO-8859-5 (Cyrillic)",
@@ -1305,7 +1305,7 @@ fn is_cyrillic(c: char) -> bool {
 }
 
 fn cyrillic_freq(c: char) -> Option<f64> {
-    // Max(Ukrainian, Russian) prose letter frequencies (per cent), matching Python textio.py.
+    // Ukrainian prose letter frequencies (per cent) for legacy-encoding detection.
     match c {
         'о' => Some(11.0),
         'е' => Some(8.5),
@@ -1326,7 +1326,6 @@ fn cyrillic_freq(c: char) -> Option<f64> {
         'я' => Some(2.4),
         'з' => Some(2.3),
         'ь' => Some(2.2),
-        'ы' => Some(1.9),
         'б' => Some(1.8),
         'г' => Some(1.7),
         'ч' => Some(1.4),
@@ -1340,10 +1339,7 @@ fn cyrillic_freq(c: char) -> Option<f64> {
         'щ' => Some(0.6),
         'є' => Some(0.4),
         'ф' => Some(0.3),
-        'э' => Some(0.3),
         'ґ' => Some(0.05),
-        'ъ' => Some(0.05),
-        'ё' => Some(0.05),
         _ => None,
     }
 }

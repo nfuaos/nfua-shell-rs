@@ -38,6 +38,8 @@ use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, KeyPressEven
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
+/// How often the window re-reads the shell theme while it follows it.
+const THEME_POLL: Duration = Duration::from_millis(500);
 const DEFAULT_W_LOGICAL: f32 = 1500.0;
 const DEFAULT_H_LOGICAL: f32 = 820.0;
 const MIN_W_LOGICAL: f32 = 960.0;
@@ -1518,7 +1520,13 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
     let mut last_theme_poll = Instant::now();
 
     'main: loop {
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                // X server gone (logout, crash): leave instead of spinning on a dead socket.
+                Err(_) => break 'main,
+            };
             match ev {
                 Event::Expose(e) if e.window == win.window && e.count == 0 => {
                     let _ = surf.present(&conn, win.window, win.gc, depth);
@@ -1705,7 +1713,12 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
                                 open_edit_new(&conn, screen_num, win.window, &mut text, scale, &mut st, false, Some("key-overlay"), &mut host_repaint);
                             }
                             OverlayDialogAction::ShowNow => {
-                                let _ = Command::new(store::launcher()).arg("--overlay").spawn();
+                                // Reap the overlay process when it exits (no zombie).
+                                if let Ok(mut child) = Command::new(store::launcher()).arg("--overlay").spawn() {
+                                    std::thread::spawn(move || {
+                                        let _ = child.wait();
+                                    });
+                                }
                             }
                             OverlayDialogAction::Closed => {}
                         }
@@ -1931,7 +1944,7 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
         // Poll live theme changes every 500 ms when following shell theme
         if st.theme_forced.is_none()
             && st.theme_choice == "follow"
-            && last_theme_poll.elapsed() >= Duration::from_millis(500)
+            && last_theme_poll.elapsed() >= THEME_POLL
         {
             last_theme_poll = Instant::now();
             let want = look::wanted(Some("follow"));
@@ -1947,6 +1960,23 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
             dirty = false;
         }
 
+        // Sleep until the next X event; wake early only for a pending timer (toast expiry,
+        // following the shell theme). An idle window makes no wakeups at all.
+        let mut timeout_ms: i32 = -1;
+        if let Some((_, exp)) = st.status_toast {
+            let now = Instant::now();
+            if now >= exp {
+                st.status_toast = None;
+                dirty = true;
+                continue;
+            }
+            timeout_ms = (exp - now).as_millis().min(i32::MAX as u128) as i32 + 1;
+        }
+        if st.theme_forced.is_none() && st.theme_choice == "follow" {
+            let left = THEME_POLL.saturating_sub(last_theme_poll.elapsed()).as_millis() as i32 + 1;
+            timeout_ms = if timeout_ms < 0 { left } else { timeout_ms.min(left) };
+        }
+        let _ = conn.flush();
         let fd = conn.stream().as_raw_fd();
         let mut pfd = libc::pollfd {
             fd,
@@ -1954,7 +1984,7 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
             revents: 0,
         };
         unsafe {
-            libc::poll(&mut pfd, 1, 25);
+            libc::poll(&mut pfd, 1, timeout_ms);
         }
     }
 

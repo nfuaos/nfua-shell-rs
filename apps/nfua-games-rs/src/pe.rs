@@ -1136,4 +1136,36 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn truncated_and_corrupted_executables_never_panic() {
+        let dir = std::env::temp_dir().join(format!("nfua-games-pe-chaos-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let good = build_minimal_pe(true, 2, b"overlay-bytes");
+        let mut cases: Vec<Vec<u8>> = (0..good.len()).step_by(7).map(|n| good[..n].to_vec()).collect();
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..200 {
+            let mut c = good.clone();
+            for _ in 0..8 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let i = (x as usize) % c.len();
+                c[i] = (x >> 32) as u8;
+            }
+            cases.push(c);
+        }
+        cases.push(Vec::new());
+        cases.push(b"MZ".to_vec());
+        let path = dir.join("chaos.exe");
+        let png = dir.join("chaos.png");
+        for c in &cases {
+            fs::write(&path, c).unwrap();
+            let _ = PeFile::open(&path);
+            let _ = inspect(&path);
+            let _ = extract_icon_png(&path, &png);
+        }
+        let _ = inspect(&dir.join("missing.exe"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

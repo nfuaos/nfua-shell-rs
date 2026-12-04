@@ -142,6 +142,11 @@ impl Settings {
     }
 
     pub fn save_key(&self, key: &str, val: Value) -> Result<(), String> {
+        // Unit tests drive the UI (spinboxes, presets) and must never touch the real
+        // settings file of the person running them.
+        if cfg!(test) {
+            return Ok(());
+        }
         let mut patch = Map::new();
         patch.insert(key.to_string(), val);
         config::merge_write(&Self::path(), &patch, &[], true).map(|_| ())
@@ -742,7 +747,8 @@ impl Engine {
             .get("next_id")
             .and_then(Value::as_u64)
             .unwrap_or(1)
-            .max(1);
+            // A hand-edited huge id would overflow the next `+= 1`.
+            .clamp(1, u64::from(u32::MAX));
         self.timers.clear();
         if let Some(arr) = d.get("timers").and_then(Value::as_array) {
             for item in arr {
@@ -809,7 +815,7 @@ impl Engine {
                 let today = f.get("today").and_then(Value::as_object);
                 self.focus = FocusState {
                     phase,
-                    round: f.get("round").and_then(Value::as_u64).unwrap_or(1).max(1) as u32,
+                    round: f.get("round").and_then(Value::as_u64).unwrap_or(1).clamp(1, 10_000) as u32,
                     state,
                     ends_at,
                     left: f.get("left").and_then(Value::as_f64).unwrap_or(0.0),
@@ -822,7 +828,8 @@ impl Engine {
                     today_count: today
                         .and_then(|t| t.get("count"))
                         .and_then(Value::as_u64)
-                        .unwrap_or(0) as u32,
+                        .unwrap_or(0)
+                        .min(u64::from(u32::MAX)) as u32,
                 };
             }
         }
@@ -867,7 +874,7 @@ impl Engine {
 
     fn new_id(&mut self, prefix: &str) -> String {
         let i = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         format!("{prefix}{i}")
     }
 
@@ -1253,7 +1260,7 @@ impl Engine {
 
     pub fn sw_laps_text(&self) -> String {
         let (rows, best, worst) = self.sw_laps();
-        let mut lines = vec!["Lap\tLap time\tTotal".to_string()];
+        let mut lines = vec!["Lap\tSplit time\tTotal".to_string()];
         for (n, lp, tot) in rows {
             let mark = if best == Some(n) {
                 " (best)"

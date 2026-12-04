@@ -41,6 +41,11 @@ pub struct PendingFileDrag {
     pub primary_path: PathBuf,
     /// Becomes `true` once pointer movement crosses the drag threshold.
     pub active: bool,
+    /// Dragged out of an archive: (archive, folder inside it, members). The members are staged as
+    /// real files when the drag starts, and `paths` then points at the staged copies.
+    pub archive_src: Option<(PathBuf, String, Vec<String>)>,
+    /// `archive_src` has been staged into `paths`.
+    pub staged: bool,
 }
 
 /// Override-redirect X11 popup card following the pointer during file drag-and-drop.

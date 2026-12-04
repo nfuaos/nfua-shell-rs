@@ -23,6 +23,24 @@ pub const ROUTE_SYSCTL: &[(&str, &str)] = &[
     ("net.ipv4.conf.all.arp_announce", "2"),
 ];
 pub const UNDO: &str = "nfua-hwsetup --system --undo";
+/// The undo hint the earlier script version wrote into the same files. A file that differs from the
+/// planned text only by this hint is current: rewriting it would back up and replace a root file
+/// (and re-run update-grub for the boot menu name) for a comment-only change.
+pub const LEGACY_UNDO: &str = "python3 install.py --system --undo";
+
+/// The planned text as the earlier version wrote it (its undo hint), or None when the text has no hint.
+pub fn legacy_text(want: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(want).ok()?;
+    if !text.contains(UNDO) {
+        return None;
+    }
+    Some(text.replace(UNDO, LEGACY_UNDO).into_bytes())
+}
+
+/// True when CUR is the planned text WANT, or WANT with the earlier version's undo hint.
+pub fn same_as_planned(cur: &[u8], want: &[u8]) -> bool {
+    cur == want || legacy_text(want).is_some_and(|old| old == cur)
+}
 pub const HELPER: &str = "/usr/local/libexec/nfua-hwsetup/nfua-hwsetup-helper";
 pub const HELPER_CONF: &str = "/etc/dbus-1/system.d/io.github.nfuaos.HwSetup1.conf";
 pub const HELPER_SERVICE: &str = "/usr/share/dbus-1/system-services/io.github.nfuaos.HwSetup1.service";
@@ -344,7 +362,8 @@ pub fn xconf_plan(h: &HybridReport) -> PartPlan {
         "xconf",
         format!("Hybrid GPU sleep: the X server leaves the discrete GPU alone ({XCONF})"),
     );
-    if h.verdict != "hybrid" {
+    // `xconf_text` needs the integrated GPU: a "hybrid" verdict without one is refused, not a panic.
+    if h.verdict != "hybrid" || h.igpu.is_none() {
         p.why = h.reason.clone();
         return p;
     }

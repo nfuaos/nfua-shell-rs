@@ -12,6 +12,7 @@ use nfua_common_rs::shm_surface::{
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode};
 use nfua_common_rs::xcursor::CursorKind;
+use nfua_common_rs::xkb;
 use serde_json::{json, Value};
 
 use crate::flyout::PhysRect;
@@ -20,6 +21,11 @@ use crate::state::{SecretReply, SecretReq, SecretString};
 
 pub const MODAL_LOGICAL_W: i32 = 420;
 const XK_BACKSPACE: u32 = 0xff08;
+
+/// NetworkManager rejects non-ASCII Wi-Fi keys (WPA PSK is 8-63 printable ASCII).
+fn field_is_ascii_only(key: &str) -> bool {
+    matches!(key, "psk" | "wep-key0" | "leap-password")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModalHit {
@@ -545,7 +551,25 @@ impl SecretModalView {
         }
     }
 
+    #[cfg(test)]
     pub fn handle_key(&mut self, keysym: u32, ctrl: bool) -> ModalOutcome {
+        self.handle_key_text(keysym, keysym, ctrl)
+    }
+
+    /// Key handler with the layout-aware keysym (`keysym`, active XKB group) and its
+    /// first-layout twin (`latin_keysym`). Wi-Fi keys (PSK / WEP / LEAP) are ASCII-only, so
+    /// they always take the Latin twin; VPN / 802.1X / mobile passwords accept any printable
+    /// character of the active layout (Ukrainian included). Ctrl shortcuts use the Latin twin.
+    pub fn handle_key_text(&mut self, keysym: u32, latin_keysym: u32, ctrl: bool) -> ModalOutcome {
+        let ascii_only = self
+            .fields
+            .get(self.focused_field)
+            .is_some_and(|f| field_is_ascii_only(&f.key));
+        let keysym = if ctrl || ascii_only || keysym == 0 {
+            latin_keysym
+        } else {
+            keysym
+        };
         if keysym == XK_ESCAPE {
             return ModalOutcome::Cancel;
         }
@@ -595,8 +619,15 @@ impl SecretModalView {
             f.cursor = f.secret.char_len();
             return ModalOutcome::Repaint;
         }
-        if !ctrl && (keysym == XK_SPACE || (0x21..=0x7e).contains(&keysym)) && f.secret.char_len() < 128 {
-            if let Some(ch) = char::from_u32(keysym) {
+        if !ctrl && f.secret.char_len() < 128 {
+            let ch = if keysym == XK_SPACE || (0x21..=0x7e).contains(&keysym) {
+                char::from_u32(keysym)
+            } else if field_is_ascii_only(&f.key) {
+                None
+            } else {
+                xkb::keysym_to_char(keysym).filter(|c| !c.is_control())
+            };
+            if let Some(ch) = ch {
                 f.secret.insert_char_at(f.cursor, ch);
                 f.cursor += 1;
                 self.error_msg.clear();
@@ -622,5 +653,56 @@ impl SecretModalView {
             "connect_rect": self.connect_rect.to_json(win_x, win_y),
             "cancel_rect": self.cancel_rect.to_json(win_x, win_y),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Legacy X11 Cyrillic keysyms: "п" = 0x6d0, "і" = 0x6a6, Ukrainian "г" (Latin twin `u`) = 0x6c7
+    const KS_PE: u32 = 0x6d0;
+    const KS_UKR_I: u32 = 0x6a6;
+    const KS_GHE: u32 = 0x6c7;
+
+    #[test]
+    fn test_vpn_password_accepts_ukrainian_layout() {
+        let mut mv = SecretModalView::new(SecretReq::mock_vpn("Office VPN", "user", false));
+        assert_eq!(mv.handle_key_text(KS_PE, b'g' as u32, false), ModalOutcome::Repaint);
+        assert_eq!(mv.handle_key_text(KS_UKR_I, b's' as u32, false), ModalOutcome::Repaint);
+        assert_eq!(mv.fields[0].secret.as_str(), "пі");
+        assert_eq!(mv.fields[0].cursor, 2);
+    }
+
+    #[test]
+    fn test_wifi_key_always_types_latin_twin() {
+        let mut mv = SecretModalView::new(SecretReq::mock_wifi("HomeNet", false));
+        assert_eq!(mv.handle_key_text(KS_PE, b'g' as u32, false), ModalOutcome::Repaint);
+        assert_eq!(mv.handle_key_text(KS_UKR_I, b's' as u32, false), ModalOutcome::Repaint);
+        assert_eq!(mv.fields[0].secret.as_str(), "gs");
+    }
+
+    #[test]
+    fn test_ctrl_shortcut_works_on_ukrainian_layout() {
+        let mut mv = SecretModalView::new(SecretReq::mock_vpn("Office VPN", "user", false));
+        mv.handle_key_text(KS_PE, b'g' as u32, false);
+        // Ctrl+U on the Ukrainian layout produces "г"; the Latin twin `u` must still clear.
+        assert_eq!(mv.handle_key_text(KS_GHE, b'u' as u32, true), ModalOutcome::Repaint);
+        assert!(mv.fields[0].secret.is_empty());
+    }
+
+    #[test]
+    fn test_unknown_and_control_keysyms_are_ignored() {
+        let mut mv = SecretModalView::new(SecretReq::mock_vpn("Office VPN", "user", false));
+        // Unmapped key (0), function key F1, a stray control code: nothing typed, no panic.
+        for ks in [0u32, 0xffbe, 0x0000_001b, 0x1000_0007] {
+            assert_eq!(mv.handle_key_text(ks, 0, false), ModalOutcome::None);
+        }
+        assert!(mv.fields[0].secret.is_empty());
+        // Length cap: 128 characters
+        for _ in 0..200 {
+            mv.handle_key_text(b'a' as u32, b'a' as u32, false);
+        }
+        assert_eq!(mv.fields[0].secret.char_len(), 128);
     }
 }

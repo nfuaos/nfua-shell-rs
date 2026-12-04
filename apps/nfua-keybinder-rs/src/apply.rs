@@ -118,6 +118,13 @@ pub fn read_profile(path: &Path) -> Result<Value, String> {
             return Err(format!("{}: bad value for {p}", path.display()));
         }
     }
+    if let Some(rmap) = obj.get("xkb").and_then(|x| x.get("remaps")).and_then(Value::as_object) {
+        for (k, v) in rmap {
+            if !v.as_str().is_some_and(|s| store::valid_remap(k, s)) {
+                return Err(format!("{}: invalid key remap {k:?}", path.display()));
+            }
+        }
+    }
     Ok(d)
 }
 
@@ -162,6 +169,9 @@ pub fn ops_for_profile(prof: &Value) -> Result<Vec<Value>, String> {
     {
         for (k, v) in rmap {
             if let Some(s) = v.as_str() {
+                if !store::valid_remap(k, s) {
+                    return Err(format!("invalid key remap in the profile: {k:?} -> {s:?}"));
+                }
                 rem.insert(k.clone(), s.to_string());
             }
         }

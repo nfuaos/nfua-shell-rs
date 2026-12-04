@@ -215,6 +215,58 @@ pub fn blend_over_rgba(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
     [r.min(255) as u8, g.min(255) as u8, b.min(255) as u8, out_a as u8]
 }
 
+/// Rasterise a closed free-form polygon (image coordinates) into a row-major mask local
+/// to `rect`: a pixel is inside when its centre is inside the polygon (even-odd rule).
+pub fn polygon_mask(pts: &[(f32, f32)], rect: IRect) -> Vec<bool> {
+    let w = rect.width().max(0) as usize;
+    let h = rect.height().max(0) as usize;
+    let mut mask = vec![false; w * h];
+    if pts.len() < 3 {
+        return mask;
+    }
+    let mut xs: Vec<f32> = Vec::new();
+    for row in 0..h {
+        let cy = rect.y0 as f32 + row as f32 + 0.5;
+        xs.clear();
+        for i in 0..pts.len() {
+            let (x0, y0) = pts[i];
+            let (x1, y1) = pts[(i + 1) % pts.len()];
+            if (y0 <= cy) != (y1 <= cy) {
+                xs.push(x0 + (cy - y0) / (y1 - y0) * (x1 - x0));
+            }
+        }
+        xs.sort_by(|a, b| a.total_cmp(b));
+        for pair in xs.chunks_exact(2) {
+            // Pixel centres cx = x0 + col + 0.5 with pair[0] <= cx < pair[1].
+            let c0 = ((pair[0] - rect.x0 as f32 - 0.5).ceil().max(0.0)) as usize;
+            let c1 = ((pair[1] - rect.x0 as f32 - 0.5).ceil().max(0.0) as usize).min(w);
+            for col in c0..c1 {
+                mask[row * w + col] = true;
+            }
+        }
+    }
+    mask
+}
+
+/// Look up a free-form mask built for `rect` at canvas pixel `(px, py)`; outside is `false`.
+#[inline]
+pub fn mask_at(mask: &[bool], rect: IRect, px: i32, py: i32) -> bool {
+    if px < rect.x0 || py < rect.y0 || px >= rect.x1 || py >= rect.y1 {
+        return false;
+    }
+    let i = (py - rect.y0) as usize * rect.width() as usize + (px - rect.x0) as usize;
+    mask.get(i).copied().unwrap_or(false)
+}
+
+/// Make every RGBA pixel of a `rect`-sized buffer outside the free-form `mask` fully transparent.
+pub fn apply_mask_alpha(rgba: &mut [u8], mask: &[bool]) {
+    for (px, &inside) in rgba.chunks_exact_mut(4).zip(mask) {
+        if !inside {
+            px.copy_from_slice(&[0, 0, 0, 0]);
+        }
+    }
+}
+
 /// Find tight content bounding box by trimming near-uniform outer borders of an RGBA buffer.
 pub fn trim_bounds_rgba(rgba: &[u8], w: u32, h: u32, tol_percent: i32) -> Option<IRect> {
     let wi = w as i32;
@@ -1893,7 +1945,10 @@ impl Canvas {
         });
     }
 
-    pub fn clear_rect(&mut self, rect: IRect, fill: [u8; 4], label: &str) {
+    /// Clear `rect` on the active layer (Background: `fill`, upper layers: transparent).
+    /// When `mask` is given (one entry per pixel of `rect`, row-major) only the masked
+    /// pixels are cleared (free-form selections).
+    pub fn clear_rect_masked(&mut self, rect: IRect, mask: Option<&[bool]>, fill: [u8; 4], label: &str) {
         let r = rect.clamp(self.w as i32, self.h as i32);
         if r.is_empty() {
             return;
@@ -1903,6 +1958,9 @@ impl Canvas {
         let before = self.copy_active_layer_rect(r);
         for py in r.y0..r.y1 {
             for px in r.x0..r.x1 {
+                if mask.is_some_and(|m| !mask_at(m, rect, px, py)) {
+                    continue;
+                }
                 self.set_layer_rgba_raw(px, py, actual_fill);
             }
         }

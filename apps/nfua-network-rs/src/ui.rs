@@ -31,7 +31,8 @@ use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::shm_surface::{
-    self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN,
+    self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME,
+    XK_RETURN, XK_UP,
 };
 use nfua_common_rs::text::TextEngine;
 use nfua_common_rs::theme::{self, ThemeTarget};
@@ -262,12 +263,21 @@ pub fn run_gui(
         }
     };
     let pkeys = PhysicalKeys::from_connection(&conn);
+    // Become XKB-aware so core key events carry the active layout group (state bits 13-14);
+    // without it the server folds the group away and the Ukrainian layout typed Latin.
+    // An XKB-aware client gets XKB NewKeyboard/Map notifies instead of core MappingNotify.
+    let xkb_event = nfua_common_rs::xkb::enable_xkb_text_input(&conn);
+    let mut key_text = crate::keytext::KeyText::load(&conn);
 
     // Theme & font file watchers (honors C1-C6 Modern palettes + Light Mode + live accent + overrides)
     let theme_path = theme::theme_file();
     let fonts_path = theme::fonts_file();
     let mut theme_sig = config::signature(&theme_path);
     let mut fonts_sig = config::signature(&fonts_path);
+    // inotify on the theme/font files: zero idle wakeups. Without inotify the loop falls back
+    // to checking the files' signatures every 500 ms.
+    let mut theme_watch =
+        nfua_common_rs::inotify::FileWatcher::new(&[theme_path.clone(), fonts_path.clone()]).ok();
     let mut pal = NetPalette::resolve(req.theme_pin.as_deref());
 
     // Window geometry load + zero-flicker creation
@@ -356,6 +366,7 @@ pub fn run_gui(
     let _ = surf.present(&conn, win.window, win.gc, win.depth);
     let _ = conn.flush();
 
+    let term_pipe = term_signal::install();
     let mut running = true;
     let mut dirty = false;
     let mut last_tick = Instant::now();
@@ -365,6 +376,9 @@ pub fn run_gui(
     let mut last_title = st.window_title();
 
     while running {
+        if term_signal::requested() {
+            break;
+        }
         // 1. Poll IPC socket
         if let Some(ref mut srv) = server {
             let mut want_quit = false;
@@ -488,6 +502,15 @@ pub fn run_gui(
                         running = false;
                         break;
                     }
+                }
+                Event::MappingNotify(_) => {
+                    key_text = crate::keytext::KeyText::load(&conn);
+                }
+                Event::Unknown(ref raw)
+                    if xkb_event
+                        .is_some_and(|code| nfua_common_rs::xkb::is_xkb_keymap_change(raw, code)) =>
+                {
+                    key_text = crate::keytext::KeyText::load(&conn);
                 }
                 Event::SelectionRequest(req_ev) => {
                     clipboard.handle_selection_request(&conn, &req_ev);
@@ -615,10 +638,12 @@ pub fn run_gui(
                     let ctrl = kp.state.contains(KeyButMask::CONTROL);
                     let sym = pkeys.shifted_keysym(kp.detail, shift);
                     let g0 = pkeys.group0_keysym(kp.detail);
+                    let typed = key_text.typed_char(kp.detail, u16::from(kp.state));
 
                     if handle_key(
                         sym,
                         g0,
+                        typed,
                         ctrl,
                         &conn,
                         win.window,
@@ -685,8 +710,12 @@ pub fn run_gui(
             }
         }
 
-        // 4. Live theme / font smoothing reload
-        if now.duration_since(last_theme_check) >= Duration::from_millis(500) {
+        // 4. Live theme / font smoothing reload (inotify, or a 500 ms fallback check)
+        let theme_due = match theme_watch.as_mut() {
+            Some(w) => !w.drain_changes().is_empty(),
+            None => now.duration_since(last_theme_check) >= Duration::from_millis(500),
+        };
+        if theme_due {
             last_theme_check = now;
             let tsig = config::signature(&theme_path);
             let fsig = config::signature(&fonts_path);
@@ -714,12 +743,28 @@ pub fn run_gui(
             dirty = false;
         }
 
-        // 5. Wait cleanly with poll(2) on X11 fd + IPC listener/client fds (zero busy-wait!)
+        // 5. Wait cleanly with poll(2) on X11 fd + IPC listener/client fds + inotify + the
+        // signal pipe. Idle = no timeout at all; only live dialogs need the 1 s tick.
+        let _ = conn.flush();
         let mut fds = vec![libc::pollfd {
             fd: conn.stream().as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         }];
+        if let Some(ref w) = theme_watch {
+            fds.push(libc::pollfd {
+                fd: w.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if let Some(fd) = term_pipe {
+            fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         if let Some(ref srv) = server {
             fds.push(libc::pollfd {
                 fd: srv.listener_fd(),
@@ -734,8 +779,16 @@ pub fn run_gui(
                 });
             }
         }
+        let wants_tick = matches!(st.view, ViewMode::StatusDialog { .. } | ViewMode::KeepDialog);
+        let timeout = poll_timeout_ms(
+            wants_tick,
+            last_tick.elapsed(),
+            theme_watch.is_none(),
+            last_theme_check.elapsed(),
+        );
+        // SAFETY: `fds` is a live Vec of initialised pollfd structs for the whole call.
         unsafe {
-            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50);
+            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout);
         }
     }
 
@@ -762,6 +815,73 @@ pub fn run_gui(
     let _ = conn.destroy_window(win.window);
     let _ = conn.flush();
     0
+}
+
+/// poll(2) timeout for the main loop: `-1` (sleep until an event) when nothing is timed,
+/// else the milliseconds until the next 1 s dialog tick / 500 ms theme fallback check.
+fn poll_timeout_ms(
+    wants_tick: bool,
+    since_tick: Duration,
+    theme_fallback: bool,
+    since_theme: Duration,
+) -> i32 {
+    let left = |period: Duration, since: Duration| -> i32 {
+        period.saturating_sub(since).as_millis().clamp(1, period.as_millis()) as i32
+    };
+    let mut t = -1;
+    if wants_tick {
+        t = left(Duration::from_secs(1), since_tick);
+    }
+    if theme_fallback {
+        let th = left(Duration::from_millis(500), since_theme);
+        t = if t < 0 { th } else { t.min(th) };
+    }
+    t
+}
+
+/// SIGTERM / SIGINT → leave the main loop cleanly (an unanswered keep-or-revert change is
+/// reverted, the window geometry saved). A self-pipe wakes the idle poll(2) without a timeout.
+mod term_signal {
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+    static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" fn on_term(_sig: libc::c_int) {
+        REQUESTED.store(true, Ordering::SeqCst);
+        let fd = WRITE_FD.load(Ordering::SeqCst);
+        if fd >= 0 {
+            let b = 1u8;
+            // SAFETY: write(2) is async-signal-safe; the pipe is non-blocking.
+            unsafe {
+                libc::write(fd, (&b as *const u8).cast(), 1);
+            }
+        }
+    }
+
+    /// Install the handlers once; returns the pipe's read end for poll(2).
+    pub fn install() -> Option<i32> {
+        let mut p = [-1i32; 2];
+        // SAFETY: `p` is a valid 2-int buffer.
+        if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            return None;
+        }
+        WRITE_FD.store(p[1], Ordering::SeqCst);
+        for sig in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: zeroed sigaction + a plain extern "C" handler is a valid disposition.
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = on_term as extern "C" fn(libc::c_int) as usize;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(sig, &sa, std::ptr::null_mut());
+            }
+        }
+        Some(p[0])
+    }
+
+    pub fn requested() -> bool {
+        REQUESTED.load(Ordering::SeqCst)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2431,6 +2551,7 @@ fn open_menubar(
 fn handle_key(
     sym: u32,
     g0: u32,
+    typed: Option<char>,
     ctrl: bool,
     conn: &RustConnection,
     win: u32,
@@ -2470,6 +2591,40 @@ fn handle_key(
             return true;
         }
         return false;
+    }
+    if st.view == ViewMode::Adapters && st.adapter_renaming_iface.is_none() {
+        let nav = if g0 == XK_UP {
+            Some(model::AdapterNav::Prev)
+        } else if g0 == XK_DOWN {
+            Some(model::AdapterNav::Next)
+        } else if g0 == XK_HOME {
+            Some(model::AdapterNav::First)
+        } else if g0 == XK_END {
+            Some(model::AdapterNav::Last)
+        } else {
+            None
+        };
+        if let Some(nav) = nav {
+            let ifaces: Vec<String> = model::visible_devices(&st.snap, st.show_hidden_adapters)
+                .into_iter()
+                .map(|d| d.iface.clone())
+                .collect();
+            if let Some(next) =
+                model::adapter_nav_step(&ifaces, st.adapter_selected_iface.as_deref(), nav)
+            {
+                st.adapter_selected_iface = Some(next);
+            }
+            return false;
+        }
+        if sym == XK_RETURN || g0 == XK_RETURN {
+            if let Some(iface) = st.adapter_selected_iface.clone() {
+                if model::find_device(&st.snap, &iface).is_some() {
+                    st.status_started = Instant::now();
+                    st.push_view(ViewMode::StatusDialog { iface });
+                }
+            }
+            return false;
+        }
     }
     if (sym == XK_RETURN || g0 == XK_RETURN) && st.adapter_renaming_iface.is_some() {
         if let Some(iface) = st.adapter_renaming_iface.take() {
@@ -2516,12 +2671,43 @@ fn handle_key(
         }
         return false;
     }
-    if !ctrl && (0x20..=0x7e).contains(&sym) {
-        if let Some(ch) = char::from_u32(sym) {
+    if !ctrl {
+        if let Some(ch) = typed {
             if let Some(buf) = st.active_text_mut() {
                 buf.push(ch);
             }
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_idle_loop_sleeps_without_timeout() {
+        // Nothing timed and inotify available: poll(2) blocks until an event (0 idle wakeups).
+        assert_eq!(poll_timeout_ms(false, Duration::ZERO, false, Duration::ZERO), -1);
+        assert_eq!(
+            poll_timeout_ms(false, Duration::from_secs(99), false, Duration::from_secs(99)),
+            -1
+        );
+    }
+
+    #[test]
+    fn test_poll_timeout_tracks_next_tick() {
+        assert_eq!(
+            poll_timeout_ms(true, Duration::from_millis(300), false, Duration::ZERO),
+            700
+        );
+        // Overdue tick: never 0 (busy loop) and never negative (infinite wait).
+        assert_eq!(poll_timeout_ms(true, Duration::from_secs(5), false, Duration::ZERO), 1);
+        // No inotify: the 500 ms theme fallback wins when it is sooner.
+        assert_eq!(
+            poll_timeout_ms(true, Duration::ZERO, true, Duration::from_millis(100)),
+            400
+        );
+        assert_eq!(poll_timeout_ms(false, Duration::ZERO, true, Duration::ZERO), 500);
+    }
 }

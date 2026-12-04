@@ -27,6 +27,15 @@ const USAGE_LINE: &str = "usage: nfua-osd-rs volume up|down|mute|N | brightness 
 const TEXT_USAGE: &str =
     "usage: nfua-osd-rs text TEXT [--sub TEXT] [--icon NAME|/path.png] [--ms N (200..60000)]";
 
+/// Write to stdout without panicking (`SIGABRT`) when the caller closes the pipe early
+/// (e.g. a UI timeout while `ddcutil` probes a non-DDC monitor).
+macro_rules! safe_println {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 fn stopped_fields() -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("visible".into(), json!(false));
@@ -160,6 +169,13 @@ fn guard_automation(what: &str) -> Option<i32> {
     None
 }
 
+/// Brightness writes reach real hardware (logind / sysfs / DDC/CI). An automation session may
+/// write only when every path it could touch is a stand-in.
+fn brightness_write_allowed() -> bool {
+    let set = |k: &str| env::var(k).map(|v| !v.is_empty()).unwrap_or(false);
+    set("NFUA_OSD_SYSFS") && set("NFUA_OSD_DDCUTIL") && set("NFUA_OSD_LOGIND_BUS")
+}
+
 fn cmd_volume(action: &str) -> i32 {
     if matches!(action, "up" | "down" | "mute") {
         let sock = wire::socket_path();
@@ -291,6 +307,11 @@ fn cmd_brightness(args: &[String]) -> i32 {
         target_n = target_n.max(backlight::MIN_PERCENT);
     }
     if target_n != dev.level || !is_step {
+        if !brightness_write_allowed() {
+            if let Some(rc) = guard_automation("brightness changes") {
+                return rc;
+            }
+        }
         let (ok, detail) = backlight::set_level(&dev, target_n);
         if !ok {
             eprintln!("{}: {detail}", wire::APP);
@@ -327,9 +348,9 @@ fn cmd_get_brightness(args: &[String]) -> i32 {
             "level": dflt.as_ref().map(|d| d.level),
             "preferred": pref,
         });
-        println!("{data}");
+        safe_println!("{data}");
     } else if devs.is_empty() {
-        println!("no brightness device");
+        safe_println!("no brightness device");
     } else {
         for d in &devs {
             let mark = if dflt.as_ref().map(|x| x.id == d.id).unwrap_or(false) {
@@ -337,7 +358,7 @@ fn cmd_get_brightness(args: &[String]) -> i32 {
             } else {
                 " "
             };
-            println!("{mark}{}\t{}\t{}\t{}%", d.id, d.kind, d.dev_type, d.level);
+            safe_println!("{mark}{}\t{}\t{}\t{}%", d.id, d.kind, d.dev_type, d.level);
         }
     }
     OK
@@ -346,6 +367,8 @@ fn cmd_get_brightness(args: &[String]) -> i32 {
 fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut cur = String::new();
+    // `in_word` keeps an empty quoted argument (`''`) like a shell does.
+    let mut in_word = false;
     let mut quote: Option<char> = None;
     let mut escape = false;
     for ch in input.chars() {
@@ -356,27 +379,52 @@ fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
         }
         match quote {
             Some(q) if ch == q => quote = None,
-            Some(_) if ch == '\\' => escape = true,
+            // Backslash escapes only inside double quotes; single quotes are literal.
+            Some('"') if ch == '\\' => escape = true,
             Some(_) => cur.push(ch),
             None => match ch {
-                '\\' => escape = true,
-                '\'' | '"' => quote = Some(ch),
+                '\\' => {
+                    escape = true;
+                    in_word = true;
+                }
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_word = true;
+                }
                 c if c.is_whitespace() => {
-                    if !cur.is_empty() {
+                    if in_word {
                         out.push(std::mem::take(&mut cur));
+                        in_word = false;
                     }
                 }
-                _ => cur.push(ch),
+                _ => {
+                    cur.push(ch);
+                    in_word = true;
+                }
             },
         }
     }
     if quote.is_some() {
         return Err("unclosed quote".into());
     }
-    if !cur.is_empty() {
+    if escape {
+        return Err("trailing backslash".into());
+    }
+    if in_word {
         out.push(cur);
     }
     Ok(out)
+}
+
+/// Pause before DPMS off (lets the key-up event pass). `Duration::from_secs_f64` panics on
+/// `inf` / huge / negative values, so bad input falls back to the default and is capped at 10 s.
+fn screen_off_delay(raw: Option<&str>) -> Duration {
+    let secs = raw
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.5)
+        .clamp(0.0, 10.0);
+    Duration::from_secs_f64(secs)
 }
 
 fn cmd_screen_off(args: &[String]) -> i32 {
@@ -405,7 +453,7 @@ fn cmd_screen_off(args: &[String]) -> i32 {
     };
 
     if dry_run {
-        println!("{}", argv.join(" "));
+        safe_println!("{}", argv.join(" "));
         return OK;
     }
     let has_xset_stub = env::var("NFUA_OSD_XSET")
@@ -428,12 +476,9 @@ fn cmd_screen_off(args: &[String]) -> i32 {
         };
     }
 
-    let delay_s: f64 = env::var("NFUA_OSD_SCREEN_OFF_DELAY")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0.5);
-    if delay_s > 0.0 {
-        std::thread::sleep(Duration::from_secs_f64(delay_s));
+    let delay = screen_off_delay(env::var("NFUA_OSD_SCREEN_OFF_DELAY").ok().as_deref());
+    if !delay.is_zero() {
+        std::thread::sleep(delay);
     }
     match Command::new(&argv[0])
         .args(&argv[1..])
@@ -492,7 +537,7 @@ fn cmd_nightlight(args: &[String]) -> i32 {
                 nightlight::ask("QUIT", Duration::from_secs(5)),
                 AskResult::Reply(_)
             );
-            println!(
+            safe_println!(
                 "{}: night light {}",
                 wire::APP,
                 if stopped {
@@ -505,7 +550,7 @@ fn cmd_nightlight(args: &[String]) -> i32 {
         }
         "--restore" => match nightlight::restore_now() {
             Ok(msg) => {
-                println!("{}: night light: {msg}", wire::APP);
+                safe_println!("{}: night light: {msg}", wire::APP);
                 OK
             }
             Err(e) => {
@@ -534,18 +579,18 @@ fn cmd_nightlight(args: &[String]) -> i32 {
                 })
             };
             if rest.first().map(String::as_str) == Some("--json") {
-                println!("{st}");
+                safe_println!("{st}");
             } else {
                 let on = st.get("on").and_then(Value::as_bool).unwrap_or(false);
                 let why = st.get("why").and_then(Value::as_str).unwrap_or("off");
                 let nxt = st.get("next_change").and_then(Value::as_str);
                 if let Some(n) = nxt {
-                    println!(
+                    safe_println!(
                         "night light {} ({why}), next change {n}",
                         if on { "on" } else { "off" }
                     );
                 } else {
-                    println!("night light {} ({why})", if on { "on" } else { "off" });
+                    safe_println!("night light {} ({why})", if on { "on" } else { "off" });
                 }
             }
             OK
@@ -570,7 +615,7 @@ fn cmd_nightlight(args: &[String]) -> i32 {
                     return REFUSED;
                 }
             }
-            println!("{}: night light {}", wire::APP, if on { "on" } else { "off" });
+            safe_println!("{}: night light {}", wire::APP, if on { "on" } else { "off" });
             OK
         }
         _ => USAGE,
@@ -603,7 +648,7 @@ fn cmd_airplane(args: &[String]) -> i32 {
             "airplane_key": s.airplane_key,
         });
         if rest.first().map(String::as_str) == Some("--json") {
-            println!("{data}");
+            safe_println!("{data}");
         } else {
             let state_txt = match st {
                 None => "unavailable (no radios)",
@@ -615,7 +660,7 @@ fn cmd_airplane(args: &[String]) -> i32 {
                 "toggle" => "toggles here",
                 _ => "does nothing",
             };
-            println!("airplane mode {state_txt}; the key {key_txt}");
+            safe_println!("airplane mode {state_txt}; the key {key_txt}");
         }
         return OK;
     }
@@ -697,12 +742,12 @@ fn cmd_touchpad(args: &[String]) -> i32 {
                 "touchpads": pads.iter().map(touchpad::TouchpadInfo::to_json).collect::<Vec<_>>(),
                 "on": all_on,
             });
-            println!("{data}");
+            safe_println!("{data}");
         } else if pads.is_empty() {
-            println!("no touchpad");
+            safe_println!("no touchpad");
         } else {
             for d in &pads {
-                println!(
+                safe_println!(
                     "{}\t{}\t{}",
                     d.id,
                     if d.enabled { "on" } else { "off" },
@@ -801,7 +846,7 @@ fn cmd_media(args: &[String]) -> i32 {
 
 fn cmd_text(args: &[String]) -> i32 {
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
-        println!("{TEXT_USAGE}");
+        safe_println!("{TEXT_USAGE}");
         return OK;
     }
     let mut title: Option<String> = None;
@@ -911,7 +956,7 @@ fn cmd_restart() -> i32 {
     while Instant::now() < start_deadline {
         if ipc::ask(&sock, ipc::PING, Duration::from_millis(250)) == AskResult::Reply("PONG".into())
         {
-            println!("{}: restarted: systemd user unit {}", wire::APP, wire::APP);
+            safe_println!("{}: restarted: systemd user unit {}", wire::APP, wire::APP);
             return OK;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -925,9 +970,14 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 fn __nfua_orig_main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    // `env::args()` panics on a non-UTF-8 argument; take them lossily so a bad byte gives a
+    // usage error instead of an abort.
+    let args: Vec<String> = env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
-        println!("{USAGE_LINE}");
+        safe_println!("{USAGE_LINE}");
         std::process::exit(if args.is_empty() { USAGE } else { OK });
     }
 
@@ -968,7 +1018,7 @@ fn __nfua_orig_main() {
                 ipc::ask(&sock, "QUIT", Duration::from_secs(3)),
                 AskResult::Reply(_)
             );
-            println!(
+            safe_println!(
                 "{}: {}",
                 wire::APP,
                 if stopped { "stopped" } else { "not running" }
@@ -1003,4 +1053,46 @@ fn __nfua_orig_main() {
     };
 
     std::process::exit(rc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_split_shell_words_quotes_escapes_and_errors() {
+        let v = |s: &str| split_shell_words(s).unwrap();
+        assert_eq!(v("xset dpms force off"), ["xset", "dpms", "force", "off"]);
+        assert_eq!(v("  a   'b c'  \"d e\" "), ["a", "b c", "d e"]);
+        assert_eq!(v("cmd '' \"\""), ["cmd", "", ""]);
+        assert_eq!(v(r"a\ b"), ["a b"]);
+        assert_eq!(v(r#"'a\b' "c\"d""#), [r"a\b", "c\"d"]);
+        assert_eq!(v("Їжак 'ґанок'"), ["Їжак", "ґанок"]);
+        assert!(v("").is_empty());
+        assert!(v(" \t\n ").is_empty());
+        assert!(split_shell_words("a 'b").is_err());
+        assert!(split_shell_words("a \"b").is_err());
+        assert!(split_shell_words("a \\").is_err());
+        // `;` and `$(...)` stay literal words: the command is exec'd, never given to a shell.
+        assert_eq!(v("echo ; rm -rf $(x)"), ["echo", ";", "rm", "-rf", "$(x)"]);
+    }
+
+    #[test]
+    fn test_screen_off_delay_never_panics() {
+        assert_eq!(screen_off_delay(None), Duration::from_millis(500));
+        assert_eq!(screen_off_delay(Some("0")), Duration::ZERO);
+        assert_eq!(screen_off_delay(Some(" 1.5 ")), Duration::from_millis(1500));
+        assert_eq!(screen_off_delay(Some("-3")), Duration::ZERO);
+        assert_eq!(screen_off_delay(Some("1e30")), Duration::from_secs(10));
+        for bad in ["inf", "-inf", "NaN", "", "abc"] {
+            assert_eq!(screen_off_delay(Some(bad)), Duration::from_millis(500), "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_wire_request_prefixes() {
+        assert_eq!(wire_request("volume 40 0"), "SHOW volume 40 0");
+        assert_eq!(wire_request("KEY up"), "KEY up");
+        assert_eq!(wire_request("TEXT {}"), "TEXT {}");
+    }
 }

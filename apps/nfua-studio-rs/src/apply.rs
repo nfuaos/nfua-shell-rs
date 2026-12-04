@@ -116,13 +116,17 @@ pub fn restart_app(app_id: &str) -> Result<Vec<String>, String> {
         "--restart".to_string(),
         app_id.to_string(),
     ];
-    Command::new(&cmd)
+    let mut child = Command::new(&cmd)
         .args(["--restart", app_id])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to launch {SHELL}: {e}"))?;
+    // Reap off the UI thread so a finished restart never lingers as a zombie.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(argv)
 }
 

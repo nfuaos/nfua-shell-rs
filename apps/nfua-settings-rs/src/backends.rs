@@ -514,6 +514,26 @@ pub fn spawn_external(program: &str, args: &[&str]) -> String {
     if is_sandboxed() {
         return format!("Dry-run: would open {} {}", program, args.join(" "));
     }
+    if program == "nfua-settings" {
+        if let Some(self_bin) = env::args_os().next() {
+            let is_self_settings = Path::new(&self_bin)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("nfua-settings"));
+            if is_self_settings
+                && Command::new(&self_bin)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map(reap_in_background)
+                    .is_ok()
+            {
+                return "Opened.".into();
+            }
+        }
+    }
     match Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -521,9 +541,20 @@ pub fn spawn_external(program: &str, args: &[&str]) -> String {
         .stderr(Stdio::null())
         .spawn()
     {
-        Ok(_) => "Opened.".into(),
+        Ok(child) => {
+            reap_in_background(child);
+            "Opened.".into()
+        }
         Err(e) => format!("Could not start {program}: {e}"),
     }
+}
+
+/// Wait for a launched app on a small detached thread, so every link / app Settings opens is
+/// reaped when it exits instead of staying a zombie until Settings itself quits.
+fn reap_in_background(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 pub fn open_url(url: &str) -> String {
@@ -534,6 +565,23 @@ pub fn open_url(url: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn launched_children_are_reaped_not_left_as_zombies() {
+        let child = Command::new("true").stdin(Stdio::null()).spawn().expect("spawn true");
+        let pid = child.id();
+        reap_in_background(child);
+        let stat = format!("/proc/{pid}/stat");
+        let t = std::time::Instant::now();
+        while t.elapsed() < std::time::Duration::from_secs(5) {
+            // Reaped => the pid is gone; a zombie would keep a `Z` entry until we exit.
+            if !Path::new(&stat).exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("child {pid} was not reaped");
+    }
 
     #[test]
     fn test_dotted_json_roundtrip() {

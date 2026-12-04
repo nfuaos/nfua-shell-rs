@@ -680,10 +680,8 @@ pub fn save_export_json(
     if let Some(parent) = abs_out.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = PathBuf::from(format!("{}.tmp", abs_out.display()));
     let mut text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
     text.push('\n');
-    fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &abs_out).map_err(|e| e.to_string())?;
+    nfua_common_rs::config::atomic_write_text(&abs_out, &text).map_err(|e| e.to_string())?;
     Ok(abs_out)
 }

@@ -176,7 +176,9 @@ pub fn find_program(program: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
 
 /// Start `argv` in its own process group without waiting. The pid is reaped by the main loop.
 pub fn spawn(argv: &[String], dirs: &[PathBuf], cwd: Option<&Path>) -> io::Result<i32> {
-    let program = argv.first().map(String::as_str).unwrap_or("");
+    let Some(program) = argv.first().map(String::as_str).filter(|p| !p.is_empty()) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty command"));
+    };
     let path = find_program(program, dirs)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{program}: not found")))?;
     let mut cmd = Command::new(path);
@@ -392,6 +394,8 @@ const CORE: &[(&str, &str)] = &[
 ];
 /// Window managers tried in order when none is configured.
 const WINDOW_MANAGERS: &[&str] = &["nfua-wm", "xfwm4"];
+/// Pause between SIGKILL rounds while children are still not reaped after the stop timeout.
+const KILL_STEP: Duration = Duration::from_millis(250);
 /// Name of the window manager service.
 pub const WM: &str = "window-manager";
 
@@ -627,7 +631,7 @@ impl Supervisor {
     /// Start a program for a hotkey.
     pub fn run_app(&mut self, argv: &[String]) -> io::Result<i32> {
         let pid = spawn(argv, &self.dirs, None)?;
-        self.apps.insert(pid, argv[0].clone());
+        self.apps.insert(pid, argv.first().cloned().unwrap_or_default());
         Ok(pid)
     }
 
@@ -742,8 +746,9 @@ impl Supervisor {
             // The readiness of the window manager is looked up in short steps.
             Phase::WaitWm(at) => Some(at.min(now + Duration::from_millis(50))),
             Phase::WaitAutostart(at) => Some(at),
-            // After SIGKILL only SIGCHLD is left; the step guards against a lost one.
-            Phase::Stopping { kill_at, .. } => Some(kill_at.max(now + Duration::from_millis(20))),
+            // After SIGKILL only SIGCHLD is left (it comes through the signal pipe); the slow step
+            // only repeats the SIGKILL for a child stuck in the kernel, without spinning.
+            Phase::Stopping { kill_at, .. } => Some(kill_at.max(now + KILL_STEP)),
             Phase::Idle | Phase::Up => None,
         };
         self.services
@@ -961,6 +966,40 @@ mod tests {
         assert_eq!((list[2].argv.join(" ").as_str(), list[2].restart), ("extra --bar", Restart::Always));
         assert!(!list.iter().any(|s| s.name == "nfua-osd"));
         assert_eq!(list.last().unwrap().name, "own");
+    }
+
+    #[test]
+    fn empty_or_odd_commands_never_panic() {
+        let dirs = [PathBuf::from("/nonexistent-nfua-bin")];
+        for argv in [vec![], vec![String::new()], vec![String::new(), "x".into()], vec!["no-such-program-xyz".into()]] {
+            assert!(spawn(&argv, &dirs, None).is_err(), "{argv:?}");
+        }
+        let mut sup = Supervisor::new(&cfg(json!({})));
+        assert!(sup.run_app(&[]).is_err());
+        assert!(sup.all_gone());
+        // Stopping without children: a deadline that never spins.
+        let now = Instant::now();
+        sup.begin_stop(now);
+        let at = sup.next_deadline(now + Duration::from_secs(60)).unwrap();
+        assert!(at >= now + Duration::from_secs(60) + KILL_STEP);
+    }
+
+    #[test]
+    fn hostile_environment_and_desktop_files() {
+        let t = Tmp::new("hostile");
+        t.file("a.conf", "=x\n=\nX=${\nY=${A:-${B:-${C\nZ=$\nW=\"\\\nV=${A:?boom}\n\u{0}=1\n");
+        let env = read_environment_d(&t.0, &|_| None);
+        assert_eq!(env.get("X").map(String::as_str), Some("${"));
+        assert!(env.contains_key("Y") && env.contains_key("Z"));
+        // A trailing backslash joins the next line, as in a shell.
+        assert!(!env.contains_key("V") && env["W"].contains("V="));
+        // Garbage desktop files are skipped, not fatal.
+        t.file("auto/bin.desktop", "\u{0}\u{ff}[Desktop Entry]\nExec=\"unclosed\n");
+        t.file("auto/empty-exec.desktop", "[Desktop Entry]\nExec=%U %f\n");
+        t.file("auto/backslash.desktop", "[Desktop Entry]\nExec=a\\\n");
+        let list = scan_autostart(&[t.0.join("auto")], &[], &[]);
+        assert_eq!(list.len(), 3);
+        assert!(list.iter().all(|e| e.decision != Decision::Run));
     }
 
     #[test]

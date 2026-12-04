@@ -822,7 +822,7 @@ fn run_rsync_child(
     let mut err_buf: Vec<u8> = Vec::new();
     let mut stats_lines: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
-    let mut last_report = Instant::now() - Duration::from_secs(1);
+    let mut last_report = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
 
     let mut chunk = [0u8; 65536];
     while out_open || err_open {

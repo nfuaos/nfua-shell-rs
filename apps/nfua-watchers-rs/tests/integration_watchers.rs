@@ -945,7 +945,7 @@ fn test_devicesd_avahi_printer_discovery_encoding_and_dedup() {
             "/browser/ipps",
             "org.freedesktop.Avahi.ServiceBrowser",
             "ItemNew",
-            &(2i32, 0i32, "Office LaserJet", "_ipps._tcp", "local", 0u32),
+            &(2i32, 0i32, "Office Laser", "_ipps._tcp", "local", 0u32),
         )
         .expect("emit ItemNew ipps");
     mock_conn
@@ -954,14 +954,14 @@ fn test_devicesd_avahi_printer_discovery_encoding_and_dedup() {
             "/browser/ipp",
             "org.freedesktop.Avahi.ServiceBrowser",
             "ItemNew",
-            &(2i32, 0i32, "Office LaserJet", "_ipp._tcp", "local", 0u32),
+            &(2i32, 0i32, "Office Laser", "_ipp._tcp", "local", 0u32),
         )
         .expect("emit ItemNew ipp");
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if let Ok(txt) = fs::read_to_string(&notify_log) {
-            if txt.contains("Printer ready: Office LaserJet") {
+            if txt.contains("Printer ready: Office Laser") {
                 break;
             }
         }
@@ -972,10 +972,10 @@ fn test_devicesd_avahi_printer_discovery_encoding_and_dedup() {
     let lines: Vec<&str> = txt.lines().collect();
     assert_eq!(lines.len(), 1, "same UUID printer must only notify once: {lines:?}");
     let rec: Value = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(rec["summary"], "Printer ready: Office LaserJet");
+    assert_eq!(rec["summary"], "Printer ready: Office Laser");
     assert_eq!(
         rec["uri"],
-        "dnssd://Office%20LaserJet._ipps._tcp.local/?uuid=abc-123"
+        "dnssd://Office%20Laser._ipps._tcp.local/?uuid=abc-123"
     );
 
     assert!(sb.cmd(bin, &["--keys", "--json"]).output().unwrap().status.success());

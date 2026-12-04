@@ -466,7 +466,7 @@ pub fn change_gate(is_fake: bool) -> Option<String> {
     }
     if let Some(who) = agent_in_chain() {
         return Some(format!(
-            "started from an automated session (marker variable in process {who}): the Services window only shows services there; start it from the desktop (Start menu, Run box services.msc) to change one"
+            "started from an automated session (marker variable in process {who}): the Services window only shows services there; start it from the desktop (Start menu, or the Run box command services) to change one"
         ));
     }
     None

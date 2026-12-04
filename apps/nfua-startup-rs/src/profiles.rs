@@ -77,7 +77,7 @@ pub const PROFILES: &[ProfileDef] = &[
         was_off: &["snipwatch"],
         keep: &["nfua-phonelink", "snipwatch", "nfua-overlay"],
         notes: &[
-            "Phone Link is left alone: with no paired phone it exits at once at login (H-40).",
+            "Phone Link is left alone: with no paired phone it exits right after login.",
             "The Snip Print watcher stays on (about 3 MB): without it Print does nothing while a menu, game or VM holds the keyboard. Only the pre-loaded screenshot tool is off; Print starts it.",
             "Overlay hotkeys stay on (~1.5 MB helper); the capture daemon only starts on demand.",
             "Search index memory cap: not set. NFUA Search has no setting for its memory or index size and no --set command; a follow-up for the search project.",

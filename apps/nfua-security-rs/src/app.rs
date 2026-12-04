@@ -16,12 +16,13 @@ use nfua_common_rs::context_menu::{
 };
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer, PING, PONG};
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_RETURN, XK_UP,
 };
 use nfua_common_rs::text::TextEngine;
-use nfua_common_rs::theme::{ThemeCache, ThemeMode};
+use nfua_common_rs::theme::{self as shell_theme, ThemeCache, ThemeMode};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
@@ -193,6 +194,7 @@ struct SecurityApp {
     scroll_y: i32,
     hovered: Option<HitTarget>,
     dragging_scroll: Option<i32>, // grab_offset inside VScrollbar thumb
+    pointer: Option<(i32, i32)>,  // last pointer position inside the window
     app_settings: AppSettings,
     theme_override: Option<String>,
     theme_cache: ThemeCache,
@@ -229,6 +231,7 @@ impl SecurityApp {
             scroll_y: 0,
             hovered: None,
             dragging_scroll: None,
+            pointer: None,
             app_settings: settings::load(),
             theme_override: opts.theme_override.clone(),
             theme_cache: ThemeCache::new(),
@@ -364,7 +367,15 @@ impl SecurityApp {
         } else {
             let extra = if !self.gate_text.is_empty() {
                 launch::argv_of(act, &self.probe)
-                    .map(|argv| format!("\nWould open: {}", argv.join(" ")))
+                    .map(|argv| {
+                        format!(
+                            "\nWould open: {}",
+                            launch::display_argv(
+                                &argv,
+                                self.probe.env.get("HOME").map(String::as_str)
+                            )
+                        )
+                    })
                     .unwrap_or_default()
             } else {
                 String::new()
@@ -581,6 +592,20 @@ impl SecurityApp {
     }
 }
 
+/// poll(2) timeout for the idle loop: block until X11 / IPC / worker / inotify wakes us
+/// (0 % idle CPU). Only while an IPC client is connected but silent (so the shared line
+/// server can drop it after its idle timeout), or when inotify is unavailable and the
+/// shell theme files must be stat-polled, do we wake on a timer.
+fn idle_poll_timeout_ms(ipc_clients: usize, theme_watched: bool) -> libc::c_int {
+    if ipc_clients > 0 {
+        250
+    } else if !theme_watched {
+        1000
+    } else {
+        -1
+    }
+}
+
 pub fn run_gui(opts: GuiOptions) -> i32 {
     // 1. Single-instance lock & IPC socket (unless --standalone or --shot)
     let use_ipc = !opts.standalone && opts.shot_path.is_none();
@@ -723,8 +748,14 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
     // Kick off concurrent read-only checks immediately
     app.refresh();
 
+    // Shell theme / font smoothing changes wake the loop through inotify, so the idle
+    // loop can block indefinitely instead of stat-polling every 250 ms.
+    let mut theme_watch =
+        FileWatcher::new(&[shell_theme::theme_file(), shell_theme::fonts_file()]).ok();
+
     let mut quit = false;
     let mut dirty = false;
+    let mut stashed_event: Option<Event> = None;
     let mut win_w = ww;
     let mut win_h = wh;
 
@@ -775,6 +806,9 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
         }
 
         // Check live shell theme / font smoothing changes
+        if let Some(ref mut w) = theme_watch {
+            w.drain_changes();
+        }
         if app.theme_cache.refresh() {
             text.reload_smoothing();
             dirty = true;
@@ -782,7 +816,21 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
 
         // Drain all queued X11 events (coalescing MotionNotify to eliminate flicker!)
         let mut last_motion: Option<(i32, i32)> = None;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let next = match stashed_event.take() {
+                Some(ev) => Ok(Some(ev)),
+                None => conn.poll_for_event(),
+            };
+            let ev = match next {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(e) => {
+                    // The X server is gone (session ending): leave instead of spinning.
+                    eprintln!("{APP}: X11 connection lost: {e}");
+                    quit = true;
+                    break;
+                }
+            };
             match ev {
                 Event::Expose(e) if e.window == zfw.window && e.count == 0 => {
                     dirty = true;
@@ -813,6 +861,7 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
                     }
                 }
                 Event::LeaveNotify(e) if e.event == zfw.window => {
+                    app.pointer = None;
                     if app.hovered.is_some() && app.dragging_scroll.is_none() {
                         app.hovered = None;
                         cursors.set(&conn, zfw.window, CursorKind::Arrow);
@@ -821,6 +870,7 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
                 }
                 Event::MotionNotify(m) if m.event == zfw.window => {
                     last_motion = Some((i32::from(m.event_x), i32::from(m.event_y)));
+                    app.pointer = last_motion;
                 }
                 Event::ButtonRelease(br) if br.event == zfw.window && br.detail == 1 => {
                     if app.dragging_scroll.take().is_some() {
@@ -830,6 +880,7 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
                 Event::ButtonPress(bp) if bp.event == zfw.window => {
                     let px = i32::from(bp.event_x);
                     let py = i32::from(bp.event_y);
+                    app.pointer = Some((px, py));
 
                     // Mouse wheel: every event scrolls a small natural step (never coalesced)
                     if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
@@ -1179,6 +1230,35 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
 
         if dirty {
             app.render_into(&mut surf, &mut text, &mut sec_icons, scale);
+            // Scrolling or a layout change moves content under a still pointer:
+            // re-derive the hover from the new layout so no stale highlight remains.
+            if app.dragging_scroll.is_none() {
+                let fresh = app.layout.hover_at(app.pointer);
+                if fresh != app.hovered {
+                    app.hovered = fresh;
+                    let pointer_cursor = app
+                        .pointer
+                        .and_then(|(x, y)| app.layout.hit_test(x, y))
+                        .map(|h| {
+                            h.enabled
+                                && !matches!(
+                                    h.target,
+                                    HitTarget::ScrollTrack | HitTarget::ScrollThumb
+                                )
+                        })
+                        .unwrap_or(false);
+                    cursors.set(
+                        &conn,
+                        zfw.window,
+                        if pointer_cursor {
+                            CursorKind::Pointer
+                        } else {
+                            CursorKind::Arrow
+                        },
+                    );
+                    app.render_into(&mut surf, &mut text, &mut sec_icons, scale);
+                }
+            }
             let _ = surf.present(&conn, zfw.window, zfw.gc, zfw.depth);
             let _ = conn.flush();
             app.painted = true;
@@ -1216,8 +1296,38 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
                 });
             }
         }
+        if let Some(ref w) = theme_watch {
+            pfds.push(libc::pollfd {
+                fd: w.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        // Events x11rb already read into its queue (e.g. while presenting) would not
+        // wake poll(2): handle them first.
+        let _ = conn.flush();
+        match conn.poll_for_event() {
+            Ok(Some(ev)) => {
+                stashed_event = Some(ev);
+                continue;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("{APP}: X11 connection lost: {e}");
+                break;
+            }
+        }
+        let timeout = idle_poll_timeout_ms(
+            server.as_ref().map_or(0, |s| s.client_fds().len()),
+            theme_watch.is_some(),
+        );
+        // SAFETY: `pfds` is valid contiguous memory of `pfds.len()` `pollfd` structs.
         unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 250);
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
+        }
+        if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            eprintln!("{APP}: X11 connection closed");
+            break;
         }
     }
 
@@ -1274,4 +1384,19 @@ fn show_about(
         },
         repaint_cb,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wave-2: the idle loop blocks forever (0 wakeups) unless an IPC client is pending or
+    /// the theme files cannot be watched.
+    #[test]
+    fn test_idle_poll_timeout() {
+        assert_eq!(idle_poll_timeout_ms(0, true), -1);
+        assert_eq!(idle_poll_timeout_ms(1, true), 250);
+        assert_eq!(idle_poll_timeout_ms(0, false), 1000);
+        assert_eq!(idle_poll_timeout_ms(3, false), 250);
+    }
 }

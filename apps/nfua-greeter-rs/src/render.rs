@@ -97,6 +97,9 @@ pub enum OpenMenu {
     Accessibility,
 }
 
+/// Text selection highlight inside the password / user name field (Ctrl+A).
+const SELECTION_RGB: (u8, u8, u8) = (0, 120, 215);
+
 /// Complete greeter UI model (secrets live in `Controller`, never serialized here).
 pub struct GreeterModel {
     pub width: u32,
@@ -115,6 +118,7 @@ pub struct GreeterModel {
     pub dots: usize,
     pub revealed_text: Option<String>, // populated only while reveal-eye is active
     pub text: String,                  // non-secret prompt text (e.g. username)
+    pub select_all: bool,              // Ctrl+A: whole field selected (next key replaces it)
     pub message: String,               // PAM message under box
     pub notice: String,                // full notice text with OK button
     pub bye_text: String,
@@ -163,6 +167,7 @@ impl GreeterModel {
             secret: true,
             dots: 0,
             revealed_text: None,
+            select_all: false,
             text: String::new(),
             message: String::new(),
             notice: String::new(),
@@ -1139,10 +1144,20 @@ fn paint_field_band(
     let text_base = field.y + (field.h + pa - pd) / 2;
     let avail_w = (field.w - pad - right_margin).max(16);
 
+    let has_content = (model.secret && model.dots > 0) || (!model.secret && !model.text.is_empty());
+    let selected = model.select_all && has_content;
+    let sel_ink = if selected { (255, 255, 255) } else { ink };
+    let sel_h = model.px(22.0).min(field.h);
+    let sel_y = field.y + (field.h - sel_h) / 2 - band_y;
+
     let caret_x: i32;
     if model.secret && model.dots > 0 {
         if let Some(ref plain) = model.revealed_text {
             let shown = elide_left(text, plain, 15.0, fscale, avail_w);
+            if selected {
+                let sw = text.measure_width(&shown, 15.0, fscale, FontRole::UiRegular);
+                surf.fill_rect(field.x + pad, sel_y, sw.min(avail_w), sel_h, SELECTION_RGB);
+            }
             let tw = surf.draw_text(
                 text,
                 field.x + pad,
@@ -1152,7 +1167,7 @@ fn paint_field_band(
                 15.0,
                 fscale,
                 FontRole::UiRegular,
-                ink,
+                sel_ink,
             );
             caret_x = field.x + pad + tw + model.px(1.0);
         } else {
@@ -1161,14 +1176,22 @@ fn paint_field_band(
             let max_dots = ((avail_w as f32) / pitch).floor().max(1.0) as usize;
             let n = model.dots.min(max_dots);
             let cy = field.cy();
+            if selected {
+                let sw = ((n as f32) * pitch).round() as i32;
+                surf.fill_rect(field.x + pad - model.px(1.0), sel_y, sw, sel_h, SELECTION_RGB);
+            }
             for i in 0..n {
                 let dcx = field.x as f32 + pad as f32 + (i as f32) * pitch + d * 0.5;
-                artwork::draw_aa_circle(surf, dcx, cy, d * 0.5, band_y, ink, opacity);
+                artwork::draw_aa_circle(surf, dcx, cy, d * 0.5, band_y, sel_ink, opacity);
             }
             caret_x = (field.x as f32 + pad as f32 + (n as f32) * pitch + model.pxf(1.0)).round() as i32;
         }
     } else if !model.secret && !model.text.is_empty() {
         let shown = elide_left(text, &model.text, 15.0, fscale, avail_w);
+        if selected {
+            let sw = text.measure_width(&shown, 15.0, fscale, FontRole::UiRegular);
+            surf.fill_rect(field.x + pad, sel_y, sw.min(avail_w), sel_h, SELECTION_RGB);
+        }
         let tw = surf.draw_text(
             text,
             field.x + pad,
@@ -1178,7 +1201,7 @@ fn paint_field_band(
             15.0,
             fscale,
             FontRole::UiRegular,
-            ink,
+            sel_ink,
         );
         caret_x = field.x + pad + tw + model.px(1.0);
     } else {

@@ -428,6 +428,19 @@ impl WatchTable {
     }
 }
 
+/// Live-index changes are persisted at most this often (and once more when idle / on exit).
+const SAVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// `poll(2)` timeout for the indexer loop: `-1` (sleep forever) while the index is clean,
+/// otherwise the milliseconds left until the deferred save is due (at least 1 ms).
+fn save_timeout_ms(index_dirty: bool, since_save: Duration) -> libc::c_int {
+    if !index_dirty {
+        return -1;
+    }
+    let left = SAVE_INTERVAL.saturating_sub(since_save).as_millis();
+    left.clamp(1, SAVE_INTERVAL.as_millis()) as libc::c_int
+}
+
 fn build_config_file_watcher(spaths: &SearchPaths) -> Option<FileWatcher> {
     let mut targets = vec![spaths.config_file.clone()];
     let startup_cfg = startup_config_file();
@@ -538,14 +551,28 @@ fn run_indexer_loop(shared: Arc<SharedState>, cmd_r: OwnedFd) {
             None
         };
 
-        // Sleep completely in kernel poll(2) with ZERO idle wakeups!
+        // Sleep completely in kernel poll(2): infinite timeout while the on-disk index is clean
+        // (ZERO idle wakeups); a single deferred-save deadline only while it is dirty.
+        let timeout_ms = save_timeout_ms(index_dirty, last_save.elapsed());
         // SAFETY: Valid `pollfd` slice.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if rc < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             break;
+        }
+        if rc == 0 {
+            // Deferred save: the last event burst landed inside the 15 s window and nothing
+            // followed, so persist it now instead of waiting for the next event or a quit.
+            if index_dirty {
+                let idx_r = read_lock(&shared.index);
+                if idx_r.save_to_disk(&shared.spaths.index_db).is_ok() {
+                    index_dirty = false;
+                }
+            }
+            last_save = Instant::now();
+            continue;
         }
 
         // 1. Drain control commands
@@ -780,7 +807,7 @@ fn run_indexer_loop(shared: Arc<SharedState>, cmd_r: OwnedFd) {
                         std::thread::sleep(delay);
                     }
                     index_dirty = true;
-                    if last_save.elapsed() >= Duration::from_secs(15) {
+                    if last_save.elapsed() >= SAVE_INTERVAL {
                         let idx_r = read_lock(&shared.index);
                         if idx_r.save_to_disk(&shared.spaths.index_db).is_ok() {
                             index_dirty = false;
@@ -797,6 +824,12 @@ fn run_indexer_loop(shared: Arc<SharedState>, cmd_r: OwnedFd) {
                 }
             }
         }
+    }
+    // Stopped by a signal between polls (the Quit command was never drained): still persist
+    // pending live-index changes so they survive the restart.
+    if index_dirty {
+        let idx_r = read_lock(&shared.index);
+        let _ = idx_r.save_to_disk(&shared.spaths.index_db);
     }
 }
 
@@ -1290,4 +1323,21 @@ pub fn run_daemon() -> i32 {
     let _ = fs::remove_file(&spaths.status_file);
     WAKE_WRITE_FD.store(-1, Ordering::SeqCst);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_save_timeout_sleeps_forever_when_clean_and_bounded_when_dirty() {
+        // Clean index: poll(2) must block forever (0.00 % idle CPU).
+        assert_eq!(save_timeout_ms(false, Duration::ZERO), -1);
+        assert_eq!(save_timeout_ms(false, Duration::from_secs(3600)), -1);
+        // Dirty: wait only for the rest of the save window, never 0 (no busy loop).
+        assert_eq!(save_timeout_ms(true, Duration::ZERO), 15_000);
+        assert_eq!(save_timeout_ms(true, Duration::from_secs(10)), 5_000);
+        assert_eq!(save_timeout_ms(true, Duration::from_secs(15)), 1);
+        assert_eq!(save_timeout_ms(true, Duration::from_secs(99_999)), 1);
+    }
 }

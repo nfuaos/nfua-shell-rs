@@ -16,6 +16,7 @@
 //! - Crisp at 100%, 150%, and 200% HiDPI in both Dark and Light modes.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,7 @@ use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode};
 use nfua_common_rs::window_geom;
 use nfua_common_rs::xcursor::CursorKind;
+use nfua_common_rs::xkb;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, Window};
 use x11rb::protocol::Event;
@@ -290,6 +292,15 @@ pub struct AppState {
     pub anchor_row: Option<usize>,
     pub tree_scroll_y: i32,
     pub table_scroll_y: i32,
+    /// Row to scroll into view once the next layout pass knows the real table body
+    /// (a page switch changes hero cards / scrollbars, so the old layout is stale).
+    pub pending_reveal_row: Option<usize>,
+    /// Column sort of the current list page: (column, descending). `None` = report order.
+    pub sort: Option<(usize, bool)>,
+    /// The current page's rows in report order (restored when sorting is switched off).
+    pub base_rows: Vec<Vec<String>>,
+    /// Same for the tree selection (the find bar changes the tree's height).
+    pub pending_tree_reveal: bool,
     pub table_scroll_x: i32,
 
     // Splitter width in logical px
@@ -307,6 +318,8 @@ pub struct AppState {
 
     // Transient feedback pill ("Copied to clipboard", etc.)
     pub toast: Option<(String, Instant)>,
+    /// The toast reports a failure (danger colors instead of success).
+    pub toast_error: bool,
 
     // UI interaction state
     pub focus: FocusZone,
@@ -348,6 +361,10 @@ impl AppState {
             anchor_row: None,
             tree_scroll_y: 0,
             table_scroll_y: 0,
+            pending_reveal_row: None,
+            sort: None,
+            base_rows: Vec::new(),
+            pending_tree_reveal: false,
             table_scroll_x: 0,
             tree_width_logical: 232.0,
             find_visible: false,
@@ -359,6 +376,7 @@ impl AppState {
             find_state: None,
             note_text: String::new(),
             toast: None,
+            toast_error: false,
             focus: FocusZone::Tree,
             hover: HoverTarget::None,
             pressed_btn: HoverTarget::None,
@@ -408,16 +426,39 @@ impl AppState {
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
+        self.toast_error = false;
+    }
+
+    /// Failure toast: danger colors, shown twice as long as a success toast.
+    pub fn set_error_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+        self.toast_error = true;
+    }
+
+    fn toast_keep_ms(&self) -> u64 {
+        if self.toast_error {
+            4400
+        } else {
+            2200
+        }
     }
 
     pub fn expire_toast(&mut self) -> bool {
         if let Some((_, ts)) = self.toast {
-            if ts.elapsed() >= Duration::from_millis(2200) {
+            if ts.elapsed() >= Duration::from_millis(self.toast_keep_ms()) {
                 self.toast = None;
                 return true;
             }
         }
         false
+    }
+
+    /// Milliseconds until the visible toast expires (`None` = no toast), so the main loop can
+    /// sleep exactly that long instead of polling on a fixed tick.
+    pub fn toast_remaining_ms(&self) -> Option<u64> {
+        let (_, ts) = self.toast.as_ref()?;
+        let elapsed = u64::try_from(ts.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Some(self.toast_keep_ms().saturating_sub(elapsed))
     }
 
     /// Visible tree nodes respecting expanded branches.
@@ -630,11 +671,15 @@ impl AppState {
         } else {
             Vec::new()
         };
+        self.base_rows = self.current_rows.clone();
+        self.sort = None;
         self.selected_rows.clear();
         self.current_row = None;
         self.anchor_row = None;
         self.table_scroll_y = 0;
         self.table_scroll_x = 0;
+        self.pending_reveal_row = None;
+        self.pending_tree_reveal = true;
         self.col_widths.clear();
         self.col_widths_auto_fitted = false;
 
@@ -675,7 +720,89 @@ impl AppState {
         };
         self.src = Src::new(root.as_deref());
         let cur = self.current_page;
+        let sort = self.sort;
         self.show_page(cur);
+        if let Some((col, desc)) = sort {
+            if self.sortable() {
+                self.sort = Some((col, desc));
+                self.apply_sort();
+            }
+        }
+    }
+
+    /// List pages sort by a header click. Item/Value pages, pages with blank separator rows
+    /// (several devices) and indented hierarchies (memory map) keep the report order.
+    pub fn sortable(&self) -> bool {
+        let cols = self.current_page_def().columns;
+        !cols.is_empty()
+            && cols[0] != "Item"
+            && self.base_rows.len() > 1
+            && !self.base_rows.iter().any(|r| {
+                r.iter().all(|c| c.is_empty()) || r.iter().any(|c| c.starts_with(' '))
+            })
+    }
+
+    /// Header click: ascending, then descending, then back to the report order.
+    pub fn toggle_sort(&mut self, col: usize) -> bool {
+        if !self.sortable() || col >= self.current_page_def().columns.len() {
+            return false;
+        }
+        self.sort = match self.sort {
+            Some((c, false)) if c == col => Some((col, true)),
+            Some((c, true)) if c == col => None,
+            _ => Some((col, false)),
+        };
+        self.apply_sort();
+        true
+    }
+
+    /// Re-order `current_rows` from `base_rows` by `sort`, keeping the focused row selected.
+    pub fn apply_sort(&mut self) {
+        let keep = self.current_row.and_then(|r| self.current_rows.get(r).cloned());
+        let mut rows = self.base_rows.clone();
+        if let Some((col, desc)) = self.sort {
+            rows.sort_by(|a, b| {
+                let o = sort_cmp(
+                    a.get(col).map(String::as_str).unwrap_or(""),
+                    b.get(col).map(String::as_str).unwrap_or(""),
+                );
+                if desc {
+                    o.reverse()
+                } else {
+                    o
+                }
+            });
+        }
+        self.current_rows = rows;
+        self.selected_rows.clear();
+        self.current_row = None;
+        self.anchor_row = None;
+        if let Some(k) = keep {
+            if let Some(i) = self.current_rows.iter().position(|r| *r == k) {
+                self.selected_rows.insert(i);
+                self.current_row = Some(i);
+                self.anchor_row = Some(i);
+                self.pending_reveal_row = Some(i);
+            }
+        }
+        // Row indices of an open search refer to the old order.
+        self.find_state = None;
+    }
+
+    /// Column index under a header x position, if any.
+    pub fn header_col_at(&self, x: i32, y: i32) -> Option<usize> {
+        let hdr = self.layout.table_header;
+        if !hdr.contains(x, y) {
+            return None;
+        }
+        let mut cx = hdr.x - self.table_scroll_x;
+        for (i, w) in self.rendered_col_widths().into_iter().enumerate() {
+            if x >= cx && x < cx + w {
+                return Some(i);
+            }
+            cx += w;
+        }
+        None
     }
 
     pub fn ensure_tree_selection_visible(&mut self) {
@@ -897,6 +1024,7 @@ impl AppState {
                 self.anchor_row = Some(ri);
                 self.focus = FocusZone::Table;
                 self.ensure_table_row_visible(ri);
+                self.pending_reveal_row = Some(ri);
             }
         }
         self.note_text = format!("Match {match_num} of {total}.");
@@ -1293,6 +1421,13 @@ impl AppState {
             table_vscroll,
             table_hscroll,
         };
+        if let Some(row) = self.pending_reveal_row.take() {
+            self.ensure_table_row_visible(row);
+            self.table_scroll_y = self.table_scroll_y.clamp(0, max_tbl_vy);
+        }
+        if std::mem::take(&mut self.pending_tree_reveal) {
+            self.ensure_tree_selection_visible();
+        }
     }
 
     // ------------------------------------------------------------ Scrollbar thumb math
@@ -1380,6 +1515,37 @@ impl AppState {
             return CursorKind::Pointer;
         }
         CursorKind::Arrow
+    }
+
+    /// Wheel-scroll the tree or table under (x, y) by `rows` rows (negative = up, `horizontal`
+    /// moves the table sideways), clamp to the current layout, and re-hit-test the hover so the
+    /// highlight follows the row that is now under the pointer. Returns true when anything moved.
+    pub fn wheel_scroll(&mut self, x: i32, y: i32, rows: i32, horizontal: bool) -> bool {
+        let before = (self.tree_scroll_y, self.table_scroll_y, self.table_scroll_x);
+        if self.layout.tree_outer.contains(x, y) {
+            if horizontal {
+                return false;
+            }
+            let row_h = self.tree_row_h();
+            let content = self.visible_tree_nodes().len() as i32 * row_h;
+            let max = (content - self.layout.tree_inner.h).max(0);
+            self.tree_scroll_y = (self.tree_scroll_y + rows * row_h).clamp(0, max);
+        } else if self.layout.table_outer.contains(x, y) || self.layout.main_canvas.contains(x, y) {
+            let row_h = self.table_row_h();
+            if horizontal {
+                let total: i32 = self.rendered_col_widths().iter().sum();
+                let max = (total - self.layout.table_body.w).max(0);
+                self.table_scroll_x = (self.table_scroll_x + rows * row_h).clamp(0, max);
+            } else {
+                let content = self.current_rows.len() as i32 * row_h;
+                let max = (content - self.layout.table_body.h).max(0);
+                self.table_scroll_y = (self.table_scroll_y + rows * row_h).clamp(0, max);
+            }
+        } else {
+            return false;
+        }
+        self.update_hover(x, y);
+        before != (self.tree_scroll_y, self.table_scroll_y, self.table_scroll_x)
     }
 
     pub fn update_hover(&mut self, x: i32, y: i32) -> bool {
@@ -2020,12 +2186,13 @@ impl AppState {
             let pill_y = ph.y + (ph.h - pill_h) / 2;
             if pill_x >= cur_x {
                 let pr = ModernTokens::radius_px(tok.r_pill, pill_w, pill_h, s);
-                let bg = mix_rgb(tok.card, tok.success, if tok.is_light { 0.14 } else { 0.22 });
-                let bdr = mix_rgb(tok.border, tok.success, 0.45);
+                let tone = if self.toast_error { tok.danger } else { tok.success };
+                let bg = mix_rgb(tok.card, tone, if tok.is_light { 0.14 } else { 0.22 });
+                let bdr = mix_rgb(tok.border, tone, 0.45);
                 let fg = if tok.is_light {
-                    mix_rgb(tok.success, (0, 0, 0), 0.30)
+                    mix_rgb(tone, (0, 0, 0), 0.30)
                 } else {
-                    mix_rgb(tok.success, (255, 255, 255), 0.22)
+                    mix_rgb(tone, (255, 255, 255), 0.22)
                 };
                 fill_rounded_rect(surf, pill_x, pill_y, pill_w, pill_h, pr, bg);
                 stroke_rounded_rect(surf, pill_x, pill_y, pill_w, pill_h, pr, px1, bdr);
@@ -2430,6 +2597,25 @@ impl AppState {
                     FontRole::UiBold,
                     pal.text_dim,
                 );
+                if let Some((sc, desc)) = self.sort {
+                    if sc == ci {
+                        let lw = text.measure_width(col_name, 11.0, s, FontRole::UiBold);
+                        let half = self.px(4.0).max(3);
+                        let ax = hx + cell_pad + lw + self.px(7.0);
+                        let ay = hdr.y + hdr.h / 2;
+                        if ax + 2 * half < cell_right && ax > hdr.x {
+                            // Solid triangle: up = ascending, down = descending.
+                            for i in 0..half {
+                                let (y, w) = if desc {
+                                    (ay - half / 2 + i, 2 * (half - i))
+                                } else {
+                                    (ay - half / 2 + i, 2 * (i + 1))
+                                };
+                                surf.fill_rect(ax + half - w / 2, y, w.max(1), 1, tok.accent);
+                            }
+                        }
+                    }
+                }
             }
             let div_x = hx + cw - px1;
             if div_x > hdr.x && div_x < hdr.x + hdr.w && ci + 1 < cols.len() {
@@ -2823,7 +3009,8 @@ impl AppState {
                     "Live instant search across all 39 categories or within the selected category.",
                     "Click any Hero Hardware Card or double-click any spec row to copy to clipboard.",
                     "Inspect shared libraries from Running Tasks (right-click > Show loaded modules).",
-                    "Export the current category or full report as plain text or JSON.",
+                    "Click a column header to sort list pages (again to reverse, a third time to reset).",
+                    "Export the current category as plain text (JSON with --export FILE --json).",
                 ],
                 shortcuts: &[
                     ("Ctrl+C", "Copy selected rows or search text"),
@@ -2832,7 +3019,7 @@ impl AppState {
                     ("Esc", "Clear and close search bar"),
                     ("F5", "Refresh system information"),
                 ],
-                footer: "Read-only: never modifies the system or requires root. Values that look like secrets or session tokens are redacted.",
+                footer: "Read-only, no root needed. Secret-looking values are redacted.",
             },
             &mut repaint,
         );
@@ -2844,6 +3031,139 @@ enum HeaderIcon {
     Copy,
     Export,
     Refresh,
+}
+
+/// Single-line editor state of the Export dialog's path field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathEdit {
+    pub value: String,
+    pub cursor: usize,
+    /// Whole text selected (dialog opens like this; Ctrl+A); typing replaces it.
+    pub all_selected: bool,
+}
+
+/// What a key press in the path field asks the dialog to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditOutcome {
+    None,
+    Redraw,
+    Accept,
+    Cancel,
+}
+
+impl PathEdit {
+    pub fn new(value: &str) -> Self {
+        Self {
+            value: value.to_string(),
+            cursor: value.len(),
+            all_selected: !value.is_empty(),
+        }
+    }
+
+    fn take_selection(&mut self) -> bool {
+        if self.all_selected {
+            self.all_selected = false;
+            self.value.clear();
+            self.cursor = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Apply one key press (`ks` = keysym already shifted, `ctrl` = Control held).
+    /// Control chords never insert text: Ctrl+A selects all, the rest are ignored.
+    pub fn key(&mut self, ks: u32, ctrl: bool) -> EditOutcome {
+        const XK_BACKSPACE: u32 = 0xff08;
+        const XK_DELETE: u32 = 0xffff;
+        const XK_HOME: u32 = 0xff50;
+        const XK_LEFT: u32 = 0xff51;
+        const XK_RIGHT: u32 = 0xff53;
+        const XK_END: u32 = 0xff57;
+        const XK_KP_ENTER: u32 = 0xff8d;
+        match ks {
+            XK_ESCAPE => return EditOutcome::Cancel,
+            XK_RETURN | XK_KP_ENTER => return EditOutcome::Accept,
+            _ => {}
+        }
+        if ctrl {
+            if ks == u32::from('a') || ks == u32::from('A') {
+                self.all_selected = !self.value.is_empty();
+                self.cursor = self.value.len();
+                return EditOutcome::Redraw;
+            }
+            return EditOutcome::None;
+        }
+        match ks {
+            XK_BACKSPACE => {
+                if !self.take_selection() {
+                    let Some((prev, _)) = self.value[..self.cursor].char_indices().next_back()
+                    else {
+                        return EditOutcome::None;
+                    };
+                    self.value.replace_range(prev..self.cursor, "");
+                    self.cursor = prev;
+                }
+            }
+            XK_DELETE => {
+                if !self.take_selection() {
+                    let Some(ch) = self.value[self.cursor..].chars().next() else {
+                        return EditOutcome::None;
+                    };
+                    self.value
+                        .replace_range(self.cursor..self.cursor + ch.len_utf8(), "");
+                }
+            }
+            XK_LEFT => {
+                if self.all_selected {
+                    self.all_selected = false;
+                    self.cursor = 0;
+                } else if let Some((prev, _)) = self.value[..self.cursor].char_indices().next_back()
+                {
+                    self.cursor = prev;
+                }
+            }
+            XK_RIGHT => {
+                if self.all_selected {
+                    self.all_selected = false;
+                    self.cursor = self.value.len();
+                } else if let Some(ch) = self.value[self.cursor..].chars().next() {
+                    self.cursor += ch.len_utf8();
+                }
+            }
+            XK_HOME => {
+                self.all_selected = false;
+                self.cursor = 0;
+            }
+            XK_END => {
+                self.all_selected = false;
+                self.cursor = self.value.len();
+            }
+            _ => {
+                let Some(ch) = keysym_to_char(ks) else {
+                    return EditOutcome::None;
+                };
+                self.take_selection();
+                self.value.insert(self.cursor, ch);
+                self.cursor += ch.len_utf8();
+            }
+        }
+        EditOutcome::Redraw
+    }
+
+    /// The path to write to, `~/` expanded; `None` when the field is blank.
+    pub fn chosen_path(&self) -> Option<PathBuf> {
+        let v = self.value.trim();
+        if v.is_empty() {
+            return None;
+        }
+        if let Some(rest) = v.strip_prefix("~/") {
+            if let Some(home) = std::env::var_os("HOME") {
+                return Some(PathBuf::from(home).join(rest));
+            }
+        }
+        Some(PathBuf::from(v))
+    }
 }
 
 /// Zero-flicker modernized C6 modal "Export As" dialog returning chosen file path.
@@ -2899,8 +3219,7 @@ pub fn show_export_dialog(
     surf.ensure_size(conn, cw, ch);
     let pkeys = PhysicalKeys::from_connection(conn);
 
-    let mut value = default_path.to_string();
-    let mut cursor = value.len();
+    let mut edit = PathEdit::new(default_path);
     let mut hovered_ok = false;
     let mut hovered_cancel = false;
 
@@ -2913,8 +3232,7 @@ pub fn show_export_dialog(
 
     let draw = |surf: &mut ShmSurface,
                 text: &mut TextEngine,
-                value: &str,
-                cursor: usize,
+                edit: &PathEdit,
                 hov_ok: bool,
                 hov_cancel: bool| {
         let (asc, _desc, lh) = text.line_metrics(FONT_LOGICAL_PX, scale, FontRole::UiRegular);
@@ -2966,8 +3284,21 @@ pub fn show_export_dialog(
             px(1.5).max(px1),
             pal.field_border_focus,
         );
+        let (value, cursor) = (edit.value.as_str(), edit.cursor);
         let fy = field_r.y + (field_r.h - lh) / 2 + asc;
         let fx = field_r.x + px(10.0);
+        if edit.all_selected {
+            let sw = text
+                .measure_width(value, FONT_LOGICAL_PX, scale, FontRole::UiRegular)
+                .min(field_r.w - px(20.0));
+            surf.fill_rect(
+                fx,
+                field_r.y + px(7.0),
+                sw.max(0),
+                (field_r.h - px(14.0)).max(4),
+                mix_rgb(pal.field, tok.accent, 0.35),
+            );
+        }
         surf.draw_text(
             text,
             fx,
@@ -3052,15 +3383,16 @@ pub fn show_export_dialog(
         let _ = b_lh;
     };
 
-    draw(&mut surf, text, &value, cursor, hovered_ok, hovered_cancel);
+    draw(&mut surf, text, &edit, hovered_ok, hovered_cancel);
     let _ = conn.map_window(win.window);
     let _ = surf.present(conn, win.window, win.gc, win.depth);
     window_geom::raise_and_activate(conn, root, win.window);
 
     let mut chosen: Option<PathBuf> = None;
+    let mut stashed: Option<Event> = None;
     'dlg: loop {
         let mut need_draw = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = stashed.take().or_else(|| conn.poll_for_event().ok().flatten()) {
             match ev {
                 Event::Expose(e) => {
                     if e.window == win.window && e.count == 0 {
@@ -3089,9 +3421,7 @@ pub fn show_export_dialog(
                 Event::ButtonPress(b) if b.event == win.window && b.detail == 1 => {
                     let (bx, by) = (b.event_x as i32, b.event_y as i32);
                     if ok_r.contains(bx, by) {
-                        if !value.trim().is_empty() {
-                            chosen = Some(PathBuf::from(value.trim()));
-                        }
+                        chosen = edit.chosen_path();
                         break 'dlg;
                     } else if cancel_r.contains(bx, by) {
                         break 'dlg;
@@ -3099,47 +3429,40 @@ pub fn show_export_dialog(
                 }
                 Event::KeyPress(k) if k.event == win.window => {
                     let shift = k.state.contains(KeyButMask::SHIFT);
-                    let ks = pkeys.shifted_keysym(k.detail, shift);
-                    if ks == XK_ESCAPE {
-                        break 'dlg;
-                    } else if ks == XK_RETURN || ks == 0xff8d {
-                        if !value.trim().is_empty() {
-                            chosen = Some(PathBuf::from(value.trim()));
+                    let ctrl = k.state.contains(KeyButMask::CONTROL);
+                    let base = pkeys.shifted_keysym(k.detail, shift);
+                    let ks = if ctrl {
+                        base
+                    } else {
+                        text_keysym(conn, k.detail, u16::from(k.state), base)
+                    };
+                    match edit.key(ks, ctrl) {
+                        EditOutcome::Cancel => break 'dlg,
+                        EditOutcome::Accept => {
+                            chosen = edit.chosen_path();
+                            break 'dlg;
                         }
-                        break 'dlg;
-                    } else if ks == 0xff08 {
-                        if cursor > 0 {
-                            if let Some((prev, _)) = value[..cursor].char_indices().next_back() {
-                                value.replace_range(prev..cursor, "");
-                                cursor = prev;
-                                need_draw = true;
-                            }
-                        }
-                    } else if ks == 0xff51 {
-                        if let Some((prev, _)) = value[..cursor].char_indices().next_back() {
-                            cursor = prev;
-                            need_draw = true;
-                        }
-                    } else if ks == 0xff53 {
-                        if let Some(ch) = value[cursor..].chars().next() {
-                            cursor += ch.len_utf8();
-                            need_draw = true;
-                        }
-                    } else if let Some(ch) = keysym_to_char(ks) {
-                        value.insert(cursor, ch);
-                        cursor += ch.len_utf8();
-                        need_draw = true;
+                        EditOutcome::Redraw => need_draw = true,
+                        EditOutcome::None => {}
                     }
                 }
                 _ => {}
             }
         }
         if need_draw {
-            draw(&mut surf, text, &value, cursor, hovered_ok, hovered_cancel);
+            draw(&mut surf, text, &edit, hovered_ok, hovered_cancel);
             let _ = surf.present(conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
         }
-        std::thread::sleep(Duration::from_millis(8));
+        // Sleep until the X server sends something (no fixed-rate spinning while open).
+        // An event already read into x11rb's queue (e.g. during present) is handled first.
+        stashed = match conn.poll_for_event() {
+            Ok(ev) => ev,
+            Err(_) => break 'dlg,
+        };
+        if stashed.is_none() && !wait_readable(conn.stream().as_raw_fd(), -1) {
+            break 'dlg;
+        }
     }
 
     surf.release(conn);
@@ -3509,21 +3832,90 @@ fn draw_text_clipped_left(
     }
 }
 
+/// Printable character of a keysym (shared decoder: ASCII, Latin-1, Unicode keysyms and the
+/// legacy Ukrainian Cyrillic block).
 pub fn keysym_to_char(ks: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&ks) {
-        return char::from_u32(ks);
+    xkb::keysym_to_char(ks)
+}
+
+/// Decode one keycode's keysym row (`[g1 lower, g1 upper, g2 lower, g2 upper, …]`) under a core
+/// key `state` (XKB group in bits 13-14, Shift, Caps Lock, AltGr on Mod5).
+pub fn decode_typed_row(row: &[u32], state: u16) -> Option<char> {
+    const KC: u8 = 8;
+    let map = xkb::CoreKeymap::from_parts(KC, row.len(), row.to_vec());
+    xkb::keysym_to_char(map.lookup(KC, state))
+}
+
+/// The character a key press types in the *active* layout group (Ukrainian included), if any.
+/// The key's row is read on every press, so a layout added or reordered later still types right.
+pub fn typed_char(conn: &RustConnection, keycode: u8, state: u16) -> Option<char> {
+    if keycode < conn.setup().min_keycode {
+        return None;
     }
-    if (0x00a0..=0x00ff).contains(&ks) {
-        return char::from_u32(ks);
-    }
-    if (ks & 0xff00_0000) == 0x0100_0000 {
-        let cp = ks & 0x00ff_ffff;
-        return char::from_u32(cp).filter(|c| !c.is_control());
-    }
-    None
+    let rep = conn.get_keyboard_mapping(keycode, 1).ok()?.reply().ok()?;
+    decode_typed_row(&rep.keysyms, state)
+}
+
+/// Keysym to feed a text field: the active layout's character when the key types one,
+/// otherwise the layout-independent keysym (navigation / editing keys).
+pub fn text_keysym(conn: &RustConnection, keycode: u8, state: u16, fallback: u32) -> u32 {
+    typed_char(conn, keycode, state).map_or(fallback, xkb::char_to_keysym)
 }
 
 pub fn current_theme_mode() -> (bool, String) {
     let snap = theme::current_theme();
     (snap.apps_mode == ThemeMode::Light, snap.accent)
+}
+
+/// Parse plain numbers and sizes ("12.00 KB", "2368 kB", "-20") into a comparable value.
+fn sort_number(v: &str) -> Option<f64> {
+    let t = v.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let (num, unit) = match t.find(' ') {
+        Some(i) => (&t[..i], t[i + 1..].trim()),
+        None => (t, ""),
+    };
+    let n: f64 = num.parse().ok()?;
+    let mult = match unit.to_ascii_uppercase().as_str() {
+        "" | "B" | "BYTES" => 1.0,
+        "KB" | "KIB" => 1024.0,
+        "MB" | "MIB" => 1024.0 * 1024.0,
+        "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        "TB" | "TIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some(n * mult)
+}
+
+/// Column sort order: numbers and sizes by value, text case-insensitively, empty cells last.
+pub fn sort_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.trim().is_empty(), b.trim().is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        _ => {}
+    }
+    match (sort_number(a), sort_number(b)) {
+        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a
+            .to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b)),
+    }
+}
+
+/// Block in `poll(2)` until `fd` is readable (or `timeout_ms` passes; `-1` = no timeout).
+/// Returns `false` when the fd hung up / errored (e.g. the X server went away), so callers
+/// stop instead of spinning on a dead connection. `EINTR` counts as "woken, look again".
+pub fn wait_readable(fd: i32, timeout_ms: i32) -> bool {
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd on the stack, count 1.
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    !(rc > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        && pfd.revents & libc::POLLIN == 0)
 }

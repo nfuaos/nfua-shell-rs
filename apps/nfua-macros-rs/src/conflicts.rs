@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeybinderBinding {
@@ -176,57 +176,25 @@ pub fn load_keybinder_bindings(timeout: Duration) -> (Vec<KeybinderBinding>, Opt
     let Some(exe) = find_keybinder_exe() else {
         return (Vec::new(), Some("nfua-keybinder command not found".into()));
     };
-    let mut child = match Command::new(&exe)
-        .args(["--list", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                Vec::new(),
-                Some(format!("failed to query nfua-keybinder: {e}")),
-            );
-        }
-    };
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return (
-                        Vec::new(),
-                        Some("failed to query nfua-keybinder: timed out".into()),
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                return (
-                    Vec::new(),
-                    Some(format!("failed to query nfua-keybinder: {e}")),
-                );
-            }
-        }
-    }
-
-    let output = match child.wait_with_output() {
+    let mut cmd = Command::new(&exe);
+    cmd.args(["--list", "--json"]);
+    let output = match crate::engine::run_bounded(&mut cmd, timeout, 16 * 1024 * 1024) {
         Ok(o) => o,
-        Err(e) => {
+        Err(crate::engine::BoundedError::TimedOut) => {
+            return (
+                Vec::new(),
+                Some("failed to query nfua-keybinder: timed out".into()),
+            );
+        }
+        Err(crate::engine::BoundedError::Spawn(e)) => {
             return (
                 Vec::new(),
                 Some(format!("failed to query nfua-keybinder: {e}")),
             );
         }
     };
-    if !output.status.success() {
-        let code = output.status.code().unwrap_or(1);
+    if output.code != Some(0) {
+        let code = output.code.unwrap_or(1);
         let err = String::from_utf8_lossy(&output.stderr);
         let out = String::from_utf8_lossy(&output.stdout);
         let msg = if !err.trim().is_empty() {

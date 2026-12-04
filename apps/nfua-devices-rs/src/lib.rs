@@ -644,6 +644,43 @@ mod tests {
     }
 
     #[test]
+    fn test_search_matches_ukrainian_names_case_insensitively() {
+        let mut p = mock_page();
+        let t = p.tiles.iter_mut().find(|t| t.id == "bt:AA:BB:CC:DD:EE:02").unwrap();
+        t.name = "Навушники Ґрати".into();
+        let mut st = ui::AppState::new(2.0, false, (0x00, 0x78, 0xd7), String::new());
+        st.page = Some(p);
+        st.filter = "НАВУШ".into();
+        let vis = st.visible_tiles();
+        assert_eq!(vis.len(), 1);
+        assert_eq!(vis[0].id, "bt:AA:BB:CC:DD:EE:02");
+        st.filter = "ґрати".into();
+        assert_eq!(st.visible_tiles().len(), 1);
+    }
+
+    #[test]
+    fn test_arrow_keys_walk_drawn_order_and_skip_folded_groups() {
+        let p = mock_page();
+        let mut st = ui::AppState::new(2.0, false, (0x00, 0x78, 0xd7), String::new());
+        st.folded.clear();
+        st.page = Some(p.clone());
+        let all = st.nav_ids();
+        // Drawn order: every Devices tile before every Printers tile, and so on.
+        let rank = |id: &String| {
+            let sec = &p.by_id(id).unwrap().section;
+            hw::SECTIONS.iter().position(|(k, _)| k == sec).unwrap()
+        };
+        assert!(all.windows(2).all(|w| rank(&w[0]) <= rank(&w[1])));
+        assert_eq!(all.len(), st.visible_tiles().len());
+
+        st.folded.insert("devices".into());
+        let nav = st.nav_ids();
+        assert!(!nav.is_empty());
+        assert!(nav.iter().all(|id| p.by_id(id).unwrap().section != "devices"));
+        assert!(nav.contains(&"printer:Office_Laser".to_string()));
+    }
+
+    #[test]
     fn test_modern_c6_titanium_neon_palette_tokens() {
         use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
 

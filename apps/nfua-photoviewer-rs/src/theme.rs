@@ -338,7 +338,10 @@ impl ViewerConfig {
                     arr[2].as_i64(),
                     arr[3].as_i64(),
                 ) {
-                    if w >= 320 && h >= 240 {
+                    // `as i32` would wrap a corrupt 2^32-ish width into a negative one: only
+                    // accept values that fit, within a sane 64k logical-pixel bound.
+                    let fits = |v: i64, lo: i64| (lo..=65_535).contains(&v);
+                    if fits(w, 320) && fits(h, 240) && fits(x, -65_535) && fits(y, -65_535) {
                         self.geometry = Some([x as i32, y as i32, w as i32, h as i32]);
                     }
                 }
@@ -548,6 +551,16 @@ pub fn format_int_sep(n: u64) -> String {
         out.push(b as char);
     }
     out
+}
+
+/// Properties "Size" value: the short size plus the exact byte count, without repeating
+/// the same number twice for files under 1 KB ("162 bytes", not "162 bytes (162 bytes)").
+pub fn format_size_exact(bytes: u64) -> String {
+    if bytes < 1024 {
+        format_size(bytes)
+    } else {
+        format!("{} ({} bytes)", format_size(bytes), format_int_sep(bytes))
+    }
 }
 
 pub fn format_size(bytes: u64) -> String {

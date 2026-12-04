@@ -19,6 +19,7 @@ use nfua_common_rs::context_menu::{
     self, show_menubar_menu_with_expose, MenuItem, MenuMark, MenuOutcome,
 };
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::LineServer;
 use nfua_common_rs::paths;
 use nfua_common_rs::scrollbar::VScrollbar;
@@ -45,6 +46,7 @@ use crate::shares::{SharesSnapshot, SHARE_TYPE};
 use crate::snapins::{self, NodeKind};
 use crate::theme_mmc::{MmcPalette, Rgb};
 use crate::users::UsersSnapshot;
+use crate::wake;
 
 const XK_F5: u32 = 0xffc2;
 const XK_F10: u32 = 0xffc7;
@@ -991,6 +993,8 @@ impl CompMgmtApp {
                             info.title,
                             info.command.clone(),
                         ) {
+                            let er = self.expected_embed_rect();
+                            host.set_geometry(c, er.x, er.y, er.w as u32, er.h as u32, false);
                             let log_dir = paths::cache_dir(snapins::FILES_APP).ok();
                             host.start(top_win, log_dir.as_ref(), self.embed_tx.clone());
                             self.hosts.insert(snap.to_string(), host);
@@ -1023,6 +1027,7 @@ impl CompMgmtApp {
                 users,
                 shares_count,
             });
+            crate::wake::notify();
         });
     }
 
@@ -1088,6 +1093,7 @@ impl CompMgmtApp {
         thread::spawn(move || {
             let page = snapins::probe_settings_accounts_page();
             let _ = tx.send(BgResult::SettingsPage(page));
+            crate::wake::notify();
         });
     }
 
@@ -1119,6 +1125,7 @@ impl CompMgmtApp {
                 seq,
                 result,
             });
+            crate::wake::notify();
         });
     }
 
@@ -1371,8 +1378,8 @@ impl CompMgmtApp {
                 EmbedEvent::Key { key } => {
                     forwarded_key = Some(key);
                 }
-                EmbedEvent::Eof { snap } => {
-                    let reason = self.hosts.get_mut(&snap).and_then(|h| h.handle_eof());
+                EmbedEvent::Eof { snap, gen } => {
+                    let reason = self.hosts.get_mut(&snap).and_then(|h| h.handle_eof(gen));
                     if let Some(r) = reason {
                         self.on_host_exited(&snap, &r, conn, focus_mgr);
                         dirty = true;
@@ -1431,13 +1438,41 @@ impl CompMgmtApp {
         }
     }
 
+    /// A window appeared in some host's slot: adopt it (plain XEmbed snap-ins), show it.
+    pub fn adopt_plain_child(&mut self, conn: &RustConnection, parent: Window, wid: Window) -> bool {
+        let Some(snap) = self
+            .hosts
+            .iter()
+            .find(|(_, h)| h.slot_wid == parent)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        let adopted = self
+            .hosts
+            .get_mut(&snap)
+            .map(|h| h.adopt_plain_child(conn, parent, wid))
+            .unwrap_or(false);
+        if adopted {
+            self.host_notices.remove(&snap);
+            self.sync_host_slots(conn);
+            self.update_status_text();
+        }
+        adopted
+    }
+
+    /// Where an embedded snap-in will be drawn: the content pane minus the snap-in header.
+    /// Used to size the slot *before* the snap-in starts, so it never lays out at 100x100.
+    pub fn expected_embed_rect(&self) -> Rect {
+        expected_embed_rect(self.content_rect, self.px(46), self.px(900), self.px(640))
+    }
+
     pub fn sync_host_slots(&mut self, conn: &RustConnection) {
         let (active_snap, _) = Self::split_key(&self.current_key);
         let active_snap = active_snap.to_string();
-        let er = self.embed_rect;
+        let er = slot_rect_for_sync(self.embed_rect, self.expected_embed_rect());
         for (id, host) in &mut self.hosts {
-            let show =
-                *id == active_snap && host.state == HostState::Ready && er.w > 2 && er.h > 2;
+            let show = *id == active_snap && host.state == HostState::Ready;
             host.set_geometry(
                 conn,
                 er.x,
@@ -2715,21 +2750,13 @@ impl CompMgmtApp {
             }
         }
 
-        match snap.as_str() {
-            "compmgmt" | "systemtools" | "storage" | "servicesapps" => {
-                self.render_overview(surf, text, icons, r, &snap);
-            }
-            "fsmgmt" | "fsmgmt/shares" | "fsmgmt/sessions" | "fsmgmt/openfiles" => {
-                self.render_shares_view(surf, text, icons, r, &snap);
-            }
-            "lusrmgr" | "lusrmgr/users" | "lusrmgr/groups" => {
-                self.render_users_view(surf, text, icons, r, &snap);
-            }
-            "perfmon" => {
-                self.render_perf_view(surf, text, icons, r);
-            }
-            _ => {
-                self.render_hosted_tool_view(surf, text, icons, r, &snap);
+        match content_view_for(&snap, snapins::effective_kind(&snap)) {
+            ContentView::Overview => self.render_overview(surf, text, icons, r, &snap),
+            ContentView::Shares => self.render_shares_view(surf, text, icons, r, &snap),
+            ContentView::Users => self.render_users_view(surf, text, icons, r, &snap),
+            ContentView::Perf => self.render_perf_view(surf, text, icons, r),
+            ContentView::HostedTool => {
+                self.render_hosted_tool_view(surf, text, icons, r, &snap)
             }
         }
     }
@@ -2909,21 +2936,6 @@ impl CompMgmtApp {
         let snap_h = self.px(82);
         let rows_count = filtered_tools.len().div_ceil(cols);
 
-        // Compute total scrollable height
-        let header_block_h = self.px(56);
-        let snap_block_h = snap_h + self.px(20);
-        let sec_hdr_h = self.px(30);
-        let grid_h = if rows_count > 0 {
-            (rows_count as i32) * card_h + ((rows_count as i32) - 1) * card_gap
-        } else {
-            0
-        };
-        let total_h = pad_y + header_block_h + snap_block_h + sec_hdr_h + grid_h + pad_y;
-        self.content_max_scroll = (total_h - r.h).max(0);
-        self.content_scroll = self.content_scroll.clamp(0, self.content_max_scroll);
-
-        let mut cy = r.y + pad_y - self.content_scroll;
-
         // 1. Page Title + Subtitle + Category filter pills
         let (heading, subtitle) = match filter_snap {
             "systemtools" => (
@@ -2940,6 +2952,26 @@ impl CompMgmtApp {
                 "Monitor live system health and launch native NFUA administration tools.",
             ),
         };
+        let sub_line_h = ((12.0 * 1.4) * scale).round() as i32;
+        let sub_lines =
+            if text.measure_width(subtitle, 12.0, scale, FontRole::UiRegular) > inner_w { 2 } else { 1 };
+        let snap_cols = if inner_w >= self.px(480) { 3 } else { 1 };
+
+        // Compute total scrollable height
+        let header_block_h = self.px(56) + (sub_lines - 1) * sub_line_h;
+        let snap_strip_h = snapshot_strip_h(snap_cols, snap_h, self.px(20), self.px(32));
+        let sec_hdr_h = self.px(30);
+        let grid_h = if rows_count > 0 {
+            (rows_count as i32) * card_h + ((rows_count as i32) - 1) * card_gap
+        } else {
+            0
+        };
+        let total_h = pad_y + header_block_h + snap_strip_h + sec_hdr_h + grid_h + pad_y;
+        self.content_max_scroll = (total_h - r.h).max(0);
+        self.content_scroll = self.content_scroll.clamp(0, self.content_max_scroll);
+
+        let mut cy = r.y + pad_y - self.content_scroll;
+
         surf.draw_text(
             text,
             x0,
@@ -2951,21 +2983,22 @@ impl CompMgmtApp {
             FontRole::UiBold,
             pal.text,
         );
-        surf.draw_text(
+        draw_wrapped_lines(
+            surf,
             text,
             x0,
-            cy + self.px(38),
-            x0 + inner_w,
+            cy + self.px(38) - (sub_line_h * 3 / 4),
+            inner_w,
             subtitle,
             12.0,
             scale,
             FontRole::UiRegular,
             pal.text_dim,
+            2,
         );
         cy += header_block_h;
 
         // 2. Live System Snapshot Strip (3 sleek metric cards)
-        let snap_cols = if inner_w >= self.px(480) { 3 } else { 1 };
         let snap_gap = self.px(12);
         let snap_card_w = (inner_w - snap_gap * (snap_cols - 1)) / snap_cols;
 
@@ -2994,19 +3027,19 @@ impl CompMgmtApp {
 
         let svc_str = self
             .active_services_count
-            .map(|n| format!("{n} Services"))
+            .map(|n| count_label(n, "Service", "Services"))
             .unwrap_or_else(|| "Services".to_string());
         let usr_str = self
             .users_snap
             .as_ref()
-            .map(|u| format!("{} Users", u.people_count()))
+            .map(|u| count_label(u.people_count(), "User", "Users"))
             .unwrap_or_else(|| "Users".to_string());
         let sh_part = self
             .shares_snap
             .as_ref()
             .map(|s| s.shares.len())
             .or(self.shares_count_cached)
-            .map(|n| format!(" · {n} Shares"))
+            .map(|n| format!(" · {}", count_label(n, "Share", "Shares")))
             .unwrap_or_default();
         let sys_text = format!("{svc_str} · {usr_str}{sh_part}");
         let sys_sub = self
@@ -3138,11 +3171,7 @@ impl CompMgmtApp {
                 self.hit_targets.push((act, cr));
             }
         }
-        cy += if snap_cols == 3 {
-            snap_block_h
-        } else {
-            3 * snap_h + self.px(32)
-        };
+        cy += snap_strip_h;
 
         // 3. Section header + count pill
         let sec_title = "Administration Tools";
@@ -4954,6 +4983,72 @@ impl CompMgmtApp {
     }
 }
 
+/// The embed area for a content pane `content` with a snap-in header of `hdr_h`; falls back
+/// to `fallback_w` x `fallback_h` before the first layout.
+pub(crate) fn expected_embed_rect(content: Rect, hdr_h: i32, fallback_w: i32, fallback_h: i32) -> Rect {
+    if content.w > 2 && content.h > hdr_h + 2 {
+        Rect::new(content.x, content.y + hdr_h, content.w, content.h - hdr_h)
+    } else {
+        Rect::new(0, hdr_h, fallback_w.max(1), fallback_h.max(1))
+    }
+}
+
+/// Geometry for every snap-in slot. `render()` resets `embed_rect` to empty on pages without an
+/// embedded snap-in, and a sync can run before the next embedded frame; never shrink the slots
+/// (and the snap-ins inside them) to 1x1 then: use the expected embed area instead.
+pub(crate) fn slot_rect_for_sync(embed_rect: Rect, expected: Rect) -> Rect {
+    if embed_rect.w > 2 && embed_rect.h > 2 {
+        embed_rect
+    } else {
+        expected
+    }
+}
+
+/// Height of the Overview's snapshot strip: one row of three cards, or three stacked cards on a
+/// narrow pane. The scroll range and the layout must both use this, or the last tool cards
+/// end up below the scroll limit.
+pub(crate) fn snapshot_strip_h(snap_cols: i32, snap_h: i32, row_pad: i32, stack_pad: i32) -> i32 {
+    if snap_cols >= 3 {
+        snap_h + row_pad
+    } else {
+        3 * snap_h + stack_pad
+    }
+}
+
+/// "1 User" / "3 Users": count with the right singular or plural noun.
+pub(crate) fn count_label(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// Which built-in page draws the content pane for a (not yet embedded) node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentView {
+    Overview,
+    Shares,
+    Users,
+    Perf,
+    HostedTool,
+}
+
+/// Pick the content page for `snap`. When User Accounts hosts Local Users and Groups
+/// (`effective_kind` = Hosted), the node gets the hosted-tool page (Starting / Stopped notice,
+/// Start again, Open in its own window) until the embedded app is ready; the built-in tables
+/// are never filled in that mode, so drawing them would show an empty list.
+pub(crate) fn content_view_for(snap: &str, kind: Option<NodeKind>) -> ContentView {
+    match snap {
+        "compmgmt" | "systemtools" | "storage" | "servicesapps" => ContentView::Overview,
+        "fsmgmt" | "fsmgmt/shares" | "fsmgmt/sessions" | "fsmgmt/openfiles" => ContentView::Shares,
+        "lusrmgr" if kind == Some(NodeKind::Hosted) => ContentView::HostedTool,
+        "lusrmgr" | "lusrmgr/users" | "lusrmgr/groups" => ContentView::Users,
+        "perfmon" => ContentView::Perf,
+        _ => ContentView::HostedTool,
+    }
+}
+
 fn load_color(pct: f64, pal: &MmcPalette) -> Rgb {
     if pct >= 85.0 {
         pal.red
@@ -4962,6 +5057,25 @@ fn load_color(pct: f64, pal: &MmcPalette) -> Rgb {
     } else {
         pal.accent
     }
+}
+
+/// Pages whose live Performance counters tick once a second.
+fn perf_page_active(key: &str) -> bool {
+    matches!(key, "compmgmt" | "systemtools" | "storage" | "servicesapps" | "perfmon")
+}
+
+/// `poll(2)` timeout for the main loop: `-1` (sleep until X / IPC / wake pipe / inotify) unless
+/// something time-based is pending.
+fn idle_poll_timeout(app: &CompMgmtApp, have_wake_pipe: bool, have_watcher: bool, ipc_clients: bool) -> i32 {
+    let perf = perf_page_active(&app.current_key)
+        .then(|| 1000u64.saturating_sub(app.last_perf_tick.elapsed().as_millis() as u64));
+    let hosts = app.hosts.values().filter_map(SnapinHost::next_check_ms).min();
+    // Without the wake pipe, worker / snap-in results are only seen by polling the channels.
+    let channels = (!have_wake_pipe).then_some(if app.bg_running > 0 { 25 } else { 100 });
+    let theme = (!have_watcher).then_some(400);
+    // Connected IPC clients are dropped after 5 s idle by the line server.
+    let ipc = ipc_clients.then_some(1000);
+    wake::poll_timeout(&[perf, hosts, channels, theme, ipc])
 }
 
 fn effective_mode(setting: &str, shell_apps_mode: ThemeMode) -> ThemeMode {
@@ -5202,19 +5316,27 @@ pub fn run_window(
     let x_fd = conn.stream().as_raw_fd();
     let mut last_theme_check = Instant::now();
     let mut dirty = false;
+    // Idle = zero wakeups: worker threads and signals write to the wake pipe, theme / font
+    // changes arrive through inotify (400 ms stat polling only if inotify is unavailable).
+    wake::install_term_handlers();
+    let wake_pipe = wake::WakePipe::new();
+    let mut stashed_event: Option<Event> = None;
+    let mut theme_watcher =
+        FileWatcher::new(&[nfua_common_rs::theme::theme_file(), nfua_common_rs::theme::fonts_file()]).ok();
 
-    while !app.quit_requested {
+    while !app.quit_requested && !wake::stop_requested() {
         // 1. Poll IPC Unix socket server
         if let Some(ref mut srv) = server {
             let mut ipc_dirty = false;
-            let origin = window_geom::query_outer_geometry(&conn, win.root, win.window)
-                .map(|(x, y, _, _)| (x, y))
-                .unwrap_or((wx, wy));
 
             let handled = srv.poll_once(|line, _peer_pid| {
                 let keys_clone = app.keys.clone();
                 let pending_sets = std::cell::RefCell::new(Vec::<(String, Value)>::new());
                 let cur_settings = std::cell::RefCell::new(app.settings.to_map());
+                // Only query the frame origin when a request actually arrived (an X round trip).
+                let origin = window_geom::query_outer_geometry(&conn, win.root, win.window)
+                    .map(|(x, y, _, _)| (x, y))
+                    .unwrap_or((wx, wy));
                 let mut st_snap = app.status_map(origin, true);
                 st_snap.insert("focus_owner".into(), json!(focus_mgr.owner));
                 st_snap.insert(
@@ -5412,7 +5534,7 @@ pub fn run_window(
                 if let Some(rest) = line.strip_prefix("HOSTSEND\t") {
                     if let Some((snap, cmd)) = rest.split_once('\t') {
                         if let Some(h) = app.hosts.get_mut(snap) {
-                            let ans = h.ask_sync(cmd, &app.embed_rx, 3000);
+                            let ans = h.ask_sync(cmd, &app.embed_rx, &app.embed_tx, 3000);
                             return Some(format!(
                                 "OK {}",
                                 serde_json::to_string(&ans).unwrap_or_else(|_| "null".into())
@@ -5469,18 +5591,19 @@ pub fn run_window(
         }
 
         // 3. Live 1-second Performance sampler tick (active on Overview & Performance)
-        if matches!(
-            app.current_key.as_str(),
-            "compmgmt" | "systemtools" | "storage" | "servicesapps" | "perfmon"
-        ) && app.last_perf_tick.elapsed() >= Duration::from_secs(1)
+        if perf_page_active(&app.current_key) && app.last_perf_tick.elapsed() >= Duration::from_secs(1)
         {
             app.perf.sample();
             app.last_perf_tick = Instant::now();
             dirty = true;
         }
 
-        // 4. Live theme.json check (every 400 ms)
-        if last_theme_check.elapsed() >= Duration::from_millis(400) {
+        // 4. Live theme.json / fonts.json changes (inotify; 400 ms polling as a fallback)
+        let theme_due = match theme_watcher.as_mut() {
+            Some(w) => !w.drain_changes().is_empty(),
+            None => last_theme_check.elapsed() >= Duration::from_millis(400),
+        };
+        if theme_due {
             last_theme_check = Instant::now();
             if app.refresh_theme(&mut mmc_icons) {
                 dirty = true;
@@ -5489,7 +5612,19 @@ pub fn run_window(
 
         // 5. Drain X11 events
         let mut last_motion: Option<(i32, i32)> = None;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match stashed_event.take() {
+                Some(ev) => ev,
+                None => match conn.poll_for_event() {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => break,
+                    Err(_) => {
+                        // X server gone: leave cleanly instead of spinning on a dead socket.
+                        app.quit_requested = true;
+                        break;
+                    }
+                },
+            };
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     dirty = true;
@@ -5504,6 +5639,16 @@ pub fn run_window(
                         let _ = surf.present(&conn, win.window, win.gc, win.depth);
                         let _ = conn.flush();
                         dirty = false;
+                    }
+                }
+                Event::ReparentNotify(rn) => {
+                    if app.adopt_plain_child(&conn, rn.parent, rn.window) {
+                        dirty = true;
+                    }
+                }
+                Event::CreateNotify(cn) => {
+                    if app.adopt_plain_child(&conn, cn.parent, cn.window) {
+                        dirty = true;
                     }
                 }
                 Event::ClientMessage(cm) => {
@@ -6239,12 +6384,25 @@ pub fn run_window(
         }
 
         // 8. Efficient poll(2) sleep (zero busy spin)
-        let mut fds = Vec::with_capacity(4);
+        let mut fds = Vec::with_capacity(6);
         fds.push(libc::pollfd {
             fd: x_fd,
             events: libc::POLLIN,
             revents: 0,
         });
+        for extra in [
+            wake_pipe.as_ref().map(|p| p.read_fd()),
+            theme_watcher.as_ref().map(|w| w.as_raw_fd()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            fds.push(libc::pollfd {
+                fd: extra,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         if let Some(ref srv) = server {
             fds.push(libc::pollfd {
                 fd: srv.listener_fd(),
@@ -6259,19 +6417,27 @@ pub fn run_window(
                 });
             }
         }
-        let timeout_ms = if app.bg_running > 0
-            || app
-                .hosts
-                .values()
-                .any(|h| h.state == HostState::Starting)
-        {
-            25
-        } else {
-            100
+        let timeout_ms = idle_poll_timeout(
+            &app,
+            wake_pipe.is_some(),
+            theme_watcher.is_some(),
+            server.as_ref().is_some_and(|s| !s.client_fds().is_empty()),
+        );
+        // x11rb may already hold events read by this pass's round trips: never sleep on them.
+        let timeout_ms = match conn.poll_for_event() {
+            Ok(Some(ev)) => {
+                stashed_event = Some(ev);
+                0
+            }
+            Ok(None) => timeout_ms,
+            Err(_) => break,
         };
         // SAFETY: `fds` is a valid slice of `libc::pollfd`.
         unsafe {
             libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
+        }
+        if let Some(ref p) = wake_pipe {
+            p.drain();
         }
     }
 
@@ -6645,4 +6811,65 @@ fn copy_selected_text(app: &CompMgmtApp) -> Option<String> {
     let sel = lp.selected.as_deref()?;
     let row = lp.rows.iter().find(|r| r.key == sel)?;
     Some(row.cols.join("\t"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_settings_load_survives_corrupt_and_hostile_files() {
+        let dir = std::env::temp_dir().join(format!("nfua-compmgmt-settings-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let cases: [&[u8]; 7] = [
+            b"",
+            b"{\"theme\": \"dark\", \"actions_pane\":",
+            b"[1, 2, 3]",
+            b"null",
+            b"\xff\xfe\x00 not utf-8",
+            b"{\"theme\": \"../../etc/passwd\", \"console_tree\": \"yes\", \"toolbar\": 0}",
+            b"{\"theme\": \"light\", \"statusbar\": false}",
+        ];
+        for (i, body) in cases.iter().enumerate() {
+            let p = dir.join(format!("s{i}.json"));
+            fs::write(&p, body).unwrap();
+            let s = AppSettings::load(&p);
+            assert!(matches!(s.theme.as_str(), "follow" | "dark" | "light"), "case {i}");
+            if i < 6 {
+                assert_eq!(s.theme, "follow", "case {i}");
+                assert!(s.console_tree && s.toolbar && s.statusbar && s.actions_pane, "case {i}");
+            } else {
+                assert_eq!(s.theme, "light");
+                assert!(!s.statusbar);
+            }
+        }
+        // Missing file and a directory in place of the file: defaults, no panic.
+        assert_eq!(AppSettings::load(&dir.join("missing.json")).theme, "follow");
+        assert_eq!(AppSettings::load(&dir).theme, "follow");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_idle_main_loop_sleeps_without_timeout() {
+        let dir = std::env::temp_dir().join(format!("nfua-compmgmt-idle-{}", std::process::id()));
+        let mut app = CompMgmtApp::new(dir.join("settings.json"), crate::build_keys(), 2.0);
+        // A page without live counters, no snap-ins, wake pipe + inotify present: infinite sleep.
+        app.current_key = "fsmgmt/shares".to_string();
+        assert_eq!(idle_poll_timeout(&app, true, true, false), -1);
+        // Fallbacks only when the event sources are missing.
+        assert_eq!(idle_poll_timeout(&app, true, false, false), 400);
+        assert_eq!(idle_poll_timeout(&app, false, true, false), 100);
+        app.bg_running = 1;
+        assert_eq!(idle_poll_timeout(&app, false, true, false), 25);
+        assert_eq!(idle_poll_timeout(&app, true, true, false), -1, "workers wake the pipe");
+        app.bg_running = 0;
+        assert_eq!(idle_poll_timeout(&app, true, true, true), 1000);
+        // Performance / Overview: wake for the next 1 s counter tick only.
+        app.current_key = "perfmon".to_string();
+        app.last_perf_tick = Instant::now();
+        let t = idle_poll_timeout(&app, true, true, false);
+        assert!((900..=1000).contains(&t), "{t}");
+        app.last_perf_tick = Instant::now() - Duration::from_secs(5);
+        assert_eq!(idle_poll_timeout(&app, true, true, false), 0);
+    }
 }

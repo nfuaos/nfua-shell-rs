@@ -31,19 +31,18 @@ use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
 use nfua_common_rs::paths::{self, XdgKind};
-use nfua_common_rs::shm_surface::{
-    self, create_popup_window, detect_scale_strict, PhysicalKeys, ShmSurface,
-};
+use nfua_common_rs::shm_surface::{self, create_popup_window, detect_scale_strict, ShmSurface};
 use nfua_common_rs::text::{TextEngine, TextMode};
 use nfua_common_rs::theme::{self, FontSmoothing};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom;
 use nfua_common_rs::x11::{KeyboardGrabGuard, PointerGrabGuard};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_common_rs::xkb::{self, CoreKeymap};
 use serde_json::{json, Map};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask, StackMode,
+    ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask, Mapping, StackMode,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -212,6 +211,50 @@ fn workarea_rect(conn: &RustConnection, screen_num: usize, scale: f32) -> (i32, 
     (wx, wy, ww as i32, h)
 }
 
+/// XKB group bits (13-14) of a core key state.
+const XKB_GROUP_BITS: u16 = 0x6000;
+
+/// `(layout-aware keysym, first-layout keysym)` for a key press. The first is what the user
+/// sees on the active layout (Ukrainian text in VPN passwords); the second keeps shortcuts and
+/// ASCII-only Wi-Fi keys working whatever layout is active.
+fn decode_key(keymap: &CoreKeymap, level3_mask: u16, keycode: u8, state: u16) -> (u32, u32) {
+    let layout = keymap.lookup_with_level3(keycode, state, level3_mask);
+    let latin = keymap.lookup_with_level3(keycode, state & !XKB_GROUP_BITS, level3_mask);
+    (if layout == 0 { latin } else { layout }, latin)
+}
+
+/// Poll timeout (ms) while a keyboard / pointer grab is still missing: fast for the first
+/// second after the popup appears (another client's grab is usually released quickly), then
+/// a gentle 250 ms so a client that holds its grab forever can't keep us busy.
+fn grab_retry_timeout_ms(since: Duration) -> i32 {
+    if since < Duration::from_secs(1) {
+        25
+    } else {
+        250
+    }
+}
+
+/// Poll timeout (ms) for the main loop; `-1` = sleep until an fd is readable (idle).
+fn loop_timeout_ms(auto_exit: bool, grab_retry: Option<Duration>, deferred_secret: bool) -> i32 {
+    let mut t = -1;
+    let mut take = |ms: i32| {
+        if t < 0 || ms < t {
+            t = ms;
+        }
+    };
+    if auto_exit {
+        take(25);
+    }
+    if let Some(since) = grab_retry {
+        take(grab_retry_timeout_ms(since));
+    }
+    if deferred_secret {
+        // Session locked with a secret request waiting: re-check the lock once a second.
+        take(1000);
+    }
+    t
+}
+
 fn run_loop(opts: RuntimeOpts) -> i32 {
     shm_surface::configure_glibc_allocator();
     install_signals();
@@ -255,7 +298,10 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
     let screen = &conn.setup().roots[screen_num];
     let depth = screen.root_depth;
     let scale = detect_scale_strict(Some(&conn), screen_num);
-    let mut pkeys: Option<PhysicalKeys> = None;
+    // XKB-aware connection: the active layout group arrives in key states; keymap read lazily
+    // on the first key press and dropped on every keymap change.
+    let xkb_first_event = xkb::enable_xkb_text_input(&conn);
+    let mut keymap: Option<(CoreKeymap, u16)> = None;
 
     let (win, gc) = match create_popup_window(
         &conn,
@@ -280,8 +326,9 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
     let _ = conn.flush();
 
     let mut pipe_fds = [-1i32; 2];
-    unsafe {
-        libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let pipe_rc = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if pipe_rc != 0 {
+        pipe_fds = [-1, -1];
     }
     let wake_r = pipe_fds[0];
     let wake_w = pipe_fds[1];
@@ -292,9 +339,13 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
         ..Default::default()
     }));
     let dbus_ready = Arc::new(AtomicBool::new(false));
-    if !opts.standalone {
-        spawn_agent_thread(Arc::clone(&queue), Arc::clone(&dbus_ready), &STOP, fenced);
-    }
+    let agent_thread = if opts.standalone {
+        None
+    } else {
+        spawn_agent_thread(Arc::clone(&queue), Arc::clone(&dbus_ready), &STOP, fenced)
+    };
+    let mut grab_wait_since: Option<Instant> = None;
+    let mut secret_deferred = false;
 
     let keys = key_table();
     let mut surface = ShmSurface::new(&conn);
@@ -604,11 +655,17 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                         &conn, &mut surface, &mut kb_grab, &mut ptr_grab,
                         &mut cursors, &mut flyout, &mut modal, &mut active_view, None, &queue,
                     );
-                    g = queue.lock().unwrap();
+                    g = queue.lock().unwrap_or_else(|p| p.into_inner());
                 }
                 g.pending.retain(|r| !(r.conn_path == cp && r.setting_name == sn));
             }
-            if modal.is_none() {
+            // Never put a password dialog over the lock screen: keep the request queued and
+            // re-check once a second (NetworkManager cancels it on its own timeout).
+            secret_deferred = modal.is_none()
+                && !g.pending.is_empty()
+                && !opts.standalone
+                && lockwatch::is_session_locked();
+            if modal.is_none() && !secret_deferred {
                 if let Some(next_req) = g.pending.pop_front() {
                     requests_handled += 1;
                     drop(g);
@@ -626,8 +683,28 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
         }
 
         // Handle X11 events
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        let mut x_dead = false;
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(e) => {
+                    // The X server is gone: its fd now polls readable forever, so stop
+                    // instead of spinning.
+                    eprintln!("{APP}: X11 connection lost: {e}");
+                    x_dead = true;
+                    break;
+                }
+            };
             match ev {
+                Event::MappingNotify(m) if m.request != Mapping::POINTER => {
+                    keymap = None;
+                }
+                Event::Unknown(ref raw)
+                    if xkb_first_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
+                {
+                    keymap = None;
+                }
                 Event::Expose(_) if active_view != ActiveView::Hidden => {
                     need_repaint = true;
                 }
@@ -879,14 +956,22 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                     }
                 }
                 Event::KeyPress(kp) if active_view != ActiveView::Hidden => {
-                    let shift = kp.state.contains(KeyButMask::SHIFT);
                     let ctrl = kp.state.contains(KeyButMask::CONTROL);
-                    let pk = pkeys.get_or_insert_with(|| PhysicalKeys::from_connection(&conn));
-                    let ks = pk.shifted_keysym(kp.detail, shift);
+                    if keymap.as_ref().is_none_or(|(km, _)| km.is_empty()) {
+                        let km = CoreKeymap::from_connection(&conn);
+                        let l3 = xkb::level3_mask(&conn, &km);
+                        keymap = Some((km, l3));
+                    }
+                    let (ks, latin) = match keymap {
+                        Some((ref km, l3)) => decode_key(km, l3, kp.detail, u16::from(kp.state)),
+                        None => (0, 0),
+                    };
                     match active_view {
                         ActiveView::Flyout => {
+                            // The inline field only takes Wi-Fi keys (ASCII), so the flyout
+                            // always works on the first-layout keysym.
                             let (changed, action, close) =
-                                flyout.handle_key(&mut net_state, ks, ctrl);
+                                flyout.handle_key(&mut net_state, latin, ctrl);
                             if let Some(act) = action {
                                 execute_action(&mut net_state, act, fenced);
                                 if !fenced {
@@ -906,7 +991,7 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                         }
                         ActiveView::SecretModal => {
                             if let Some(ref mut mv) = modal {
-                                match mv.handle_key(ks, ctrl) {
+                                match mv.handle_key_text(ks, latin, ctrl) {
                                     ModalOutcome::Repaint => need_relayout = true,
                                     ModalOutcome::Submit => {
                                         let reply = mv.take_submit_reply();
@@ -1165,7 +1250,7 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
             });
         }
 
-        if quit_now {
+        if quit_now || x_dead {
             break;
         }
 
@@ -1298,17 +1383,23 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                 ActiveView::SecretModal => kb_grab.is_none(),
                 ActiveView::Hidden => false,
             };
-        let timeout_ms = if opts.auto_exit_ms.is_some() || need_grab_retry {
-            25
+        let grab_retry = if need_grab_retry {
+            Some(grab_wait_since.get_or_insert_with(Instant::now).elapsed())
         } else {
-            -1
+            grab_wait_since = None;
+            None
         };
+        let timeout_ms = loop_timeout_ms(opts.auto_exit_ms.is_some(), grab_retry, secret_deferred);
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
         }
     }
 
     WAKE_W_FD.store(-1, Ordering::Relaxed);
+    // Unregister from NetworkManager and fail any in-flight GetSecrets before exiting.
+    if let Some(at) = agent_thread {
+        at.shutdown(Duration::from_secs(2));
+    }
 
     if let Some(ref mut cm) = cursors {
         cm.release(&conn);
@@ -1458,6 +1549,56 @@ fn __nfua_orig_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_idle_loop_sleeps_forever_and_retries_back_off() {
+        // Idle resident agent: no timer at all (0.00% CPU)
+        assert_eq!(loop_timeout_ms(false, None, false), -1);
+        // Missing grab: fast for the first second, then 250 ms
+        assert_eq!(loop_timeout_ms(false, Some(Duration::from_millis(10)), false), 25);
+        assert_eq!(loop_timeout_ms(false, Some(Duration::from_secs(5)), false), 250);
+        // Secret request deferred behind the lock screen: 1 s re-check
+        assert_eq!(loop_timeout_ms(false, None, true), 1000);
+        // The shortest wins
+        assert_eq!(loop_timeout_ms(false, Some(Duration::from_secs(5)), true), 250);
+        assert_eq!(loop_timeout_ms(true, None, true), 25);
+    }
+
+    #[test]
+    fn test_decode_key_layout_and_latin_twin() {
+        // Keycodes 10 (`g` / `п`) and 11 (`u` / `г`); columns: us lower, us upper, ua lower, ua upper
+        let km = CoreKeymap::from_parts(
+            10,
+            4,
+            vec![
+                b'g' as u32, b'G' as u32, 0x6d0, 0x6f0, //
+                b'u' as u32, b'U' as u32, 0x6c7, 0x6e7,
+            ],
+        );
+        let ua = 1u16 << 13;
+        assert_eq!(decode_key(&km, xkb::DEFAULT_LEVEL3_MASK, 10, 0), (b'g' as u32, b'g' as u32));
+        assert_eq!(decode_key(&km, xkb::DEFAULT_LEVEL3_MASK, 10, ua), (0x6d0, b'g' as u32));
+        // Shift on the Ukrainian layout
+        assert_eq!(decode_key(&km, xkb::DEFAULT_LEVEL3_MASK, 11, ua | 1), (0x6e7, b'U' as u32));
+        // Keycodes outside the table / empty keymap decode to 0 (ignored), never panic
+        assert_eq!(decode_key(&km, xkb::DEFAULT_LEVEL3_MASK, 255, ua), (0, 0));
+        assert_eq!(decode_key(&km, xkb::DEFAULT_LEVEL3_MASK, 0, 0), (0, 0));
+        assert_eq!(decode_key(&CoreKeymap::default(), 0, 10, ua), (0, 0));
+    }
+
+    #[test]
+    fn test_parse_standalone_opts_tolerates_missing_and_bad_values() {
+        let args: Vec<String> = ["--standalone", "--auto-exit-ms", "soon", "--theme", "--shot"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let o = parse_standalone_opts(&args);
+        assert!(o.auto_exit_ms.is_none());
+        assert!(o.shot_path.is_none());
+        assert!(o.theme_override.is_none());
+        let args: Vec<String> = ["--vpn-secret", "Only"].iter().map(|s| s.to_string()).collect();
+        assert!(parse_standalone_opts(&args).mock_vpn.is_none());
+    }
 
     #[test]
     fn test_network_agent_key_table() {

@@ -233,10 +233,17 @@ fn parse_raw_image(hints: &HashMap<String, OwnedValue>) -> Option<RawImageData> 
         || width > 4096
         || height <= 0
         || height > 4096
-        || rowstride <= 0
-        || (rowstride as usize) * (height as usize) > data.len()
         || bits_per_sample != 8
         || (channels != 3 && channels != 4)
+    {
+        return None;
+    }
+    // GdkPixbuf-style buffers pad every row to `rowstride` except the last one,
+    // so the minimum valid size is `rowstride * (h - 1) + w * channels`.
+    let row_bytes = (width as usize) * (channels as usize);
+    if rowstride <= 0
+        || (rowstride as usize) < row_bytes
+        || (rowstride as usize) * (height as usize - 1) + row_bytes > data.len()
     {
         return None;
     }
@@ -684,5 +691,51 @@ pub fn spawn_dbus_thread(
         tx,
         ready,
         ac_svc_ok,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hints_with(w: i32, h: i32, rowstride: i32, channels: i32, len: usize) -> HashMap<String, OwnedValue> {
+        let data = vec![7u8; len];
+        let v = ZValue::from((w, h, rowstride, channels == 4, 8i32, channels, data));
+        let mut m = HashMap::new();
+        m.insert("image-data".to_string(), OwnedValue::try_from(v).unwrap());
+        m
+    }
+
+    #[test]
+    fn raw_image_accepts_unpadded_last_row_and_rejects_short_or_bogus_buffers() {
+        // 3x2 RGB, rowstride 12 (padded), last row only 9 bytes: 12 + 9 = 21.
+        let ok = parse_raw_image(&hints_with(3, 2, 12, 3, 21)).expect("GdkPixbuf-style buffer");
+        assert_eq!((ok.width, ok.height, ok.rowstride), (3, 2, 12));
+        // Fully padded buffer still fine.
+        assert!(parse_raw_image(&hints_with(3, 2, 12, 3, 24)).is_some());
+        // One byte short of the last row.
+        assert!(parse_raw_image(&hints_with(3, 2, 12, 3, 20)).is_none());
+        // Rowstride smaller than one row of pixels.
+        assert!(parse_raw_image(&hints_with(3, 2, 8, 3, 64)).is_none());
+        // Zero / negative / oversized geometry and bad channel counts.
+        assert!(parse_raw_image(&hints_with(0, 2, 12, 3, 64)).is_none());
+        assert!(parse_raw_image(&hints_with(3, -1, 12, 3, 64)).is_none());
+        assert!(parse_raw_image(&hints_with(5000, 1, 20_000, 4, 20_000)).is_none());
+        assert!(parse_raw_image(&hints_with(3, 2, 12, 2, 64)).is_none());
+        // Wrong hint type is ignored, not a panic.
+        let mut bad = HashMap::new();
+        bad.insert("image-data".to_string(), OwnedValue::from(5i32));
+        assert!(parse_raw_image(&bad).is_none());
+    }
+
+    #[test]
+    fn save_raw_image_png_handles_unpadded_last_row() {
+        let hints = hints_with(3, 2, 12, 3, 21);
+        let raw = parse_raw_image(&hints).unwrap();
+        let dir = std::env::temp_dir().join(format!("nfua-ac-rawimg-{}", std::process::id()));
+        let dest = dir.join("img.png");
+        assert!(save_raw_image_png(&raw, &dest));
+        assert!(dest.is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

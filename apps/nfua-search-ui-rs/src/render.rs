@@ -1,4 +1,4 @@
-//! Dual-mode renderer for the NFUA Win+S Search Flyout:
+//! Dual-mode renderer for the NFUA Super+S Search Flyout:
 //! - `UiStyle::Classic`: sharp 1:1 parity with classic Dark/Light + Full/Compact + top/bottom box.
 //! - `UiStyle::Modern`: **Code C — Soft Fluent** floating rounded panel (`14 lpx`), top rounded
 //!   search bar (`10 lpx`), full-pill category filter chips, `12 lpx` Top Apps & inspector cards,
@@ -10,7 +10,7 @@ use nfua_common_rs::icon_loader::{blit_rgba_to_bgra, IconLoader};
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
-use nfua_common_rs::scrollbar::VScrollbar;
+use nfua_common_rs::scrollbar::{clamp_len, VScrollbar};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode, ThemeSnapshot, UiStyle};
@@ -91,7 +91,7 @@ impl Palette {
                 line: (0x3f, 0x3f, 0x3f),
                 text: (0xff, 0xff, 0xff),
                 dim: (0xa8, 0xa8, 0xa8),
-                faint: (0x7d, 0x7d, 0x7d),
+                faint: (0x94, 0x94, 0x94),
                 hover: (0x33, 0x33, 0x33),
                 sel: (0x45, 0x45, 0x45),
                 pane_hover: (0x3a, 0x3a, 0x3a),
@@ -825,7 +825,7 @@ fn paint_list(
                             );
                         }
                     }
-                    if y >= lr.y && y + r.h <= lr.y + lr.h {
+                    if span_inside(y + r.h / 2 - 7, 14, lr.y, lr.h) {
                         glyphs::draw_glyph(
                             surf,
                             icons,
@@ -869,7 +869,7 @@ fn paint_list(
                             if sel { pal.sel } else { pal.hover },
                         );
                     }
-                    if y >= lr.y && y + r.h <= lr.y + lr.h {
+                    if span_inside(y + r.h / 2 - 7, 14, lr.y, lr.h) {
                         glyphs::draw_glyph(
                             surf,
                             icons,
@@ -1055,7 +1055,7 @@ fn paint_list(
                 if r.kind == RowKind::Best {
                     let ico_x = if modern { 20 } else { 16 };
                     let txt_x = if modern { 64 } else { 62 };
-                    if y >= lr.y && y + r.h <= lr.y + lr.h {
+                    if span_inside(y + (r.h - 32) / 2, 32, lr.y, lr.h) {
                         let iy = px(y + (r.h - 32) / 2);
                         glyphs::draw_item_icon(surf, text, icons, it, px(ico_x), iy, px(32), sc, text_col);
                     }
@@ -1098,7 +1098,7 @@ fn paint_list(
                 } else {
                     let ico_x = if modern { 20 } else { 18 };
                     let txt_x = 50;
-                    if y >= lr.y && y + r.h <= lr.y + lr.h {
+                    if span_inside(y + (r.h - 20) / 2, 20, lr.y, lr.h) {
                         let iy = px(y + (r.h - 20) / 2);
                         glyphs::draw_item_icon(surf, text, icons, it, px(ico_x), iy, px(20), sc, text_col);
                     }
@@ -1190,7 +1190,7 @@ fn paint_list(
                             );
                         }
                     }
-                    if y >= lr.y && y + r.h <= lr.y + lr.h {
+                    if span_inside(y + r.h / 2 - 6, 12, lr.y, lr.h) {
                         let back = ctx.mode == LayoutMode::Compact && ctx.expanded && sel;
                         glyphs::draw_glyph(
                             surf,
@@ -2193,7 +2193,7 @@ pub fn render_pill_overlay(
                 let sx0 = (tx_px + a_px - off_px).max(tx_px);
                 let sx1 = (tx_px + b_px - off_px).min(tx_px + tw_px);
                 if sx1 > sx0 {
-                    let sh = (ph - px(10)).clamp(px(12), ph.saturating_sub(4).max(1));
+                    let sh = clamp_len(ph - px(10), px(12), ph - 4);
                     let sy = (ph - sh) / 2;
                     if modern {
                         let r_sel = ModernTokens::radius_px(4, sx1 - sx0, sh, sc);
@@ -2268,7 +2268,7 @@ pub fn render_pill_overlay(
     };
 
     if ctx.blink && !ctx.pane_focus {
-        let ch = (ph - px(12)).clamp(px(12), ph.saturating_sub(4).max(1));
+        let ch = clamp_len(ph - px(12), px(12), ph - 4);
         let cy = (ph - ch) / 2;
         if modern {
             let cw = (1.5 * sc).round().max(2.0) as i32;
@@ -2318,6 +2318,13 @@ pub fn pill_char_index_at(
         }
     }
     best
+}
+
+/// True when the vertical span `[y, y + h)` lies fully inside the list band `[lr_y, lr_y + lr_h)`.
+/// Icons and chevrons use their OWN span (not the whole row's), so a row that is half scrolled
+/// out keeps its icon as long as its name text is still drawn.
+fn span_inside(y: i32, h: i32, lr_y: i32, lr_h: i32) -> bool {
+    y >= lr_y && y + h <= lr_y + lr_h
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2598,6 +2605,22 @@ mod tests {
     use crate::model::{COMPACT_METRICS, FULL_METRICS};
 
     #[test]
+    fn test_span_inside_keeps_icon_of_partly_scrolled_row() {
+        // List band 46..602; a 62 px Best row scrolled so it starts 44 px above the band:
+        // the whole row is out of the band, but its centered 32 px icon (y+15..y+47) is not.
+        let (lr_y, lr_h) = (46, 556);
+        let row_y = 46 - 14;
+        let row_h = 62;
+        assert!(!span_inside(row_y, row_h, lr_y, lr_h), "row itself is clipped");
+        assert!(span_inside(row_y + (row_h - 32) / 2, 32, lr_y, lr_h), "icon still fits");
+        // Icon half out of the band stays hidden (no bleed over the tab strip)
+        assert!(!span_inside(lr_y - 10, 32, lr_y, lr_h));
+        // Bottom edge
+        assert!(span_inside(lr_y + lr_h - 20, 20, lr_y, lr_h));
+        assert!(!span_inside(lr_y + lr_h - 19, 20, lr_y, lr_h));
+    }
+
+    #[test]
     fn test_panel_regions_classic_and_modern() {
         // Classic Full (bottom search bar): exact 1:1 classic geometry
         let cl = compute_panel_regions(790, 646, 371, LayoutMode::Full, FULL_METRICS, false, true, UiStyle::Classic);
@@ -2702,5 +2725,58 @@ mod tests {
         let px_l = surf.pixels();
         assert_eq!((px_l[2], px_l[1], px_l[0]), (0xee, 0xee, 0xee));
         assert_eq!((px_l[idx + 2], px_l[idx + 1], px_l[idx]), (0xff, 0xff, 0xff));
+    }
+
+    #[test]
+    fn test_classic_palette_secondary_text_contrast_dark_and_light() {
+        // Secondary (dim) and tertiary (faint) row text stay legible on every row state.
+        for light in [false, true] {
+            let th = ThemeSnapshot {
+                apps_mode: if light { ThemeMode::Light } else { ThemeMode::Dark },
+                shell_mode: if light { ThemeMode::Light } else { ThemeMode::Dark },
+                accent: "#38bdf8".into(),
+                font_smoothing: theme::FontSmoothing::Off,
+            };
+            let pal = Palette::from_snapshot(&th, Some(light));
+            for bg in [pal.bg, pal.pane, pal.hover, pal.sel, pal.tile] {
+                assert!(theme::contrast_ratio_rgb(pal.dim, bg) >= 4.0, "dim on {bg:?} light={light}");
+                assert!(theme::contrast_ratio_rgb(pal.faint, bg) >= 3.0, "faint on {bg:?} light={light}");
+            }
+            assert!(theme::contrast_ratio_rgb(pal.box_hint, pal.box_bg) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn test_render_pill_overlay_tiny_pill_never_panics() {
+        // A short `--pill-rect` (h < 28 at 200 %) used to panic in the caret / selection clamp.
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let th = ThemeSnapshot {
+            apps_mode: ThemeMode::Dark,
+            shell_mode: ThemeMode::Dark,
+            accent: "#38bdf8".into(),
+            font_smoothing: theme::FontSmoothing::Off,
+        };
+        for (w, h) in [(1u32, 1u32), (8, 3), (200, 10), (200, 27), (40, 68)] {
+            for style in [UiStyle::Modern, UiStyle::Classic] {
+                let mut surf = ShmSurface::new_offscreen(w, h);
+                let ctx = PillRenderCtx {
+                    scale: 2.0,
+                    query: "звіт budget",
+                    cur: 4,
+                    anchor: Some(0),
+                    blink: true,
+                    pane_focus: false,
+                    light_override: Some(false),
+                    ui_style: style,
+                    theme: &th,
+                    taskbar_bg_override: None,
+                    placeholder: "",
+                };
+                render_pill_overlay(&mut surf, &mut text, &mut icons, &ctx);
+            }
+        }
     }
 }

@@ -1034,23 +1034,58 @@ pub fn run_cmd(
         Err(e) => return (None, String::new(), e.to_string()),
     };
 
-    // Read stdout and stderr on helper threads to avoid pipe deadlock.
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let t_out = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
+    // Read stdout and stderr on helper threads to avoid pipe deadlock.  The
+    // readers fill shared buffers and are only waited for a short, bounded
+    // time: a program the command started in the background (a daemon from an
+    // app's own `--restart`) may keep the pipes open for hours, and joining the
+    // readers unconditionally would hang nfua-shell with it.
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let spawn_reader = |pipe: Option<Box<dyn Read + Send>>| {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let shared = std::sync::Arc::clone(&buf);
+        let tx = done_tx.clone();
+        std::thread::spawn(move || {
+            if let Some(mut p) = pipe {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match p.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => match shared.lock() {
+                            Ok(mut b) => b.extend_from_slice(&chunk[..n]),
+                            Err(_) => break,
+                        },
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
+            let _ = tx.send(());
+        });
+        buf
+    };
+    let out_buf = spawn_reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_buf = spawn_reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    drop(done_tx);
+    // Wait for both readers to reach EOF, at most until `until`.
+    let wait_readers = |until: Instant| {
+        let mut left = 2;
+        while left > 0 {
+            let now = Instant::now();
+            if now >= until {
+                break;
+            }
+            match done_rx.recv_timeout(until - now) {
+                Ok(()) => left -= 1,
+                Err(_) => break,
+            }
         }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    };
+    let snapshot = |b: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| {
+        b.lock()
+            .map(|v| String::from_utf8_lossy(&v).into_owned())
+            .unwrap_or_default()
+    };
+    const READER_GRACE: Duration = Duration::from_millis(1500);
 
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(0.1));
     let mut poll_n = 0u32;
@@ -1063,8 +1098,7 @@ pub fn run_cmd(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = t_out.join();
-                    let _ = t_err.join();
+                    wait_readers(Instant::now() + Duration::from_millis(200));
                     return (
                         None,
                         String::new(),
@@ -1082,16 +1116,18 @@ pub fn run_cmd(
                 std::thread::sleep(Duration::from_micros(sleep_us));
             }
             Err(e) => {
-                let _ = t_out.join();
-                let _ = t_err.join();
+                let _ = child.kill();
+                let _ = child.wait();
                 return (None, String::new(), e.to_string());
             }
         }
     };
 
-    let out = t_out.join().unwrap_or_default();
-    let err = t_err.join().unwrap_or_default();
-    (code, out, err)
+    // The command itself has exited: its own output is already in the pipes.
+    // Normally both readers see EOF at once; a background program that kept
+    // the pipes open only costs a short grace, then whatever was read is used.
+    wait_readers(Instant::now() + READER_GRACE);
+    (code, snapshot(&out_buf), snapshot(&err_buf))
 }
 
 pub fn shlex_split(input: &str, comments: bool) -> Result<Vec<String>, String> {

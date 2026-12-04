@@ -38,6 +38,7 @@ use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
+use nfua_common_rs::xkb;
 use nfua_common_rs::modern_ui::ModernTokens;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::{
@@ -54,6 +55,7 @@ use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, ConnectionExt as ShapeExt, SK, SO};
 use x11rb::protocol::xfixes::{self, SelectionEventMask};
+use x11rb::protocol::xinput::{self, XIEventMask};
 use x11rb::protocol::xproto::{
     self, Atom, AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask,
     Rectangle, StackMode, Window,
@@ -64,7 +66,9 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::emoji::{render_emoji_picker, EmojiHit, EmojiPickerState, EMOJI_H, EMOJI_W};
-use crate::placement::{compute_flyout_pos, effective_workarea, save_flyout_geom};
+use crate::placement::{
+    compute_flyout_pos, effective_workarea, keep_inside_workarea, save_flyout_geom,
+};
 use crate::render::{
     render_popup, sc, FilterTab, HitTarget, PopupLayout, RenderState, ThumbCache, DRAG_START,
     HEAD_H, POPUP_W,
@@ -290,127 +294,25 @@ fn any_release_key_held(conn: &RustConnection, phys: &PhysicalKeys) -> bool {
     false
 }
 
-/// Convert an X11 KeyPress `(keycode, state)` to a printable Unicode character,
-/// supporting both ASCII/Latin and Ukrainian Cyrillic X11 keysyms across XKB groups.
-fn decode_keysym_char(conn: &RustConnection, kc: u8, state: KeyButMask) -> Option<char> {
-    let min_kc = conn.setup().min_keycode;
-    if kc < min_kc {
+/// Convert an X11 KeyPress `(keycode, state)` to a printable Unicode character through the
+/// shared `nfua_common_rs::xkb` rules (active XKB group, AltGr levels 3/4, Caps Lock on letters
+/// only, Latin / Unicode / Ukrainian Cyrillic keysyms). The key's row is read fresh on every
+/// press so a live layout change is picked up without caching a stale keymap.
+fn decode_keysym_char(conn: &RustConnection, kc: u8, state: KeyButMask, level3_mask: u16) -> Option<char> {
+    if kc < conn.setup().min_keycode {
         return None;
     }
     let rep = conn.get_keyboard_mapping(kc, 1).ok()?.reply().ok()?;
-    let per = rep.keysyms_per_keycode as usize;
-    if per == 0 || rep.keysyms.is_empty() {
-        return None;
-    }
-    let shift = state.contains(KeyButMask::SHIFT);
-    let caps = state.contains(KeyButMask::LOCK);
-    let group = ((u16::from(state) >> 13) & 3) as usize;
-    let base_col = if group * 2 < per && rep.keysyms.get(group * 2).copied().unwrap_or(0) != 0 {
-        group * 2
-    } else {
-        0
-    };
-    let mut sym = rep.keysyms.get(base_col).copied().unwrap_or(0);
-    if shift {
-        let shifted = rep.keysyms.get(base_col + 1).copied().unwrap_or(0);
-        if shifted != 0 {
-            sym = shifted;
-        }
-    }
-    let ch = keysym_to_char(sym)?;
-    if caps && !shift && ch.is_alphabetic() {
-        ch.to_uppercase().next().or(Some(ch))
-    } else {
-        Some(ch)
-    }
+    decode_key_row(kc, rep.keysyms_per_keycode as usize, rep.keysyms, u16::from(state), level3_mask)
 }
 
-fn keysym_to_char(sym: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&sym) {
-        return char::from_u32(sym);
+/// Pure part of [`decode_keysym_char`]: one keycode's keysym row → printable char.
+fn decode_key_row(kc: u8, per: usize, row: Vec<u32>, state: u16, level3_mask: u16) -> Option<char> {
+    let map = xkb::CoreKeymap::from_parts(kc, per, row);
+    if map.is_empty() {
+        return None;
     }
-    if (0x0100_0000..=0x0110_ffff).contains(&sym) {
-        return char::from_u32(sym - 0x0100_0000);
-    }
-    // Legacy X11 Cyrillic keysyms (Ukrainian + Russian)
-    let c = match sym {
-        0x06a3 => 'ё',
-        0x06a4 => 'є',
-        0x06a6 => 'і',
-        0x06a7 => 'ї',
-        0x06ad => 'ґ',
-        0x06b3 => 'Ё',
-        0x06b4 => 'Є',
-        0x06b6 => 'І',
-        0x06b7 => 'Ї',
-        0x06bd => 'Ґ',
-        0x06c0 => 'ю',
-        0x06c1 => 'а',
-        0x06c2 => 'б',
-        0x06c3 => 'ц',
-        0x06c4 => 'д',
-        0x06c5 => 'е',
-        0x06c6 => 'ф',
-        0x06c7 => 'г',
-        0x06c8 => 'х',
-        0x06c9 => 'и',
-        0x06ca => 'й',
-        0x06cb => 'к',
-        0x06cc => 'л',
-        0x06cd => 'м',
-        0x06ce => 'н',
-        0x06cf => 'о',
-        0x06d0 => 'п',
-        0x06d1 => 'я',
-        0x06d2 => 'р',
-        0x06d3 => 'с',
-        0x06d4 => 'т',
-        0x06d5 => 'у',
-        0x06d6 => 'ж',
-        0x06d7 => 'в',
-        0x06d8 => 'ь',
-        0x06d9 => 'ы',
-        0x06da => 'з',
-        0x06db => 'ш',
-        0x06dc => 'э',
-        0x06dd => 'щ',
-        0x06de => 'ч',
-        0x06df => 'ъ',
-        0x06e0 => 'Ю',
-        0x06e1 => 'А',
-        0x06e2 => 'Б',
-        0x06e3 => 'Ц',
-        0x06e4 => 'Д',
-        0x06e5 => 'Е',
-        0x06e6 => 'Ф',
-        0x06e7 => 'Г',
-        0x06e8 => 'Х',
-        0x06e9 => 'И',
-        0x06ea => 'Й',
-        0x06eb => 'К',
-        0x06ec => 'Л',
-        0x06ed => 'М',
-        0x06ee => 'Н',
-        0x06ef => 'О',
-        0x06f0 => 'П',
-        0x06f1 => 'Я',
-        0x06f2 => 'Р',
-        0x06f3 => 'С',
-        0x06f4 => 'Т',
-        0x06f5 => 'У',
-        0x06f6 => 'Ж',
-        0x06f7 => 'В',
-        0x06f8 => 'Ь',
-        0x06f9 => 'Ы',
-        0x06fa => 'З',
-        0x06fb => 'Ш',
-        0x06fc => 'Э',
-        0x06fd => 'Щ',
-        0x06fe => 'Ч',
-        0x06ff => 'Ъ',
-        _ => return None,
-    };
-    Some(c)
+    xkb::keysym_to_char(map.lookup_with_level3(kc, state, level3_mask)).filter(|c| !c.is_control())
 }
 
 // ---------------------------------------------------------------------------
@@ -562,6 +464,9 @@ struct FlyoutState {
     pastes: u64,
     restores: u64,
     no_restore: bool,
+    /// Item id whose card the selection follows at the next layout rebuild (pin / unpin
+    /// moves a card between the pinned and unpinned groups).
+    follow_id: Option<String>,
     layout: PopupLayout,
 }
 
@@ -746,6 +651,34 @@ fn build_bus_snapshot(store: &ClipStore, current_text: String) -> ClipboardBusSn
     }
 }
 
+fn session_conf_path() -> PathBuf {
+    paths::xdg_base(XdgKind::Config).join("nfua/session/config.json")
+}
+
+fn gtk3_ini_path() -> PathBuf {
+    paths::xdg_base(XdgKind::Config).join("gtk-3.0/settings.ini")
+}
+
+/// Mirrors `nfua-settings` ("Middle-click paste"): check session XSETTINGS first, then GTK3 ini.
+fn primary_paste_enabled_from(session_conf: &Path, gtk3_ini: &Path) -> bool {
+    let published = config::read(session_conf)
+        .get("xsettings_extra")
+        .and_then(|x| x.get("Gtk/EnablePrimaryPaste"))
+        .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)));
+    if let Some(v) = published {
+        return v;
+    }
+    if let Ok(text) = fs::read_to_string(gtk3_ini) {
+        if let Some(val) = text.lines().find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            (k.trim() == "gtk-enable-primary-paste").then(|| v.trim().to_ascii_lowercase())
+        }) {
+            return val == "1" || val == "true";
+        }
+    }
+    true
+}
+
 fn run_runtime(
     start_shown: bool,
     start_emoji: bool,
@@ -795,6 +728,10 @@ fn run_runtime(
 
     let scale = detect_scale_strict(Some(&conn), screen_num);
     let phys_keys = PhysicalKeys::from_connection(&conn);
+    // XKB-aware connection: the server then reports the active layout group in key states, so
+    // the filter types Ukrainian when that layout is active (AltGr mask read once).
+    let _ = xkb::enable_xkb_text_input(&conn);
+    let level3_mask = xkb::level3_mask(&conn, &xkb::CoreKeymap::from_connection(&conn));
     let keys = key_table();
     let cfg_path = config_path();
     let mut settings = keys.effective(&config::read(&cfg_path));
@@ -864,6 +801,10 @@ fn run_runtime(
             return 1;
         }
     };
+    let session_cfg_path = session_conf_path();
+    let gtk3_cfg_path = gtk3_ini_path();
+    let mut block_primary_paste = !primary_paste_enabled_from(&session_cfg_path, &gtk3_cfg_path);
+
     if !standalone {
         let _ = xfixes::query_version(&conn, 5, 0)
             .ok()
@@ -876,6 +817,20 @@ fn run_runtime(
                 | SelectionEventMask::SELECTION_WINDOW_DESTROY
                 | SelectionEventMask::SELECTION_CLIENT_CLOSE,
         );
+        // XInput2 raw middle-button monitor: clears X11 PRIMARY on button 2 when Middle-click
+        // paste is disabled, blocking middle-click paste in Chrome/Electron/Qt/X11 apps without
+        // un-highlighting text selections or interfering with middle-click tabs/links/autoscroll.
+        if xinput::xi_query_version(&conn, 2, 2)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some()
+        {
+            let xi_mask = xinput::EventMask {
+                deviceid: u16::from(xinput::Device::ALL_MASTER),
+                mask: vec![XIEventMask::RAW_BUTTON_PRESS | XIEventMask::RAW_BUTTON_RELEASE],
+            };
+            let _ = xinput::xi_select_events(&conn, root, &[xi_mask]);
+        }
         let _ = conn.flush();
     }
 
@@ -901,6 +856,8 @@ fn run_runtime(
         theme::theme_file(),
         theme::fonts_file(),
         cfg_path.clone(),
+        session_cfg_path.clone(),
+        gtk3_cfg_path.clone(),
     ])
     .ok();
 
@@ -955,6 +912,7 @@ fn run_runtime(
         pastes: 0,
         restores: 0,
         no_restore: false,
+        follow_id: None,
         layout: init_layout,
     };
 
@@ -995,6 +953,7 @@ fn run_runtime(
         st.sb_drag = None;
         st.content_press = None;
         st.content_drag = false;
+        st.follow_id = None;
         thumbs.clear();
         icons.clear();
         surface.release(conn);
@@ -1070,13 +1029,29 @@ fn run_runtime(
             let max_sel = st.layout.cards.len().saturating_sub(1);
             st.selected = st.selected.min(max_sel);
             st.scroll = st.scroll.clamp(0, st.layout.max_scroll());
+            if let Some(id) = st.follow_id.take() {
+                // Keep the focus on the card that was just pinned / unpinned, so Enter never
+                // pastes the neighbour that slid into its old slot.
+                if let Some(ci) = st.layout.card_for_item_id(store, &id) {
+                    st.selected = ci;
+                    st.hover = None;
+                    if st.kb_focus {
+                        st.scroll = st.layout.ensure_visible_scroll(ci, st.scroll);
+                    }
+                }
+            }
             if st.layout.width != st.win_w || st.layout.height != st.win_h {
                 st.win_w = st.layout.width;
                 st.win_h = st.layout.height;
+                // A flyout that grows (Restore, a capture while open, a shorter filter) keeps
+                // its top edge, but never runs past the bottom of the work area: a small
+                // tray flyout sits flush on the taskbar, so growing down would hide the cards.
+                let fit_y = keep_inside_workarea(st.win_y, st.win_h, wa);
                 let mut aux = ConfigureWindowAux::new()
                     .width(st.win_w as u32)
                     .height(st.win_h as u32);
-                if keep_top {
+                if keep_top || fit_y != st.win_y {
+                    st.win_y = fit_y;
                     aux = aux.x(st.win_x).y(st.win_y);
                 }
                 let _ = conn.configure_window(pop_win, &aux);
@@ -1536,6 +1511,22 @@ fn run_runtime(
 
         while let Some(ev) = clip.next_event(&conn) {
             match ev {
+                Event::XinputRawButtonPress(re) if block_primary_paste && re.detail == 2 => {
+                    let _ = conn.set_selection_owner(
+                        x11rb::NONE,
+                        Atom::from(AtomEnum::PRIMARY),
+                        x11rb::CURRENT_TIME,
+                    );
+                    let _ = conn.flush();
+                }
+                Event::XinputRawButtonRelease(re) if block_primary_paste && re.detail == 2 => {
+                    let _ = conn.set_selection_owner(
+                        x11rb::NONE,
+                        Atom::from(AtomEnum::PRIMARY),
+                        x11rb::CURRENT_TIME,
+                    );
+                    let _ = conn.flush();
+                }
                 Event::XfixesSelectionNotify(sn) if sn.selection == clip.clipboard => {
                     if sn.owner == owner_win {
                         clip.note_owned_since(sn.selection_timestamp);
@@ -1823,6 +1814,7 @@ fn run_runtime(
                                 }
                                 Some("pin") => {
                                     let cur = store.items.get(item_idx).is_some_and(|i| i.pinned);
+                                    st.follow_id = store.items.get(item_idx).map(|i| i.id.clone());
                                     let _ = store.pin_index(item_idx, !cur);
                                     need_rebuild = true;
                                     need_repaint = true;
@@ -1982,6 +1974,7 @@ fn run_runtime(
                                 }
                                 Some("pin") => {
                                     let cur = store.items.get(item_idx).is_some_and(|i| i.pinned);
+                                    st.follow_id = store.items.get(item_idx).map(|i| i.id.clone());
                                     let _ = store.pin_index(item_idx, !cur);
                                     need_rebuild = true;
                                     need_repaint = true;
@@ -2095,6 +2088,7 @@ fn run_runtime(
                                 if let Some(card) = st.layout.cards.get(ci) {
                                     let item_idx = card.item_idx;
                                     let cur = store.items.get(item_idx).is_some_and(|i| i.pinned);
+                                    st.follow_id = store.items.get(item_idx).map(|i| i.id.clone());
                                     let _ = store.pin_index(item_idx, !cur);
                                     need_rebuild = true;
                                     keep_top_on_rebuild = true;
@@ -2237,7 +2231,7 @@ fn run_runtime(
                                 need_repaint = true;
                             }
                         } else if !ctrl && !alt && !meta {
-                            if let Some(ch) = decode_keysym_char(&conn, kc, e.state) {
+                            if let Some(ch) = decode_keysym_char(&conn, kc, e.state, level3_mask) {
                                 if !ch.is_control() {
                                     emoji_st.filter.push(ch);
                                     emoji_st.sel = 0;
@@ -2475,6 +2469,7 @@ fn run_runtime(
                             }
                             Some("pin") => {
                                 let cur = store.items.get(item_idx).is_some_and(|i| i.pinned);
+                                st.follow_id = store.items.get(item_idx).map(|i| i.id.clone());
                                 let _ = store.pin_index(item_idx, !cur);
                                 need_rebuild = true;
                                 need_repaint = true;
@@ -2533,7 +2528,7 @@ fn run_runtime(
                             need_repaint = true;
                         }
                     } else if !ctrl && !alt && !meta {
-                        if let Some(ch) = decode_keysym_char(&conn, kc, e.state) {
+                        if let Some(ch) = decode_keysym_char(&conn, kc, e.state, level3_mask) {
                             if !ch.is_control() {
                                 st.filter.push(ch);
                                 st.selected = 0;
@@ -2748,6 +2743,7 @@ fn run_runtime(
                                 "captures": st.captures,
                                 "pastes": st.pastes,
                                 "restores": st.restores,
+                                "block_primary_paste": block_primary_paste,
                                 "filter": st.filter,
                                 "selected": st.selected,
                                 "geometry": [st.win_x, st.win_y, st.win_w, st.win_h],
@@ -3054,6 +3050,8 @@ fn run_runtime(
         if let Some(ref mut w) = watcher {
             if !w.drain_changes().is_empty() {
                 settings = keys.effective(&config::read(&cfg_path));
+                block_primary_paste =
+                    !primary_paste_enabled_from(&session_cfg_path, &gtk3_cfg_path);
                 if theme_cache.refresh() {
                     let want_mode = smoothing_to_text_mode(theme_cache.snapshot().font_smoothing);
                     if let Some(ref mut eng) = text_engine {
@@ -3410,14 +3408,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_keysym_to_char_latin_and_ukrainian() {
-        assert_eq!(keysym_to_char(0x0041), Some('A'));
-        assert_eq!(keysym_to_char(0x06a4), Some('є'));
-        assert_eq!(keysym_to_char(0x06a6), Some('і'));
-        assert_eq!(keysym_to_char(0x06a7), Some('ї'));
-        assert_eq!(keysym_to_char(0x06ad), Some('ґ'));
-        assert_eq!(keysym_to_char(0x0100_0404), Some('Є'));
-        assert_eq!(keysym_to_char(0xff1b), None);
+    fn test_decode_key_row_groups_caps_altgr_and_malformed() {
+        const G2: u16 = 1 << 13;
+        const SHIFT: u16 = 1;
+        const LOCK: u16 = 2;
+        const MOD5: u16 = 1 << 7;
+        // us,ua row for the key `g`: [g G г Г] + AltGr level 3/4 of group 2 packed in cols 4/5.
+        let row = || vec![0x0067, 0x0047, 0x06c7, 0x06e7, 0x06ad, 0x06bd];
+        assert_eq!(decode_key_row(42, 6, row(), 0, MOD5), Some('g'));
+        assert_eq!(decode_key_row(42, 6, row(), SHIFT, MOD5), Some('G'));
+        assert_eq!(decode_key_row(42, 6, row(), G2, MOD5), Some('г'));
+        assert_eq!(decode_key_row(42, 6, row(), G2 | LOCK, MOD5), Some('Г'));
+        assert_eq!(decode_key_row(42, 6, row(), G2 | SHIFT | LOCK, MOD5), Some('г'));
+        assert_eq!(decode_key_row(42, 6, row(), G2 | MOD5, MOD5), Some('ґ'));
+        assert_eq!(decode_key_row(42, 6, row(), G2 | MOD5 | SHIFT, MOD5), Some('Ґ'));
+        // Unicode keysym, function key, control code point, empty / truncated rows.
+        assert_eq!(decode_key_row(42, 2, vec![0x0100_0404, 0], 0, MOD5), Some('Є'));
+        assert_eq!(decode_key_row(9, 2, vec![0xff1b, 0], 0, MOD5), None);
+        assert_eq!(decode_key_row(9, 2, vec![0x0100_0007, 0], 0, MOD5), None);
+        assert_eq!(decode_key_row(42, 0, vec![], 0, MOD5), None);
+        assert_eq!(decode_key_row(42, 4, vec![], G2 | SHIFT, MOD5), None);
+        assert_eq!(decode_key_row(42, 4, vec![0x0061], G2 | SHIFT, 0), Some('A'));
+        // Legacy keysyms outside the Ukrainian alphabet (0x06d9, 0x06dc, 0x06df, 0x06a3) decode to
+        // nothing: the shared table carries the Ukrainian letters only.
+        for ks in [0x06d9u32, 0x06dc, 0x06df, 0x06a3] {
+            assert_eq!(decode_key_row(42, 2, vec![ks, 0], 0, MOD5), None, "{ks:#x}");
+        }
     }
 
     #[test]
@@ -3442,5 +3458,23 @@ mod tests {
             parse_cli_action(&["--daemon".into()]),
             ClipCliAction::Daemon
         );
+    }
+
+    #[test]
+    fn test_primary_paste_enabled_follows_session_and_gtk3() {
+        let dir = env::temp_dir().join(format!("nfua-clip-pp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sess = dir.join("session.json");
+        let gtk3 = dir.join("settings.ini");
+
+        assert!(primary_paste_enabled_from(&sess, &gtk3));
+        fs::write(&gtk3, "[Settings]\ngtk-enable-primary-paste=false\n").unwrap();
+        assert!(!primary_paste_enabled_from(&sess, &gtk3));
+        fs::write(&sess, r#"{"xsettings_extra":{"Gtk/EnablePrimaryPaste":1}}"#).unwrap();
+        assert!(primary_paste_enabled_from(&sess, &gtk3));
+        fs::write(&sess, r#"{"xsettings_extra":{"Gtk/EnablePrimaryPaste":0}}"#).unwrap();
+        assert!(!primary_paste_enabled_from(&sess, &gtk3));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

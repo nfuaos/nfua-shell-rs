@@ -22,6 +22,7 @@ use nfua_common_rs::shm_surface::{
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::window_geom;
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_common_rs::xkb::{self, CoreKeymap};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, ConnectionExt, EventMask, InputFocus, KeyButMask, PropMode, Window,
@@ -136,6 +137,59 @@ pub(crate) fn keysym_to_ascii_char(ks: u32) -> Option<char> {
     } else {
         None
     }
+}
+
+/// Idle heartbeat of the modal dialog loops. They only react to X11 events (a timeout just
+/// loops back), so a long timeout keeps an open dialog at 0.00% idle CPU.
+pub(crate) const MODAL_IDLE_MS: i32 = 1000;
+
+/// Layout-aware text input for free-text label fields (Ukrainian layout, AltGr, Caps Lock) via
+/// the shared `nfua_common_rs::xkb` decoder. Typed confirmations keep the physical US keys.
+pub(crate) struct LabelKeys {
+    map: CoreKeymap,
+    level3: u16,
+}
+
+impl LabelKeys {
+    pub(crate) fn from_connection(conn: &RustConnection) -> Self {
+        // Ask the server to report the active layout group in core key states.
+        let _ = xkb::enable_xkb_text_input(conn);
+        let map = CoreKeymap::from_connection(conn);
+        let level3 = xkb::level3_mask(conn, &map);
+        Self { map, level3 }
+    }
+
+    /// Printable character for a key press, or `None` for control / shortcut keys.
+    /// `fallback_ks` (the physical US keysym) is used when the server keymap can't be read.
+    pub(crate) fn text_char(&self, keycode: u8, state: u16, fallback_ks: u32) -> Option<char> {
+        label_text_char(&self.map, self.level3, keycode, state, fallback_ks)
+    }
+}
+
+pub(crate) fn label_text_char(
+    map: &CoreKeymap,
+    level3: u16,
+    keycode: u8,
+    state: u16,
+    fallback_ks: u32,
+) -> Option<char> {
+    if state & (xkb::STATE_CONTROL | xkb::STATE_MOD1) != 0 {
+        return None;
+    }
+    if map.is_empty() {
+        return keysym_to_ascii_char(fallback_ks);
+    }
+    xkb::keysym_to_char(map.lookup_with_level3(keycode, state, level3)).filter(|c| !c.is_control())
+}
+
+/// Append `ch` to a label field unless that would exceed `max_bytes` (file-system label limits
+/// are in bytes, and a Cyrillic letter takes two).
+pub(crate) fn push_label_char(label: &mut String, ch: char, max_bytes: usize) -> bool {
+    if label.len() + ch.len_utf8() > max_bytes {
+        return false;
+    }
+    label.push(ch);
+    true
 }
 
 pub(crate) fn wrap_lines(
@@ -483,7 +537,7 @@ pub fn show_message_modal(
     let _ = conn.flush();
 
     loop {
-        if !wait_x11_event_timeout(conn, 50) {
+        if !wait_x11_event_timeout(conn, MODAL_IDLE_MS) {
             continue;
         }
         while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -1062,7 +1116,7 @@ pub fn show_confirm_tier_c(
     let _ = conn.flush();
 
     loop {
-        if !wait_x11_event_timeout(conn, 50) {
+        if !wait_x11_event_timeout(conn, MODAL_IDLE_MS) {
             continue;
         }
         while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -1153,6 +1207,7 @@ pub fn show_format_dialog(
     };
     let depth = conn.setup().roots[screen_num].root_depth;
     let pkeys = PhysicalKeys::from_connection(conn);
+    let lkeys = LabelKeys::from_connection(conn);
     let pad = px(12, scale);
     let one = px(1, scale).max(1);
     let lpx = 12.0f32;
@@ -1251,7 +1306,7 @@ pub fn show_format_dialog(
     let _ = conn.flush();
 
     loop {
-        if !wait_x11_event_timeout(conn, 50) {
+        if !wait_x11_event_timeout(conn, MODAL_IDLE_MS) {
             continue;
         }
         while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -1323,10 +1378,8 @@ pub fn show_format_dialog(
                     }
                     if ks == XK_BACKSPACE {
                         label.pop();
-                    } else if let Some(ch) = keysym_to_ascii_char(ks) {
-                        if label.len() < 32 {
-                            label.push(ch);
-                        }
+                    } else if let Some(ch) = lkeys.text_char(k.detail, u16::from(k.state), ks) {
+                        push_label_char(&mut label, ch, 32);
                     }
                     render(&mut surf, text, &label, fs_idx, quick, hover);
                 }
@@ -1472,7 +1525,7 @@ pub fn show_paths_dialog(
     let _ = conn.flush();
 
     loop {
-        if !wait_x11_event_timeout(conn, 50) {
+        if !wait_x11_event_timeout(conn, MODAL_IDLE_MS) {
             continue;
         }
         while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -1563,6 +1616,7 @@ pub fn show_volume_properties(
     let root_owned_tip = ntfs_fstab::root_owned_warning_for_volume(v);
     let depth = conn.setup().roots[screen_num].root_depth;
     let pkeys = PhysicalKeys::from_connection(conn);
+    let lkeys = LabelKeys::from_connection(conn);
     let pad = px(10, scale);
     let one = px(1, scale).max(1);
     let lpx = 12.0f32;
@@ -1883,7 +1937,7 @@ pub fn show_volume_properties(
     let _ = conn.flush();
 
     loop {
-        if !wait_x11_event_timeout(conn, 50) {
+        if !wait_x11_event_timeout(conn, MODAL_IDLE_MS) {
             continue;
         }
         while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -1959,10 +2013,8 @@ pub fn show_volume_properties(
                     } else if tab == 0 && label_editable {
                         if ks == XK_BACKSPACE {
                             label.pop();
-                        } else if let Some(ch) = keysym_to_ascii_char(ks) {
-                            if label.len() < 32 {
-                                label.push(ch);
-                            }
+                        } else if let Some(ch) = lkeys.text_char(k.detail, u16::from(k.state), ks) {
+                            push_label_char(&mut label, ch, 32);
                         }
                     }
                     render(&mut surf, text, tab, &label, hover_btn);
@@ -2196,7 +2248,7 @@ pub fn show_disk_properties(
     let _ = conn.flush();
 
     loop {
-        if !wait_x11_event_timeout(conn, 50) {
+        if !wait_x11_event_timeout(conn, MODAL_IDLE_MS) {
             continue;
         }
         while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -2386,7 +2438,7 @@ pub fn show_initialize_dialog(
     let _ = conn.flush();
 
     loop {
-        if !wait_x11_event_timeout(conn, 50) {
+        if !wait_x11_event_timeout(conn, MODAL_IDLE_MS) {
             continue;
         }
         while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -3186,7 +3238,7 @@ pub fn show_resize_dialog(
     };
 
     loop {
-        if !wait_x11_event_timeout(conn, 50) {
+        if !wait_x11_event_timeout(conn, MODAL_IDLE_MS) {
             continue;
         }
         let mut last_motion: Option<(i32, i32)> = None;
@@ -3693,7 +3745,7 @@ pub fn show_new_volume_dialog(
     let _ = conn.flush();
 
     loop {
-        if !wait_x11_event_timeout(conn, 50) {
+        if !wait_x11_event_timeout(conn, MODAL_IDLE_MS) {
             continue;
         }
         let mut last_motion: Option<(i32, i32)> = None;
@@ -4117,7 +4169,7 @@ pub fn show_ntfs_driver_dialog(
     let _ = conn.flush();
 
     loop {
-        if !wait_x11_event_timeout(conn, 50) {
+        if !wait_x11_event_timeout(conn, MODAL_IDLE_MS) {
             continue;
         }
         while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -4315,7 +4367,7 @@ pub fn show_ntfs_mount_warning_dialog(
     let _ = conn.flush();
 
     loop {
-        if !wait_x11_event_timeout(conn, 50) {
+        if !wait_x11_event_timeout(conn, MODAL_IDLE_MS) {
             continue;
         }
         while let Ok(Some(ev)) = conn.poll_for_event() {

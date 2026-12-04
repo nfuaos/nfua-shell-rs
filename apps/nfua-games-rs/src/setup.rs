@@ -1667,9 +1667,8 @@ pub fn run_tool(game: &Game, tool_kind: &str, dry_run: bool) -> Result<Value, St
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("failed to launch {tool_kind}: {e}"))?;
+        .stderr(Stdio::null());
+    paths::spawn_reaped(&mut cmd).map_err(|e| format!("failed to launch {tool_kind}: {e}"))?;
     Ok(json!({"ok": true, "game": game.id, "tool": tool_kind}))
 }
 

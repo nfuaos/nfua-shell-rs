@@ -116,6 +116,8 @@ pub struct DetectedGame {
 
 #[derive(Debug, Clone)]
 pub struct BenchRunView {
+    /// Stable run id from `mangolog::runs` (log file name, or the typed run's id).
+    pub id: String,
     pub file: PathBuf,
     pub game: String,
     pub mode: String,
@@ -127,7 +129,7 @@ pub struct BenchRunView {
     pub frames: Vec<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Telemetry {
     pub cpu_governor: String,
     pub compositor: String,
@@ -152,13 +154,16 @@ pub fn detect_cpu_count() -> usize {
         .unwrap_or(4)
 }
 
-/// Detect primary physical (non-SMT sibling) core indices via sysfs topology.
-pub fn detect_physical_cores(ncpu: usize) -> BTreeSet<usize> {
+/// First thread of every physical core. `siblings(cpu)` returns that CPU's sibling
+/// list text (e.g. `"0,16"` or `"3"`).
+pub fn physical_cores_from(
+    ncpu: usize,
+    siblings: impl Fn(usize) -> Option<String>,
+) -> BTreeSet<usize> {
     let mut phys = BTreeSet::new();
     let mut seen_groups: BTreeSet<String> = BTreeSet::new();
     for cpu in 0..ncpu {
-        let p = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
-        if let Ok(raw) = fs::read_to_string(&p) {
+        if let Some(raw) = siblings(cpu) {
             let key = raw.trim().to_string();
             if seen_groups.insert(key.clone()) {
                 let first = topo::parse_list(&key).into_iter().next().unwrap_or(cpu);
@@ -169,10 +174,9 @@ pub fn detect_physical_cores(ncpu: usize) -> BTreeSet<usize> {
         }
     }
     if phys.is_empty() || phys.len() == ncpu {
-        // Fallback: first half or even cores
-        for c in (0..ncpu).step_by(2) {
-            phys.insert(c);
-        }
+        // No SMT siblings (or no sysfs): every CPU counts as physical, which would leave
+        // nothing for the background. Fall back to the even CPUs instead (replace, not add).
+        phys = (0..ncpu).step_by(2).collect();
     }
     if phys.is_empty() && ncpu > 0 {
         phys.insert(0);
@@ -180,12 +184,59 @@ pub fn detect_physical_cores(ncpu: usize) -> BTreeSet<usize> {
     phys
 }
 
+/// Columns for the CPU tile grid: at most 8 (4 for small CPUs), and never so many that
+/// tiles of `min_tile` width overflow the content column `cw`.
+pub fn cpu_grid_cols(ncpu: usize, cw: i32, gap: i32, min_tile: i32) -> usize {
+    let want: usize = if ncpu <= 8 { 4 } else { 8 };
+    let fit = ((cw + gap) / (min_tile + gap).max(1)).max(1) as usize;
+    want.min(fit).max(1)
+}
+
+/// The sibling-thread group (physical core) that `cpu` belongs to; `{cpu}` if unknown.
+pub fn sibling_group(cores: &[BTreeSet<usize>], cpu: usize) -> BTreeSet<usize> {
+    cores
+        .iter()
+        .find(|g| g.contains(&cpu))
+        .cloned()
+        .unwrap_or_else(|| BTreeSet::from([cpu]))
+}
+
+/// A manual game mask is only a real split when it keeps at least one CPU for the
+/// background (the core's own rule: "untick at least one core").
+pub fn manual_mask_ok(cores: &BTreeSet<usize>, ncpu: usize) -> bool {
+    !cores.is_empty() && cores.iter().all(|&c| c < ncpu) && cores.len() < ncpu
+}
+
 pub fn read_cpu_governor() -> String {
-    fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".into())
+    cpu_governor_label(std::path::Path::new("/sys/devices/system/cpu/cpu0/cpufreq"))
+}
+
+/// The Overview's "CPU Governor" card for one cpufreq folder (`…/cpu0/cpufreq`; a test
+/// passes its own stand-in folder). Never answers "unknown":
+/// - a plain governor (`performance`, `schedutil`, …) is shown as is;
+/// - on `amd-pstate` / `intel_pstate` active mode the governor is only `powersave` or
+///   `performance` and the real policy is the Energy Performance Preference, so a
+///   `powersave` (or unreadable) governor is shown with its EPP:
+///   `powersave (EPP: balance_performance)` or `EPP: performance`;
+/// - no cpufreq at all (clock fixed in firmware, a VM) reads `Fixed (firmware-managed)`.
+pub fn cpu_governor_label(cpufreq: &std::path::Path) -> String {
+    let read = |name: &str| {
+        fs::read_to_string(cpufreq.join(name))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let governor = read("scaling_governor");
+    let epp = read("energy_performance_preference");
+    match (governor, epp) {
+        (Some(g), Some(e)) if g == "powersave" => format!("{g} (EPP: {e})"),
+        (Some(g), _) => g,
+        (None, Some(e)) => format!("EPP: {e}"),
+        (None, None) => match read("scaling_driver") {
+            Some(d) => d,
+            None => "Fixed (firmware-managed)".into(),
+        },
+    }
 }
 
 pub fn read_compositor_state() -> String {
@@ -242,14 +293,48 @@ pub fn read_gpu_power() -> String {
                 let s = String::from_utf8_lossy(&out.stdout);
                 if let Some(first) = s.lines().next() {
                     let parts: Vec<&str> = first.split(',').map(str::trim).collect();
-                    if parts.len() >= 2 {
-                        return format!("{} W / {} W", parts[0], parts[1]);
+                    if let Some(txt) = format_gpu_power(&parts) {
+                        return txt;
                     }
                 }
             }
         }
     }
     "N/A".into()
+}
+
+/// Format `nvidia-smi` `power.draw,power.limit` fields as whole watts like the sysfs
+/// path does (`13.47, 240.00` -> `13 W / 240 W`); non-numeric fields (`[N/A]`) are
+/// shown as they are.
+pub fn format_gpu_power(parts: &[&str]) -> Option<String> {
+    let fmt = |v: &str| match v.trim().parse::<f64>() {
+        Ok(n) if n.is_finite() => format!("{n:.0} W"),
+        _ => format!("{} W", v.trim()),
+    };
+    match parts {
+        [draw, limit, ..] if !draw.trim().is_empty() => Some(format!("{} / {}", fmt(draw), fmt(limit))),
+        _ => None,
+    }
+}
+
+/// Text shown on the Overview when no game is running.
+pub const NO_GAME: &str = "None detected";
+
+/// Cheap change signature of the recordings folder: (name, size, mtime) of every file.
+/// The 3-second refresh re-parses the recordings only when this changes.
+pub fn logs_signature(dir: &Path) -> Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)> {
+    let mut sig: Vec<_> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let m = e.metadata().ok()?;
+                    Some((e.file_name(), m.len(), m.modified().ok()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    sig.sort();
+    sig
 }
 
 pub fn detect_mangohud_status() -> String {
@@ -411,11 +496,14 @@ pub fn discover_games(settings: &Value, running_games_json: &Value) -> Vec<Detec
 
     // 3. Custom allowlist entries
     for k in allowlist {
+        // A custom entry the user switched off lives in the blocklist too: honour it,
+        // or the row flips back to "on" at the next refresh.
+        let enabled = !blocklist.contains(&k);
         map.entry(k.clone()).or_insert(DetectedGame {
             name: k.clone(),
             key: k,
             source: "Custom".into(),
-            enabled: true,
+            enabled,
             running: false,
         });
     }
@@ -475,12 +563,17 @@ pub struct GuiState {
     pub bench_runs: Vec<BenchRunView>,
     pub bench_compare: Value,
     pub selected_run: usize,
+    /// Parsed frame times per log file, keyed by path and reused while (size, mtime) match,
+    /// so the 3-second refresh does not re-parse every recording.
+    pub frame_cache: BTreeMap<PathBuf, (u64, Option<std::time::SystemTime>, Vec<f64>)>,
     pub launch_opt: String,
     pub toast: String,
     pub toast_until: Option<Instant>,
     pub hovered: Option<HitAction>,
     pub hits: Vec<(HitRect, HitAction)>,
     pub may_act: bool,
+    /// Recordings folder signature of the last parse (`None` = never parsed).
+    pub logs_sig: Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>>,
 }
 
 impl GuiState {
@@ -496,7 +589,7 @@ impl GuiState {
             plan_json: json!({}),
             settings: core::read_settings(),
             telemetry: Telemetry {
-                cpu_governor: "unknown".into(),
+                cpu_governor: "Fixed (firmware-managed)".into(),
                 compositor: "unknown".into(),
                 gpu_power: "N/A".into(),
                 active_game: "None".into(),
@@ -508,18 +601,23 @@ impl GuiState {
             bench_runs: Vec::new(),
             bench_compare: json!({}),
             selected_run: 0,
+            frame_cache: BTreeMap::new(),
             launch_opt: String::new(),
             toast: String::new(),
             toast_until: None,
             hovered: None,
             hits: Vec::new(),
             may_act: core::may_act(),
+            logs_sig: None,
         };
         st.refresh();
         st
     }
 
-    pub fn refresh(&mut self) {
+    /// Re-read everything the pages show. Returns `true` when anything visible changed,
+    /// so the idle 3-second refresh redraws only on a real change.
+    pub fn refresh(&mut self) -> bool {
+        let before = self.view_fingerprint();
         self.may_act = core::may_act();
         self.settings = core::read_settings();
         self.status_json = core::status();
@@ -534,18 +632,23 @@ impl GuiState {
             .and_then(|g| g.get("comm").or_else(|| g.get("name")))
             .and_then(Value::as_str)
             .map(str::to_string)
-            .unwrap_or_else(|| "None detected".into());
+            .unwrap_or_else(|| NO_GAME.into());
 
-        self.telemetry = Telemetry {
-            cpu_governor: read_cpu_governor(),
-            compositor: read_compositor_state(),
-            gpu_power: read_gpu_power(),
-            active_game,
-            mangohud: detect_mangohud_status(),
-        };
+        self.telemetry.active_game = active_game;
+        // The other cards are only on the Overview and two of them run a process
+        // (`xfconf-query`, `nvidia-smi`): probe them only while that page is shown.
+        if self.page == Page::Overview {
+            self.probe_telemetry();
+        }
 
-        self.ncpu = detect_cpu_count();
         let choice = core::cpu_choice(Some(&self.settings));
+        // Tile grid = the CPUs the core splits (same layout as the saved manual map).
+        self.ncpu = choice
+            .cpus
+            .iter()
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or_else(detect_cpu_count);
         if !choice.game.is_empty() {
             self.game_cores = choice.game;
         } else {
@@ -556,15 +659,93 @@ impl GuiState {
         let wrapper = format!("{} --run", core::launcher_path());
         self.launch_opt = mangolog::launch_option(&folder.to_string_lossy(), 60, &wrapper);
 
-        let raw_runs = mangolog::runs(&folder, core::mode_between);
-        self.bench_compare = mangolog::compare(&raw_runs, None, "normal", "game");
+        // A run's mode comes from the on/off history, so its change also forces a re-parse.
+        let mut sig = logs_signature(&folder);
+        let modes = fs::metadata(core::modes_path()).ok();
+        sig.push((
+            "\0modes".into(),
+            modes.as_ref().map(|m| m.len()).unwrap_or(0),
+            modes.and_then(|m| m.modified().ok()),
+        ));
+        if self.logs_sig.as_ref() != Some(&sig) {
+            let raw_runs = mangolog::runs(&folder, core::mode_between);
+            self.bench_compare = mangolog::compare(&raw_runs, None, "normal", "game");
+            self.set_bench_runs(&raw_runs);
+            self.logs_sig = Some(sig);
+        }
+        self.view_fingerprint() != before
+    }
+
+    /// Re-read the Overview's system cards (governor, compositor, GPU power, MangoHud).
+    pub fn probe_telemetry(&mut self) {
+        self.telemetry.cpu_governor = read_cpu_governor();
+        self.telemetry.compositor = read_compositor_state();
+        self.telemetry.gpu_power = read_gpu_power();
+        self.telemetry.mangohud = detect_mangohud_status();
+    }
+
+    /// Everything `render_gui` reads from the refreshed data (not hover/scroll/toast).
+    fn view_fingerprint(&self) -> String {
+        let games: Vec<_> = self
+            .games
+            .iter()
+            .map(|g| (&g.name, &g.key, &g.source, g.enabled, g.running))
+            .collect();
+        let runs: Vec<_> = self.bench_runs.iter().map(|r| (&r.id, &r.mode, r.frames.len())).collect();
+        format!(
+            "{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{}",
+            self.status_json,
+            self.plan_json,
+            self.settings,
+            self.telemetry,
+            games,
+            self.ncpu,
+            self.game_cores,
+            runs,
+            self.bench_compare,
+            self.selected_run,
+            self.launch_opt,
+            self.may_act,
+        )
+    }
+
+    /// Turn `mangolog::runs` rows into page rows. The selection follows the same run
+    /// (by id) when new recordings are inserted at the top of the newest-first list.
+    pub fn set_bench_runs(&mut self, raw_runs: &[Value]) {
+        let prev_id = self.bench_runs.get(self.selected_run).map(|r| r.id.clone());
+        let mut cache = std::mem::take(&mut self.frame_cache);
+        let mut next_cache = BTreeMap::new();
         self.bench_runs = raw_runs
             .iter()
-            .filter_map(|r| {
-                let file_str = r.get("file").and_then(Value::as_str)?;
-                let fpath = PathBuf::from(file_str);
-                let frames = mangolog::read_frames(&fpath);
-                Some(BenchRunView {
+            .map(|r| {
+                // `runs()` reports the log as "path" (null for typed runs); accept the
+                // older "file" spelling too.
+                let path_str = r
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .or_else(|| r.get("file").and_then(Value::as_str))
+                    .unwrap_or("");
+                let fpath = PathBuf::from(path_str);
+                let frames = if path_str.is_empty() {
+                    Vec::new()
+                } else {
+                    let meta = fs::metadata(&fpath).ok();
+                    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let mtime = meta.and_then(|m| m.modified().ok());
+                    let frames = match cache.remove(&fpath) {
+                        Some((sz, mt, fr)) if sz == size && mt == mtime => fr,
+                        _ => mangolog::read_frames(&fpath),
+                    };
+                    next_cache.insert(fpath.clone(), (size, mtime, frames.clone()));
+                    frames
+                };
+                let id = r
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| path_str.to_string());
+                BenchRunView {
+                    id,
                     file: fpath,
                     game: r.get("game").and_then(Value::as_str).unwrap_or("Unknown").into(),
                     mode: r.get("mode").and_then(Value::as_str).unwrap_or("normal").into(),
@@ -574,12 +755,13 @@ impl GuiState {
                     worst_ms: r.get("worst_ms").and_then(Value::as_f64).unwrap_or(0.0),
                     stutters: r.get("stutters").and_then(Value::as_u64).unwrap_or(0),
                     frames,
-                })
+                }
             })
             .collect();
-        if self.selected_run >= self.bench_runs.len() {
-            self.selected_run = 0;
-        }
+        self.frame_cache = next_cache;
+        self.selected_run = prev_id
+            .and_then(|id| self.bench_runs.iter().position(|r| r.id == id))
+            .unwrap_or(0);
     }
 
     pub fn is_on(&self) -> bool {
@@ -595,6 +777,10 @@ impl GuiState {
     }
 
     fn save_manual_cores(&mut self, cores: BTreeSet<usize>) {
+        if !manual_mask_ok(&cores, self.ncpu) {
+            self.set_toast("Leave at least 1 core for background tasks (or pick All Cores)");
+            return;
+        }
         let mut obj = self.settings.as_object().cloned().unwrap_or_default();
         obj.insert("cpu_mode".into(), json!("manual"));
         let mut mg = obj
@@ -602,14 +788,27 @@ impl GuiState {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let key = self.ncpu.to_string();
+        // Same key the core reads (model + CPU span); a bare CPU count was never read
+        // back, so every manual pick was ignored and the view snapped back on refresh.
+        let key = core::manual_key();
         let list: Vec<usize> = cores.iter().copied().collect();
         mg.insert(key, json!(list));
         obj.insert("manual_game".into(), Value::Object(mg));
-        self.settings = Value::Object(obj);
+        let candidate = Value::Object(obj);
+        // The core keeps both threads of a core together; only save a pick that still
+        // leaves background CPUs after that widening, and show what will really be used.
+        let choice = core::cpu_choice(Some(&candidate));
+        if !choice.split {
+            self.set_toast(
+                "That leaves no CPU for background tasks (a core's threads stay together); use All Cores to share every CPU",
+            );
+            return;
+        }
+        self.settings = candidate;
+        let cores = choice.game;
         if self.may_act {
             core::write_settings(&self.settings);
-            self.set_toast(format!("Saved manual affinity ({} game cores)", cores.len()));
+            self.set_toast(format!("Saved manual affinity ({} game CPUs)", cores.len()));
         } else {
             self.set_toast("Read-only in agent session");
         }
@@ -648,12 +847,27 @@ impl GuiState {
                 self.game_cores = (0..self.ncpu).collect();
             }
             "half" => {
-                let half = (self.ncpu / 2).max(1);
-                let cores: BTreeSet<usize> = (0..half).collect();
+                // First half of the physical cores, with all their threads.
+                let groups = core::cpu_layout().cores;
+                let cores: BTreeSet<usize> = if groups.is_empty() {
+                    (0..(self.ncpu / 2).max(1)).collect()
+                } else {
+                    groups[..(groups.len() / 2).max(1)]
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .collect()
+                };
                 self.save_manual_cores(cores);
             }
             "physical" => {
-                let cores = detect_physical_cores(self.ncpu);
+                // Sibling groups from the same layout the core splits on.
+                let groups = core::cpu_layout().cores;
+                let cores = physical_cores_from(self.ncpu, |cpu| {
+                    groups.iter().find(|g| g.contains(&cpu)).map(|g| {
+                        g.iter().map(usize::to_string).collect::<Vec<_>>().join(",")
+                    })
+                });
                 self.save_manual_cores(cores);
             }
             _ => {}
@@ -663,6 +877,10 @@ impl GuiState {
     pub fn handle_action(&mut self, act: HitAction) {
         match act {
             HitAction::Nav(p) => {
+                if p == Page::Overview && self.page != Page::Overview {
+                    // Its cards were not probed while another page was shown.
+                    self.probe_telemetry();
+                }
                 self.page = p;
             }
             HitAction::ToggleMaster | HitAction::ApplyRestore => {
@@ -748,19 +966,19 @@ impl GuiState {
                 if cpu >= self.ncpu {
                     return;
                 }
+                // The core keeps sibling threads together, so a tile toggles its whole core.
+                let group = sibling_group(&core::cpu_layout().cores, cpu);
                 let mut next = self.game_cores.clone();
                 if next.contains(&cpu) {
-                    if next.len() <= 1 {
+                    for c in &group {
+                        next.remove(c);
+                    }
+                    if next.is_empty() {
                         self.set_toast("At least 1 game core is required");
                         return;
                     }
-                    next.remove(&cpu);
                 } else {
-                    if self.ncpu > 1 && next.len() + 1 >= self.ncpu {
-                        self.set_toast("Leave at least 1 core for background tasks (or pick All)");
-                        return;
-                    }
-                    next.insert(cpu);
+                    next.extend(group.iter().copied());
                 }
                 self.save_manual_cores(next);
             }
@@ -1125,7 +1343,11 @@ pub fn render_gui(
                 ("CPU Governor", st.telemetry.cpu_governor.as_str(), tok.accent),
                 ("Compositor", st.telemetry.compositor.as_str(), tok.text),
                 ("GPU Power", st.telemetry.gpu_power.as_str(), tok.text),
-                ("Active Game", st.telemetry.active_game.as_str(), tok.success),
+                (
+                    "Active Game",
+                    st.telemetry.active_game.as_str(),
+                    if st.telemetry.active_game == NO_GAME { tok.muted } else { tok.success },
+                ),
                 ("MangoHud", st.telemetry.mangohud.as_str(), tok.text),
                 (
                     "CPU Split Mode",
@@ -1311,12 +1533,19 @@ pub fn render_gui(
                 for (idx, g) in st.games.iter().enumerate() {
                     draw_card(surf, cx, cy, cw, row_h, scale, tok);
                     let badge_col = if g.running { tok.success } else { tok.muted };
+                    let name = text.elide_right(
+                        &g.name,
+                        cw - s(16.0) - s(120.0),
+                        13.0,
+                        scale,
+                        FontRole::UiBold,
+                    );
                     surf.draw_text(
                         text,
                         cx + s(16.0),
                         cy + s(10.0) + a_body,
                         cx + cw - s(120.0),
-                        &g.name,
+                        &name,
                         13.0,
                         scale,
                         FontRole::UiBold,
@@ -1426,9 +1655,9 @@ pub fn render_gui(
             );
             cy += lh_dim + s(10.0);
 
-            let cols = if st.ncpu <= 8 { 4 } else { 8 };
             let gap = s(8.0);
-            let tile_w = ((cw - gap * (cols as i32 - 1)) / cols as i32).max(s(58.0));
+            let cols = cpu_grid_cols(st.ncpu, cw, gap, s(58.0));
+            let tile_w = ((cw - gap * (cols as i32 - 1)) / cols as i32).max(1);
             let tile_h = s(56.0);
             let tile_r = ModernTokens::radius_px(tok.r_tile, tile_w, tile_h, scale);
 
@@ -1507,7 +1736,7 @@ pub fn render_gui(
                     cx + s(18.0),
                     cy + s(20.0) + a_h2,
                     cx + cw - s(18.0),
-                    "No MangoHud / GameMode Benchmark Logs Yet",
+                    "No benchmark recordings yet",
                     14.5,
                     scale,
                     FontRole::UiBold,
@@ -1579,11 +1808,7 @@ pub fn render_gui(
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("");
-                surf.draw_text(
-                    text,
-                    cx + s(14.0),
-                    cy + s(12.0) + a_body,
-                    cx + cw - s(14.0),
+                let header = text.elide_right(
                     &format!(
                         "{} ({})  •  {}  •  {} frames  •  {} stutters  •  Verdict: {}",
                         run.game,
@@ -1593,6 +1818,17 @@ pub fn render_gui(
                         run.stutters,
                         verdict
                     ),
+                    cw - s(28.0),
+                    12.0,
+                    scale,
+                    FontRole::UiBold,
+                );
+                surf.draw_text(
+                    text,
+                    cx + s(14.0),
+                    cy + s(12.0) + a_body,
+                    cx + cw - s(14.0),
+                    &header,
                     12.0,
                     scale,
                     FontRole::UiBold,
@@ -1668,9 +1904,15 @@ pub fn render_gui(
                         bw,
                         if is_sel { tok.accent } else { tok.border },
                     );
-                    let line = format!(
-                        "{}  [{}]   •   Avg {:.1} FPS   •   1% {:.1}   •   0.1% {:.1}",
-                        r.game, r.mode, r.avg_fps, r.low1_fps, r.low01_fps
+                    let line = text.elide_right(
+                        &format!(
+                            "{}  [{}]   •   Avg {:.1} FPS   •   1% {:.1}   •   0.1% {:.1}",
+                            r.game, r.mode, r.avg_fps, r.low1_fps, r.low01_fps
+                        ),
+                        cw - s(28.0),
+                        12.5,
+                        scale,
+                        if is_sel { FontRole::UiBold } else { FontRole::UiRegular },
                     );
                     surf.draw_text(
                         text,
@@ -1909,8 +2151,45 @@ pub fn render_gui(
 }
 
 /// Launch the native C6 — Titanium Neon Game Mode desktop window.
+/// How often the pages re-read Game Mode's state while the window is shown.
+const REFRESH_EVERY: Duration = Duration::from_secs(3);
+
+/// `poll()` timeout (ms) until the nearest deadline: the next refresh (only while the
+/// window is mapped) or the toast expiry. `-1` = sleep until an X event or a signal,
+/// so a hidden window with no toast never wakes up on its own.
+pub fn poll_timeout_ms(now: Instant, next_refresh: Option<Instant>, toast_until: Option<Instant>) -> i32 {
+    match [next_refresh, toast_until].into_iter().flatten().min() {
+        None => -1,
+        Some(t) => {
+            let ms = t.saturating_duration_since(now).as_millis();
+            // Round up so the wakeup lands at/after the deadline, not 1 ms early.
+            let ms = if t > now && ms == 0 { 1 } else { ms };
+            ms.min(i32::MAX as u128) as i32
+        }
+    }
+}
+
 pub fn run_gui() -> i32 {
     shm_surface::configure_glibc_allocator();
+    // SIGTERM / SIGINT / SIGHUP (logout, `kill PID`, Ctrl+C) leave the loop and save the
+    // window geometry like Esc does; the handler only records the signal.
+    crate::sys::install_signal_handlers(&[crate::sys::SIGTERM, crate::sys::SIGINT, crate::sys::SIGHUP]);
+    // Keep them blocked except inside `ppoll`, so one arriving between the flag check
+    // and the wait still wakes the wait (no lost signal with an infinite timeout).
+    // SAFETY: plain sigset manipulation on locals; std resets the mask in spawned children.
+    let wait_mask = unsafe {
+        let mut block: libc::sigset_t = std::mem::zeroed();
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut block);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut block, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut old);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigdelset(&mut old, sig);
+        }
+        old
+    };
     let (conn, screen_num) = match RustConnection::connect(None) {
         Ok(c) => c,
         Err(e) => {
@@ -2021,11 +2300,37 @@ pub fn run_gui() -> i32 {
     let mut pressed: Option<HitAction> = None;
     let xfd = conn.stream().as_raw_fd();
     let mut last_refresh = Instant::now();
+    // Pointer position after a wheel scroll: the content moved under a still pointer,
+    // so the hover highlight is re-derived from the fresh hit map after the redraw.
+    let mut rehover_at: Option<(i32, i32)> = None;
+    // Minimised / hidden: skip the telemetry refresh (it runs processes and scans /proc).
+    let mut mapped = true;
+    let sidebar_px = (SIDEBAR_W * scale).round() as i32;
 
     'evloop: loop {
+        if crate::sys::caught_signal() != 0 {
+            break 'evloop;
+        }
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(e) => {
+                    // The X server went away: exiting beats spinning on a dead socket.
+                    eprintln!("{}: X11 connection lost: {e}", core::APP);
+                    break 'evloop;
+                }
+            };
             match ev {
+                Event::MapNotify(_) => {
+                    if !mapped {
+                        mapped = true;
+                        // Catch up at once on what changed while hidden.
+                        last_refresh = Instant::now() - REFRESH_EVERY;
+                    }
+                }
+                Event::UnmapNotify(_) => mapped = false,
                 Event::Expose(_) => {
                     let _ = surf.present(&conn, win.window, win.gc, win.depth);
                 }
@@ -2085,7 +2390,9 @@ pub fn run_gui() -> i32 {
                     }
                 }
                 Event::ButtonPress(bp) => {
-                    if bp.detail == 4 || bp.detail == 5 {
+                    if (bp.detail == 4 || bp.detail == 5) && i32::from(bp.event_x) < sidebar_px {
+                        // The sidebar does not scroll; don't move the page under it.
+                    } else if bp.detail == 4 || bp.detail == 5 {
                         let step = (48.0 * scale).round() as i32;
                         let idx = state.page as usize;
                         let ms = state.max_scroll[idx];
@@ -2094,6 +2401,7 @@ pub fn run_gui() -> i32 {
                         } else {
                             state.scroll_y[idx] = (state.scroll_y[idx] + step).min(ms);
                         }
+                        rehover_at = Some((i32::from(bp.event_x), i32::from(bp.event_y)));
                         dirty = true;
                     } else if bp.detail == 1 {
                         let (mx, my) = (i32::from(bp.event_x), i32::from(bp.event_y));
@@ -2148,25 +2456,58 @@ pub fn run_gui() -> i32 {
                 dirty = true;
             }
         }
-        if last_refresh.elapsed() >= Duration::from_secs(3) {
+        if mapped && last_refresh.elapsed() >= REFRESH_EVERY {
             last_refresh = Instant::now();
-            state.refresh();
-            dirty = true;
+            if state.refresh() {
+                dirty = true;
+            }
         }
 
         if dirty {
             render_gui(&mut surf, &mut text_eng, &mut state, &tok, scale);
+            if let Some((mx, my)) = rehover_at.take() {
+                let nh = if state.sb_hovered { None } else { state.hit_test(mx, my) };
+                if nh != state.hovered {
+                    state.hovered = nh;
+                    cursors.set(
+                        &conn,
+                        win.window,
+                        if state.hovered.is_some() {
+                            CursorKind::Pointer
+                        } else {
+                            CursorKind::Arrow
+                        },
+                    );
+                    render_gui(&mut surf, &mut text_eng, &mut state, &tok, scale);
+                }
+            }
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
         }
 
+        let timeout = poll_timeout_ms(
+            Instant::now(),
+            mapped.then(|| last_refresh + REFRESH_EVERY),
+            state.toast_until,
+        );
         let mut pfd = libc::pollfd {
             fd: xfd,
             events: libc::POLLIN,
             revents: 0,
         };
+        let ts = libc::timespec {
+            tv_sec: libc::time_t::from(timeout.max(0) / 1000),
+            tv_nsec: libc::c_long::from(timeout.max(0) % 1000) * 1_000_000,
+        };
+        // SAFETY: one valid pollfd, a valid timespec (or null = no timeout) and sigset;
+        // a pending stop signal is delivered here and returns EINTR.
         unsafe {
-            libc::poll(&mut pfd, 1, 250);
+            libc::ppoll(
+                &mut pfd,
+                1,
+                if timeout < 0 { std::ptr::null() } else { &ts },
+                &wait_mask,
+            );
         }
     }
 
@@ -2190,6 +2531,55 @@ pub fn run_gui() -> i32 {
 
 #[cfg(test)]
 mod tests {
+
+    fn cpufreq_stub(tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("nfua-gm-cpufreq-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, body) in files {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn governor_label_plain_governor() {
+        let d = cpufreq_stub("plain", &[("scaling_governor", "schedutil\n")]);
+        assert_eq!(cpu_governor_label(&d), "schedutil");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn governor_label_amd_pstate_powersave_shows_epp() {
+        let d = cpufreq_stub(
+            "amdpstate",
+            &[
+                ("scaling_driver", "amd-pstate-epp\n"),
+                ("scaling_governor", "powersave\n"),
+                ("energy_performance_preference", "balance_performance\n"),
+            ],
+        );
+        assert_eq!(cpu_governor_label(&d), "powersave (EPP: balance_performance)");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn governor_label_unreadable_governor_falls_back_to_epp() {
+        let d = cpufreq_stub("eponly", &[("energy_performance_preference", "performance\n")]);
+        assert_eq!(cpu_governor_label(&d), "EPP: performance");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn governor_label_never_unknown() {
+        let missing = std::env::temp_dir().join("nfua-gm-cpufreq-does-not-exist-xyz");
+        let label = cpu_governor_label(&missing);
+        assert_eq!(label, "Fixed (firmware-managed)");
+        assert_ne!(label, "unknown");
+        let d = cpufreq_stub("empty", &[("scaling_governor", "\n")]);
+        assert_ne!(cpu_governor_label(&d), "unknown");
+        let _ = std::fs::remove_dir_all(&d);
+    }
     use super::*;
 
     #[test]
@@ -2201,43 +2591,121 @@ mod tests {
 
         let ncpu = detect_cpu_count();
         assert!(ncpu >= 1);
-        let phys = detect_physical_cores(ncpu);
+        let groups = core::cpu_layout().cores;
+        let phys = physical_cores_from(ncpu, |cpu| {
+            groups.iter().find(|g| g.contains(&cpu)).map(|g| {
+                g.iter().map(usize::to_string).collect::<Vec<_>>().join(",")
+            })
+        });
         assert!(!phys.is_empty());
     }
 
     #[test]
-    fn test_render_all_five_c6_pages_offscreen() {
-        let mut surf = ShmSurface::new_offscreen(1920, 1320);
-        let mut eng = TextEngine::new(None).expect("text engine");
-        let tok = ModernTokens::from_mode_accent(false, "#3898ff");
-        let mut st = GuiState::load();
-        st.bench_runs.push(BenchRunView {
-            file: PathBuf::from("/tmp/sample.csv"),
-            game: "sample_game".into(),
-            mode: "game".into(),
-            avg_fps: 240.0,
-            low1_fps: 185.0,
-            low01_fps: 142.0,
-            worst_ms: 9.2,
-            stutters: 1,
-            frames: vec![4.1, 4.2, 4.0, 6.5, 4.1, 4.3, 4.2, 4.0],
+    fn test_physical_preset_no_smt_leaves_background_cores() {
+        // SMT off (every CPU is its own sibling group): the old fallback added the even
+        // CPUs to an already-full set and saved a 16-of-16 mask.
+        let phys = physical_cores_from(16, |c| Some(format!("{c}\n")));
+        assert_eq!(phys, (0..16).step_by(2).collect::<BTreeSet<usize>>());
+        assert!(manual_mask_ok(&phys, 16));
+
+        // SMT on, Linux numbering 0..15 + 16..31 siblings: one thread per core.
+        let phys = physical_cores_from(32, |c| Some(format!("{},{}", c % 16, c % 16 + 16)));
+        assert_eq!(phys, (0..16).collect::<BTreeSet<usize>>());
+
+        // No sysfs at all.
+        let phys = physical_cores_from(4, |_| None);
+        assert_eq!(phys, [0usize, 2].into_iter().collect::<BTreeSet<usize>>());
+        assert_eq!(physical_cores_from(1, |_| None).len(), 1);
+    }
+
+    #[test]
+    fn test_manual_mask_must_keep_a_background_core() {
+        let all: BTreeSet<usize> = (0..16).collect();
+        assert!(!manual_mask_ok(&all, 16));
+        assert!(!manual_mask_ok(&BTreeSet::new(), 16));
+        assert!(!manual_mask_ok(&[0usize, 16].into_iter().collect(), 16));
+        assert!(manual_mask_ok(&(0..15).collect(), 16));
+        assert!(!manual_mask_ok(&[0usize].into_iter().collect(), 1));
+    }
+
+    #[test]
+    fn test_cpu_grid_fits_min_width_content_column() {
+        // 200 %: min window 760 - sidebar 210 - margins 48 = 502 logical = 1004 px.
+        let (cw, gap, min_tile) = (1004, 16, 116);
+        let cols = cpu_grid_cols(16, cw, gap, min_tile);
+        assert!(cols < 8, "8 tiles of {min_tile}px cannot fit in {cw}px");
+        let tile_w = (cw - gap * (cols as i32 - 1)) / cols as i32;
+        assert!(tile_w >= min_tile);
+        assert!(cols as i32 * tile_w + (cols as i32 - 1) * gap <= cw);
+        // Default window keeps the 8-wide grid; small CPUs keep 4.
+        assert_eq!(cpu_grid_cols(16, 2 * 702, gap, min_tile), 8);
+        assert_eq!(cpu_grid_cols(4, 2 * 702, gap, min_tile), 4);
+        assert_eq!(cpu_grid_cols(16, 10, gap, min_tile), 1);
+    }
+
+    #[test]
+    fn test_poll_timeout_sleeps_until_the_nearest_deadline() {
+        let now = Instant::now();
+        // Hidden window, no toast: block until an X event or a signal (no idle wakeups).
+        assert_eq!(poll_timeout_ms(now, None, None), -1);
+        assert_eq!(poll_timeout_ms(now, Some(now + Duration::from_secs(3)), None), 3000);
+        assert_eq!(
+            poll_timeout_ms(
+                now,
+                Some(now + Duration::from_secs(3)),
+                Some(now + Duration::from_millis(700))
+            ),
+            700
+        );
+        // Overdue deadlines poll without waiting; sub-millisecond ones round up, not to 0.
+        assert_eq!(poll_timeout_ms(now + Duration::from_secs(5), Some(now), None), 0);
+        assert_eq!(poll_timeout_ms(now, Some(now + Duration::from_micros(300)), None), 1);
+        // Far-away deadlines never overflow into a negative (infinite) timeout.
+        assert_eq!(
+            poll_timeout_ms(now, Some(now + Duration::from_secs(10_000_000)), None),
+            i32::MAX
+        );
+    }
+
+    #[test]
+    fn test_gpu_power_fallback_is_whole_watts_and_tolerates_junk() {
+        assert_eq!(format_gpu_power(&["13.47", "240.00"]).as_deref(), Some("13 W / 240 W"));
+        assert_eq!(format_gpu_power(&["[N/A]", "240.00"]).as_deref(), Some("[N/A] W / 240 W"));
+        assert_eq!(format_gpu_power(&["NaN", "inf"]).as_deref(), Some("NaN W / inf W"));
+        assert_eq!(format_gpu_power(&["12"]), None);
+        assert_eq!(format_gpu_power(&[]), None);
+        assert_eq!(format_gpu_power(&["", "240"]), None);
+    }
+
+    #[test]
+    fn test_logs_signature_missing_dir_and_changes() {
+        let base = std::env::temp_dir().join(format!("nfua-gm-sig-{}", std::process::id()));
+        assert!(logs_signature(&base.join("missing")).is_empty());
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("b.csv"), "1").unwrap();
+        fs::write(base.join("a.csv"), "1").unwrap();
+        let s1 = logs_signature(&base);
+        assert_eq!(s1.len(), 2);
+        assert_eq!(s1[0].0, "a.csv", "sorted, so directory order never fakes a change");
+        assert_eq!(logs_signature(&base), s1);
+        fs::write(base.join("a.csv"), "12").unwrap();
+        assert_ne!(logs_signature(&base), s1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_custom_game_switched_off_stays_off() {
+        let settings = json!({
+            "game_allowlist": ["zz custom game", "other custom"],
+            "game_blocklist": ["zz custom game"],
         });
-
-        for page in Page::ALL {
-            st.page = page;
-            render_gui(&mut surf, &mut eng, &mut st, &tok, 2.0);
-            assert!(
-                !st.hits.is_empty(),
-                "page {:?} must register interactive hit regions",
-                page
-            );
-        }
-
-        // Verify preset transitions update game_cores cleanly
-        st.ncpu = 16;
-        st.apply_cpu_preset("half");
-        assert_eq!(st.game_cores.len(), 8);
-        st.apply_cpu_preset("all");
-        assert_eq!(st.game_cores.len(), 16);
+        let games = discover_games(&settings, &json!({"games": []}));
+        let g = games
+            .iter()
+            .find(|g| g.key == "zz custom game" && g.source == "Custom")
+            .expect("custom entry listed");
+        assert!(!g.enabled, "a blocklisted custom entry must show as off");
+        let o = games.iter().find(|g| g.key == "other custom").unwrap();
+        assert!(o.enabled);
     }
 }

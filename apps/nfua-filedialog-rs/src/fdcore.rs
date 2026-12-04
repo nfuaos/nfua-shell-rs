@@ -32,6 +32,8 @@ pub const DEFAULT_W: i32 = 960;
 pub const DEFAULT_H: i32 = 560;
 pub const MIN_W: i32 = 560;
 pub const MIN_H: i32 = 360;
+/// Largest saved logical size honoured (16K): bigger values are config corruption.
+const MAX_SIZE: i64 = 16_384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogMode {
@@ -111,6 +113,103 @@ pub fn config_file() -> PathBuf {
 }
 
 /// Bus name (`$NFUA_FILEDIALOG_BUS_NAME` or `org.freedesktop.impl.portal.desktop.nfua`).
+/// Canonical form of a D-Bus address for scope comparison: trimmed, `guid=` parts dropped
+/// (the same bus may be advertised with or without its guid).
+pub fn normalize_bus_address(addr: &str) -> String {
+    addr.trim()
+        .split(';')
+        .filter(|t| !t.trim().is_empty())
+        .map(|transport| {
+            let (kind, params) = transport.trim().split_once(':').unwrap_or((transport.trim(), ""));
+            let kept: Vec<&str> = params
+                .split(',')
+                .map(str::trim)
+                .filter(|kv| !kv.is_empty() && !kv.starts_with("guid="))
+                .collect();
+            format!("{kind}:{}", kept.join(","))
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Stable 64-bit FNV-1a hash (no extra dependency, identical across runs / builds).
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Lock / IPC scope for the session bus at `addr`.
+///
+/// `None` = the user's default session bus (`DBUS_SESSION_BUS_ADDRESS` unset or
+/// `unix:path=<runtime_dir>/bus`): keeps the historic `nfua-filedialog-<uid>.lock/.sock` names.
+/// Any other bus (a private test bus from `dbus-run-session`, a nested session) gets
+/// `Some("bus<hash>")`, so its instance can never hold the real desktop's lock and stall
+/// `xdg-desktop-portal` activation on the real bus.
+pub fn bus_scope_for(addr: Option<&str>, runtime_dir: &Path) -> Option<String> {
+    let norm = normalize_bus_address(addr.unwrap_or(""));
+    if norm.is_empty() {
+        return None;
+    }
+    let default_bus = format!("unix:path={}", runtime_dir.join("bus").display());
+    if norm == default_bus {
+        return None;
+    }
+    Some(format!("bus{:016x}", fnv1a64(norm.as_bytes())))
+}
+
+/// Scope of the current process's session bus (from `DBUS_SESSION_BUS_ADDRESS`).
+pub fn bus_scope() -> Option<String> {
+    let addr = env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+    bus_scope_for(addr.as_deref(), &paths::runtime_dir())
+}
+
+fn server_override_set() -> bool {
+    env::var_os(paths::env_name(APP_NAME, "SERVER")).is_some_and(|v| !v.is_empty())
+}
+
+/// File name of the lock (`ext = "lock"`) or socket (`ext = "sock"`) for a bus `scope`.
+/// `None` gives the historic `nfua-filedialog-<uid>.<ext>` name.
+pub fn scoped_file_name(scope: Option<&str>, uid: u32, ext: &str) -> String {
+    match scope {
+        Some(sc) => format!("{APP_NAME}-{uid}-{sc}.{ext}"),
+        None => format!("{APP_NAME}-{uid}.{ext}"),
+    }
+}
+
+/// Single-instance lock path for `scope` (`None` = default bus = historic path).
+pub fn lock_path_for_scope(scope: Option<&str>) -> PathBuf {
+    match scope {
+        Some(_) if !server_override_set() => {
+            paths::runtime_dir().join(scoped_file_name(scope, paths::real_uid(), "lock"))
+        }
+        _ => nfua_common_rs::ipc::lock_path(APP_NAME),
+    }
+}
+
+/// Control socket path for `scope` (`None` = default bus = historic path).
+pub fn socket_path_for_scope(scope: Option<&str>) -> PathBuf {
+    match scope {
+        Some(_) if !server_override_set() => {
+            paths::runtime_dir().join(scoped_file_name(scope, paths::real_uid(), "sock"))
+        }
+        _ => nfua_common_rs::ipc::socket_path(APP_NAME, false),
+    }
+}
+
+/// Bus-scoped lock path of this process.
+pub fn scoped_lock_path() -> PathBuf {
+    lock_path_for_scope(bus_scope().as_deref())
+}
+
+/// Bus-scoped control socket path of this process.
+pub fn scoped_socket_path() -> PathBuf {
+    socket_path_for_scope(bus_scope().as_deref())
+}
+
 pub fn bus_name() -> String {
     env::var("NFUA_FILEDIALOG_BUS_NAME")
         .ok()
@@ -172,9 +271,10 @@ impl DialogSettings {
         let m = self.fresh();
         if let Some(arr) = m.get("size").and_then(Value::as_array) {
             if arr.len() >= 2 {
-                let w = arr[0].as_i64().unwrap_or(DEFAULT_W as i64) as i32;
-                let h = arr[1].as_i64().unwrap_or(DEFAULT_H as i64) as i32;
-                return (w.max(MIN_W), h.max(MIN_H));
+                // Clamp in i64 first: a hand-edited 5e9 must not wrap to a tiny or negative i32.
+                let w = arr[0].as_i64().unwrap_or(DEFAULT_W as i64).clamp(MIN_W as i64, MAX_SIZE);
+                let h = arr[1].as_i64().unwrap_or(DEFAULT_H as i64).clamp(MIN_H as i64, MAX_SIZE);
+                return (w as i32, h as i32);
             }
         }
         (DEFAULT_W, DEFAULT_H)
@@ -1118,6 +1218,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_bus_scope_distinct_per_bus_and_shared_for_same_bus() {
+        let rt = Path::new("/run/user/4242");
+        // Default user bus (unset, empty, canonical path, with guid) = historic scope
+        assert_eq!(bus_scope_for(None, rt), None);
+        assert_eq!(bus_scope_for(Some(""), rt), None);
+        assert_eq!(bus_scope_for(Some("unix:path=/run/user/4242/bus"), rt), None);
+        assert_eq!(bus_scope_for(Some(" unix:path=/run/user/4242/bus,guid=abc "), rt), None);
+
+        let a = "unix:path=/tmp/dbus-AAAA1111,guid=0123";
+        let b = "unix:path=/tmp/dbus-BBBB2222,guid=4567";
+        let sa = bus_scope_for(Some(a), rt).expect("private bus gets its own scope");
+        let sb = bus_scope_for(Some(b), rt).expect("private bus gets its own scope");
+        assert_ne!(sa, sb, "different buses never share a scope");
+        assert_eq!(bus_scope_for(Some(a), rt), Some(sa.clone()), "identical address = same scope");
+        // Same bus advertised with a different / no guid is still the same scope
+        assert_eq!(bus_scope_for(Some("unix:path=/tmp/dbus-AAAA1111"), rt), Some(sa.clone()));
+        assert!(sa.starts_with("bus") && sa.len() == 19);
+        assert_eq!(normalize_bus_address("unix:path=/x,guid=1;tcp:host=h,port=1"), "unix:path=/x;tcp:host=h,port=1");
+
+        // File names: default keeps the historic name, scopes differ
+        assert_eq!(scoped_file_name(None, 1000, "lock"), "nfua-filedialog-1000.lock");
+        assert_ne!(
+            scoped_file_name(Some(&sa), 1000, "lock"),
+            scoped_file_name(Some(&sb), 1000, "lock")
+        );
+        assert_ne!(scoped_file_name(Some(&sa), 1000, "lock"), scoped_file_name(None, 1000, "lock"));
+    }
+
+    #[test]
+    fn test_bus_scoped_locks_do_not_lock_each_other_out() {
+        use nfua_common_rs::ipc::InstanceLock;
+        use std::time::Duration;
+        let rt = Path::new("/run/user/4242");
+        let dir = env::temp_dir().join(format!("nfua-fd-scope-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let real = bus_scope_for(Some("unix:path=/run/user/4242/bus"), rt);
+        let test_bus = bus_scope_for(Some("unix:path=/tmp/dbus-TEST,guid=9"), rt);
+        let real_lock = dir.join(scoped_file_name(real.as_deref(), 4242, "lock"));
+        let test_lock = dir.join(scoped_file_name(test_bus.as_deref(), 4242, "lock"));
+
+        // A test instance holds its private bus's lock...
+        let held = InstanceLock::acquire_at(&test_lock, Duration::from_millis(20)).unwrap();
+        assert!(held.is_some());
+        // ...and the real desktop bus instance still gets its own lock.
+        let real_held = InstanceLock::acquire_at(&real_lock, Duration::from_millis(20)).unwrap();
+        assert!(real_held.is_some(), "private test bus must never lock out the real bus");
+        // Same bus address = same scope = second instance is refused.
+        let same = dir.join(scoped_file_name(
+            bus_scope_for(Some("unix:path=/tmp/dbus-TEST"), rt).as_deref(),
+            4242,
+            "lock",
+        ));
+        assert_eq!(same, test_lock);
+        let dup = InstanceLock::acquire_at(&same, Duration::from_millis(20)).unwrap();
+        assert!(dup.is_none(), "same bus shares one scope");
+        drop((held, real_held));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_sanitize_name_blocks_traversal_and_bidi() {
         assert_eq!(sanitize_name("../../etc/passwd"), "passwd");
         assert_eq!(sanitize_name("..\\..\\secret.txt"), "secret.txt");
@@ -1200,6 +1360,43 @@ mod tests {
             InterpretAction::Accept(vec![tmp.join("sub")])
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn corrupt_or_hostile_settings_fall_back_to_safe_values() {
+        let tmp = std::env::temp_dir().join(format!("nfua-fd-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let st = DialogSettings {
+            path: tmp.join("settings.json"),
+        };
+        // Missing file → defaults
+        assert_eq!(st.saved_size(), (DEFAULT_W, DEFAULT_H));
+        assert_eq!(st.idle_minutes(), 30);
+        // Truncated / empty / binary garbage → defaults, never a panic
+        for junk in [&b"{\"size\": [12"[..], b"", b"\xff\xfe\x00garbage", b"[]", b"null"] {
+            fs::write(&st.path, junk).unwrap();
+            assert_eq!(st.saved_size(), (DEFAULT_W, DEFAULT_H));
+            assert_eq!(st.idle_minutes(), 30);
+            assert_eq!(st.view(), "details");
+            assert!(!st.save_collapsed());
+            assert!(st.recent_names_for("app").is_empty());
+        }
+        // Wrong types / out-of-range numbers are clamped, not wrapped
+        fs::write(
+            &st.path,
+            br#"{"size":[5000000000,-7],"idle_minutes":-5,"view":42,"save_collapsed":"yes","names":7}"#,
+        )
+        .unwrap();
+        assert_eq!(st.saved_size(), (MAX_SIZE as i32, MIN_H));
+        assert_eq!(st.idle_minutes(), 0);
+        assert_eq!(st.view(), "details");
+        assert!(!st.save_collapsed());
+        assert!(st.recent_names_for("app").is_empty());
+        fs::write(&st.path, br#"{"size":["wide",null],"idle_minutes":999999}"#).unwrap();
+        assert_eq!(st.saved_size(), (DEFAULT_W, DEFAULT_H));
+        assert_eq!(st.idle_minutes(), 1440);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

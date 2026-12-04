@@ -85,6 +85,11 @@ fn is_valid_appid(s: &str) -> bool {
     })
 }
 
+/// `[Group Name]` → `Group Name`. A lone `[` (or `]`) is not a header and never panics.
+pub(crate) fn group_header(line: &str) -> Option<&str> {
+    line.strip_prefix('[')?.strip_suffix(']')
+}
+
 fn is_valid_flags_name(s: &str) -> bool {
     let Some(stem) = s.strip_suffix("-flags.conf") else {
         return false;
@@ -293,8 +298,8 @@ impl<'a> UserInstaller<'a> {
             let mut overrides = BTreeMap::new();
             for line in existing.lines() {
                 let s = line.trim();
-                if s.starts_with('[') && s.ends_with(']') {
-                    inside = &s[1..s.len() - 1] == "Desktop Entry";
+                if let Some(name) = group_header(s) {
+                    inside = name == "Desktop Entry";
                     continue;
                 }
                 if inside && !s.starts_with('#') {

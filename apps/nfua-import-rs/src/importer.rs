@@ -426,6 +426,9 @@ where
 
     let mut sizes = SizeIndex::new(vec![plan.dest.photo.clone(), plan.dest.video.clone()]);
     let mut stages: HashSet<PathBuf> = HashSet::new();
+    // Target folders this run created: removed again at the end if nothing landed in them
+    // (every item a duplicate, or the import was cancelled / failed).
+    let mut created: Vec<PathBuf> = Vec::new();
     let pid = std::process::id();
 
     let mut tell = |i: usize, current: &str, r: &ImportResult| {
@@ -457,6 +460,9 @@ where
 
         let bundle_outcome: Result<(), CopyErr> = (|| {
             safety::check_write(&folder).map_err(CopyErr::Refused)?;
+            if !folder.exists() && !created.contains(&folder) {
+                created.push(folder.clone());
+            }
             fs::create_dir_all(&folder).map_err(|e| CopyErr::Io(e.to_string()))?;
             let stage = folder.join(STAGE);
             fs::create_dir_all(&stage).map_err(|e| CopyErr::Io(e.to_string()))?;
@@ -651,6 +657,10 @@ where
         }
         let _ = fs::remove_dir(&stage);
     }
+    for folder in &created {
+        // `remove_dir` only removes an empty folder: imported files always stay.
+        let _ = fs::remove_dir(folder);
+    }
 
     if res.imported > 0 || res.duplicates > 0 {
         st.finish(&dev.id, &dev.name, &dev.kind);
@@ -741,7 +751,15 @@ pub fn open_folder_external(folder: &Path) {
             c.env_remove(&k);
         }
     }
-    let _ = c.spawn();
+    // Reap the opener in the background: a dropped `Child` is never waited for and would stay
+    // a zombie for the life of the window.
+    if let Ok(mut child) = c.spawn() {
+        let _ = std::thread::Builder::new()
+            .name("open-folder-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
 }
 
 pub fn capitalize_first(s: &str) -> String {

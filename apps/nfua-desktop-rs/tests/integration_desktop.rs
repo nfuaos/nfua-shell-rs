@@ -18,6 +18,7 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 const XK_F2: u32 = 0xffbf;
 const XK_ALT_L: u32 = 0xffe9;
 const XK_CONTROL_L: u32 = 0xffe3;
+const XK_SHIFT_L: u32 = 0xffe1;
 
 struct HiddenXvfb {
     display: String,
@@ -561,6 +562,111 @@ fn test_desktop_xtest_interactive_drag_marquee_rename_altc_copy_delete() {
         env.data.join("Trash").join("files").join("Beta.txt").is_file(),
         "Confirming Delete dialog should move Beta.txt into fenced temp Trash/files"
     );
+
+    assert_eq!(
+        ipc::ask(&env.sock(), "quit", Duration::from_secs(2)),
+        AskResult::Reply("ok".into())
+    );
+}
+
+#[test]
+fn test_desktop_xtest_trash_drop_undo_and_rename_conflict_prompt() {
+    let mut env = HiddenXvfb::start("desktop-undo");
+    let desk_cfg = env.cfg.join("nfua").join("desktop");
+    fs::create_dir_all(&desk_cfg).unwrap();
+    fs::write(
+        desk_cfg.join("config.json"),
+        json!({"wallpaper": {"color": "#101824", "style": "fill"}}).to_string(),
+    )
+    .unwrap();
+    let desk_dir = env.home.join("Desktop");
+    fs::create_dir_all(&desk_dir).unwrap();
+    fs::write(desk_dir.join("Alpha.txt"), b"alpha").unwrap();
+    fs::write(desk_dir.join("Beta.txt"), b"beta").unwrap();
+    env.spawn_daemon();
+
+    let st0 = env.status();
+    let desk_win = st0["window"].as_u64().unwrap() as Window;
+    let (conn, screen_num) = RustConnection::connect(Some(&env.display)).unwrap();
+    let root = conn.setup().roots[screen_num].root;
+    let pkeys = PhysicalKeys::from_connection(&conn);
+    let refocus = || {
+        let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, desk_win, x11rb::CURRENT_TIME);
+        let _ = conn.sync();
+    };
+    refocus();
+    let spot = |st: &Value, id: &str| -> (i16, i16) {
+        let it = st["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["id"] == json!(id))
+            .cloned()
+            .unwrap_or_else(|| panic!("item {id} not found in {st}"));
+        (it["x"].as_i64().unwrap() as i16, it["y"].as_i64().unwrap() as i16)
+    };
+    let wait_for = |what: &dyn Fn() -> bool| {
+        let t = Instant::now();
+        while !what() && t.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+
+    // 1. Drag Beta.txt onto the Recycle Bin, then Ctrl+Z must bring it back.
+    let (bx, by) = spot(&st0, "Beta.txt");
+    let (tx, ty) = spot(&st0, "::trash");
+    xtest_motion(&conn, root, bx, by);
+    xtest_button(&conn, root, 1, true, bx, by);
+    for i in 1..=6i16 {
+        std::thread::sleep(Duration::from_millis(25));
+        xtest_motion(&conn, root, bx + (tx - bx) * i / 6, by + (ty - by) * i / 6);
+    }
+    std::thread::sleep(Duration::from_millis(60));
+    xtest_button(&conn, root, 1, false, tx, ty);
+    wait_for(&|| !desk_dir.join("Beta.txt").exists());
+    assert!(!desk_dir.join("Beta.txt").exists(), "drop on Recycle Bin should trash Beta.txt");
+    std::thread::sleep(Duration::from_millis(150));
+    refocus();
+    let kc_ctrl = pkeys.code_for_keysym(XK_CONTROL_L).unwrap();
+    let kc_z = pkeys.code_for_keysym(b'z' as u32).unwrap();
+    xtest_key(&conn, root, kc_ctrl, true);
+    xtest_tap_key(&conn, root, kc_z);
+    xtest_key(&conn, root, kc_ctrl, false);
+    wait_for(&|| desk_dir.join("Beta.txt").exists());
+    assert!(
+        desk_dir.join("Beta.txt").is_file(),
+        "Ctrl+Z after a drop on the Recycle Bin must restore the file"
+    );
+
+    // 2. F2 on Alpha.txt, type the taken name "Beta", Enter -> asks; Enter (= Yes) renames
+    //    to the free "Beta (2).txt" instead of silently keeping the old name.
+    std::thread::sleep(Duration::from_millis(450));
+    let st1 = env.status();
+    let (ax, ay) = spot(&st1, "Alpha.txt");
+    xtest_motion(&conn, root, ax, ay);
+    xtest_button(&conn, root, 1, true, ax, ay);
+    std::thread::sleep(Duration::from_millis(20));
+    xtest_button(&conn, root, 1, false, ax, ay);
+    std::thread::sleep(Duration::from_millis(80));
+    refocus();
+    xtest_tap_key(&conn, root, pkeys.code_for_keysym(XK_F2).unwrap());
+    std::thread::sleep(Duration::from_millis(60));
+    let kc_shift = pkeys.code_for_keysym(XK_SHIFT_L).unwrap();
+    xtest_key(&conn, root, kc_shift, true);
+    xtest_tap_key(&conn, root, pkeys.code_for_keysym(b'b' as u32).unwrap());
+    xtest_key(&conn, root, kc_shift, false);
+    for ch in ['e', 't', 'a'] {
+        xtest_tap_key(&conn, root, pkeys.code_for_keysym(ch as u32).unwrap());
+    }
+    let kc_ret = pkeys.code_for_keysym(XK_RETURN).unwrap();
+    xtest_tap_key(&conn, root, kc_ret);
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(desk_dir.join("Alpha.txt").exists(), "a taken name must not rename before asking");
+    xtest_tap_key(&conn, root, kc_ret);
+    wait_for(&|| desk_dir.join("Beta (2).txt").exists());
+    assert!(desk_dir.join("Beta (2).txt").is_file(), "Yes should rename to the free name");
+    assert!(desk_dir.join("Beta.txt").is_file() && !desk_dir.join("Alpha.txt").exists());
+    assert_eq!(std::fs::read(desk_dir.join("Beta.txt")).unwrap(), b"beta");
 
     assert_eq!(
         ipc::ask(&env.sock(), "quit", Duration::from_secs(2)),

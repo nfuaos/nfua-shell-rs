@@ -3,6 +3,7 @@
 //! Renders completely into an offscreen MIT-SHM 24-bit TrueColor `ShmSurface` and presents
 //! atomically (`BackPixmap::NONE`, `NorthWestGravity`, coalesced `MotionNotify`).
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
 use std::os::fd::AsRawFd;
@@ -15,7 +16,10 @@ use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, ConfirmOpts};
 use nfua_common_rs::ipc::LineServer;
+
+use crate::wake::Wake;
 use nfua_common_rs::scrollbar::VScrollbar;
+use nfua_common_rs::xkb;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME,
     XK_LEFT, XK_RETURN, XK_RIGHT, XK_SPACE, XK_TAB, XK_UP,
@@ -70,6 +74,8 @@ pub struct RunOptions {
     pub test_sock: Option<PathBuf>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub stop_flag: Option<Arc<AtomicBool>>,
+    /// Notified by whoever sets `cancel_flag` / `stop_flag`, so the idle loop can block.
+    pub cancel_wake: Option<Wake>,
 }
 
 impl Default for RunOptions {
@@ -80,6 +86,7 @@ impl Default for RunOptions {
             test_sock: None,
             cancel_flag: None,
             stop_flag: None,
+            cancel_wake: None,
         }
     }
 }
@@ -798,6 +805,9 @@ struct ChooserState {
     nav_width_log: i32,
     nav_scroll: usize,
     list_scroll: usize,
+    /// (items per grid row, items that fit in the visible list area) from the last render:
+    /// (1, rows) in Details, (columns, columns * rows) in the icon / list grids.
+    list_geom: Cell<(usize, usize)>,
     collapsed: bool,
     expanded_h_px: u32,
     typed_patterns: Option<Vec<String>>,
@@ -865,6 +875,7 @@ impl ChooserState {
             nav_width_log: 200,
             nav_scroll: 0,
             list_scroll: 0,
+            list_geom: Cell::new((1, 14)),
             collapsed: false,
             expanded_h_px: 0,
             typed_patterns: None,
@@ -888,11 +899,10 @@ impl ChooserState {
             accent,
             jobs: JobWaker::new(),
         };
+        // Nothing is selected when the dialog opens: the first arrow key selects the first item.
+        // (An implicit selection made "Select Folder" return the first subfolder instead of the
+        // folder on screen, and Enter in Open dive into it.)
         st.reload();
-        if !st.entries.is_empty() && st.req.mode != DialogMode::Save {
-            st.selected.insert(0);
-            st.last_clicked = Some(0);
-        }
         st
     }
 
@@ -1006,10 +1016,6 @@ impl ChooserState {
             }
         }
         self.reload();
-        if !self.entries.is_empty() {
-            self.selected.insert(0);
-            self.last_clicked = Some(0);
-        }
     }
 
     fn go_back(&mut self) {
@@ -2289,6 +2295,7 @@ fn render_details_pane(
 
     let list_h = (area.h - hdr_h).max(0);
     let visible_rows = (list_h / row_h.max(1)).max(1) as usize;
+    st.list_geom.set((1, visible_rows));
     let need_sb = st.entries.len() > visible_rows;
     let sb_w = if need_sb { s(SCROLL_W) } else { 0 };
     let content_w = (area.w - sb_w).max(0);
@@ -2523,10 +2530,13 @@ fn render_icons_pane(
     let content_w = (area.w - sb_w).max(0);
     let cols = ((content_w - pad * 2) / cell_w.max(1)).max(1) as usize;
     let vis_items = (cols * vis_rows).max(1);
+    st.list_geom.set((cols, vis_items));
+    // The grid always starts on a whole row, so scrolling never re-flows items sideways
+    let first = st.list_scroll / cols * cols;
     let list_focused = st.focus == FocusTarget::FileList;
     let compact = matches!(st.view_mode, ViewMode::Small | ViewMode::List);
 
-    for (vis_idx, (idx, ent)) in st.entries.iter().enumerate().skip(st.list_scroll).enumerate() {
+    for (vis_idx, (idx, ent)) in st.entries.iter().enumerate().skip(first).enumerate() {
         let col = vis_idx % cols;
         let row = vis_idx / cols;
         let rx = area.x + pad + (col as i32) * cell_w;
@@ -2604,9 +2614,9 @@ fn render_icons_pane(
             area.y,
             sb_w,
             area.h,
-            vis_items as i32,
-            st.entries.len() as i32,
-            st.list_scroll as i32,
+            vis_rows as i32,
+            st.entries.len().div_ceil(cols) as i32,
+            (first / cols) as i32,
             s(24),
             s(14).max(14),
         ) {
@@ -2773,7 +2783,12 @@ pub fn run_chooser_ui_with_cache(
     };
 
     let scale = detect_scale_strict(Some(&conn), screen_num);
-    let pkeys = PhysicalKeys::from_connection(&conn);
+    // XKB-aware connection: core key states then carry the active layout group, so typed text
+    // follows the US / Ukrainian switch (AltGr, Caps Lock) via the shared `xkb` decoder.
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
+    let mut pkeys = PhysicalKeys::from_connection(&conn);
+    let mut keymap = xkb::CoreKeymap::from_connection(&conn);
+    let mut level3 = xkb::level3_mask(&conn, &keymap);
     let th = theme::current_theme();
     let light = opts
         .theme_override
@@ -2935,6 +2950,19 @@ pub fn run_chooser_ui_with_cache(
 
     let xfd = conn.stream().as_raw_fd();
     let mut result: Option<DialogResult> = None;
+    let mut held_event: Option<Event> = None;
+    // A flag someone can set without a wake fd (or a missing eventfd) needs a short poll timer.
+    let flags_need_timer = (opts.cancel_flag.is_some() || opts.stop_flag.is_some())
+        && !opts.cancel_wake.as_ref().is_some_and(Wake::is_live);
+    let idle_timeout_ms = if flags_need_timer
+        || !st.jobs.wake().is_live()
+        || !icons.thumb_wake().is_live()
+        || crate::wake::signal_fd() < 0
+    {
+        crate::wake::FALLBACK_POLL_MS
+    } else {
+        -1
+    };
 
     while result.is_none() {
         if opts
@@ -2950,10 +2978,11 @@ pub fn run_chooser_ui_with_cache(
             });
             break;
         }
-        if opts
-            .stop_flag
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::SeqCst))
+        if crate::wake::stop_requested()
+            || opts
+                .stop_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::SeqCst))
         {
             result = Some(DialogResult {
                 code: 1,
@@ -2977,7 +3006,10 @@ pub fn run_chooser_ui_with_cache(
             need_redraw = true;
         }
 
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = held_event
+            .take()
+            .or_else(|| conn.poll_for_event().ok().flatten())
+        {
             match ev {
                 Event::Expose(ex) => {
                     if ex.count == 0 {
@@ -3056,7 +3088,8 @@ pub fn run_chooser_ui_with_cache(
                                 .list_scrollbar
                                 .map(|sb| sb.max_scroll.max(0) as usize)
                                 .unwrap_or(0);
-                            let ns = wheel_scrolled(st.list_scroll, max_s, bp.detail);
+                            let cols = st.list_geom.get().0.max(1);
+                            let ns = wheel_scrolled(st.list_scroll / cols, max_s, bp.detail) * cols;
                             if ns != st.list_scroll {
                                 st.list_scroll = ns;
                                 need_redraw = true;
@@ -3150,7 +3183,8 @@ pub fn run_chooser_ui_with_cache(
                     if let Some(sb) = layout.list_scrollbar {
                         if let Some((grab, jumped)) = sb.on_press(px, py) {
                             if let Some(ns) = jumped {
-                                st.list_scroll = ns.clamp(0, sb.max_scroll) as usize;
+                                st.list_scroll =
+                                    ns.clamp(0, sb.max_scroll) as usize * st.list_geom.get().0.max(1);
                             }
                             st.dragging_sb = Some(ScrollDrag::List(grab));
                             need_redraw = true;
@@ -3631,7 +3665,7 @@ pub fn run_chooser_ui_with_cache(
                     let ctrl = kp.state.contains(KeyButMask::CONTROL);
                     let alt = kp.state.contains(KeyButMask::MOD1);
                     let ks0 = pkeys.group0_keysym(kp.detail);
-                    let ks = pkeys.shifted_keysym(kp.detail, shift);
+                    let ks = text_keysym(&keymap, level3, &pkeys, kp.detail, u16::from(kp.state), shift);
 
                     if handle_key_event(
                         ks0,
@@ -3654,6 +3688,18 @@ pub fn run_chooser_ui_with_cache(
                         need_redraw = true;
                     }
                 }
+                Event::MappingNotify(_) => {
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    keymap = xkb::CoreKeymap::from_connection(&conn);
+                    level3 = xkb::level3_mask(&conn, &keymap);
+                }
+                Event::Unknown(ref raw)
+                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
+                {
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    keymap = xkb::CoreKeymap::from_connection(&conn);
+                    level3 = xkb::level3_mask(&conn, &keymap);
+                }
                 _ => {}
             }
         }
@@ -3673,7 +3719,8 @@ pub fn run_chooser_ui_with_cache(
                     }
                     ScrollDrag::List(grab) => {
                         if let Some(sb) = layout.list_scrollbar {
-                            let ns = sb.drag_scroll(my, grab).clamp(0, sb.max_scroll) as usize;
+                            let ns = sb.drag_scroll(my, grab).clamp(0, sb.max_scroll) as usize
+                                * st.list_geom.get().0.max(1);
                             if ns != st.list_scroll {
                                 st.list_scroll = ns;
                                 need_redraw = true;
@@ -3773,28 +3820,31 @@ pub fn run_chooser_ui_with_cache(
             break;
         }
 
-        let mut pfds = Vec::with_capacity(4);
-        pfds.push(libc::pollfd {
-            fd: xfd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        if let Some(ref srv) = test_server {
-            pfds.push(libc::pollfd {
-                fd: srv.listener_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            for cfd in srv.client_fds() {
-                pfds.push(libc::pollfd {
-                    fd: cfd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
-            }
+        // Replies read while drawing can leave events in x11rb's queue, where poll() on the
+        // socket would not see them: take one out first so the loop never stalls on it.
+        if let Ok(Some(ev)) = conn.poll_for_event() {
+            held_event = Some(ev);
+            continue;
         }
-        unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 30);
+
+        // Block until X, the test socket, a finished job / thumbnail, a portal Close or a
+        // signal needs us: zero wake-ups while the dialog sits idle.
+        let mut fds = vec![
+            xfd,
+            st.jobs.wake().fd(),
+            icons.thumb_wake().fd(),
+            crate::wake::signal_fd(),
+        ];
+        if let Some(w) = &opts.cancel_wake {
+            fds.push(w.fd());
+        }
+        if let Some(ref srv) = test_server {
+            fds.push(srv.listener_fd());
+            fds.extend(srv.client_fds());
+        }
+        crate::wake::poll_in(&fds, idle_timeout_ms);
+        if let Some(w) = &opts.cancel_wake {
+            w.drain();
         }
     }
 
@@ -4125,32 +4175,31 @@ fn handle_key_event(
             if st.entries.is_empty() {
                 return false;
             }
-            let cur = st.last_clicked.unwrap_or(0);
-            let next = match ks0 {
-                XK_UP => Some(cur.saturating_sub(1)),
-                XK_DOWN => Some((cur + 1).min(st.entries.len() - 1)),
-                XK_HOME => Some(0),
-                XK_END => Some(st.entries.len() - 1),
-                XK_PAGE_UP => Some(cur.saturating_sub(10)),
-                XK_PAGE_DOWN => Some((cur + 10).min(st.entries.len() - 1)),
-                _ => None,
-            };
+            let (cols, page) = st.list_geom.get();
+            let grid = st.view_mode != ViewMode::Details;
+            let next = list_key_target(
+                ks0,
+                st.last_clicked,
+                st.selected.is_empty(),
+                st.entries.len(),
+                if grid { cols } else { 1 },
+                page,
+            );
             if let Some(n) = next {
                 st.list_has_focus_ring = true;
                 st.selected.clear();
                 st.selected.insert(n);
                 st.last_clicked = Some(n);
-                if n < st.list_scroll {
-                    st.list_scroll = n;
-                } else if n >= st.list_scroll + 14 {
-                    st.list_scroll = n.saturating_sub(13);
-                }
+                st.list_scroll = scroll_to_show(n, st.list_scroll, cols, page);
                 st.sync_selection_to_name();
                 return true;
             }
+            let cur = st.last_clicked.unwrap_or(0);
             // Jump-to-prefix letter in file list
-            if !ctrl && !alt && (0x20..=0x7e).contains(&ks) {
-                let ch = (ks as u8 as char).to_ascii_lowercase();
+            if let Some(ch) = xkb::keysym_to_char(ks)
+                .filter(|c| !ctrl && !alt && !c.is_whitespace())
+                .and_then(|c| c.to_lowercase().next())
+            {
                 let start = (cur + 1) % st.entries.len();
                 for off in 0..st.entries.len() {
                     let i = (start + off) % st.entries.len();
@@ -4158,12 +4207,13 @@ fn handle_key_event(
                         .name
                         .chars()
                         .next()
-                        .is_some_and(|c| c.to_ascii_lowercase() == ch)
+                        .is_some_and(|c| c.to_lowercase().next() == Some(ch))
                     {
                         st.selected.clear();
                         st.selected.insert(i);
                         st.last_clicked = Some(i);
-                        st.list_scroll = i.saturating_sub(2);
+                        let (cols, page) = st.list_geom.get();
+                        st.list_scroll = scroll_to_show(i, st.list_scroll, cols, page);
                         st.sync_selection_to_name();
                         return true;
                     }
@@ -4248,7 +4298,7 @@ fn edit_text_input(
             true
         }
         _ => {
-            if let Some(ch) = keysym_to_char(ks) {
+            if let Some(ch) = xkb::keysym_to_char(ks) {
                 let mut buf = [0u8; 4];
                 inp.insert_str(ch.encode_utf8(&mut buf));
                 true
@@ -4259,13 +4309,25 @@ fn edit_text_input(
     }
 }
 
-fn keysym_to_char(ks: u32) -> Option<char> {
-    if (0x20..=0x7e).contains(&ks) {
-        Some(ks as u8 as char)
-    } else if (0x0100_0000..=0x0110_ffff).contains(&ks) {
-        char::from_u32(ks - 0x0100_0000)
+/// Keysym for typed text: the active layout group / AltGr / Caps Lock through the shared
+/// `xkb` keymap, falling back to the group-0 table when the server gave no usable map.
+fn text_keysym(
+    keymap: &xkb::CoreKeymap,
+    level3: u16,
+    pkeys: &PhysicalKeys,
+    keycode: u8,
+    state: u16,
+    shift: bool,
+) -> u32 {
+    let ks = if keymap.is_empty() {
+        0
     } else {
-        None
+        keymap.lookup_with_level3(keycode, state, level3)
+    };
+    if ks != 0 {
+        ks
+    } else {
+        pkeys.shifted_keysym(keycode, shift)
     }
 }
 
@@ -4868,6 +4930,11 @@ fn commit_inline_rename(st: &mut ChooserState) {
                         st.selected.clear();
                         st.selected.insert(ni);
                         st.last_clicked = Some(ni);
+                        // A File name box filled from the selection follows the new name
+                        // (else Open / Save would go to the old, now missing, name)
+                        if st.from_selection && !st.name_edited {
+                            st.sync_selection_to_name();
+                        }
                     }
                 }
             }
@@ -4927,6 +4994,56 @@ fn delete_selected(
                 let _ = move_to_trash(&p);
             }
         });
+    }
+}
+
+/// Item an arrow / Home / End / Page key moves to in the file list. `cols` is the number of
+/// items per grid row (1 in Details). With nothing selected the first move lands on the current
+/// item itself (the first one on a fresh folder) instead of skipping past it.
+fn list_key_target(
+    ks0: u32,
+    cur: Option<usize>,
+    none_selected: bool,
+    len: usize,
+    cols: usize,
+    page: usize,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let last = len - 1;
+    let cols = cols.max(1);
+    let page_step = (page / cols).max(1) * cols;
+    let cur_i = cur.unwrap_or(0).min(last);
+    let moves = matches!(ks0, XK_UP | XK_DOWN) || (cols > 1 && matches!(ks0, XK_LEFT | XK_RIGHT));
+    if none_selected && moves {
+        return Some(cur_i);
+    }
+    match ks0 {
+        XK_UP => Some(cur_i.checked_sub(cols).unwrap_or(cur_i)),
+        XK_DOWN => Some(if cur_i + cols <= last { cur_i + cols } else { cur_i }),
+        XK_LEFT if cols > 1 => Some(cur_i.saturating_sub(1)),
+        XK_RIGHT if cols > 1 => Some((cur_i + 1).min(last)),
+        XK_HOME => Some(0),
+        XK_END => Some(last),
+        XK_PAGE_UP => Some(cur_i.saturating_sub(page_step)),
+        XK_PAGE_DOWN => Some((cur_i + page_step).min(last)),
+        _ => None,
+    }
+}
+
+/// Smallest change to the (row-aligned) scroll offset that keeps item `n` on screen.
+fn scroll_to_show(n: usize, scroll: usize, cols: usize, page: usize) -> usize {
+    let cols = cols.max(1);
+    let page = (page / cols).max(1) * cols;
+    let first = scroll / cols * cols;
+    let row_start = n / cols * cols;
+    if row_start < first {
+        row_start
+    } else if row_start >= first + page {
+        row_start + cols - page
+    } else {
+        first
     }
 }
 
@@ -5172,6 +5289,110 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_preselected_on_open_or_after_navigating() {
+        let root =
+            std::env::temp_dir().join(format!("nfua-fd-nosel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("alpha/inner")).unwrap();
+        fs::create_dir_all(root.join("beta")).unwrap();
+        fs::write(root.join("note.txt"), b"x").unwrap();
+        for mode in [DialogMode::Open, DialogMode::Folder] {
+            let mut req = DialogRequest::new(mode);
+            req.current_folder = Some(root.clone());
+            let mut st = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+            assert!(!st.entries.is_empty());
+            // "Select Folder" / Enter with nothing picked must mean the folder on screen,
+            // not its first subfolder
+            assert!(st.selected.is_empty(), "{mode:?}: row selected on open");
+            assert!(st.selected_entries().is_empty());
+            st.navigate(Location::Dir(root.join("alpha")), true);
+            assert!(st.selected.is_empty(), "{mode:?}: row selected after navigate");
+            st.go_back();
+            assert!(st.selected.is_empty(), "{mode:?}: row selected after Back");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inline_rename_updates_the_file_name_box_taken_from_the_selection() {
+        let root =
+            std::env::temp_dir().join(format!("nfua-fd-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("old.txt"), b"x").unwrap();
+        let mut req = DialogRequest::new(DialogMode::Open);
+        req.current_folder = Some(root.clone());
+        let mut st = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+        let idx = st.entries.iter().position(|e| e.name == "old.txt").unwrap();
+        st.selected.insert(idx);
+        st.last_clicked = Some(idx);
+        st.sync_selection_to_name();
+        assert_eq!(st.name_input.text, "old.txt");
+        start_inline_rename(&mut st);
+        st.rename_input.set_text("new.txt");
+        commit_inline_rename(&mut st);
+        assert!(root.join("new.txt").is_file());
+        assert_eq!(st.name_input.text, "new.txt");
+
+        // A name the user typed is left alone
+        st.name_input.set_text("typed.txt");
+        st.name_edited = true;
+        st.from_selection = false;
+        start_inline_rename(&mut st);
+        st.rename_input.set_text("newer.txt");
+        commit_inline_rename(&mut st);
+        assert!(root.join("newer.txt").is_file());
+        assert_eq!(st.name_input.text, "typed.txt");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_arrow_selects_the_first_item_instead_of_skipping_it() {
+        // Fresh folder: nothing selected, no current item
+        assert_eq!(list_key_target(XK_DOWN, None, true, 5, 1, 14), Some(0));
+        assert_eq!(list_key_target(XK_UP, None, true, 5, 1, 14), Some(0));
+        // Then Down walks on
+        assert_eq!(list_key_target(XK_DOWN, Some(0), false, 5, 1, 14), Some(1));
+        assert_eq!(list_key_target(XK_DOWN, Some(4), false, 5, 1, 14), Some(4));
+        // Left / Right are not list moves in Details
+        assert_eq!(list_key_target(XK_LEFT, None, true, 5, 1, 14), None);
+        assert_eq!(list_key_target(XK_DOWN, None, true, 0, 1, 14), None);
+    }
+
+    #[test]
+    fn arrows_move_by_whole_rows_in_icon_grids() {
+        // 6 items per row, 3 rows visible
+        assert_eq!(list_key_target(XK_DOWN, Some(2), false, 60, 6, 18), Some(8));
+        assert_eq!(list_key_target(XK_UP, Some(8), false, 60, 6, 18), Some(2));
+        assert_eq!(list_key_target(XK_UP, Some(2), false, 60, 6, 18), Some(2));
+        assert_eq!(list_key_target(XK_RIGHT, Some(2), false, 60, 6, 18), Some(3));
+        assert_eq!(list_key_target(XK_LEFT, Some(0), false, 60, 6, 18), Some(0));
+        // No item below in a short last row: stay put
+        assert_eq!(list_key_target(XK_DOWN, Some(56), false, 60, 6, 18), Some(56));
+        assert_eq!(list_key_target(XK_PAGE_DOWN, Some(1), false, 60, 6, 18), Some(19));
+    }
+
+    #[test]
+    fn scrolling_keeps_grid_rows_aligned_and_the_target_visible() {
+        // Details: 10 visible rows
+        assert_eq!(scroll_to_show(3, 0, 1, 10), 0);
+        assert_eq!(scroll_to_show(10, 0, 1, 10), 1);
+        assert_eq!(scroll_to_show(2, 5, 1, 10), 2);
+        // Grid: 6 per row, 3 rows (18 items) visible
+        assert_eq!(scroll_to_show(17, 0, 6, 18), 0);
+        assert_eq!(scroll_to_show(18, 0, 6, 18), 6);
+        assert_eq!(scroll_to_show(40, 0, 6, 18), 24);
+        assert_eq!(scroll_to_show(1, 24, 6, 18), 0);
+        // An unaligned old offset snaps to its row
+        assert_eq!(scroll_to_show(9, 7, 6, 18), 6);
+        for n in 0..60 {
+            let sc = scroll_to_show(n, 0, 6, 18);
+            assert_eq!(sc % 6, 0);
+            assert!(sc <= n && n < sc + 18);
+        }
+    }
+
+    #[test]
     fn palette_keeps_extreme_accents_readable() {
         for (light, accent) in [
             (false, (0, 0, 0)),
@@ -5185,5 +5406,34 @@ mod tests {
             // Either ink is the better one of near-black / white, which never falls below 4.3
             assert!(theme::contrast_ratio_rgb(pal.on_accent, pal.accent) >= 4.3);
         }
+    }
+
+    #[test]
+    fn typed_text_follows_the_active_layout_altgr_and_caps() {
+        let g1: u16 = 1 << 13;
+        // keycode 10: a A ф Ф (+ no level 3); keycode 11: u U г Г, AltGr in group 2 = ґ Ґ
+        let km = xkb::CoreKeymap::from_parts(
+            10,
+            8,
+            vec![
+                0x61, 0x41, 0x6c6, 0x6e6, 0, 0, 0, 0, //
+                0x75, 0x55, 0x6c7, 0x6e7, 0, 0, 0x6ad, 0x6bd,
+            ],
+        );
+        let pk = PhysicalKeys::default();
+        let ch = |kc: u8, state: u16| xkb::keysym_to_char(text_keysym(&km, xkb::DEFAULT_LEVEL3_MASK, &pk, kc, state, state & 1 != 0));
+        assert_eq!(ch(10, 0), Some('a'));
+        assert_eq!(ch(10, xkb::STATE_SHIFT), Some('A'));
+        assert_eq!(ch(10, xkb::STATE_LOCK), Some('A'), "Caps Lock");
+        assert_eq!(ch(10, g1), Some('ф'), "Ukrainian group");
+        assert_eq!(ch(10, g1 | xkb::STATE_SHIFT), Some('Ф'));
+        assert_eq!(ch(11, g1 | xkb::STATE_MOD5), Some('ґ'), "AltGr");
+        assert_eq!(ch(11, g1 | xkb::STATE_MOD5 | xkb::STATE_SHIFT), Some('Ґ'));
+        // Latin-1 keysyms are typed too (the old local decoder dropped them)
+        assert_eq!(xkb::keysym_to_char(0xe9), Some('é'));
+        // No server keymap: falls back to the group-0 table without panicking
+        let empty = xkb::CoreKeymap::default();
+        assert_eq!(text_keysym(&empty, 0, &pk, 10, g1, false), 0);
+        assert_eq!(text_keysym(&km, 0, &pk, 255, 0, false), 0);
     }
 }

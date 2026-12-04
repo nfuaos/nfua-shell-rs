@@ -20,6 +20,19 @@ use x11rb::protocol::randr;
 use x11rb::protocol::xproto::Window;
 use x11rb::rust_connection::RustConnection;
 
+/// Upper bound for every `EDGE_GRAB_FRAME` / `_CORNER` / `_OUT` / `_IN_TOP` override (device px).
+/// Keeps hit-test rectangles far from `i32` overflow even with absurd environment values.
+pub const MAX_ZONE_PX: i32 = 512;
+
+/// Parse a zone-size override; `Some(v)` only when it is an integer in `min..=MAX_ZONE_PX`.
+fn env_zone_px(name: &str, min: i32) -> Option<i32> {
+    let v = env::var(name).ok()?.trim().parse::<i64>().ok()?;
+    if v < i64::from(min) {
+        return None;
+    }
+    Some(v.min(i64::from(MAX_ZONE_PX)) as i32)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ZoneSizes {
     pub scale: f64,
@@ -45,32 +58,13 @@ impl Default for ZoneSizes {
 
 impl ZoneSizes {
     pub fn from_scale(sc: f64) -> Self {
+        let sc = if sc.is_finite() { sc.clamp(0.0, 8.0) } else { 1.0 };
         let outline = (4.0 * sc + 0.5) as i32;
-        let mut frame_px = (4.0 * sc + 0.5) as i32 + (3.0 + sc + 0.5) as i32;
-        if let Ok(e) = env::var("EDGE_GRAB_FRAME") {
-            if let Ok(v) = e.trim().parse::<i32>() {
-                if v > 0 {
-                    frame_px = v;
-                }
-            }
-        }
+        let frame_px = env_zone_px("EDGE_GRAB_FRAME", 1)
+            .unwrap_or((4.0 * sc + 0.5) as i32 + (3.0 + sc + 0.5) as i32);
         let in_top = frame_px;
-        let mut corner = (12.0 * sc + 0.5) as i32;
-        if let Ok(e) = env::var("EDGE_GRAB_CORNER") {
-            if let Ok(v) = e.trim().parse::<i32>() {
-                if v > 0 {
-                    corner = v;
-                }
-            }
-        }
-        let mut out_fixed = -1;
-        if let Ok(e) = env::var("EDGE_GRAB_OUT") {
-            if let Ok(v) = e.trim().parse::<i32>() {
-                if v > 0 {
-                    out_fixed = v;
-                }
-            }
-        }
+        let corner = env_zone_px("EDGE_GRAB_CORNER", 1).unwrap_or((12.0 * sc + 0.5) as i32);
+        let out_fixed = env_zone_px("EDGE_GRAB_OUT", 1).unwrap_or(-1);
         Self {
             scale: sc,
             frame_px,
@@ -82,12 +76,8 @@ impl ZoneSizes {
     }
 
     pub fn apply_in_top_env(&mut self) {
-        if let Ok(e) = env::var("EDGE_GRAB_IN_TOP") {
-            if let Ok(v) = e.trim().parse::<i32>() {
-                if v >= 0 {
-                    self.in_top = v;
-                }
-            }
+        if let Some(v) = env_zone_px("EDGE_GRAB_IN_TOP", 0) {
+            self.in_top = v;
         }
     }
 
@@ -343,6 +333,49 @@ mod tests {
         let ed = make_edid(3840, 2160, 597, 336);
         assert_eq!(edid_size(&ed), Some((3840, 2160, 597, 336)));
         assert_eq!(edid_size(&[0u8; 64]), None);
+    }
+
+    #[test]
+    fn test_zone_sizes_hostile_scale_is_bounded() {
+        for sc in [f64::NAN, f64::INFINITY, -5.0, 1e300] {
+            let z = ZoneSizes::from_scale(sc);
+            assert!((1..=MAX_ZONE_PX).contains(&z.frame_px), "{sc}: {z:?}");
+            assert!((0..=MAX_ZONE_PX).contains(&z.corner), "{sc}: {z:?}");
+            assert!(z.outside_depth() >= 1);
+        }
+    }
+
+    #[test]
+    fn test_edid_truncated_and_garbage() {
+        let mut ed = make_edid(3840, 2160, 597, 336);
+        ed[0] = 0x12;
+        assert_eq!(edid_size(&ed), None);
+        assert_eq!(edid_size(&[]), None);
+        // Valid header but empty detailed timing descriptor
+        let mut ed = make_edid(3840, 2160, 597, 336);
+        ed[54] = 0;
+        ed[55] = 0;
+        assert_eq!(edid_size(&ed), None);
+        // Zero physical size in the descriptor falls back to the basic block (cm)
+        let mut ed = make_edid(1920, 1080, 0, 0);
+        ed[21] = 53;
+        ed[22] = 30;
+        assert_eq!(edid_size(&ed), Some((1920, 1080, 530, 300)));
+    }
+
+    #[test]
+    fn test_fit_scale_degenerate_inputs() {
+        assert_eq!(fit_scale(0, 0, 0, 0), 1.0);
+        assert_eq!(fit_scale(-1, 1080, 10, 10), 1.0);
+        // Tiny mm values (absurd DPI) are rejected and never exceed 3.0
+        let s = fit_scale(7680, 4320, 1, 1);
+        assert!((1.0..=3.0).contains(&s));
+    }
+
+    #[test]
+    fn test_drm_widest_missing_sysroot() {
+        let dir = std::env::temp_dir().join(format!("nfua-eg-nosys-{}", std::process::id()));
+        assert_eq!(drm_widest(Some(&dir)), None);
     }
 
     #[test]

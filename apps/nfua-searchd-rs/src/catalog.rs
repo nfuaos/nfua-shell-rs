@@ -811,8 +811,8 @@ impl Catalog {
                 } else {
                     split_semi(e.get("Keywords"))
                 };
-                // Add localized Ukrainian & Russian names/keywords for seamless bilingual search
-                for loc in ["uk", "ru"] {
+                // Add localized Ukrainian names/keywords for seamless bilingual (EN + UK) search
+                for loc in ["uk"] {
                     for prefix in ["Name", "GenericName"] {
                         let k = format!("{prefix}[{loc}]");
                         if let Some(val) = e.get(&k).filter(|s| !s.is_empty()) {
@@ -988,7 +988,15 @@ fn parse_iso_timestamp(s: &str) -> f64 {
     }
     let (y, m, d) = (dparts[0], dparts[1], dparts[2]);
     let (hh, mm, ss) = (tparts[0], tparts[1], tparts[2]);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    // Range-check every field so a hostile `recently-used.xbel` stamp (e.g. a 19-digit year
+    // or hour) can never overflow the i64 day / second arithmetic below.
+    if !(0..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+        || !(0..=24).contains(&hh)
+        || !(0..=59).contains(&mm)
+        || !(0..=60).contains(&ss)
+    {
         return 0.0;
     }
     // Howard Hinnant civil-from-days inverse algorithm (UTC days since 1970-01-01)
@@ -1173,6 +1181,17 @@ mod tests {
     fn test_unescape_and_xbel_timestamp() {
         assert_eq!(unescape_desktop_val(r"Hello\sWorld\\Test"), "Hello World\\Test");
         assert!(parse_iso_timestamp("2026-12-01T12:00:00Z") > 1_700_000_000.0);
+        // Hostile / malformed stamps are rejected without overflow panics.
+        for bad in [
+            "9223372036854775807-01-01T00:00:00Z",
+            "2026-01-01T9223372036854775807:00:00Z",
+            "2026-01-01T00:99:00Z",
+            "2026-13-01T00:00:00",
+            "",
+            "T",
+        ] {
+            assert_eq!(parse_iso_timestamp(bad), 0.0, "{bad}");
+        }
         assert_eq!(percent_decode("/tmp/hello%20world.txt"), "/tmp/hello world.txt");
     }
 }

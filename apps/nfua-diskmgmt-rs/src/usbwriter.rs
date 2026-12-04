@@ -57,7 +57,7 @@ use crate::actions::{
 use crate::icons::draw_warning_triangle;
 use crate::modals::{
     create_modal_window, destroy_modal, draw_button, keysym_to_ascii_char, show_message_modal,
-    wait_x11_event_timeout, wrap_lines,
+    wait_x11_event_timeout, wrap_lines, MODAL_IDLE_MS,
 };
 use crate::model::{format_gb, Disk, ItemRef, Layout, Source, GIB, MIB};
 use crate::palette::{load_palette, Palette};
@@ -2699,7 +2699,7 @@ fn show_confirm_erase(
     let _ = conn.flush();
 
     loop {
-        if !wait_x11_event_timeout(conn, 50) {
+        if !wait_x11_event_timeout(conn, MODAL_IDLE_MS) {
             continue;
         }
         while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -2884,7 +2884,7 @@ fn show_yes_no_modal(
     let _ = conn.flush();
 
     loop {
-        if !wait_x11_event_timeout(conn, 50) {
+        if !wait_x11_event_timeout(conn, MODAL_IDLE_MS) {
             continue;
         }
         while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -3173,6 +3173,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
     let (tx, rx) = mpsc::channel::<WorkerEvent>();
     let mut cancel_flag: Option<Arc<AtomicBool>> = None;
     let mut browsing = false;
+    let mut ejecting = false;
     let mut last_theme_check = Instant::now();
     let mut quit_requested = false;
 
@@ -3197,10 +3198,12 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                 });
             }
         }
-        let timeout_ms = if st.writing || st.hashing || browsing {
+        // Worker threads report through a channel, so poll fast only while one runs; idle
+        // ticks just pace the theme check.
+        let timeout_ms = if st.writing || st.hashing || browsing || ejecting {
             40
         } else {
-            200
+            800
         };
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
@@ -3295,6 +3298,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                             if let Some(dev) = written_dev.or_else(|| st.selected_drive.clone()) {
                                 st.can_eject = false;
                                 st.status_text = "Ejecting...".into();
+                                ejecting = true;
                                 let tx2 = tx.clone();
                                 let src2 = src.clone();
                                 thread::spawn(move || {
@@ -3332,6 +3336,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                                 if let Some(dev) = written_dev.or_else(|| st.selected_drive.clone()) {
                                     st.can_eject = false;
                                     st.status_text = "Ejecting...".into();
+                                    ejecting = true;
                                     let tx2 = tx.clone();
                                     let src2 = src.clone();
                                     thread::spawn(move || {
@@ -3366,6 +3371,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                     need_repaint = true;
                 }
                 WorkerEvent::Ejected { ok, msg } => {
+                    ejecting = false;
                     st.status_text = msg.clone();
                     if !ok {
                         let mut repaint_cb = || {
@@ -3677,6 +3683,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                             if let Some(dev) = dev {
                                 st.can_eject = false;
                                 st.status_text = "Ejecting...".into();
+                                ejecting = true;
                                 let tx2 = tx.clone();
                                 let src2 = src.clone();
                                 thread::spawn(move || {

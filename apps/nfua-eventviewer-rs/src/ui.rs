@@ -2,7 +2,7 @@
 //! using the official **C6 — Titanium Neon** (Code C Plush Shapes) design system.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
@@ -17,6 +17,8 @@ use crate::journal::{
 };
 use crate::palette::{Palette, Rgb, CLOSE_HOVER_RED};
 
+/// How long a status bar message stays visible.
+pub const STATUS_MSG_TTL: Duration = Duration::from_secs(8);
 pub const UI_LPX: f32 = 12.0; // 9pt @ 96 DPI = exact Qt/Arial 9pt
 pub const MONO_LPX: f32 = 12.0;
 
@@ -574,6 +576,19 @@ impl AppState {
         self.clamp_table_scroll();
     }
 
+    /// Column header click: same column flips the order, a new column starts
+    /// ascending (Date and Time newest first). The selected event stays in view.
+    pub fn click_sort_column(&mut self, target: SortCol) {
+        if self.sort_col == target {
+            self.sort_desc = !self.sort_desc;
+        } else {
+            self.sort_col = target;
+            self.sort_desc = target == SortCol::DateTime;
+        }
+        self.recompute_view();
+        self.ensure_selected_visible();
+    }
+
     pub fn rebuild_summary(&mut self) {
         self.summary_headers.clear();
         self.summary_rows.clear();
@@ -701,11 +716,26 @@ impl AppState {
 
     pub fn active_status_msg(&self) -> Option<&str> {
         let (ref m, at) = self.status_msg.as_ref()?;
-        if at.elapsed().as_secs() < 8 {
+        if at.elapsed() < STATUS_MSG_TTL {
             Some(m.as_str())
         } else {
             None
         }
+    }
+
+    /// When the current status bar message stops showing (the event loop wakes then to
+    /// repaint the status bar instead of polling for it).
+    pub fn status_msg_deadline(&self) -> Option<Instant> {
+        self.status_msg.as_ref().map(|(_, at)| *at + STATUS_MSG_TTL)
+    }
+
+    /// Drop an expired status message; true when one was dropped (the status bar needs a repaint).
+    pub fn expire_status_msg(&mut self) -> bool {
+        if self.status_msg.is_some() && self.active_status_msg().is_none() {
+            self.status_msg = None;
+            return true;
+        }
+        false
     }
 
     pub fn visible_columns(&self) -> Vec<usize> {
@@ -2128,6 +2158,14 @@ fn render_event_table(
     let end_row = (first_row + max_vis).min(state.view_rows.len());
     let row_sep = mix_rgb(pal.bg, pal.border, 0.35);
 
+    // Rows that are only partly scrolled into view still get their text drawn;
+    // the surface has no clip rect, so the strips just outside the body are
+    // saved here and put back after the rows (keeps the header and the card
+    // edge clean while partial rows show their content instead of a blank band).
+    let band_h = row_h + spx(4, sc);
+    let saved_top = snapshot_band(surf, Rect::new(body_r.x, body_r.y - band_h, body_r.w, band_h));
+    let saved_bot = snapshot_band(surf, Rect::new(body_r.x, body_r.y + body_r.h, body_r.w, band_h));
+
     let mut ry = body_r.y + offset_y;
     for view_i in first_row..end_row {
         if ry + row_h <= body_r.y {
@@ -2194,8 +2232,9 @@ fn render_event_table(
             );
         }
 
-        // Only draw text/badges if row fits vertically cleanly
-        if ry >= body_r.y - spx(2, sc) && ry + row_h <= body_r.y + body_r.h + spx(4, sc) {
+        // Draw text/badges for every row that intersects the body; the parts
+        // that spill past the body edges are restored from the saved bands below.
+        {
             let ev = &state.store.events[store_idx];
             let sec_col = if selected { pal.text } else { pal.dim };
             for &(col_idx, cx_col, cw_col) in &col_rects {
@@ -2321,6 +2360,8 @@ fn render_event_table(
         state.hits.push((row_r, HitTarget::TableRow(view_i)));
         ry += row_h;
     }
+    restore_band(surf, saved_top);
+    restore_band(surf, saved_bot);
 
     // Slim Rounded Pill Vertical Scrollbar inside card
     let sb_r = Rect::new(area.x + content_w + spx(2, sc), body_r.y, sb_w, body_r.h);
@@ -2330,8 +2371,13 @@ fn render_event_table(
         let track_rad = sb_r.w / 2;
         fill_rounded_rect(surf, sb_r.x + spx(2, sc), sb_r.y, (sb_r.w - spx(4, sc)).max(2), sb_r.h, track_rad, pal.track);
         let min_thumb = spx(26, sc);
-        let thumb_h = ((body_r.h as i64 * body_r.h as i64) / total_h.max(1) as i64)
-            .clamp(min_thumb as i64, body_r.h as i64) as i32;
+        // `clamp_len`: a short body (e.g. 25 px at 100%, 49-51 px at 200%) is below the
+        // minimum thumb, and a plain `clamp(min, max)` with `min > max` panics.
+        let thumb_h = nfua_common_rs::scrollbar::clamp_len(
+            ((body_r.h as i64 * body_r.h as i64) / total_h.max(1) as i64).min(i32::MAX as i64) as i32,
+            min_thumb,
+            body_r.h,
+        );
         let max_scroll = (total_h - body_r.h).max(1);
         let thumb_y = sb_r.y
             + (((state.table_scroll as i64) * ((body_r.h - thumb_h) as i64)) / max_scroll as i64)
@@ -2711,6 +2757,64 @@ fn render_preview_pane(
     }
 }
 
+/// Copy of a rectangle of surface pixels (clipped to the surface), used to
+/// emulate a clip rect around the event table body.
+pub(crate) struct SavedBand {
+    rect: Rect,
+    pixels: Vec<u8>,
+}
+
+pub(crate) fn snapshot_band(surf: &ShmSurface, r: Rect) -> Option<SavedBand> {
+    let bw = surf.width() as i32;
+    let bh = surf.height() as i32;
+    let x0 = r.x.clamp(0, bw);
+    let y0 = r.y.clamp(0, bh);
+    let x1 = (r.x + r.w).clamp(0, bw);
+    let y1 = (r.y + r.h).clamp(0, bh);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let stride = bw as usize * 4;
+    let row_bytes = (x1 - x0) as usize * 4;
+    let src = surf.pixels();
+    let mut pixels = Vec::with_capacity(row_bytes * (y1 - y0) as usize);
+    for y in y0..y1 {
+        let off = y as usize * stride + x0 as usize * 4;
+        pixels.extend_from_slice(src.get(off..off + row_bytes)?);
+    }
+    Some(SavedBand {
+        rect: Rect::new(x0, y0, x1 - x0, y1 - y0),
+        pixels,
+    })
+}
+
+pub(crate) fn restore_band(surf: &mut ShmSurface, saved: Option<SavedBand>) {
+    let Some(band) = saved else { return };
+    let bw = surf.width() as i32;
+    let r = band.rect;
+    if r.x + r.w > bw || r.y + r.h > surf.height() as i32 {
+        return;
+    }
+    let stride = bw as usize * 4;
+    let row_bytes = r.w as usize * 4;
+    let dst = surf.pixels_mut();
+    for (i, chunk) in band.pixels.chunks_exact(row_bytes).enumerate() {
+        let off = (r.y as usize + i) * stride + r.x as usize * 4;
+        if let Some(d) = dst.get_mut(off..off + row_bytes) {
+            d.copy_from_slice(chunk);
+        }
+    }
+}
+
+/// Field values are drawn on one line in the friendly Details view: turn line
+/// breaks and tabs into spaces so multi-line messages do not run words together.
+pub(crate) fn single_line_value(v: &str) -> String {
+    if !v.contains(['\n', '\r', '\t']) {
+        return v.to_string();
+    }
+    v.replace("\r\n", " ").replace(['\n', '\r', '\t'], " ")
+}
+
 pub(crate) fn wrap_text_lines(text: &mut TextEngine, s: &str, max_w: i32, lpx: f32, scale: f32, role: FontRole) -> Vec<String> {
     let mut out = Vec::new();
     let max_w = max_w.max(40);
@@ -2726,11 +2830,29 @@ pub(crate) fn wrap_text_lines(text: &mut TextEngine, s: &str, max_w: i32, lpx: f
         let mut cur = String::new();
         for word in raw_line.split_inclusive(' ') {
             let cand = format!("{cur}{word}");
-            if !cur.is_empty() && text.measure_width(&cand, lpx, scale, role) > max_w {
-                out.push(cur.trim_end().to_string());
-                cur = word.to_string();
-            } else {
+            if text.measure_width(&cand, lpx, scale, role) <= max_w {
                 cur = cand;
+                continue;
+            }
+            if !cur.is_empty() {
+                out.push(cur.trim_end().to_string());
+                cur.clear();
+            }
+            if text.measure_width(word.trim_end(), lpx, scale, role) <= max_w {
+                cur = word.to_string();
+                continue;
+            }
+            // A single word wider than the box (long path, hash, URL): break it
+            // by characters so nothing is cut off with an ellipsis.
+            for ch in word.chars() {
+                let mut next = cur.clone();
+                next.push(ch);
+                if !cur.is_empty() && text.measure_width(next.trim_end(), lpx, scale, role) > max_w {
+                    out.push(std::mem::take(&mut cur));
+                    cur.push(ch);
+                } else {
+                    cur = next;
+                }
             }
         }
         if !cur.is_empty() {
@@ -2813,12 +2935,7 @@ fn render_preview_general(
         .map(|s| s.kind)
         .unwrap_or(LogKind::System);
     let ev = &state.store.events[idx];
-    let host = state.store.host(idx);
-    let host_disp = if host.is_empty() {
-        journal::local_hostname()
-    } else {
-        host.to_string()
-    };
+    let host_disp = state.store.host_display(idx);
     let boot_short: String = state.store.boot(idx).chars().take(12).collect();
 
     let left_rows: [(&str, String, bool); 7] = [
@@ -3084,7 +3201,7 @@ fn render_preview_details(
                             draw_text_vcenter(
                                 surf,
                                 text,
-                                v,
+                                &single_line_value(v),
                                 box_r.x + spx(34, sc) + key_col_w,
                                 ly,
                                 line_h,

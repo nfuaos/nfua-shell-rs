@@ -116,6 +116,8 @@ pub struct Wm {
     pub queue: VecDeque<Event>,
     struts: Vec<Strut>,
     engine: Engine,
+    /// The NVIDIA kernel driver is loaded (probed once at start).
+    nvidia: bool,
     /// Frame counters of all windows that have one.
     pub sync: FrameSync,
     /// Clients whose need for off-screen drawing has to be looked at again.
@@ -160,7 +162,8 @@ impl Wm {
             list: Vec::new(), raised: Vec::new(), stacked: Vec::new(), mru: Vec::new(),
             focus: None, showing_desktop: false, hover: None, pressed: None, drag: None,
             queue: VecDeque::new(), struts: Vec::new(),
-            engine, sync, recheck: HashSet::new(), grips: HashMap::new(),
+            engine, nvidia: crate::config::nvidia_driver_loaded(std::path::Path::new("/")),
+            sync, recheck: HashSet::new(), grips: HashMap::new(),
             memory: Memory::load(memory::path()),
             keys: Keys::default(), raw: None, menu: None, preview: Preview::default(),
             shell_popups: HashMap::new(), focused_dock: None,
@@ -870,7 +873,8 @@ impl Wm {
         let mut f = if unsnap { Rect { x: c.outer.x, y: c.outer.y, ..c.inner() } } else { c.float };
         let held = s.fullscreen || (c.snap.is_some() && !unsnap);
         let (free_x, free_y) = (!held && !s.max_h, !held && !s.max_v);
-        let (fx, fy) = frame_origin(req.x.unwrap_or(0), req.y.unwrap_or(0), gravity, e);
+        let pos = |v: Option<i32>| v.unwrap_or(0).clamp(-geom::MAX_DIM, geom::MAX_DIM);
+        let (fx, fy) = frame_origin(pos(req.x), pos(req.y), gravity, e);
         if let (Some(_), true) = (req.x, free_x) {
             f.x = fx;
         }
@@ -1986,7 +1990,10 @@ impl Wm {
                 continue;
             };
             let new = if c.redirect.is_none() {
-                self.engine.engage(&self.x, win, c.frame, c.inner_in_frame(), self.sync.state(win), Instant::now())
+                let copy_first = self.conf.prefers_copy(&c.instance, &c.class, self.nvidia);
+                self.engine.engage(
+                    &self.x, win, c.frame, c.inner_in_frame(), self.sync.state(win), Instant::now(), copy_first,
+                )
             } else {
                 None
             };
@@ -2024,20 +2031,10 @@ impl Wm {
     // Timers
     // -----------------------------------------------------------------------------------------
 
-    /// Show the Windows-style animated `AppStarting` (arrow + spinner) cursor on the root window
-    /// until the next non-shell app window maps or `timeout_ms` elapses (`u32::MAX` clears now).
-    pub fn on_app_starting(&mut self, timeout_ms: u32) {
-        if timeout_ms == u32::MAX {
-            self.clear_app_starting();
-            return;
-        }
-        let ms = if timeout_ms == 0 { 6_000 } else { timeout_ms.clamp(500, 30_000) };
-        let deadline = Instant::now() + Duration::from_millis(u64::from(ms));
-        let was_active = self.app_starting_until.is_some();
-        self.app_starting_until = Some(self.app_starting_until.map_or(deadline, |prev| prev.max(deadline)));
-        if !was_active {
-            self.cursors.set_root_cursor(&self.x.conn, CursorKind::Progress);
-        }
+    /// Ignore `_NFUA_APP_STARTING` root cursor changes so the pointer stays a crisp arrow
+    /// instead of flashing an animated loading cursor on every menu/app launch.
+    pub fn on_app_starting(&mut self, _timeout_ms: u32) {
+        self.clear_app_starting();
     }
 
     /// Restore the crisp default arrow on the root window when app startup finishes or times out.
@@ -2061,6 +2058,11 @@ impl Wm {
             .chain(self.sync.due())
             .chain(self.app_starting_until)
             .min()
+    }
+
+    /// A child process exited (SIGCHLD): collect finished helpers right away, no zombies.
+    pub fn reap_children(&mut self) {
+        self.hung_dialogs.reap();
     }
 
     pub fn tick(&mut self, now: Instant) {
@@ -2129,11 +2131,7 @@ impl Wm {
         self.renderer.set_metrics(Metrics::new(scale, self.conf.titlebar_height));
         self.cursors.release(&self.x.conn);
         self.cursors = CursorManager::new(&self.x.conn, self.x.screen, scale);
-        if self.app_starting_until.is_some() {
-            self.cursors.set_root_cursor(&self.x.conn, CursorKind::Progress);
-        } else {
-            self.cursors.set_root_arrow(&self.x.conn);
-        }
+        self.cursors.set_root_arrow(&self.x.conn);
         for w in self.list.clone() {
             self.refresh_icon(w);
         }

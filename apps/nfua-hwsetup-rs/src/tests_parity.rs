@@ -392,6 +392,63 @@ fn test_detect_all_profiles_and_wake_free() {
 }
 
 // ============================================================================= 2. SYSTEM MODE
+// QA 2026-12-04: files the earlier script version wrote differ only by their undo hint; they are
+// current (no backup, no rewrite, no update-grub), recorded as installed, and removed by --undo.
+#[test]
+fn test_system_files_with_earlier_undo_hint_are_current() {
+    let td = TempDir::new("sys-legacy");
+    let root = build_profile(td.path(), "older-hybrid-laptop", true);
+    let env = env_for(td.path(), Some(&root), Some(&root));
+    let (_, _, parts) = system_mode::gather(&env, None);
+    let mut legacy = Vec::new();
+    for f in parts.iter().filter(|p| p.install).flat_map(|p| p.files.iter()) {
+        if let Some(old) = plan::legacy_text(&f.data) {
+            assert!(String::from_utf8_lossy(&old).contains(plan::LEGACY_UNDO));
+            let dest = root.join(f.dest.trim_start_matches('/'));
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::write(&dest, &old).unwrap();
+            legacy.push((f.dest.clone(), dest, old));
+        }
+    }
+    assert!(legacy.len() >= 2, "profile must plan files carrying the undo hint");
+    assert!(legacy.iter().any(|(d, _, _)| d == plan::XCONF));
+
+    let (rc, out, _) = run_cli(&["--system", "--dry-run"], &env, Some(1000));
+    assert_eq!(rc, 0, "{out}");
+    for (d, _, _) in &legacy {
+        assert!(out.contains(&format!("{d} is current")), "{d}: {out}");
+        assert!(!out.contains(&format!("would write {d} ")), "{d}: {out}");
+    }
+
+    let (rc, out, _) = run_cli(&["--system"], &env, Some(1000));
+    assert_eq!(rc, 0, "{out}");
+    for (d, p, old) in &legacy {
+        assert_eq!(&fs::read(p).unwrap(), old, "{d} must stay untouched");
+    }
+    let (_, st_out, _) = run_cli(&["--system", "--status"], &env, Some(1000));
+    let st: Value = serde_json::from_str(&st_out).unwrap();
+    for (d, _, _) in &legacy {
+        assert_eq!(st["files"][d.as_str()], "installed", "{d}");
+    }
+
+    let (rc, out, _) = run_cli(&["--system", "--undo"], &env, Some(1000));
+    assert_eq!(rc, 0, "{out}");
+    for (d, p, _) in &legacy {
+        assert!(!p.exists(), "{d} must be removed by --undo");
+    }
+}
+
+#[test]
+fn test_same_as_planned_only_accepts_the_undo_hint_difference() {
+    let want = format!("# head\n# Remove: {}\nX=1\n", plan::UNDO).into_bytes();
+    let old = format!("# head\n# Remove: {}\nX=1\n", plan::LEGACY_UNDO).into_bytes();
+    assert!(plan::same_as_planned(&want, &want));
+    assert!(plan::same_as_planned(&old, &want));
+    assert!(!plan::same_as_planned(b"# head\n# Remove: python3 install.py --system --undo\nX=2\n", &want));
+    assert!(plan::legacy_text(b"X=1\n").is_none());
+    assert!(!plan::same_as_planned(b"X=0\n", b"X=1\n"));
+}
+
 #[test]
 fn test_system_install_backup_status_undo_skip_and_refusals() {
     let td = TempDir::new("sys");
@@ -1015,4 +1072,55 @@ fn test_plan_json_and_usage_errors() {
         assert!(!err.is_empty());
     }
     let _ = BTreeMap::<String, String>::new();
+}
+
+// ============================================================================= 12. CHAOS / MALFORMED INPUT
+#[test]
+fn test_desktop_group_header_never_panics_on_lone_brackets() {
+    assert_eq!(user_mode::group_header("[Desktop Entry]"), Some("Desktop Entry"));
+    assert_eq!(user_mode::group_header("[]"), Some(""));
+    // A lone `[` used to slice `s[1..0]` and panic while merging the user's autostart overrides.
+    assert_eq!(user_mode::group_header("["), None);
+    assert_eq!(user_mode::group_header("]"), None);
+    assert_eq!(user_mode::group_header("[x"), None);
+    assert_eq!(user_mode::group_header(""), None);
+}
+
+#[test]
+fn test_xconf_plan_refuses_hybrid_verdict_without_igpu() {
+    let td = TempDir::new("noigpu");
+    let mut env = EnvMap::new();
+    env.insert("NFUA_SYSROOT".into(), td.path().to_string_lossy().into_owned());
+    let mut h = detect::hybrid(&env);
+    h.verdict = "hybrid".to_string();
+    h.igpu = None;
+    h.reason = "inconsistent report".to_string();
+    let p = plan::xconf_plan(&h);
+    assert!(!p.install);
+    assert!(p.files.is_empty());
+    assert_eq!(p.why, "inconsistent report");
+}
+
+#[test]
+fn test_corrupt_records_and_empty_args_do_not_panic() {
+    let td = TempDir::new("chaos");
+    let env = env_for(td.path(), Some(td.path()), None);
+    let home = PathBuf::from(&env["HOME"]);
+    for (rel, junk) in [
+        (".config/nfua-hwsetup/install-state.json", "{\"files\": [1, 2"),
+        (".local/share/nfua-hwsetup/system-record.json", "\u{0}\u{1}not json"),
+    ] {
+        let p = home.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, junk).unwrap();
+    }
+    let (rc, out, _) = run_cli(&["--user", "--status"], &env, Some(1000));
+    assert_eq!(rc, 0);
+    assert!(serde_json::from_str::<Value>(&out).is_ok());
+    let (rc, out, _) = run_cli(&["--system", "--status"], &env, Some(1000));
+    assert_eq!(rc, 0);
+    assert!(serde_json::from_str::<Value>(&out).is_ok());
+    let (rc, _, err) = run_cli(&[], &env, Some(1000));
+    assert_eq!(rc, 2);
+    assert!(err.starts_with("usage:"));
 }

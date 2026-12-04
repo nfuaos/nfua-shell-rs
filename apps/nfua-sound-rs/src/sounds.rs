@@ -289,7 +289,13 @@ pub fn find_theme(name: &str) -> Option<(PathBuf, String, Vec<String>)> {
         candidates.extend(entries);
         let mut seen = HashSet::new();
         for folder in candidates {
-            if folder.is_empty() || folder.contains('/') || !seen.insert(folder.clone()) {
+            // A theme is one folder name: no separators and no `.` / `..` escapes out of the data dir.
+            if folder.is_empty()
+                || folder.contains('/')
+                || folder == "."
+                || folder == ".."
+                || !seen.insert(folder.clone())
+            {
                 continue;
             }
             let idx = root.join(&folder).join("index.theme");
@@ -474,9 +480,16 @@ pub fn read_scheme(st: &SoundSettings) -> SchemeModel {
         }
     }
 
+    // Every event of the base theme stays listed, also once a custom override cleared it
+    // (it then reads "(None)" and can be given a sound again).
     let mut all_ids: Vec<String> = CORE_EVENTS.iter().map(|s| (*s).to_string()).collect();
-    for k in files.keys() {
-        if !CORE_EVENTS.contains(&k.as_str()) {
+    let cleared: Vec<String> = if scheme == "custom" {
+        st.sound_overrides.keys().map(|k| canonical_event(k)).collect()
+    } else {
+        Vec::new()
+    };
+    for k in base_files.keys().chain(files.keys()).chain(cleared.iter()) {
+        if !k.is_empty() && !k.starts_with("audio-channel-") && !all_ids.contains(k) {
             all_ids.push(k.clone());
         }
     }

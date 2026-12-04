@@ -1,8 +1,7 @@
 //! Typed values of the Registry Editor and their classic regedit faces.
 //!
 //! Pure-Rust GVariant model, text parser/formatter, binary codec (for GVDB and
-//! `ca.desrt.dconf.Writer::Change`), `zbus::zvariant` bridge (for `org.xfce.Xfconf`),
-//! and JSON mapping (for shell app options).
+//! `ca.desrt.dconf.Writer::Change`), and JSON mapping (for NFUA OS settings files and app options).
 
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -299,136 +298,9 @@ impl GVal {
             _ => Err(BadValue(format!("Not an integer type: {sig}"))),
         }
     }
-
-    /// Convert from `zbus::zvariant::Value`.
-    pub fn from_zvariant(val: &zbus::zvariant::Value<'_>) -> Result<Self, BadValue> {
-        use zbus::zvariant::Value as ZV;
-        match val {
-            ZV::Bool(b) => Ok(Self::Bool(*b)),
-            ZV::U8(n) => Ok(Self::Byte(*n)),
-            ZV::I16(n) => Ok(Self::Int16(*n)),
-            ZV::U16(n) => Ok(Self::Uint16(*n)),
-            ZV::I32(n) => Ok(Self::Int32(*n)),
-            ZV::U32(n) => Ok(Self::Uint32(*n)),
-            ZV::I64(n) => Ok(Self::Int64(*n)),
-            ZV::U64(n) => Ok(Self::Uint64(*n)),
-            ZV::F64(d) => Ok(Self::Double(*d)),
-            ZV::Str(s) => Ok(Self::Str(s.as_str().to_string())),
-            ZV::ObjectPath(p) => Ok(Self::ObjectPath(p.as_str().to_string())),
-            ZV::Signature(s) => Ok(Self::Signature(s.to_string())),
-            ZV::Value(inner) => Ok(Self::Variant(Box::new(Self::from_zvariant(inner)?))),
-            ZV::Array(arr) => {
-                let elem_sig = arr.element_signature().to_string();
-                let mut items = Vec::with_capacity(arr.len());
-                for it in arr.iter() {
-                    if elem_sig == "v" {
-                        // In zbus/D-Bus, items of `av` are already Value::Value or unwrapped;
-                        // ensure each item is wrapped as Variant so sig is `av`.
-                        match it {
-                            ZV::Value(inner) => {
-                                items.push(Self::Variant(Box::new(Self::from_zvariant(inner)?)));
-                            }
-                            other => {
-                                items.push(Self::Variant(Box::new(Self::from_zvariant(other)?)));
-                            }
-                        }
-                    } else {
-                        items.push(Self::from_zvariant(it)?);
-                    }
-                }
-                Ok(Self::Array { elem_sig, items })
-            }
-            ZV::Structure(st) => {
-                let mut elems = Vec::new();
-                for f in st.fields() {
-                    elems.push(Self::from_zvariant(f)?);
-                }
-                Ok(Self::Tuple(elems))
-            }
-            ZV::Dict(dict) => {
-                let sig_str = dict.signature().to_string();
-                let elem_sig = sig_str.strip_prefix('a').unwrap_or("{sv}").to_string();
-                let mut items = Vec::new();
-                for (k, v) in dict.iter() {
-                    items.push(Self::DictEntry(
-                        Box::new(Self::from_zvariant(k)?),
-                        Box::new(Self::from_zvariant(v)?),
-                    ));
-                }
-                Ok(Self::Array { elem_sig, items })
-            }
-            ZV::Fd(_) => Err(BadValue("File descriptor values are not supported.".into())),
-        }
-    }
-
-    /// Convert to `zbus::zvariant::OwnedValue` for D-Bus calls (e.g. `org.xfce.Xfconf::SetProperty`).
-    pub fn to_owned_zvariant(&self) -> Result<zbus::zvariant::OwnedValue, BadValue> {
-        use zbus::zvariant::{Array, OwnedValue, Signature, StructureBuilder, Value as ZV};
-        let v: ZV<'static> = match self {
-            Self::Bool(b) => ZV::Bool(*b),
-            Self::Byte(n) => ZV::U8(*n),
-            Self::Int16(n) => ZV::I16(*n),
-            Self::Uint16(n) => ZV::U16(*n),
-            Self::Int32(n) => ZV::I32(*n),
-            Self::Uint32(n) => ZV::U32(*n),
-            Self::Int64(n) => ZV::I64(*n),
-            Self::Uint64(n) => ZV::U64(*n),
-            Self::Double(d) => ZV::F64(*d),
-            Self::Str(s) => ZV::from(s.clone()),
-            Self::ObjectPath(s) => {
-                let p = zbus::zvariant::OwnedObjectPath::try_from(s.clone())
-                    .map_err(|e| BadValue(format!("Invalid object path: {e}")))?;
-                ZV::from(p)
-            }
-            Self::Signature(s) => {
-                let sig = Signature::try_from(s.as_str())
-                    .map_err(|e| BadValue(format!("Invalid signature: {e}")))?;
-                ZV::Signature(sig)
-            }
-            Self::Variant(inner) => {
-                let ov = inner.to_owned_zvariant()?;
-                return Ok(ov);
-            }
-            Self::Array { elem_sig, items } => {
-                let esig = Signature::try_from(elem_sig.as_str())
-                    .map_err(|e| BadValue(format!("Invalid array element signature: {e}")))?;
-                let mut arr = Array::new(&esig);
-                for it in items {
-                    let elem_ov = match it {
-                        Self::Variant(inner) if elem_sig == "v" => {
-                            let inner_v: ZV<'static> = inner.to_owned_zvariant()?.into();
-                            ZV::Value(Box::new(inner_v))
-                        }
-                        other => other.to_owned_zvariant()?.into(),
-                    };
-                    arr.append(elem_ov)
-                        .map_err(|e| BadValue(format!("Array append error: {e}")))?;
-                }
-                ZV::Array(arr)
-            }
-            Self::Tuple(elems) => {
-                let mut b = StructureBuilder::new();
-                for e in elems {
-                    let ev: ZV<'static> = e.to_owned_zvariant()?.into();
-                    b.push_value(ev);
-                }
-                let st = b
-                    .build()
-                    .map_err(|e| BadValue(format!("Tuple build error: {e}")))?;
-                ZV::Structure(st)
-            }
-            Self::Maybe { .. } | Self::DictEntry(_, _) => {
-                return Err(BadValue(format!(
-                    "GVariant type {} cannot be sent directly over D-Bus.",
-                    self.sig()
-                )));
-            }
-        };
-        OwnedValue::try_from(v).map_err(|e| BadValue(format!("zvariant conversion error: {e}")))
-    }
 }
 
-/// A typed registry value: either a GVariant (xfconf, dconf, typed app options) or raw JSON.
+/// A typed registry value: either a GVariant (dconf, NFUA settings, typed app options) or raw JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Val {
     GVariant(GVal),
@@ -1843,9 +1715,10 @@ pub fn decode_gvariant_bytes(sig: &str, data: &[u8]) -> Result<GVal, BadValue> {
             }
             if is_dict {
                 let mut it = elems.into_iter();
-                let k = it.next().unwrap();
-                let v = it.next().unwrap();
-                Ok(GVal::DictEntry(Box::new(k), Box::new(v)))
+                match (it.next(), it.next()) {
+                    (Some(k), Some(v)) => Ok(GVal::DictEntry(Box::new(k), Box::new(v))),
+                    _ => Err(BadValue("invalid GVariant dict entry".into())),
+                }
             } else {
                 Ok(GVal::Tuple(elems))
             }

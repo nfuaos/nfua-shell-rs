@@ -181,6 +181,31 @@ pub fn show_delete_confirm(
     dialogs::show_confirm_dialog(conn, screen_num, parent, text, scale, light, &opts, on_host_expose)
 }
 
+/// "Replace existing file?" confirmation (danger style, Cancel is the safe choice).
+#[allow(clippy::too_many_arguments)]
+pub fn show_replace_confirm(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    scale: f32,
+    light: bool,
+    path: &str,
+    on_host_expose: &mut dyn FnMut(),
+) -> bool {
+    let heading = "Replace the existing file?";
+    let body = format!("{path}\nalready exists. Its current contents will be lost.");
+    let opts = ConfirmOpts {
+        title: APP_NAME,
+        heading,
+        body: &body,
+        confirm_label: "Replace",
+        cancel_label: "Cancel",
+        danger: true,
+    };
+    dialogs::show_confirm_dialog(conn, screen_num, parent, text, scale, light, &opts, on_host_expose)
+}
+
 pub(crate) fn sc(v: f32, scale: f32) -> i32 {
     (v * scale).round() as i32
 }
@@ -242,16 +267,13 @@ pub(crate) fn setup_transient_dialog(
     }
 }
 
-pub(crate) fn decode_key_char(pkeys: &PhysicalKeys, detail: u8, state: KeyButMask) -> Option<char> {
-    let shift = state.contains(KeyButMask::SHIFT);
-    let ks = pkeys.shifted_keysym(detail, shift);
-    if (0x20..=0x7e).contains(&ks) {
-        return char::from_u32(ks);
-    }
-    if (0x0100_0000..=0x0110_ffff).contains(&ks) {
-        return char::from_u32(ks - 0x0100_0000);
-    }
-    None
+pub(crate) fn decode_key_char(
+    conn: &RustConnection,
+    tkeys: &crate::keytext::TextKeymap,
+    detail: u8,
+    state: KeyButMask,
+) -> Option<char> {
+    tkeys.char_for(Some(conn), detail, state)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -417,6 +439,7 @@ pub fn show_text_input_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w as u32, h as u32);
     let pkeys = PhysicalKeys::from_connection(conn);
+    let tkeys = crate::keytext::TextKeymap::from_connection(conn);
     let pal = Palette::for_mode(light);
     let lpx = 12.0;
 
@@ -624,7 +647,7 @@ pub fn show_text_input_dialog(
                         }
                     }
                 } else if !ctrl {
-                    if let Some(ch) = decode_key_char(&pkeys, kp.detail, kp.state) {
+                    if let Some(ch) = decode_key_char(conn, &tkeys, kp.detail, kp.state) {
                         let mut chs: Vec<char> = val.chars().collect();
                         if let Some((s0, s1)) = sel_range.take() {
                             chs.drain(s0..s1.min(chs.len()));
@@ -911,7 +934,7 @@ pub fn show_lister_dialog(
 
         let lines = if hex { &hex_lines } else { &text_lines };
         let end = (scroll + vis_lines).min(lines.len());
-        for (idx, ln) in lines[scroll..end].iter().enumerate() {
+        for (idx, ln) in lines[scroll.min(end)..end].iter().enumerate() {
             let ry = vp_y + idx as i32 * line_h;
             draw_line_cf(
                 surf,
@@ -1078,6 +1101,7 @@ pub fn show_search_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w as u32, h as u32);
     let pkeys = PhysicalKeys::from_connection(conn);
+    let tkeys = crate::keytext::TextKeymap::from_connection(conn);
     let pal = Palette::for_mode(light);
     let lpx = 12.0;
     let pad = sc(12.0, scale);
@@ -1163,7 +1187,7 @@ pub fn show_search_dialog(
         surf.fill_rect(list_r.x, list_r.y, list_r.w, list_r.h, pal.base);
         surf.stroke_rect(list_r.x, list_r.y, list_r.w, list_r.h, 1, pal.mid);
         let end = (scroll + vis_rows).min(results.len());
-        for (i, p) in results[scroll..end].iter().enumerate() {
+        for (i, p) in results[scroll.min(end)..end].iter().enumerate() {
             let row = scroll + i;
             let ry = list_r.y + i as i32 * row_h;
             if row == sel {
@@ -1312,7 +1336,7 @@ pub fn show_search_dialog(
                 } else if ks == XK_TAB {
                     // ignore
                 } else if !kp.state.contains(KeyButMask::CONTROL) {
-                    if let Some(ch) = decode_key_char(&pkeys, kp.detail, kp.state) {
+                    if let Some(ch) = decode_key_char(conn, &tkeys, kp.detail, kp.state) {
                         pattern.push(ch);
                     }
                 }
@@ -1472,6 +1496,7 @@ pub fn show_font_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w as u32, h as u32);
     let pkeys = PhysicalKeys::from_connection(conn);
+    let tkeys = crate::keytext::TextKeymap::from_connection(conn);
     let pal = Palette::for_mode(light);
     let ui_lpx = 11.5;
 
@@ -1831,7 +1856,7 @@ pub fn show_font_dialog(
             );
         } else {
             let end = (fam_scroll + fam_vis_rows).min(shown.len());
-            for (i, fam) in shown[fam_scroll..end].iter().enumerate() {
+            for (i, fam) in shown[fam_scroll.min(end)..end].iter().enumerate() {
                 let row = fam_scroll + i;
                 let ry = fam_list_r.y + 1 + (i as i32) * row_h;
                 let is_sel = fam.eq_ignore_ascii_case(cur_fam);
@@ -1898,7 +1923,7 @@ pub fn show_font_dialog(
         let need_sz_sb = FONT_PICKER_SIZES.len() > size_vis_rows;
         let sz_inner_w = size_list_r.w - 2 - if need_sz_sb { sb_w } else { 0 };
         let sz_end = (size_scroll + size_vis_rows).min(FONT_PICKER_SIZES.len());
-        for (i, &sz) in FONT_PICKER_SIZES[size_scroll..sz_end].iter().enumerate() {
+        for (i, &sz) in FONT_PICKER_SIZES[size_scroll.min(sz_end)..sz_end].iter().enumerate() {
             let row = size_scroll + i;
             let ry = size_list_r.y + 1 + (i as i32) * row_h;
             let is_sel = sz == cur_sz;
@@ -2638,7 +2663,7 @@ pub fn show_font_dialog(
                         fam_scroll = 0;
                     }
                 } else if !ctrl && !alt {
-                    if let Some(ch) = decode_key_char(&pkeys, kp.detail, kp.state) {
+                    if let Some(ch) = decode_key_char(conn, &tkeys, kp.detail, kp.state) {
                         filter.push(ch);
                         shown = fonts::filter_font_families(&all_families, &filter);
                         fam_scroll = 0;

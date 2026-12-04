@@ -30,7 +30,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use clipboard::{keysym_to_char, read_enable_primary_paste, MultiGroupKeymap, X11Clipboard};
+use clipboard::{read_enable_primary_paste, X11Clipboard};
+use nfua_common_rs::xkb::{self, keysym_to_char, CoreKeymap};
 use cursor::{CursorKind, CursorManager};
 use geometry::{
     clamp_to_workarea, load_saved_geometry, parse_cli_geometry, query_window_geometry,
@@ -48,6 +49,7 @@ use nfua_common_rs::shm_surface::{
     XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_TAB, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::theme::{self, ThemeCache, ThemeMode};
 use nfua_common_rs::x11::{self, Rect};
 use nfua_common_rs::xdnd::XdndTarget;
@@ -65,7 +67,7 @@ use vt::{encode_mouse_event, MouseMode, SearchMatch, UrlSpan};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, BackPixmap, ClientMessageData, ClientMessageEvent, ConfigureWindowAux, ConnectionExt,
-    CreateGCAux, CreateWindowAux, EventMask, Gravity, KeyButMask, PropMode, StackMode, WindowClass,
+    CreateGCAux, CreateWindowAux, EventMask, Gravity, KeyButMask, Mapping, PropMode, StackMode, WindowClass,
     CLIENT_MESSAGE_EVENT,
 };
 use x11rb::protocol::Event;
@@ -93,12 +95,51 @@ const XK_CONTROL_L: u32 = 0xffe3;
 const XK_CONTROL_R: u32 = 0xffe4;
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Write end of the signal self-pipe (-1 until `install_signals`): the handler pokes it so a
+/// SIGTERM landing between the `STOP` check and `poll(2)` still wakes the loop at once.
+static SIG_PIPE_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static SIG_PIPE_R: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 extern "C" fn on_sig(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+    let fd = SIG_PIPE_W.load(Ordering::SeqCst);
+    if fd >= 0 {
+        // SAFETY: async-signal-safe write of one byte to our own non-blocking pipe.
+        unsafe {
+            libc::write(fd, b"x".as_ptr().cast(), 1);
+        }
+    }
+}
+
+const BLINK_PERIOD: Duration = Duration::from_millis(530);
+/// The caret stops blinking (stays solid) this long after the last key press.
+const BLINK_IDLE_STOP: Duration = Duration::from_secs(15);
+const THEME_FALLBACK_POLL: Duration = Duration::from_secs(2);
+const REAP_RETRY: Duration = Duration::from_millis(200);
+
+fn blink_active(enabled: bool, focused: bool, since_input: Duration) -> bool {
+    enabled && focused && since_input < BLINK_IDLE_STOP
+}
+
+/// `poll(2)` timeout for the next deadline: -1 (block) when none, else ms rounded up, >= 0.
+fn poll_timeout_ms(now: Instant, next: Option<Instant>) -> libc::c_int {
+    match next {
+        None => -1,
+        Some(d) => {
+            let left = d.saturating_duration_since(now);
+            let ms = left.as_micros().div_ceil(1000);
+            ms.min(60_000) as libc::c_int
+        }
+    }
 }
 
 fn install_signals() {
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-int buffer; flags make both ends non-blocking + CLOEXEC.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0 {
+        SIG_PIPE_R.store(fds[0], Ordering::SeqCst);
+        SIG_PIPE_W.store(fds[1], Ordering::SeqCst);
+    }
     unsafe {
         libc::signal(
             libc::SIGTERM,
@@ -836,7 +877,7 @@ fn bench_seq_100k() -> i32 {
         .cells
         .chunks(pane.grid.cols.max(1))
         .rev()
-        .map(|row| row.iter().map(|c| c.ch).collect::<String>().trim().to_string())
+        .map(|row| vt::cells_text(row).trim().to_string())
         .find(|s| !s.is_empty())
         .unwrap_or_default();
     println!(
@@ -930,8 +971,12 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
     let root = screen.root;
     let depth = screen.root_depth;
     let scale = detect_scale_strict(Some(&conn), screen_num);
-    let pkeys = PhysicalKeys::from_connection(&conn);
-    let keymap = MultiGroupKeymap::from_connection(&conn);
+    let mut pkeys = PhysicalKeys::from_connection(&conn);
+    // XKB-aware text input: without `XkbUseExtension` the server strips the active layout
+    // group from core key states, so a switched-to Ukrainian layout typed Latin letters.
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
+    let mut keymap = CoreKeymap::from_connection(&conn);
+    let mut level3_mask = xkb::level3_mask(&conn, &keymap);
     let mut clip = X11Clipboard::new(&conn);
     let enable_primary_paste = read_enable_primary_paste(Some(&conn), screen_num);
 
@@ -1153,6 +1198,12 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
     let mut cursor_blink_on = true;
     let mut last_blink_toggle = Instant::now();
     let mut last_theme_poll = Instant::now();
+    // Idle CPU: the caret only blinks while the window has focus and for
+    // `BLINK_IDLE_STOP` after the last key, then it stays solid and the loop sleeps.
+    let mut win_focused = false;
+    let mut last_input = Instant::now();
+    // Theme / font changes arrive through inotify; a slow stat() poll is only the fallback.
+    let mut theme_watcher = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
     let mut repaint_count: u64 = 0;
 
     let mut surface = ShmSurface::new(&conn);
@@ -1336,6 +1387,9 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
     let mut need_repaint = false;
 
     while !STOP.load(Ordering::SeqCst) && !tabs.is_empty() {
+        // 0. Reap shells of closed tabs/panes that have exited since (no zombies).
+        pty::reap_closed_shells();
+
         // 1. Read PTY output from all panes in all tabs (+ apply OSC 52 clipboard writes!)
         for (ti, t) in tabs.iter_mut().enumerate() {
             for p in &mut t.panes {
@@ -1407,8 +1461,12 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
             need_repaint = true;
         }
 
-        // 2. Live theme/font watcher (~4 Hz cheap stat() check)
-        if last_theme_poll.elapsed() >= Duration::from_millis(250) {
+        // 2. Live theme/font watcher: inotify (zero idle wakeups), stat() fallback every 2 s.
+        let theme_due = match theme_watcher.as_mut() {
+            Some(w) => !w.drain_changes().is_empty(),
+            None => last_theme_poll.elapsed() >= THEME_FALLBACK_POLL,
+        };
+        if theme_due {
             last_theme_poll = Instant::now();
             if theme_cache.refresh() {
                 apply_theme_refresh(
@@ -1439,10 +1497,15 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
             }
         }
 
-        // 3. Cursor blink timer (530ms)
-        if cfg.cursor_blink && last_blink_toggle.elapsed() >= Duration::from_millis(530) {
+        // 3. Cursor blink timer (530ms), only while focused and recently typed in.
+        let blinking = blink_active(cfg.cursor_blink, win_focused, last_input.elapsed());
+        if blinking && last_blink_toggle.elapsed() >= BLINK_PERIOD {
             last_blink_toggle = Instant::now();
             cursor_blink_on = !cursor_blink_on;
+            need_repaint = true;
+        } else if !blinking && !cursor_blink_on {
+            // Blink stopped (focus lost / idle / option off): park the caret visible.
+            cursor_blink_on = true;
             need_repaint = true;
         }
 
@@ -1483,13 +1546,7 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                     let ap = tabs[active_tab].active_pane();
                     let lines: Vec<String> = (0..ap.grid.rows)
                         .map(|r| {
-                            ap.grid
-                                .visible_row(r)
-                                .iter()
-                                .map(|c| c.ch)
-                                .collect::<String>()
-                                .trim_end()
-                                .to_string()
+                            vt::cells_text(ap.grid.visible_row(r)).trim_end().to_string()
                         })
                         .collect();
                     return Some(json!(lines).to_string());
@@ -1686,6 +1743,22 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                         need_repaint = true;
                     }
                 }
+                Event::MappingNotify(m) if m.request != Mapping::POINTER => {
+                    // Keyboard layout / keymap changed after start (setxkbmap, a newly
+                    // added layout, on-screen keyboards, synthetic input tools): reload
+                    // it, otherwise keys that were not mapped at launch are ignored.
+                    keymap = CoreKeymap::from_connection(&conn);
+                    level3_mask = xkb::level3_mask(&conn, &keymap);
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                }
+                // XKB-aware clients get XKB NewKeyboardNotify / MapNotify instead.
+                Event::Unknown(ref raw)
+                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
+                {
+                    keymap = CoreKeymap::from_connection(&conn);
+                    level3_mask = xkb::level3_mask(&conn, &keymap);
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                }
                 Event::ConfigureNotify(e) if e.window == win => {
                     let nw = (e.width as u32).max(MIN_WIN_W as u32);
                     let nh = (e.height as u32).max(MIN_WIN_H as u32);
@@ -1736,6 +1809,8 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                     }
                 }
                 Event::FocusIn(_) => {
+                    win_focused = true;
+                    last_input = Instant::now();
                     cursor_blink_on = true;
                     last_blink_toggle = Instant::now();
                     let ap = tabs[active_tab].active_pane();
@@ -1745,6 +1820,7 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                     need_repaint = true;
                 }
                 Event::FocusOut(_) => {
+                    win_focused = false;
                     if hovered_url.take().is_some() {
                         need_repaint = true;
                     }
@@ -3004,7 +3080,7 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                     let shift = e.state.contains(KeyButMask::SHIFT);
                     let alt = e.state.contains(KeyButMask::MOD1);
                     let g0 = pkeys.group0_keysym(e.detail);
-                    let ks = keymap.lookup(e.detail, e.state.bits());
+                    let ks = keymap.lookup_with_level3(e.detail, e.state.bits(), level3_mask);
 
                     // Update Ctrl hover URL & hand cursor immediately when Control is pressed!
                     if g0 == XK_CONTROL_L || g0 == XK_CONTROL_R {
@@ -3037,6 +3113,7 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
 
                     cursor_blink_on = true;
                     last_blink_toggle = Instant::now();
+                    last_input = Instant::now();
 
                     // Active modal keyboard handling (Esc cancels, Enter confirms/closes)
                     if !matches!(modal, TermModal::None) {
@@ -4010,9 +4087,48 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                 });
             }
         }
-        let timeout_ms = if cfg.cursor_blink { 100 } else { 250 };
+        if let Some(ref w) = theme_watcher {
+            pfds.push(libc::pollfd {
+                fd: w.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let sig_r = SIG_PIPE_R.load(Ordering::SeqCst);
+        if sig_r >= 0 {
+            pfds.push(libc::pollfd {
+                fd: sig_r,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        // Sleep exactly until the next timed job; with nothing pending, block until an event.
+        let now = Instant::now();
+        let mut deadlines: Vec<Instant> = Vec::with_capacity(5);
+        if blink_active(cfg.cursor_blink, win_focused, last_input.elapsed()) {
+            deadlines.push(last_blink_toggle + BLINK_PERIOD);
+            deadlines.push(last_input + BLINK_IDLE_STOP);
+        }
+        if theme_watcher.is_none() {
+            deadlines.push(last_theme_poll + THEME_FALLBACK_POLL);
+        }
+        if let Some(d) = geom_tracker.next_deadline() {
+            deadlines.push(d);
+        }
+        if pty::reap_closed_shells() > 0 {
+            deadlines.push(now + REAP_RETRY);
+        }
+        let timeout_ms = poll_timeout_ms(now, deadlines.into_iter().min());
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+        }
+        if sig_r >= 0 {
+            let mut sink = [0u8; 64];
+            // SAFETY: non-blocking read from our own pipe into a stack buffer.
+            while unsafe { libc::read(sig_r, sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
         }
     }
 
@@ -4298,4 +4414,29 @@ fn __nfua_orig_main() {
         }
     };
     std::process::exit(run_terminal(opts));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_idle_poll_timeout_blocks_without_deadlines() {
+        let now = Instant::now();
+        assert_eq!(poll_timeout_ms(now, None), -1);
+        assert_eq!(poll_timeout_ms(now, Some(now)), 0);
+        // Past deadlines never give a negative (= infinite) timeout.
+        assert_eq!(poll_timeout_ms(now + Duration::from_secs(1), Some(now)), 0);
+        assert_eq!(poll_timeout_ms(now, Some(now + Duration::from_micros(1))), 1);
+        assert_eq!(poll_timeout_ms(now, Some(now + Duration::from_millis(530))), 530);
+        assert_eq!(poll_timeout_ms(now, Some(now + Duration::from_secs(3600))), 60_000);
+    }
+
+    #[test]
+    fn test_blink_only_while_focused_and_recently_typed() {
+        assert!(blink_active(true, true, Duration::ZERO));
+        assert!(!blink_active(false, true, Duration::ZERO));
+        assert!(!blink_active(true, false, Duration::ZERO));
+        assert!(!blink_active(true, true, BLINK_IDLE_STOP));
+    }
 }

@@ -18,12 +18,25 @@ use nfua_common_rs::ipc;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Value};
 
+/// Fire-and-forget launches (other apps, terminals, `xdg-open`): the explorer is resident, so a
+/// dropped `Child` would stay a zombie until it exits. This goes through
+/// `paths::spawn_reaped`, which waits on a small thread and strips the applet env vars.
+pub(crate) trait SpawnReaped {
+    fn spawn_reaped(&mut self) -> io::Result<u32>;
+}
+
+impl SpawnReaped for Command {
+    fn spawn_reaped(&mut self) -> io::Result<u32> {
+        paths::spawn_reaped(self)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Directory Entry & Sorting
 // ---------------------------------------------------------------------------
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DirEntryItem {
     pub name: String,
     pub name_lower: String,
@@ -1202,6 +1215,16 @@ fn assign_letter(
     None
 }
 
+/// Host shown in a network drive's label (`Share (\\host) (X:)`): a DNS name loses its domain
+/// (`nas.lan` -> `nas`), but an IP address stays whole (`10.0.0.5`, not `10`), as does IPv6.
+pub fn share_host_display(host: &str) -> String {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.parse::<std::net::IpAddr>().is_ok() {
+        return bare.to_string();
+    }
+    host.split('.').next().filter(|h| !h.is_empty()).unwrap_or(host).to_string()
+}
+
 /// Parsed network share entry from `/etc/fstab` + `/proc/self/mounts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetShareSpec {
@@ -1279,11 +1302,7 @@ pub fn parse_network_shares(
             .or_else(|| lookup_map_ci(hosts, &host_raw))
             .map(String::as_str)
             .unwrap_or(&host_raw);
-        let host_disp = mapped_host
-            .split('.')
-            .next()
-            .unwrap_or(mapped_host)
-            .to_string();
+        let host_disp = share_host_display(mapped_host);
         out.push(NetShareSpec {
             key: src,
             mount_point: mp,
@@ -3853,7 +3872,7 @@ pub fn launch_disk_cleanup(mount: &Path) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_reaped()
         .is_ok()
 }
 
@@ -3870,7 +3889,7 @@ pub fn launch_disk_management(dev: Option<&str>) -> bool {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_reaped()
         .is_ok()
 }
 
@@ -3885,7 +3904,7 @@ pub fn launch_sharing(path: &Path) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_reaped()
         .is_ok()
 }
 
@@ -3900,7 +3919,7 @@ pub fn launch_share_give_access(path: &Path) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_reaped()
         .is_ok()
 }
 
@@ -3911,7 +3930,7 @@ pub fn launch_settings_system() -> bool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_reaped()
             .is_ok()
         {
             return true;
@@ -3926,7 +3945,7 @@ pub fn launch_settings() -> bool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_reaped()
             .is_ok();
     }
     false
@@ -4025,7 +4044,7 @@ pub fn launch_wallpaper_setter(path: &Path) -> bool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_reaped()
             .is_ok();
     }
     false
@@ -4051,7 +4070,7 @@ pub fn launch_editor_for(path: &Path) -> bool {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn()
+                .spawn_reaped()
                 .is_ok()
             {
                 return true;
@@ -4063,7 +4082,7 @@ pub fn launch_editor_for(path: &Path) -> bool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_reaped()
             .is_ok()
         {
             return true;
@@ -4074,7 +4093,7 @@ pub fn launch_editor_for(path: &Path) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_reaped()
         .is_ok()
 }
 
@@ -4265,7 +4284,7 @@ pub fn launch_command_with_path(cmd: &str, path: &Path) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_reaped()
         .is_ok()
 }
 
@@ -4753,7 +4772,7 @@ pub fn launch_write_to_usb(path: &Path) -> bool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_reaped()
             .is_ok()
         {
             return true;
@@ -4764,7 +4783,7 @@ pub fn launch_write_to_usb(path: &Path) -> bool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_reaped()
             .is_ok();
     }
     false
@@ -4779,7 +4798,7 @@ pub fn launch_disk_format(dev: &str) -> bool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_reaped()
             .is_ok();
     }
     false
@@ -4795,7 +4814,7 @@ pub fn launch_disk_wipe(dev: &str) -> bool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_reaped()
             .is_ok();
     }
     false
@@ -5586,6 +5605,7 @@ pub fn clean_installer_search_query(filename: &str) -> String {
 
 /// Normalize a cleaned search query into an App Installer `--entry` lookup slug
 /// (e.g. `"OBS Studio"` -> `"obs-studio"`, `"Discord"` -> `"discord"`).
+#[allow(dead_code)]
 pub fn installer_entry_slug(query: &str) -> String {
     query
         .trim()
@@ -6058,7 +6078,7 @@ pub fn play_media_playlist(paths: &[PathBuf]) -> Result<usize, String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_reaped()
         .map_err(|e| format!("Could not launch {}: {e}", player.display()))?;
     Ok(files.len())
 }
@@ -6878,5 +6898,16 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_share_host_display_keeps_ip_addresses_whole() {
+        assert_eq!(share_host_display("10.0.0.5"), "10.0.0.5");
+        assert_eq!(share_host_display("fe80::1"), "fe80::1");
+        assert_eq!(share_host_display("[fd00::2]"), "fd00::2");
+        assert_eq!(share_host_display("nas.lan"), "nas");
+        assert_eq!(share_host_display("nas"), "nas");
+        assert_eq!(share_host_display(".hidden"), ".hidden");
+        assert_eq!(share_host_display(""), "");
     }
 }

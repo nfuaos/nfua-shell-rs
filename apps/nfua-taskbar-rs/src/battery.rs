@@ -601,7 +601,7 @@ pub fn draw_battery_glyph(
         ];
         draw_halod_rects(surf, x0, y0, scale, bolt, bolt_col, halo);
     } else if is_plugged_idle || (is_full && info.plugged) {
-        // Crisp Windows-style two-prong AC power plug on the left edge (NO lightning bolt!):
+        // Crisp classic two-prong AC power plug on the left edge (NO lightning bolt!):
         // unmistakably distinguishes "plugged in / holding (not charging)" and "full on AC"
         // from actively charging!
         let plug_col: Rgb = if is_plugged_idle {

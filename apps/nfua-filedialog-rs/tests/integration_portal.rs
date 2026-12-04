@@ -374,6 +374,7 @@ fn test_filedialog_ipc_status_get_set_keys_quit_and_idle_exit() {
         let out = Command::new(&bin)
             .arg("--status")
             .env("XDG_RUNTIME_DIR", &tmp)
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
             .env("XDG_CONFIG_HOME", &cfg_home)
             .env("HOME", &tmp)
             .output()
@@ -396,10 +397,25 @@ fn test_filedialog_ipc_status_get_set_keys_quit_and_idle_exit() {
     }
     assert!(status_ok, "--status reported running daemon via live IPC");
 
+    // Bus scoping: a CLI on a different session bus must not see (or be locked out by) this
+    // private-bus daemon.
+    let other_out = Command::new(&bin)
+        .arg("--status")
+        .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/other-bus.sock", tmp.display()))
+        .env("XDG_RUNTIME_DIR", &tmp)
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .env("HOME", &tmp)
+        .output()
+        .unwrap();
+    let other_txt = String::from_utf8_lossy(&other_out.stdout);
+    let other_val: serde_json::Value = serde_json::from_str(other_txt.trim()).unwrap_or_default();
+    assert_ne!(other_val["running"], serde_json::json!(true), "other bus status={other_txt}");
+
     // --set view large && --get view
     let set_out = Command::new(&bin)
         .args(["--set", "view", "large"])
         .env("XDG_RUNTIME_DIR", &tmp)
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
         .env("XDG_CONFIG_HOME", &cfg_home)
         .env("HOME", &tmp)
         .output()
@@ -409,6 +425,7 @@ fn test_filedialog_ipc_status_get_set_keys_quit_and_idle_exit() {
     let get_out = Command::new(&bin)
         .args(["--get", "view"])
         .env("XDG_RUNTIME_DIR", &tmp)
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
         .env("XDG_CONFIG_HOME", &cfg_home)
         .env("HOME", &tmp)
         .output()
@@ -422,6 +439,7 @@ fn test_filedialog_ipc_status_get_set_keys_quit_and_idle_exit() {
     let keys_out = Command::new(&bin)
         .args(["--keys", "--json"])
         .env("XDG_RUNTIME_DIR", &tmp)
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
         .env("XDG_CONFIG_HOME", &cfg_home)
         .env("HOME", &tmp)
         .output()
@@ -435,6 +453,7 @@ fn test_filedialog_ipc_status_get_set_keys_quit_and_idle_exit() {
     let quit_out = Command::new(&bin)
         .arg("--quit")
         .env("XDG_RUNTIME_DIR", &tmp)
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
         .env("XDG_CONFIG_HOME", &cfg_home)
         .env("HOME", &tmp)
         .output()

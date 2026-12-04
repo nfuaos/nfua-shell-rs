@@ -271,6 +271,55 @@ pub struct ServiceItem {
     pub startup_type: String,
 }
 
+/// Canonical App History key, so one program never shows up as two rows: the live group key
+/// (`app:SampleGame.exe`, `SampleGame.exe@1000`, `u1000:app:…`), older on-disk keys and path / Wine
+/// spellings (`/games/SampleGame.exe`, `Z:\\Games\\SampleGame.exe`) all collapse to the lower-cased
+/// program name (`samplegame.exe`). Service hosts keep their `svc:` namespace.
+pub fn app_history_key(raw: &str) -> String {
+    let mut k = raw.trim();
+    // Per-user prefix `u<uid>:` (Users tab groups)
+    if let Some(rest) = k.strip_prefix('u') {
+        if let Some((uid, tail)) = rest.split_once(':') {
+            if !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) {
+                k = tail;
+            }
+        }
+    }
+    if let Some(unit) = k.strip_prefix("svc:") {
+        return format!("svc:{}", unit.trim().to_lowercase());
+    }
+    k = k.strip_prefix("app:").unwrap_or(k);
+    // Other-user suffix `name@<uid>`
+    if let Some((name, uid)) = k.rsplit_once('@') {
+        if !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) {
+            k = name;
+        }
+    }
+    let base = k.rsplit(['/', '\\']).next().unwrap_or(k).trim();
+    let base = if base.is_empty() { k.trim() } else { base };
+    base.to_lowercase()
+}
+
+/// Merge one App History record into `map` under its canonical key (max of the totals,
+/// newest `last_seen`, first non-empty icon).
+pub fn merge_app_history_entry(map: &mut HashMap<String, AppHistEntry>, raw_key: &str, rec: AppHistEntry) {
+    let entry = map.entry(app_history_key(raw_key)).or_insert_with(|| AppHistEntry {
+        name: rec.name.clone(),
+        icon: String::new(),
+        cpu_secs: 0.0,
+        net_bytes: 0.0,
+        gpu_secs: 0.0,
+        last_seen: 0,
+    });
+    entry.cpu_secs = entry.cpu_secs.max(rec.cpu_secs);
+    entry.net_bytes = entry.net_bytes.max(rec.net_bytes);
+    entry.gpu_secs = entry.gpu_secs.max(rec.gpu_secs);
+    entry.last_seen = entry.last_seen.max(rec.last_seen);
+    if entry.icon.is_empty() && !rec.icon.is_empty() {
+        entry.icon = rec.icon;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppHistEntry {
     pub name: String,
@@ -1592,6 +1641,11 @@ impl Telemetry {
     }
 
     /// Collect any completed async `systemctl` / `loginctl` background probe results (non-blocking!).
+    /// A background worker is running and its result is polled, not signalled.
+    pub fn async_in_flight(&self) -> bool {
+        self.services_in_flight || self.sessions_in_flight
+    }
+
     pub fn poll_async_results(&mut self) -> bool {
         let mut changed = false;
         if let Ok(mut guard) = self.services_pending.try_lock() {
@@ -1626,7 +1680,7 @@ impl Telemetry {
         self.sessions_at = Some(Instant::now());
         self.sessions_in_flight = true;
         let slot = Arc::clone(&self.sessions_pending);
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("nfua-taskmgr-sess".into())
             .spawn(move || {
                 let mut found: Vec<(u32, String, String)> = Vec::new();
@@ -1666,6 +1720,10 @@ impl Telemetry {
                     *g = Some(found);
                 }
             });
+        if spawned.is_err() {
+            // No worker: never leave the flag stuck (it would block every later refresh).
+            self.sessions_in_flight = false;
+        }
     }
 
     pub fn ensure_desktop_loaded(&mut self) {
@@ -1711,21 +1769,18 @@ impl Telemetry {
                 if cpu < 0.5 && net < 1024.0 && gpu < 0.5 {
                     continue;
                 }
-                let entry = self.app_history.entry(key.to_string()).or_insert_with(|| AppHistEntry {
-                    name: name.to_string(),
-                    icon: icon.clone(),
-                    cpu_secs: 0.0,
-                    net_bytes: 0.0,
-                    gpu_secs: 0.0,
-                    last_seen: 0,
-                });
-                entry.cpu_secs = entry.cpu_secs.max(cpu);
-                entry.net_bytes = entry.net_bytes.max(net);
-                entry.gpu_secs = entry.gpu_secs.max(gpu);
-                entry.last_seen = entry.last_seen.max(seen);
-                if entry.icon.is_empty() && !icon.is_empty() {
-                    entry.icon = icon;
-                }
+                merge_app_history_entry(
+                    &mut self.app_history,
+                    key,
+                    AppHistEntry {
+                        name: name.to_string(),
+                        icon,
+                        cpu_secs: cpu,
+                        net_bytes: net,
+                        gpu_secs: gpu,
+                        last_seen: seen,
+                    },
+                );
             }
         }
     }
@@ -1733,11 +1788,11 @@ impl Telemetry {
     pub fn clear_app_history(&mut self) {
         self.app_history.clear();
         self.app_history_since = "just now".into();
-        if std::env::var("NFUA_TASKMGR_AUTOMATION").is_err() {
-            let path = nfua_common_rs::paths::xdg_base(nfua_common_rs::paths::XdgKind::Data)
-                .join("nfua")
-                .join("taskmgr")
-                .join("apphistory.json");
+        let path = nfua_common_rs::paths::xdg_base(nfua_common_rs::paths::XdgKind::Data)
+            .join("nfua")
+            .join("taskmgr")
+            .join("apphistory.json");
+        if std::env::var("NFUA_TASKMGR_AUTOMATION").is_err() && !user_write_blocked(&path) {
             let empty = serde_json::json!({"since": "", "apps": []});
             let _ = fs::write(path, empty.to_string());
         }
@@ -2464,7 +2519,7 @@ impl Telemetry {
                 .unwrap_or(0);
             for g in gmap.values() {
                 if g.cpu_pct > 0.05 || g.gpu_pct > 0.5 {
-                    let ah = self.app_history.entry(g.key.clone()).or_insert_with(|| AppHistEntry {
+                    let ah = self.app_history.entry(app_history_key(&g.key)).or_insert_with(|| AppHistEntry {
                         name: g.display_name.clone(),
                         icon: g.icon_key.clone(),
                         cpu_secs: 0.0,
@@ -2555,10 +2610,13 @@ impl Telemetry {
     }
 
     pub fn toggle_startup(&mut self, idx: usize) {
-        let Some(item) = self.startup.get_mut(idx) else { return };
-        item.enabled = !item.enabled;
         // Write clean user override in ~/.config/autostart/ (never touches /etc/xdg/autostart!)
         let user_dir = nfua_common_rs::paths::xdg_base(nfua_common_rs::paths::XdgKind::Config).join("autostart");
+        if user_write_blocked(&user_dir) {
+            return;
+        }
+        let Some(item) = self.startup.get_mut(idx) else { return };
+        item.enabled = !item.enabled;
         let _ = fs::create_dir_all(&user_dir);
         let dst = if item.is_user {
             item.path.clone()
@@ -2594,7 +2652,7 @@ impl Telemetry {
         }
         self.services_in_flight = true;
         let slot = Arc::clone(&self.services_pending);
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("nfua-taskmgr-svcs".into())
             .spawn(move || {
                 let mut startup_map: HashMap<String, String> = HashMap::new();
@@ -2669,11 +2727,14 @@ impl Telemetry {
                         });
                     }
                 }
-                list.sort_by(|a, b| a.name.cmp(&b.name));
+                list.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()).then_with(|| a.name.cmp(&b.name)));
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(list);
                 }
             });
+        if spawned.is_err() {
+            self.services_in_flight = false;
+        }
     }
 
     pub fn total_disk_pct(&self) -> u32 {
@@ -2950,8 +3011,52 @@ fn load_cached_dmi_memory() -> (String, String, String) {
     (String::new(), String::new(), String::new())
 }
 
+/// Home folder of the signed-in account from the password database (not `$HOME`,
+/// which a test harness points at a private folder).
+fn passwd_home() -> Option<PathBuf> {
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0 as libc::c_char; 4096];
+    let rc = unsafe { libc::getpwuid_r(libc::getuid(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) };
+    if rc != 0 || out.is_null() || pw.pw_dir.is_null() {
+        return None;
+    }
+    let dir = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) };
+    use std::os::unix::ffi::OsStrExt;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+}
+
+/// Pure rule behind [`user_write_blocked`]: an automation / Claude session may
+/// write user files only outside the real home (a private test HOME).
+pub(crate) fn user_write_blocked_for(target: &Path, automation: bool, real_home: Option<&Path>) -> bool {
+    if !automation {
+        return false;
+    }
+    match real_home {
+        Some(h) if !h.as_os_str().is_empty() && h != Path::new("/") => target.starts_with(h),
+        // Unknown home: stay on the safe side.
+        _ => true,
+    }
+}
+
+/// Startup toggles and Clear history change the user's real autostart / data
+/// files. From a Claude / automation session they only run against a private
+/// test HOME, never the signed-in user's own files.
+pub(crate) fn user_write_blocked(target: &Path) -> bool {
+    user_write_blocked_for(target, crate::in_automation_session().is_some(), passwd_home().as_deref())
+}
+
 /// Exact C++ `compactMounts()` formatting (e.g., `C: (/, /boot/efi)`).
 pub fn compact_mounts(mounts: &[String], is_system: bool) -> String {
+    // A path mounted over itself shows up twice in /proc/self/mounts; the
+    // index math below needs distinct entries.
+    let mut uniq: Vec<String> = Vec::with_capacity(mounts.len());
+    for m in mounts {
+        if !uniq.contains(m) {
+            uniq.push(m.clone());
+        }
+    }
+    let mounts = uniq.as_slice();
     if mounts.is_empty() {
         return "Not mounted".into();
     }
@@ -2990,6 +3095,54 @@ pub fn compact_mounts(mounts: &[String], is_system: bool) -> String {
 }
 
 /// Exact C++ `U::fmtBytes(b, decimals)` formatting.
+/// Linux keeps only 15 bytes of a process name (`/proc/<pid>/comm`). When a
+/// name hits that limit, show the full executable name from the command
+/// line instead (`at-spi-bus-laun` -> `at-spi-bus-launcher`), as long as it
+/// really starts with the short name.
+pub fn full_process_name<'a>(comm: &'a str, cmdline: &'a str) -> &'a str {
+    const COMM_MAX: usize = 15;
+    if comm.len() < COMM_MAX {
+        return comm;
+    }
+    let argv0 = cmdline.split(' ').next().unwrap_or("");
+    let base = argv0.rsplit('/').next().unwrap_or("");
+    if base.len() > comm.len() && base.starts_with(comm) {
+        base
+    } else {
+        comm
+    }
+}
+
+/// Marker shown instead of a secret-looking environment value.
+pub const ENV_HIDDEN: &str = "(hidden)";
+
+/// `NAME=value` from `/proc/<pid>/environ`, with the value replaced by
+/// [`ENV_HIDDEN`] when the name looks like it holds a secret (token,
+/// password, key, cookie, credential, ...). Used for both the Properties
+/// Environment tab and its Copy button, so secrets never reach the screen
+/// or the clipboard.
+pub fn redact_env_entry(entry: &str) -> String {
+    let Some((name, value)) = entry.split_once('=') else {
+        return entry.to_string();
+    };
+    if value.is_empty() || !env_name_is_secret(name) {
+        return entry.to_string();
+    }
+    format!("{name}={ENV_HIDDEN}")
+}
+
+fn env_name_is_secret(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    const WORDS: [&str; 12] = [
+        "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "CREDENTIAL", "COOKIE", "PRIVATE",
+        "APIKEY", "API_KEY", "ACCESS_KEY", "AUTH",
+    ];
+    if WORDS.iter().any(|w| up.contains(w)) {
+        return !up.contains("AUTHOR") && !up.ends_with("_SOCK") && up != "XAUTHORITY";
+    }
+    ["_KEY", "_PASS", "_PWD"].iter().any(|suf| up.ends_with(suf)) && up != "OLDPWD"
+}
+
 pub fn fmt_bytes(b: f64, decimals: usize) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
@@ -3246,7 +3399,7 @@ pub fn read_process_details(pid: u32, procs: &[ProcEntry], logical_cpus: usize) 
         .unwrap_or_default()
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .map(|s| redact_env_entry(&String::from_utf8_lossy(s)))
         .collect();
     environ.sort();
     Some(ProcessDetails {
@@ -4054,3 +4207,56 @@ pub fn analyze_wait_chain(pid: u32, procs: &[ProcEntry]) -> WaitChainResult {
 }
 
 
+
+#[cfg(test)]
+mod app_history_tests {
+    use super::*;
+
+    fn rec(name: &str, cpu: f64, seen: u64) -> AppHistEntry {
+        AppHistEntry {
+            name: name.into(),
+            icon: String::new(),
+            cpu_secs: cpu,
+            net_bytes: 0.0,
+            gpu_secs: 0.0,
+            last_seen: seen,
+        }
+    }
+
+    #[test]
+    fn test_app_history_key_normalizes_case_path_and_prefixes() {
+        for raw in [
+            "app:SampleGame.exe",
+            "SampleGame.exe",
+            "samplegame.exe",
+            "SampleGame.exe@1000",
+            "u1000:app:SampleGame.exe",
+            "app:/home/user/Games/SampleGame/SampleGame.exe",
+            "Z:\\Games\\SampleGame\\SampleGame.exe",
+            "  app:SAMPLEGAME.EXE  ",
+        ] {
+            assert_eq!(app_history_key(raw), "samplegame.exe", "{raw}");
+        }
+        assert_eq!(app_history_key("svc:NetworkManager"), "svc:networkmanager");
+        assert_eq!(app_history_key("app:WebBrowser"), "webbrowser");
+        // `@` that is not a uid suffix and a `u…:` that is not a uid prefix are kept
+        assert_eq!(app_history_key("app:user@host"), "user@host");
+        assert_eq!(app_history_key("updater:x"), "updater:x");
+        assert_ne!(app_history_key("app:WebBrowser"), app_history_key("app:MailClient"));
+    }
+
+    #[test]
+    fn test_app_history_dedupes_same_app_into_one_row() {
+        let mut map = HashMap::new();
+        merge_app_history_entry(&mut map, "app:SampleGame.exe", rec("SampleGame.exe", 10.0, 100));
+        merge_app_history_entry(&mut map, "SampleGame.exe", rec("SampleGame.exe", 25.0, 50));
+        merge_app_history_entry(&mut map, "Z:\\Games\\SampleGame.exe", AppHistEntry { icon: "game".into(), ..rec("SampleGame.exe", 1.0, 300) });
+        merge_app_history_entry(&mut map, "app:WebBrowser", rec("WebBrowser", 3.0, 10));
+        assert_eq!(map.len(), 2, "SampleGame.exe must collapse into a single App History row");
+        let e = &map["samplegame.exe"];
+        assert_eq!(e.cpu_secs, 25.0);
+        assert_eq!(e.last_seen, 300);
+        assert_eq!(e.icon, "game");
+        assert_eq!(e.name, "SampleGame.exe");
+    }
+}

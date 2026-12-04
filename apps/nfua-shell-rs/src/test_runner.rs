@@ -23,7 +23,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -32,6 +32,77 @@ pub const HEAVY_MAX: usize = 6;
 pub const LIGHT_MAX: usize = 8;
 pub const WAIT_DEFAULT: u64 = 90;
 pub const SLOT_RETRY: u64 = 15;
+
+/// Set by SIGINT / SIGTERM / SIGHUP during `--test`: running suites (each in its
+/// own session, so a terminal Ctrl-C never reaches them) are stopped by process
+/// group, no new suite starts, and the run ends with exit code 130 so the
+/// temp-dir / ticket cleanup still happens.  A second signal exits at once.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_stop_signal(_sig: libc::c_int) {
+    if INTERRUPTED.swap(true, Ordering::SeqCst) {
+        // SAFETY: _exit is async-signal-safe.
+        unsafe { libc::_exit(130) };
+    }
+}
+
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
+fn install_stop_handlers() {
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: a zeroed sigaction with a plain handler that only touches an atomic.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_stop_signal as extern "C" fn(libc::c_int) as usize;
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Sleep up to `d` in short steps; `false` as soon as a stop signal came.
+fn pause(d: Duration) -> bool {
+    let end = Instant::now() + d;
+    loop {
+        if interrupted() {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= end {
+            return true;
+        }
+        std::thread::sleep((end - now).min(Duration::from_millis(100)));
+    }
+}
+
+/// SIGTERM the suite's process group, give it up to 2 s, then SIGKILL what is
+/// left of the group and reap the suite's own process.
+fn stop_group(child: &mut std::process::Child, pgid: i32) {
+    if pgid <= 1 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    }
+    // SAFETY: pgid is the suite's own session / group (setsid in pre_exec).
+    unsafe {
+        libc::killpg(pgid, libc::SIGTERM);
+    }
+    let end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < end {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Grandchildren (Xvfb, apps under test) may outlive the shell: kill the group.
+    unsafe {
+        libc::killpg(pgid, libc::SIGKILL);
+    }
+    let _ = child.wait();
+}
 pub const SLOT_WAIT_LIMIT: u64 = 3 * 3600;
 pub const WAIT_SAY_EVERY: u64 = 300;
 pub const TICKET_FRESH: f64 = 120.0;
@@ -1888,12 +1959,23 @@ pub fn static_gate_problems(
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if let Ok(mut child) = cmd.spawn() {
-            if let Some(mut stdin) = child.stdin.take() {
-                for (_, _, p) in &py_files {
-                    let _ = writeln!(stdin, "{}", p.display());
-                }
+            // Feed the paths from a thread: with many syntax errors python fills
+            // its stdout pipe while we would still be writing stdin (deadlock).
+            let feeder = child.stdin.take().map(|mut stdin| {
+                let paths: Vec<PathBuf> = py_files.iter().map(|(_, _, p)| p.clone()).collect();
+                std::thread::spawn(move || {
+                    for p in &paths {
+                        if writeln!(stdin, "{}", p.display()).is_err() {
+                            break;
+                        }
+                    }
+                })
+            });
+            let waited = child.wait_with_output();
+            if let Some(f) = feeder {
+                let _ = f.join();
             }
-            if let Ok(out) = child.wait_with_output() {
+            if let Ok(out) = waited {
                 let txt = String::from_utf8_lossy(&out.stdout);
                 for line in txt.lines() {
                     if let Some((path_s, err)) = line.split_once('\t') {
@@ -2042,25 +2124,27 @@ pub fn run_suite(
     let child_pgid = child.id() as i32;
     let deadline = t0 + Duration::from_secs(t.timeout);
     let mut timed_out = false;
+    let mut stopped = false;
     let rc = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st.code(),
             Ok(None) => {
+                if interrupted() {
+                    stopped = true;
+                    stop_group(&mut child, child_pgid);
+                    break None;
+                }
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    unsafe {
-                        libc::killpg(child_pgid, libc::SIGTERM);
-                    }
-                    std::thread::sleep(Duration::from_secs(2));
-                    unsafe {
-                        libc::killpg(child_pgid, libc::SIGKILL);
-                    }
-                    let _ = child.wait();
+                    stop_group(&mut child, child_pgid);
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Err(_) => break None,
+            Err(_) => {
+                stop_group(&mut child, child_pgid);
+                break None;
+            }
         }
     };
 
@@ -2080,13 +2164,16 @@ pub fn run_suite(
     } else {
         Vec::new()
     };
-    let broken = output_problems(
+    let mut broken = output_problems(
         &text,
         rc,
         timed_out,
         t.summary.as_deref() != Some("pass-lines"),
     );
-    let ok = !timed_out && rc == Some(0) && failed == 0 && broken.is_empty();
+    if stopped {
+        broken.insert(0, "stopped: nfua-shell got a stop signal (Ctrl-C / SIGTERM)".into());
+    }
+    let ok = !stopped && !timed_out && rc == Some(0) && failed == 0 && broken.is_empty();
     let failing = if ok { Vec::new() } else { failing_lines(&text) };
     SuiteResult {
         app: app.id.clone(),
@@ -2149,6 +2236,9 @@ pub fn execute_suites_concurrent(
             scope.spawn(|| {
                 loop {
                     // Pick the first pending suite that can immediately claim a slot.
+                    if interrupted() {
+                        break;
+                    }
                     let claimed: Option<(usize, &AppSpec, &TestSpec, ClaimedSlot)> = {
                         let mut q = pending.lock().unwrap();
                         if q.is_empty() {
@@ -2238,11 +2328,11 @@ pub fn execute_suites_concurrent(
 
                     let Some((orig_idx, a, t, slot_guard)) = claimed else {
                         // Sleep briefly when sibling workers in this process are active, else standard retry
-                        if active_workers.load(Ordering::Acquire) > 0 {
-                            std::thread::sleep(Duration::from_millis(120));
+                        let _ = if active_workers.load(Ordering::Acquire) > 0 {
+                            pause(Duration::from_millis(120))
                         } else {
-                            std::thread::sleep(Duration::from_secs(SLOT_RETRY));
-                        }
+                            pause(Duration::from_secs(SLOT_RETRY))
+                        };
                         continue;
                     };
 
@@ -2541,6 +2631,7 @@ pub fn cmd_test(ctx: &ShellContext, args: &TestArgs) -> Result<i32, String> {
         }
     }
 
+    install_stop_handlers();
     let mut first_slot: Option<ClaimedSlot> = None;
     if let Some(&(a0, t0)) = todo.first() {
         let keys0 = conflict_keys(a0, Some(t0));
@@ -2604,7 +2695,10 @@ pub fn cmd_test(ctx: &ShellContext, args: &TestArgs) -> Result<i32, String> {
                         );
                         last_said = Some(Instant::now());
                     }
-                    std::thread::sleep(Duration::from_secs(SLOT_RETRY));
+                    if !pause(Duration::from_secs(SLOT_RETRY)) {
+                        drop_tickets(ctx, std::process::id() as i32);
+                        return Err(format!("{}: stopped while waiting in line", what0));
+                    }
                 }
             }
         }
@@ -2705,6 +2799,9 @@ pub fn cmd_test(ctx: &ShellContext, args: &TestArgs) -> Result<i32, String> {
         let skip_dirs = vec![ctx.here.join("tools/test-sudo")];
 
         for (v_idx, var) in variants.iter().enumerate() {
+            if interrupted() {
+                break;
+            }
             let prepared = prepare_profile(var, &prof_base, &caller_path, &skip_dirs)?;
             let var_log_dir = log_dir.join(&var.label);
             let _ = fs::create_dir_all(&var_log_dir);
@@ -2798,6 +2895,13 @@ pub fn cmd_test(ctx: &ShellContext, args: &TestArgs) -> Result<i32, String> {
             orphans.join("; ")
         }
     );
+    if interrupted() {
+        println!(
+            "\nSTOPPED by a signal: {} suite(s) finished or were stopped; the rest did not run",
+            res_vec.len()
+        );
+        return Ok(130);
+    }
     let brand_rows = if !res_vec.is_empty() {
         run_brand_step(ctx, &chosen, &sources)
     } else {
@@ -3094,6 +3198,60 @@ mod tests {
             elapsed
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A stopped or timed-out suite takes its whole process group with it:
+    /// background grandchildren (Xvfb, apps under test) do not outlive it.
+    #[test]
+    fn test_stop_group_kills_the_suite_and_its_background_children() {
+        let base = std::env::temp_dir().join(format!("nfua-shell-stopgrp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let pidf = base.join("bg.pid");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("sleep 30 & echo $! > '{}'; exec sleep 30", pidf.display())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let pgid = child.id() as i32;
+        let t0 = Instant::now();
+        let mut bg = 0i32;
+        while t0.elapsed() < Duration::from_secs(5) {
+            if let Some(p) = fs::read_to_string(&pidf).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
+                bg = p;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(bg > 1, "background pid not written");
+        assert!(pause(Duration::from_millis(30)));
+        stop_group(&mut child, pgid);
+        assert!(t0.elapsed() < Duration::from_secs(6));
+        let mut gone = false;
+        for _ in 0..50 {
+            // The background sleep is reparented to a subreaper / init: gone or a zombie.
+            let st = fs::read_to_string(format!("/proc/{bg}/stat")).unwrap_or_default();
+            let state = st.rsplit(')').next().unwrap_or("").split_whitespace().next().unwrap_or("");
+            if st.is_empty() || state == "Z" {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !gone {
+            unsafe {
+                libc::kill(bg, libc::SIGKILL);
+            }
+        }
+        assert!(gone, "background child {bg} survived stop_group");
         let _ = fs::remove_dir_all(&base);
     }
 }

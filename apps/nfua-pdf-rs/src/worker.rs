@@ -33,7 +33,7 @@ pub enum UiEvent {
     },
     SearchDone {
         serial: u64,
-        result: Result<Vec<u32>, String>,
+        result: Result<Vec<pdf::Match>, String>,
     },
     FilePicked(Result<Option<PathBuf>, String>),
     PrintDone(String),
@@ -311,7 +311,9 @@ fn run_tool(tool: &str, args: &[&str], path: &Path, tail: &[&str]) -> Result<Str
 /// Read page count, title and page 1's size, then (second, slower call) the size of every page.
 pub fn load_document(path: PathBuf, doc: u64, notifier: Notifier) {
     spawn_thread("pdf-info", move || {
-        let result = if path.is_file() {
+        let result = if path.is_dir() {
+            Err("This is a folder, not a PDF file".to_string())
+        } else if path.is_file() {
             run_tool("pdfinfo", &["-enc", "UTF-8"], &path, &[]).and_then(|out| {
                 pdf::parse_pdfinfo(&out).ok_or_else(|| "This PDF has no readable pages".to_string())
             })
@@ -336,7 +338,7 @@ pub fn load_document(path: PathBuf, doc: u64, notifier: Notifier) {
 // Search
 // ---------------------------------------------------------------------------
 
-type PageText = Arc<Vec<String>>;
+type PageText = Arc<Vec<pdf::PageWords>>;
 
 /// Text search over one document. The text is extracted once, on the first query.
 pub struct Searcher {
@@ -391,7 +393,7 @@ impl Searcher {
             if outdated() {
                 return;
             }
-            let hits = pdf::search_folded(&pages, &query);
+            let hits = pdf::search_words(&pages, &query);
             notifier.send(UiEvent::SearchDone {
                 serial,
                 result: Ok(hits),
@@ -401,10 +403,41 @@ impl Searcher {
     }
 }
 
-fn extract_text(path: &Path) -> Result<Vec<String>, String> {
-    let out = run_tool("pdftotext", &["-q", "-enc", "UTF-8"], path, &["-"])?;
-    // Every page ends with a form feed.
-    Ok(out.split('\u{c}').map(pdf::fold_text).collect())
+/// Words and their boxes for every page, measured on the same crop box the pages are drawn with.
+/// Huge documents are searched only as far as this much `-bbox` output (about 10x the text):
+/// memory stays bounded and the cut-off dump still parses.
+const MAX_TEXT_BYTES: u64 = 256 * 1024 * 1024;
+
+fn extract_text(path: &Path) -> Result<Vec<pdf::PageWords>, String> {
+    let mut child = Command::new("pdftotext")
+        .args(["-q", "-bbox", "-cropbox", "-enc", "UTF-8"])
+        .arg(path)
+        .arg("-")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| tool_error("pdftotext", &e))?;
+    let out = read_capped(child.stdout.take(), MAX_TEXT_BYTES);
+    let truncated = out.len() as u64 >= MAX_TEXT_BYTES;
+    if truncated {
+        let _ = child.kill();
+    }
+    // Always reaped, also after a kill.
+    let ok = child.wait().is_ok_and(|s| s.success());
+    if !ok && !truncated {
+        return Err("The text of this file could not be read".to_string());
+    }
+    Ok(pdf::parse_bbox_pages(&String::from_utf8_lossy(&out)))
+}
+
+/// Read at most `limit` bytes. The pipe is closed on return, so a writer still running stops.
+fn read_capped(src: Option<impl Read>, limit: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(src) = src {
+        let _ = src.take(limit).read_to_end(&mut out);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -437,12 +470,29 @@ fn run_file_dialog(start_dir: Option<&Path>) -> Result<Option<PathBuf>, String> 
         }
     }
     let mut cmd = Command::new("zenity");
-    cmd.args([
+    cmd.args(zenity_args(start_dir));
+    dialog_choice(&mut cmd).ok_or_else(|| "No file dialog is available".to_string())
+}
+
+/// Fallback dialog arguments. A folder given as `--filename` with a trailing slash makes the
+/// dialog start inside it, like the native dialog's `--dir`.
+pub fn zenity_args(start_dir: Option<&Path>) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
         "--file-selection",
         "--title=Open PDF",
         "--file-filter=PDF documents | *.pdf *.PDF",
-    ]);
-    dialog_choice(&mut cmd).ok_or_else(|| "No file dialog is available".to_string())
+    ]
+    .map(OsString::from)
+    .to_vec();
+    if let Some(dir) = start_dir.filter(|d| d.is_absolute()) {
+        let mut arg = OsString::from("--filename=");
+        arg.push(dir.as_os_str());
+        if !dir.as_os_str().as_encoded_bytes().ends_with(b"/") {
+            arg.push("/");
+        }
+        args.push(arg);
+    }
+    args
 }
 
 /// `None`: the dialog did not work. `Some(None)`: cancelled.
@@ -490,5 +540,28 @@ fn run_print(path: &Path) -> String {
     match paths::spawn_reaped(&mut cmd) {
         Ok(_) => "Sent to the default printer".to_string(),
         Err(e) => format!("Printing failed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_capped_read_stops_at_the_limit() {
+        assert_eq!(read_capped(Some(&b"abcdef"[..]), 4), b"abcd");
+        assert_eq!(read_capped(Some(&b"ab"[..]), 4), b"ab");
+        assert!(read_capped(None::<&[u8]>, 4).is_empty());
+        assert!(read_capped(Some(std::io::repeat(7)), 1 << 16).len() == 1 << 16, "endless pipe");
+    }
+
+    #[test]
+    fn test_fallback_dialog_starts_in_the_document_folder() {
+        let args = zenity_args(Some(Path::new("/tmp/some dir")));
+        assert_eq!(args.last().unwrap(), "--filename=/tmp/some dir/");
+        assert_eq!(zenity_args(Some(Path::new("/"))).last().unwrap(), "--filename=/");
+        let plain = zenity_args(None);
+        assert!(plain.iter().all(|a| !a.to_string_lossy().starts_with("--filename")));
+        assert_eq!(zenity_args(Some(Path::new("relative"))), plain, "only absolute folders");
     }
 }

@@ -409,6 +409,80 @@ fn test_journal_remaps_symbols_and_profile_validation() {
 }
 
 #[test]
+fn test_remap_injection_and_corrupt_inputs_are_refused() {
+    let _g = env_lock();
+    let tmp = TempDir::new("chaos");
+    env::set_var("XDG_CONFIG_HOME", tmp.path.join("config"));
+
+    // Plain XKB names pass; anything that could escape the `key <..> { [ .. ] };` line fails.
+    assert!(store::valid_remap("CAPS", "Menu"));
+    assert!(store::valid_remap("AC01", "XF86AudioMute"));
+    assert!(store::valid_remap("LWIN", "U0444"));
+    for (k, v) in [
+        ("CAPS", "Menu ] }; key <ESC> { [ a"),
+        ("CAPS> { [ a ] }; key <ESC", "Menu"),
+        ("CAPS", ""),
+        ("", "Menu"),
+        ("CAPS", "Menu\"x"),
+        ("CA PS", "Menu"),
+        ("CAPS", "Мену"),
+    ] {
+        assert!(!store::valid_remap(k, v), "{k:?} -> {v:?} must be refused");
+    }
+    let long = "A".repeat(65);
+    assert!(!store::valid_remap("CAPS", &long));
+
+    // symbols_text never emits a hostile entry, even if handed one directly.
+    let mut rem = BTreeMap::new();
+    rem.insert("CAPS".to_string(), "Menu ] }; key <ESC> { [ a".to_string());
+    rem.insert("SCLK".to_string(), "Delete".to_string());
+    let txt = store::symbols_text(&rem);
+    assert!(txt.contains("key <SCLK>"));
+    assert!(!txt.contains("<ESC>") && !txt.contains("<CAPS>"));
+
+    // Corrupt / truncated / hostile remaps.json -> empty or filtered, never a panic.
+    let rf = store::folder().join("remaps.json");
+    fs::create_dir_all(rf.parent().unwrap()).unwrap();
+    for body in ["", "{", "null", "[]", "{\"remaps\": 5}", "{\"remaps\": {\"CAPS\": 7}}"] {
+        fs::write(&rf, body).unwrap();
+        assert!(store::read_remaps().is_empty(), "body {body:?}");
+    }
+    fs::write(&rf, b"\xff\xfe\x00garbage").unwrap();
+    assert!(store::read_remaps().is_empty());
+    fs::write(&rf, r#"{"remaps": {"CAPS": "Menu ] };", "SCLK": "Delete"}}"#).unwrap();
+    let got = store::read_remaps();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got.get("SCLK").map(String::as_str), Some("Delete"));
+
+    // Profiles: hostile remap refused; corrupt / wrong-shape / missing files are errors.
+    let prof = tmp.path.join("evil.json");
+    fs::write(
+        &prof,
+        json!({
+            "format": 1,
+            "xfconf": {},
+            "xkb": {"remaps": {"CAPS": "Menu ] }; key <ESC> { [ a"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(apply::read_profile(&prof).unwrap_err().contains("invalid key remap"));
+    for body in ["", "{", "[]", "{\"format\": 2, \"xfconf\": {}}", "{\"format\": 1}",
+                 "{\"format\": 1, \"xfconf\": {\"/commands/custom/x\": 5}}"] {
+        fs::write(&prof, body).unwrap();
+        assert!(apply::read_profile(&prof).is_err(), "body {body:?}");
+    }
+    assert!(apply::read_profile(&tmp.path.join("missing.json")).is_err());
+
+    // Journal with garbage lines: bad lines skipped, ids keep counting.
+    let jp = journal::path();
+    fs::write(&jp, "not json\n{\"id\": 4, \"what\": \"x\", \"ops\": []}\n{trunc").unwrap();
+    assert_eq!(journal::entries().len(), 1);
+    let added = journal::add(serde_json::Map::new()).unwrap();
+    assert_eq!(added["id"], 5);
+}
+
+#[test]
 fn test_overlay_settings_and_layer_of() {
     let _g = env_lock();
     let tmp = TempDir::new("ov");

@@ -419,7 +419,9 @@ impl OsdDaemon {
 
         let area = tb
             .and_then(|g| g.workarea)
-            .unwrap_or_else(|| x11::workarea(&self.conn, self.root, mon_rect));
+            .unwrap_or_else(|| {
+                bar::monitor_workarea(x11::workarea(&self.conn, self.root, mon_rect), mon_rect)
+            });
 
         let mx = self.render_state.px(MARGIN_X);
         let my = self.render_state.px(MARGIN_Y);
@@ -520,12 +522,14 @@ impl OsdDaemon {
         } else {
             None
         };
-        let (pm, report) = render::render_panel_with_report(
+        let Some((pm, report)) = render::render_panel_with_report(
             &self.render_state,
             &snap,
             &mut self.text_renderer,
             bg_ref,
-        );
+        ) else {
+            return;
+        };
         self.render_report = report;
         let bgrx = render::pixmap_to_bgrx(&pm);
         let w = pm.width() as usize;
@@ -723,6 +727,7 @@ impl OsdDaemon {
                         self.render_state.player = next_player;
                         if width_changed {
                             self.backdrop_rgba = None;
+                            self.backdrop_px = None;
                             self.place_window();
                         }
                         self.paint_and_blit();
@@ -900,6 +905,7 @@ impl OsdDaemon {
                     "sub": t.sub,
                     "icon": t.icon,
                     "icon_loaded": self.render_report.icon_loaded,
+                    "icon_src_px": self.render_report.icon_src_px,
                     "slot": t.slot,
                     "slot_drawn": self.render_report.slot_drawn,
                     "ms": t.ms,
@@ -1036,6 +1042,9 @@ impl OsdDaemon {
 
     fn handle_x11_events(&mut self) {
         let mut need_repaint = false;
+        // Bar drags write the sink once per drained batch of motion events (not once per
+        // event): a fast drag queues dozens of MotionNotify and each write runs `wpctl`.
+        let mut drag_level: Option<i32> = None;
         while let Ok(Some(ev)) = self.conn.poll_for_event() {
             match ev {
                 Event::Expose(e) if e.window == self.window && e.count == 0 => {
@@ -1046,6 +1055,7 @@ impl OsdDaemon {
                     self.hide_at = None;
                     if self.fade_start.is_some() {
                         self.fade_start = None;
+                        self.fade_how.clear();
                         self.render_state.alpha = 1.0;
                         self.set_window_opacity(1.0);
                         need_repaint = true;
@@ -1065,7 +1075,7 @@ impl OsdDaemon {
                         let lvl = self.render_state.level_at_y(y);
                         self.render_state.level = lvl;
                         self.render_state.muted = self.render_state.muted && lvl == 0;
-                        let _ = audio::set_level(lvl);
+                        drag_level = Some(lvl);
                         need_repaint = true;
                     } else {
                         let h = self.render_state.hit_test(x, y);
@@ -1113,6 +1123,7 @@ impl OsdDaemon {
                         self.render_state.dragging = false;
                         let lvl = self.render_state.level_at_y(y);
                         self.render_state.level = lvl;
+                        drag_level = None;
                         let _ = audio::set_level(lvl);
                     } else if was != HitTarget::None && was == self.render_state.hit_test(x, y) {
                         match was {
@@ -1163,6 +1174,9 @@ impl OsdDaemon {
                 _ => {}
             }
         }
+        if let Some(lvl) = drag_level {
+            let _ = audio::set_level(lvl);
+        }
         if need_repaint {
             self.paint_and_blit();
         }
@@ -1185,10 +1199,25 @@ pub fn parse_show(text: &str) -> Option<(&str, i32, bool)> {
     }
 }
 
+/// Longest title / subtitle kept from a `TEXT` request (the panel shortens it anyway).
+const TEXT_MAX_CHARS: usize = 1024;
+
+/// Collapse newlines, tabs and other control characters into single spaces (the panel is one
+/// line per field) and cap the length, so a socket client can never stall the renderer.
+pub fn one_line(s: &str) -> String {
+    s.split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(TEXT_MAX_CHARS)
+        .collect()
+}
+
 pub fn parse_text(text: &str) -> Option<TextContent> {
     let val: Value = serde_json::from_str(text).ok()?;
     let obj = val.as_object()?;
-    let title = obj.get("title")?.as_str()?;
+    let title = one_line(obj.get("title")?.as_str()?);
     if title.is_empty() {
         return None;
     }
@@ -1202,19 +1231,16 @@ pub fn parse_text(text: &str) -> Option<TextContent> {
             Some(n)
         }
     };
-    let sub = obj
-        .get("sub")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let sub = one_line(obj.get("sub").and_then(Value::as_str).unwrap_or(""));
     let icon = obj
         .get("icon")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_string();
     let slot = icon.strip_prefix("slot:").map(String::from);
     Some(TextContent {
-        title: title.to_string(),
+        title,
         sub,
         icon,
         slot,
@@ -1408,5 +1434,54 @@ mod tests {
 
         assert!(parse_text(r#"{"title":"","ms":500}"#).is_none());
         assert!(parse_text(r#"{"title":"Hi","ms":50}"#).is_none());
+    }
+
+    #[test]
+    fn test_parse_show_rejects_malformed_lines() {
+        assert_eq!(parse_show(""), None);
+        assert_eq!(parse_show("volume"), None);
+        assert_eq!(parse_show("volume abc 0"), None);
+        assert_eq!(parse_show("volume 40"), None);
+        assert_eq!(parse_show("volume 40 1 extra"), None);
+        assert_eq!(parse_show("brightness -5"), Some(("brightness", 0, false)));
+        assert_eq!(parse_show("volume 99999999999 0"), None); // i32 overflow
+        assert_eq!(parse_show("volume 5000 0"), Some(("volume", 999, false)));
+        assert_eq!(parse_show("media -3 yes"), Some(("media", 0, false)));
+    }
+
+    #[test]
+    fn test_parse_text_rejects_malformed_and_normalises() {
+        for bad in [
+            "",
+            "{",
+            "null",
+            "[]",
+            "\"title\"",
+            r#"{"sub":"x"}"#,
+            r#"{"title":42}"#,
+            r#"{"title":"   \n\t "}"#,
+            r#"{"title":"Hi","ms":-1}"#,
+            r#"{"title":"Hi","ms":1.5}"#,
+            r#"{"title":"Hi","ms":"500"}"#,
+            r#"{"title":"Hi","ms":60001}"#,
+        ] {
+            assert!(parse_text(bad).is_none(), "accepted {bad:?}");
+        }
+        let t = parse_text(r#"{"title":"A\nB\tC\u0007D","sub":" x \r\n y ","icon":" vol ","ms":null}"#)
+            .unwrap();
+        assert_eq!(t.title, "A B C D");
+        assert_eq!(t.sub, "x y");
+        assert_eq!(t.icon, "vol");
+        assert_eq!(t.ms, None);
+        assert_eq!(t.slot, None);
+
+        // Oversized titles are capped, multi-byte text is cut on a char boundary.
+        let long = "Ї".repeat(100_000);
+        let t = parse_text(&serde_json::json!({ "title": long }).to_string()).unwrap();
+        assert_eq!(t.title.chars().count(), TEXT_MAX_CHARS);
+
+        // Non-string sub / icon fall back to empty instead of failing the request.
+        let t = parse_text(r#"{"title":"Hi","sub":7,"icon":false}"#).unwrap();
+        assert_eq!((t.sub.as_str(), t.icon.as_str()), ("", ""));
     }
 }

@@ -545,7 +545,11 @@ impl<'a> Executor<'a> {
     }
 
     fn do_url(&mut self, act: &Value) -> ActionResult {
-        let url = act.get("url").and_then(Value::as_str).unwrap_or("");
+        let url = act.get("url").and_then(Value::as_str).unwrap_or("").trim();
+        // Never hand xdg-open something it could read as an option (or nothing at all).
+        if url.is_empty() || url.starts_with('-') {
+            return ActionResult::Fail("Nothing to open".into());
+        }
         if !self.start(&["xdg-open".into(), url.into()], "browser") {
             return ActionResult::Fail(format!("Could not open {url}"));
         }
@@ -553,7 +557,11 @@ impl<'a> Executor<'a> {
     }
 
     fn do_folder(&mut self, act: &Value) -> ActionResult {
-        let path = act.get("path").and_then(Value::as_str).unwrap_or("");
+        let path = act.get("path").and_then(Value::as_str).unwrap_or("").trim();
+        // Never hand xdg-open something it could read as an option (or nothing at all).
+        if path.is_empty() || path.starts_with('-') {
+            return ActionResult::Fail("Nothing to open".into());
+        }
         if !self.start(&["xdg-open".into(), path.into()], "folder") {
             return ActionResult::Fail(format!("Could not open {path}"));
         }
@@ -1186,7 +1194,6 @@ impl<'a> Executor<'a> {
                 "english" | "american" | "us" | "usa" => "us",
                 "british" | "uk" => "gb",
                 "ukrainian" | "ua" => "ua",
-                "russian" | "ru" => "ru",
                 "german" | "de" => "de",
                 "polish" | "pl" => "pl",
                 "french" | "fr" => "fr",

@@ -719,7 +719,7 @@ pub fn name_problem(
     }
     let bad = name
         .chars()
-        .any(|c| BAD_NAME_CHARS.contains(c) || c == ',' || (c as u32) < 32);
+        .any(|c| BAD_NAME_CHARS.contains(c) || c == ',' || c.is_control());
     if bad {
         let spaced = "% < > * ? | / \\ + = ; : \" ,";
         return Some(format!(
@@ -749,7 +749,7 @@ pub fn name_problem(
 pub fn clean_name(folder_name: &str) -> String {
     let cleaned: String = folder_name
         .chars()
-        .filter(|&c| !BAD_NAME_CHARS.contains(c) && c != ',' && (c as u32) >= 32)
+        .filter(|&c| !BAD_NAME_CHARS.contains(c) && c != ',' && !c.is_control())
         .collect();
     let trimmed = cleaned.trim();
     let base = if trimmed.is_empty() { "Share" } else { trimmed };
@@ -1302,6 +1302,23 @@ pub fn log_change(what: &str) {
     }
 }
 
+/// The folder path as `net usershare add` gets it. A lossy conversion could point Samba at a
+/// different folder (one really named with U+FFFD), and a line break would end up inside the
+/// usershare file, so both are refused.
+pub fn share_path_arg(rp: &Path) -> Result<String, String> {
+    let Some(s) = rp.to_str() else {
+        return Err("This folder's path isn't valid text (UTF-8), so it can't be shared. \
+                    Rename the folder and try again."
+            .to_string());
+    };
+    if s.chars().any(char::is_control) {
+        return Err("This folder's path contains a line break or another control character, \
+                    so it can't be shared. Rename the folder and try again."
+            .to_string());
+    }
+    Ok(s.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn add_share(
     name: &str,
@@ -1343,11 +1360,11 @@ pub fn add_share(
     if guest_ok && conf.password_protected() {
         return Err("Password protected sharing is on: guests can't be let in.".to_string());
     }
-    if comment.contains('\n') || comment.chars().count() > 256 {
+    if comment.chars().any(char::is_control) || comment.chars().count() > 256 {
         return Err("The comment must be one line of at most 256 characters.".to_string());
     }
     let rp = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let rp_str = rp.to_string_lossy().into_owned();
+    let rp_str = share_path_arg(&rp)?;
     let acl_s = acl_text(acl);
     let guest_arg = format!("guest_ok={}", if guest_ok { "y" } else { "n" });
     run_net(&["add", name, &rp_str, comment, &acl_s, &guest_arg])?;

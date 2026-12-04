@@ -1,11 +1,11 @@
-//! Full X11 US + Ukrainian Cyrillic keyboard layout decoder.
+//! X11 US + Ukrainian Cyrillic keyboard layout decoder.
 //!
 //! Decodes X11 `KeyPress` events into printable Unicode characters across XKB groups
 //! (Group 0 = US Latin, Group 1 = Ukrainian Cyrillic) while keeping shortcuts
 //! layout-independent via group-0 physical keysyms.
 
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::ConnectionExt;
+use x11rb::protocol::xproto::{ConnectionExt, Mapping};
 use x11rb::rust_connection::RustConnection;
 
 pub const XK_BACKSPACE: u32 = 0xff08;
@@ -56,6 +56,25 @@ impl MultiGroupKeymap {
     /// Physical group-0 unshifted keysym (layout-independent shortcut matching).
     pub fn group0_keysym(&self, detail: u8) -> u32 {
         self.sym_at(detail, 0)
+    }
+
+    /// Layout-independent shortcut keysym: the group-0 keysym, unless group 0 is a non-Latin
+    /// layout (e.g. Ukrainian listed first), in which case the first Latin keysym found in any
+    /// other group is used, so Ctrl+A / Ctrl+C / Ctrl+V keep working on that physical key.
+    pub fn shortcut_keysym(&self, detail: u8) -> u32 {
+        let g0 = self.group0_keysym(detail);
+        if g0 == 0 || g0 < 0x100 || (0xfe00..=0xffff).contains(&g0) {
+            return g0;
+        }
+        let mut col = 2;
+        while col < self.per_kc {
+            let ks = self.sym_at(detail, col);
+            if (0x20..=0x7e).contains(&ks) {
+                return ks;
+            }
+            col += 2;
+        }
+        g0
     }
 
     /// Resolve the keysym for `detail` and `state` (honoring XKB group bits 13..14, Shift, CapsLock).
@@ -114,127 +133,24 @@ impl MultiGroupKeymap {
     }
 }
 
-/// Convert an X11 keysym (Latin-1, Unicode `0x0100xxxx`, legacy Cyrillic `0x06xx`, or numpad) to `char`.
+/// `MappingNotify` kinds that change keycode -> keysym decoding (keyboard table or modifiers).
+pub fn mapping_reload_needed(request: Mapping) -> bool {
+    request == Mapping::KEYBOARD || request == Mapping::MODIFIER
+}
+
+/// Convert an X11 keysym to `char`: Latin-1, Unicode `0x0100xxxx` and the Ukrainian legacy
+/// Cyrillic `0x06xx` letters via `nfua_common_rs::xkb`, plus the numeric keypad.
 pub fn keysym_to_char(ks: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&ks) || (0x00a0..=0x00ff).contains(&ks) {
-        return char::from_u32(ks);
-    }
-    if (0x0100_0000..=0x0110_ffff).contains(&ks) {
-        let cp = ks - 0x0100_0000;
-        let ch = char::from_u32(cp)?;
-        return if !ch.is_control() { Some(ch) } else { None };
-    }
-    // Numpad keys
     match ks {
-        0xffaa => return Some('*'),
-        0xffab => return Some('+'),
-        0xffad => return Some('-'),
-        0xffae => return Some('.'),
-        0xffaf => return Some('/'),
-        0xffb0..=0xffb9 => return char::from_u32(b'0' as u32 + (ks - 0xffb0)),
-        0xffbd => return Some('='),
-        _ => {}
+        0xffaa => Some('*'),
+        0xffab => Some('+'),
+        0xffad => Some('-'),
+        0xffae => Some('.'),
+        0xffaf => Some('/'),
+        0xffb0..=0xffb9 => char::from_u32(b'0' as u32 + (ks - 0xffb0)),
+        0xffbd => Some('='),
+        _ => nfua_common_rs::xkb::keysym_to_char(ks),
     }
-    // Legacy X11 Cyrillic keysyms (including full Ukrainian alphabet: є/Є, і/І, ї/Ї, ґ/Ґ)
-    let cyr = match ks {
-        0x06a1 => 'ђ',
-        0x06a2 => 'ѓ',
-        0x06a3 => 'ё',
-        0x06a4 => 'є',
-        0x06a5 => 'ѕ',
-        0x06a6 => 'і',
-        0x06a7 => 'ї',
-        0x06a8 => 'ј',
-        0x06a9 => 'љ',
-        0x06aa => 'њ',
-        0x06ab => 'ћ',
-        0x06ac => 'ќ',
-        0x06ad => 'ґ',
-        0x06ae => 'ў',
-        0x06af => 'џ',
-        0x06b0 => '№',
-        0x06b1 => 'Ђ',
-        0x06b2 => 'Ѓ',
-        0x06b3 => 'Ё',
-        0x06b4 => 'Є',
-        0x06b5 => 'Ѕ',
-        0x06b6 => 'І',
-        0x06b7 => 'Ї',
-        0x06b8 => 'Ј',
-        0x06b9 => 'Љ',
-        0x06ba => 'Њ',
-        0x06bb => 'Ћ',
-        0x06bc => 'Ќ',
-        0x06bd => 'Ґ',
-        0x06be => 'Ў',
-        0x06bf => 'Џ',
-        0x06c0 => 'ю',
-        0x06c1 => 'а',
-        0x06c2 => 'б',
-        0x06c3 => 'ц',
-        0x06c4 => 'д',
-        0x06c5 => 'е',
-        0x06c6 => 'ф',
-        0x06c7 => 'г',
-        0x06c8 => 'х',
-        0x06c9 => 'и',
-        0x06ca => 'й',
-        0x06cb => 'к',
-        0x06cc => 'л',
-        0x06cd => 'м',
-        0x06ce => 'н',
-        0x06cf => 'о',
-        0x06d0 => 'п',
-        0x06d1 => 'я',
-        0x06d2 => 'р',
-        0x06d3 => 'с',
-        0x06d4 => 'т',
-        0x06d5 => 'у',
-        0x06d6 => 'ж',
-        0x06d7 => 'в',
-        0x06d8 => 'ь',
-        0x06d9 => 'ы',
-        0x06da => 'з',
-        0x06db => 'ш',
-        0x06dc => 'э',
-        0x06dd => 'щ',
-        0x06de => 'ч',
-        0x06df => 'ъ',
-        0x06e0 => 'Ю',
-        0x06e1 => 'А',
-        0x06e2 => 'Б',
-        0x06e3 => 'Ц',
-        0x06e4 => 'Д',
-        0x06e5 => 'Е',
-        0x06e6 => 'Ф',
-        0x06e7 => 'Г',
-        0x06e8 => 'Х',
-        0x06e9 => 'И',
-        0x06ea => 'Й',
-        0x06eb => 'К',
-        0x06ec => 'Л',
-        0x06ed => 'М',
-        0x06ee => 'Н',
-        0x06ef => 'О',
-        0x06f0 => 'П',
-        0x06f1 => 'Я',
-        0x06f2 => 'Р',
-        0x06f3 => 'С',
-        0x06f4 => 'Т',
-        0x06f5 => 'У',
-        0x06f6 => 'Ж',
-        0x06f7 => 'В',
-        0x06f8 => 'Ь',
-        0x06f9 => 'Ы',
-        0x06fa => 'З',
-        0x06fb => 'Ш',
-        0x06fc => 'Э',
-        0x06fd => 'Щ',
-        0x06fe => 'Ч',
-        0x06ff => 'Ъ',
-        _ => return None,
-    };
-    Some(cyr)
 }
 
 #[cfg(test)]
@@ -255,5 +171,53 @@ mod tests {
         assert_eq!(keysym_to_char(0xffb7), Some('7'));
         assert_eq!(keysym_to_char(0xffaa), Some('*'));
         assert_eq!(keysym_to_char(XK_ESCAPE), None);
+    }
+
+    #[test]
+    fn test_keysym_to_char_has_no_non_ukrainian_legacy_cyrillic() {
+        // Legacy keysyms for letters outside the Ukrainian alphabet decode to nothing.
+        for ks in [0x06a3u32, 0x06b3, 0x06d9, 0x06dc, 0x06df, 0x06f9, 0x06fc, 0x06ff] {
+            assert_eq!(keysym_to_char(ks), None, "keysym {ks:#x}");
+        }
+        assert_eq!(keysym_to_char(0x06e6), Some('Ф'));
+        assert_eq!(keysym_to_char(0), None);
+        assert_eq!(keysym_to_char(u32::MAX), None);
+    }
+
+    #[test]
+    fn test_empty_keymap_never_panics() {
+        let km = MultiGroupKeymap { min_kc: 8, per_kc: 0, keysyms: Vec::new() };
+        assert_eq!(km.decode_char(0, 0xffff), None);
+        assert_eq!(km.shortcut_keysym(255), 0);
+        // per_kc larger than the table: out-of-range reads give 0, not a panic
+        let km = MultiGroupKeymap { min_kc: 8, per_kc: 4, keysyms: vec![0x61] };
+        assert_eq!(km.decode_char(8, 0), Some('a'));
+        assert_eq!(km.decode_char(200, 3 << 13 | 3), None);
+    }
+
+    #[test]
+    fn test_shortcut_keysym_latin_fallback_when_cyrillic_group_is_first() {
+        // keycode 38 = physical "A" key, keycode 9 = Escape; 4 keysyms per keycode (2 groups)
+        let mut table = vec![0u32; 4 * 2];
+        // ua,us: group 0 = Cyrillic ef, group 1 = Latin a
+        table[0..4].copy_from_slice(&[0x06c6, 0x06e6, 0x0061, 0x0041]);
+        table[4..8].copy_from_slice(&[0xff1b, 0, 0xff1b, 0]);
+        let km = MultiGroupKeymap { min_kc: 38, per_kc: 4, keysyms: table.clone() };
+        assert_eq!(km.group0_keysym(38), 0x06c6);
+        assert_eq!(km.shortcut_keysym(38), 0x0061, "Ctrl+A must still select all");
+        assert_eq!(km.shortcut_keysym(39), 0xff1b, "function keys are unchanged");
+        assert_eq!(km.decode_char(38, 0), Some('ф'), "typing still uses the active group");
+        // us,ua: Latin first -> unchanged
+        table[0..4].copy_from_slice(&[0x0061, 0x0041, 0x06c6, 0x06e6]);
+        let km = MultiGroupKeymap { min_kc: 38, per_kc: 4, keysyms: table };
+        assert_eq!(km.shortcut_keysym(38), 0x0061);
+        assert_eq!(km.decode_char(38, 1 << 13), Some('ф'));
+    }
+
+    #[test]
+    fn test_mapping_notify_kinds_that_reload_keymap() {
+        assert!(mapping_reload_needed(Mapping::KEYBOARD));
+        assert!(mapping_reload_needed(Mapping::MODIFIER));
+        assert!(!mapping_reload_needed(Mapping::POINTER));
     }
 }

@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -139,7 +139,17 @@ pub fn save_key(raw_key: &str) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = p.with_extension("key.tmp");
-    fs::write(&tmp, key.as_bytes()).map_err(|e| e.to_string())?;
+    // Created 0600 from the first byte (never briefly world-readable under the umask).
+    let _ = fs::remove_file(&tmp);
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        f.write_all(key.as_bytes()).map_err(|e| e.to_string())?;
+    }
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
     Ok(())
@@ -266,17 +276,11 @@ fn curl_get_json(url: &str, key: &str) -> Result<Value, String> {
             "-w",
             "\n%{http_code}",
         ]);
-        let req_url = if mode == "header" {
-            cmd.arg("-H").arg(format!("x-webapi-key: {key}"));
-            url.to_string()
-        } else {
-            let sep = if url.contains('?') { '&' } else { '?' };
-            format!("{url}{sep}key={key}")
-        };
-        cmd.arg(&req_url);
-        let out = cmd
-            .stdin(Stdio::null())
-            .output()
+        // The key never goes into argv (readable by every local user in /proc/*/cmdline):
+        // URL and header are handed to curl as a config file on stdin (`-K -`).
+        let config = curl_key_config(url, key, mode == "header");
+        cmd.args(["-K", "-"]);
+        let out = run_with_stdin(&mut cmd, config.as_bytes())
             .map_err(|e| format!("Steam could not be reached ({e})"))?;
         if !out.status.success() {
             return Err("Steam could not be reached (network error)".into());
@@ -299,6 +303,48 @@ fn curl_get_json(url: &str, key: &str) -> Result<Value, String> {
             .map_err(|_| "Steam returned invalid JSON".to_string());
     }
     Err("Steam refused the API key".into())
+}
+
+/// Quote a value for a curl config file (`"..."` with `\\` and `"` escaped, no newlines).
+fn curl_config_quote(v: &str) -> String {
+    let mut out = String::with_capacity(v.len() + 2);
+    out.push('"');
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// curl config carrying the request URL and the API key (as header or `key=` query).
+fn curl_key_config(url: &str, key: &str, as_header: bool) -> String {
+    if as_header {
+        format!(
+            "url = {}\nheader = {}\n",
+            curl_config_quote(url),
+            curl_config_quote(&format!("x-webapi-key: {key}"))
+        )
+    } else {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        format!("url = {}\n", curl_config_quote(&format!("{url}{sep}key={key}")))
+    }
+}
+
+fn run_with_stdin(cmd: &mut Command, input: &[u8]) -> std::io::Result<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input);
+    }
+    child.wait_with_output()
 }
 
 /// Resolve a SteamID64 or Steam Vanity URL name to a 17-digit SteamID64.
@@ -468,6 +514,10 @@ pub fn fetch_cover(appid: &str) -> Option<PathBuf> {
     if library::automation_gate().is_some() {
         return None;
     }
+    // Steam app ids are decimal: anything else (e.g. `../x`) must never become a path.
+    if appid.is_empty() || appid.len() > 20 || !appid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let dest = cover_cache_dir().join(format!("{appid}-portrait.jpg"));
     if dest.is_file() {
         return Some(dest);
@@ -544,5 +594,25 @@ mod tests {
         .unwrap();
         assert_eq!(data["response"]["games"].as_array().unwrap().len(), 2);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn key_config_quotes_and_never_breaks_lines() {
+        let key = "0123456789abcdef0123456789ABCDEF";
+        let hdr = curl_key_config("http://h/x?a=1", key, true);
+        assert_eq!(hdr, format!("url = \"http://h/x?a=1\"\nheader = \"x-webapi-key: {key}\"\n"));
+        let q = curl_key_config("http://h/x?a=1", key, false);
+        assert_eq!(q, format!("url = \"http://h/x?a=1&key={key}\"\n"));
+        // A hostile base cannot inject extra curl options through quotes or newlines.
+        let evil = curl_key_config("http://h/\"\noutput = \"/tmp/x", key, true);
+        assert_eq!(evil.lines().count(), 2);
+        assert!(evil.starts_with("url = \"http://h/\\\"output = \\\"/tmp/x\"\n"));
+    }
+
+    #[test]
+    fn fetch_cover_rejects_non_numeric_appids() {
+        for bad in ["", "../../etc/passwd", "570/../../x", "12a", "1234567890123456789012"] {
+            assert!(fetch_cover(bad).is_none(), "{bad:?}");
+        }
     }
 }

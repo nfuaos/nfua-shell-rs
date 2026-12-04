@@ -10,6 +10,7 @@ mod state;
 mod x11;
 
 use std::env;
+use std::io::Write;
 use std::process::ExitCode;
 
 use serde_json::{json, Map, Value};
@@ -38,6 +39,19 @@ Remember where hotkey-launched windows were and put them back (Xfce/xfwm4).
 The old command name `window-memory` is a compatibility alias for this same program.
 State: $XDG_STATE_HOME/nfua/window-memory/spots/NAME = \"frame_x frame_y client_w client_h [left top]\"
 ";
+
+/// Write to stdout ignoring errors. `println!` panics when stdout is closed or a pipe reader quit
+/// early (`nfua-window-memory --list | head -1`, Rust ignores SIGPIPE), which with `panic = "abort"`
+/// would kill the process with a core attempt instead of a clean exit.
+fn out(text: &str) {
+    let mut lock = std::io::stdout().lock();
+    let _ = lock.write_all(text.as_bytes());
+    let _ = lock.flush();
+}
+
+macro_rules! outln {
+    ($($arg:tt)*) => { out(&format!("{}\n", format_args!($($arg)*))) };
+}
 
 fn validate_name(sp: &StatePaths, name: &str) -> Result<(), i32> {
     if sp.spot_path(name).is_none() {
@@ -74,7 +88,7 @@ fn cmd_status(sp: &StatePaths) -> i32 {
     let bar = geom::bar_geometry();
     let display = env::var("DISPLAY").ok().filter(|s| !s.is_empty());
 
-    let out = json!({
+    let status = json!({
         "app": PROG,
         "version": env!("CARGO_PKG_VERSION"),
         "state_dir": sp.app_dir.to_string_lossy(),
@@ -86,7 +100,7 @@ fn cmd_status(sp: &StatePaths) -> i32 {
         "display": display,
         "taskbar_workarea": bar.and_then(|b| b.workarea).map(|r| json!([r.x, r.y, r.w, r.h])),
     });
-    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    outln!("{}", serde_json::to_string_pretty(&status).unwrap_or_default());
     0
 }
 
@@ -106,15 +120,15 @@ fn cmd_list(sp: &StatePaths, as_json: bool) -> i32 {
                 }),
             );
         }
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_default()
         );
     } else {
         for (name, s, f) in spots {
             match f {
-                Some(fr) => println!("{name} {} {} {} {} {} {}", s.x, s.y, s.w, s.h, fr.left, fr.top),
-                None => println!("{name} {} {} {} {}", s.x, s.y, s.w, s.h),
+                Some(fr) => outln!("{name} {} {} {} {} {} {}", s.x, s.y, s.w, s.h, fr.left, fr.top),
+                None => outln!("{name} {} {} {} {}", s.x, s.y, s.w, s.h),
             }
         }
     }
@@ -148,6 +162,13 @@ fn cmd_save(sp: &StatePaths, rest: &[String]) -> i32 {
                 eprintln!("{PROG}: width and height must be at least 100");
                 return 2;
             }
+            if !spot.in_range() {
+                eprintln!(
+                    "{PROG}: X Y must be within ±{lim} and W H at most {lim}",
+                    lim = state::COORD_LIMIT
+                );
+                return 2;
+            }
             let frame = if nums.len() == 6 {
                 Some(Frame {
                     left: nums[4],
@@ -156,6 +177,13 @@ fn cmd_save(sp: &StatePaths, rest: &[String]) -> i32 {
             } else {
                 None
             };
+            if frame.is_some_and(|f| !f.in_range()) {
+                eprintln!(
+                    "{PROG}: LEFT TOP must be between 0 and {}",
+                    state::FRAME_LIMIT
+                );
+                return 2;
+            }
             return match state::save_spot(sp, name, spot, frame) {
                 Ok(()) => 0,
                 Err(e) => {
@@ -194,11 +222,11 @@ fn run_cli(argv: &[String], sp: &StatePaths) -> i32 {
 
     match argv[0].as_str() {
         "-h" | "--help" => {
-            print!("{USAGE}");
+            out(USAGE);
             return 0;
         }
         "--migrate" => {
-            println!("{}", state::migrate(sp));
+            outln!("{}", state::migrate(sp));
             return 0;
         }
         "--status" => return cmd_status(sp),
@@ -241,15 +269,15 @@ fn run_cli(argv: &[String], sp: &StatePaths) -> i32 {
     match argv[0].as_str() {
         "mpv-geometry" if argv.len() >= 2 => {
             if let Some(g) = geom::load_spot(sp, &argv[1]) {
-                println!("{}x{}+{}+{}", g.w, g.h, g.x, g.y);
+                outln!("{}x{}+{}+{}", g.w, g.h, g.x, g.y);
             }
             0
         }
         "browser-args" | "chrome-args" if argv.len() >= 2 => {
             if let Some(g) = geom::load_spot(sp, &argv[1]) {
                 let (lx, ly, lw, lh) = geom::browser_rect(g, geom::desktop_scale());
-                println!("--window-position={lx},{ly}");
-                println!("--window-size={lw},{lh}");
+                outln!("--window-position={lx},{ly}");
+                outln!("--window-size={lw},{lh}");
             }
             0
         }
@@ -399,5 +427,50 @@ mod tests {
         assert_eq!(parse_window_id("0x1a00003"), Some(0x1a00003));
         assert_eq!(parse_window_id("0XFF"), Some(255));
         assert_eq!(parse_window_id("bad"), None);
+    }
+
+    #[test]
+    fn test_cli_rejects_out_of_range_and_malformed_input() {
+        let (dir, sp) = temp_sp("chaos");
+        // Out-of-range coordinates / frames are refused instead of written.
+        assert_eq!(run_cli(&sv(&["--save", "big", "2147483647", "0", "800", "600"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["--save", "big", "0", "0", "99999999", "600"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["--save", "big", "0", "0", "800", "600", "-1", "60"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["--save", "big", "0", "0", "800", "600", "2", "99999"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["--save", "big", "0", "0", "99", "600"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["--save", "big", "0", "0", "x", "600"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["--save", "big", "1", "2", "3"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["--save", "big", "1", "2", "300", "400", "5"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["--save"]), &sp), 2);
+        assert!(state::list_spots(&sp).is_empty());
+        // Negative positions on a left/top monitor are fine.
+        assert_eq!(run_cli(&sv(&["--save", "left", "-1920", "-40", "800", "600", "2", "60"]), &sp), 0);
+
+        // Bad names everywhere.
+        for name in ["", ".", "..", "a/b", "/etc/passwd"] {
+            assert_eq!(run_cli(&sv(&["--save", name, "0", "0", "800", "600"]), &sp), 2);
+            assert_eq!(run_cli(&sv(&["--forget", name]), &sp), 2);
+            assert_eq!(run_cli(&sv(&["browser-args", name]), &sp), 2);
+            assert_eq!(run_cli(&sv(&["--restore", name, "--win", "1"]), &sp), 2);
+        }
+        // Malformed selectors / track options are usage errors, never panics or X connections.
+        assert_eq!(run_cli(&sv(&["--restore", "left", "--win", "zz"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["--restore", "left", "--bogus", "1"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["--save", "left", "--pid", "-1"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["track", "left", "--pid"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["track", "left", "--pid", "abc"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["track", "left", "--class"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["track", "left", "--timeout", "nan", "--pid", "1"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["track", "left", "--timeout", "inf", "--pid", "1"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["track", "left", "--restore"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["track", "left", "--class", "(", "--restore"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["unknown-cmd"]), &sp), 2);
+        assert_eq!(run_cli(&sv(&["mpv-geometry"]), &sp), 2);
+        // Missing spot prints nothing and succeeds (launcher contract).
+        assert_eq!(run_cli(&sv(&["mpv-geometry", "missing"]), &sp), 0);
+        assert_eq!(parse_window_id("0x"), None);
+        assert_eq!(parse_window_id("0x1ffffffff"), None);
+        assert_eq!(parse_window_id("-1"), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

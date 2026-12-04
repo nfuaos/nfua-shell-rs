@@ -264,7 +264,11 @@ fn paint_tile(
 
     // Window title rendered via dual-mode FreeType TextEngine (physical-pixel layout)
     let text_x = tx + scale_px(PAD + ICON + 8, scale);
-    let text_w = (tw - scale_px(2 * PAD + ICON + 8, scale)).max(1);
+    let mut text_w = (tw - scale_px(2 * PAD + ICON + 8, scale)).max(1);
+    if hovered {
+        // Keep the elided title (and its `…`) clear of the close button drawn on hover.
+        text_w = text_w.min(scale_px(t.title_right(true), scale) - text_x).max(1);
+    }
     let clean_title: String = win
         .title
         .chars()
@@ -355,7 +359,8 @@ fn paint_tile(
             pal.close_idle
         };
         surface.fill_rect(cx, cy, cw, ch, bg);
-        draw_aa_x_mark(surface, cx, cy, cw, ch, scale, pal.close_x);
+        let mark = if hover_close { pal.close_x_hot } else { pal.close_x };
+        draw_aa_x_mark(surface, cx, cy, cw, ch, scale, mark);
     }
 }
 
@@ -621,7 +626,8 @@ pub fn render_taskview(
                 pal.close_idle
             };
             surface.fill_rect(dcx, dcy, dcw, dch, bg);
-            draw_aa_x_mark(surface, dcx, dcy, dcw, dch, scale, pal.close_x);
+            let mark = if hov_close { pal.close_x_hot } else { pal.close_x };
+            draw_aa_x_mark(surface, dcx, dcy, dcw, dch, scale, mark);
         }
     }
 

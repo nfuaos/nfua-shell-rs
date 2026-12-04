@@ -507,6 +507,106 @@ unsafe fn dbus_get_prop_string(
     out
 }
 
+/// Read the SNI `ToolTip` struct `(icon_name, icon_pixmap, title, description)` and return `(title, description)`.
+unsafe fn dbus_get_prop_tooltip(
+    d: &LibDbus,
+    conn: *mut c_void,
+    bus: &str,
+    path: &str,
+    iface: &str,
+) -> Option<(String, String)> {
+    let c_bus = CString::new(bus).ok()?;
+    let c_path = CString::new(path).ok()?;
+    let c_props = CString::new("org.freedesktop.DBus.Properties").ok()?;
+    let c_get = CString::new("Get").ok()?;
+    let msg = (d.msg_new_method_call)(
+        c_bus.as_ptr(),
+        c_path.as_ptr(),
+        c_props.as_ptr(),
+        c_get.as_ptr(),
+    );
+    if msg.is_null() {
+        return None;
+    }
+    let mut it: DBusMessageIter = std::mem::zeroed();
+    (d.iter_init_append)(msg, &mut it);
+    let c_iface = CString::new(iface).ok()?;
+    let c_prop = CString::new("ToolTip").ok()?;
+    let p_iface = c_iface.as_ptr();
+    let p_prop = c_prop.as_ptr();
+    (d.iter_append_basic)(&mut it, DBUS_TYPE_STRING, &p_iface as *const _ as *const c_void);
+    (d.iter_append_basic)(&mut it, DBUS_TYPE_STRING, &p_prop as *const _ as *const c_void);
+
+    let mut err: DBusError = std::mem::zeroed();
+    (d.error_init)(&mut err);
+    let reply = (d.conn_send_with_reply_block)(conn, msg, 300, &mut err);
+    (d.msg_unref)(msg);
+    if (d.error_is_set)(&err) != 0 || reply.is_null() {
+        (d.error_free)(&mut err);
+        if !reply.is_null() {
+            (d.msg_unref)(reply);
+        }
+        return None;
+    }
+    let mut rit: DBusMessageIter = std::mem::zeroed();
+    let mut out = None;
+    if (d.iter_init)(reply, &mut rit) != 0 && (d.iter_get_arg_type)(&mut rit) == DBUS_TYPE_VARIANT {
+        let mut vit: DBusMessageIter = std::mem::zeroed();
+        (d.iter_recurse)(&mut rit, &mut vit);
+        if (d.iter_get_arg_type)(&mut vit) == DBUS_TYPE_STRUCT {
+            let mut sit: DBusMessageIter = std::mem::zeroed();
+            (d.iter_recurse)(&mut vit, &mut sit);
+            // Field 0: icon_name (s), Field 1: icon_pixmap (a(iiay)), Field 2: title (s), Field 3: description (s)
+            if (d.iter_next)(&mut sit) != 0 && (d.iter_next)(&mut sit) != 0 {
+                let tip_title = iter_read_string(d, &mut sit).unwrap_or_default();
+                let tip_desc = if (d.iter_next)(&mut sit) != 0 {
+                    iter_read_string(d, &mut sit).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                out = Some((tip_title, tip_desc));
+            }
+        }
+    }
+    (d.msg_unref)(reply);
+    out
+}
+
+/// Choose the display tooltip text for an SNI tray item:
+/// prefers non-empty `ToolTip` (`title` / `description`, used by Electron & rich tray apps),
+/// falling back to `Title`, then `Id`.
+pub(crate) fn resolve_sni_title(
+    title_prop: Option<&str>,
+    tooltip: Option<(&str, &str)>,
+    id: &str,
+) -> String {
+    if let Some((tt, td)) = tooltip {
+        let tt = tt.trim();
+        let td = td.trim();
+        let combined = match (tt.is_empty(), td.is_empty()) {
+            (false, true) => tt.to_string(),
+            (true, false) => td.to_string(),
+            (false, false) => {
+                if td == tt || tt.contains(td) {
+                    tt.to_string()
+                } else if td.contains(tt) {
+                    td.to_string()
+                } else {
+                    format!("{tt} — {td}")
+                }
+            }
+            (true, true) => String::new(),
+        };
+        if !combined.is_empty() {
+            return combined;
+        }
+    }
+    if let Some(t) = title_prop.map(str::trim).filter(|s| !s.is_empty()) {
+        return t.to_string();
+    }
+    id.to_string()
+}
+
 unsafe fn dbus_get_prop_u32(
     d: &LibDbus,
     conn: *mut c_void,
@@ -1261,9 +1361,13 @@ unsafe fn fetch_sni_item(d: &LibDbus, conn: *mut c_void, full: &str, target_px: 
     let id = dbus_get_prop_string(d, conn, bus, rest, sni, "Id")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| bus.to_string());
-    let title = dbus_get_prop_string(d, conn, bus, rest, sni, "Title")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| id.clone());
+    let title_prop = dbus_get_prop_string(d, conn, bus, rest, sni, "Title");
+    let tooltip_prop = dbus_get_prop_tooltip(d, conn, bus, rest, sni);
+    let title = resolve_sni_title(
+        title_prop.as_deref(),
+        tooltip_prop.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+        &id,
+    );
     let status = dbus_get_prop_string(d, conn, bus, rest, sni, "Status")
         .unwrap_or_else(|| "Active".into());
     let icon_name = dbus_get_prop_string(d, conn, bus, rest, sni, "IconName").unwrap_or_default();
@@ -1812,12 +1916,19 @@ unsafe fn run_dbus_worker(
                                         changed = true;
                                     }
                                     "NewTitle" | "NewToolTip" => {
-                                        if let Some(t) = dbus_get_prop_string(
+                                        let title_prop = dbus_get_prop_string(
                                             &d, conn, &bus, &path, sni_iface, "Title",
-                                        ) {
-                                            if !t.is_empty() {
-                                                it.title = t;
-                                            }
+                                        );
+                                        let tooltip_prop = dbus_get_prop_tooltip(
+                                            &d, conn, &bus, &path, sni_iface,
+                                        );
+                                        let resolved = resolve_sni_title(
+                                            title_prop.as_deref(),
+                                            tooltip_prop.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+                                            &it.id,
+                                        );
+                                        if !resolved.is_empty() {
+                                            it.title = resolved;
                                         }
                                         changed = true;
                                     }
@@ -2109,5 +2220,33 @@ mod tests {
         assert_eq!((small.w, small.h, small.rgba.len()), (22, 22, 22 * 22 * 4));
         let large = stored_pixmap(vec![9; 64 * 64 * 4], 64, 64, 32);
         assert_eq!((large.w, large.h), (32, 32));
+    }
+
+    #[test]
+    fn test_resolve_sni_title_prefers_tooltip_and_falls_back() {
+        assert_eq!(
+            resolve_sni_title(
+                Some(""),
+                Some(("App — weekly limit 18% used · resets in 5d 20h", "")),
+                "app_status_icon_1",
+            ),
+            "App — weekly limit 18% used · resets in 5d 20h"
+        );
+        assert_eq!(
+            resolve_sni_title(Some("App"), Some(("App", "Connected")), "app_id"),
+            "App — Connected"
+        );
+        assert_eq!(
+            resolve_sni_title(Some("App"), Some(("App", "App")), "app_id"),
+            "App"
+        );
+        assert_eq!(
+            resolve_sni_title(Some("Plain Title"), Some(("", "")), "app_id"),
+            "Plain Title"
+        );
+        assert_eq!(
+            resolve_sni_title(Some(""), None, "app_status_icon_1"),
+            "app_status_icon_1"
+        );
     }
 }

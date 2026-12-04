@@ -12,6 +12,7 @@ mod scoring;
 mod settings;
 mod sha256;
 mod sysinfo;
+mod textinput;
 mod ui;
 mod upload;
 
@@ -655,6 +656,69 @@ mod tests {
         ));
         assert!(safety::gate_pid(0).is_some());
         assert!(safety::gate_pid(99_999_999).is_some());
+    }
+
+    #[test]
+    fn test_share_url_multibyte_and_garbage_never_panics() {
+        // A multi-byte char straddling byte 8 used to panic in `s[..8]`.
+        for bad in ["https:/ж.example", "httpsж://x", "ґґґґґ", "https://", "€€€€€€€€€", ""] {
+            assert_eq!(upload::sanitize_share_url(Some(bad)), "", "{bad:?}");
+        }
+        assert_eq!(
+            upload::sanitize_share_url(Some("HTTPS://nfuaos.org/т")),
+            "https://nfuaos.org/т"
+        );
+    }
+
+    #[test]
+    fn test_history_corrupt_files_load_empty() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = temp_dir("hist-chaos");
+        let prev = env::var("XDG_DATA_HOME").ok();
+        env::set_var("XDG_DATA_HOME", tmp.join("data"));
+        let p = history::path();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let cases: [&[u8]; 7] = [
+            b"",
+            b"{",
+            b"\xff\xfe\x00garbage",
+            b"null",
+            b"{\"runs\": 7}",
+            b"{\"runs\": [1, \"x\", null, []]}",
+            b"[{\"total_elo\": \"not a number\", \"id\": 5}]",
+        ];
+        for raw in cases {
+            std::fs::write(&p, raw).unwrap();
+            let runs = history::load();
+            assert!(runs.len() <= 1, "{raw:?}");
+            assert!(history::compare_latest(None).is_none());
+            assert!(history::compare_latest(Some("missing")).is_none());
+        }
+        // A directory where the file should be: still no panic.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir_all(&p).unwrap();
+        assert!(history::load().is_empty());
+        match prev {
+            Some(v) => env::set_var("XDG_DATA_HOME", v),
+            None => env::remove_var("XDG_DATA_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_card_png_never_follows_planted_temp_symlink() {
+        let tmp = temp_dir("card-symlink");
+        let victim = tmp.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let out = tmp.join("card.png");
+        let planted = tmp.join(format!("card.png.tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let res = json!({"total_elo": 1500, "categories": {}});
+        card::save_png(&res, &out, None, &[]).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(std::fs::read(&out).unwrap().starts_with(b"\x89PNG"));
+        assert!(!planted.exists() && std::fs::symlink_metadata(&planted).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

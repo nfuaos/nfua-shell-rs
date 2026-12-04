@@ -29,6 +29,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const SHORT: &str = "games";
+const PIDFD_FALLBACK_MS: i32 = 2_000;
+const MIN_SETTLE_MS: i32 = 50;
 
 const HELP: &str = "\
 nfua-steamwatch-rs: drop-in Rust Steam setup watcher for NFUA OS Game Library.
@@ -183,6 +185,13 @@ fn pidfd_open(pid: u32) -> Option<OwnedFd> {
 fn wait_for_steam_exit(pids: &[u32], sig_pipe: &SignalPipe) {
     let pidfds: Vec<OwnedFd> = pids.iter().filter_map(|&p| pidfd_open(p)).collect();
     if pidfds.is_empty() {
+        // `pidfd_open` unavailable (old kernel / seccomp): re-check liveness slowly instead
+        // of spinning, still waking at once on SIGTERM.
+        while pids.iter().any(|&p| proc_alive(p)) {
+            if sig_pipe.wait_ms(PIDFD_FALLBACK_MS) {
+                return;
+            }
+        }
         return;
     }
     let mut pfds = Vec::with_capacity(pidfds.len() + 1);
@@ -231,18 +240,39 @@ fn wait_for_start_or_wake(sig_pipe: &SignalPipe) {
     };
 
     let timeout = if ino_idx.is_some() { -1 } else { 60_000 };
-    // SAFETY: Valid `pollfd` slice.
-    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
-    if pfds[0].revents & libc::POLLIN != 0 {
-        sig_pipe.drain();
-    }
-    if let Some(ii) = ino_idx {
-        if pfds[ii].revents & libc::POLLIN != 0 {
-            if let Some(ref mut w) = watcher {
-                let _ = w.drain_changes();
+    loop {
+        for p in pfds.iter_mut() {
+            p.revents = 0;
+        }
+        // SAFETY: Valid `pollfd` slice.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
+        if pfds[0].revents & libc::POLLIN != 0 {
+            sig_pipe.drain();
+        }
+        if rc <= 0 || sig_pipe.terminated() {
+            // Timeout, signal (EINTR) or error: let the caller re-check.
+            return;
+        }
+        let Some(ii) = ino_idx else { return };
+        if pfds[ii].revents & libc::POLLIN == 0 {
+            return;
+        }
+        // Other files in the same folders (our own lock files, Steam's registry.vdf, ...)
+        // also raise events: only the wake file or steam.pid counts, else keep sleeping.
+        if let Some(ref mut w) = watcher {
+            if !w.drain_changes().is_empty() {
+                return;
             }
         }
     }
+}
+
+/// Settle delay after Steam exits; `NFUA_GAMES_SETTLE_MS` may shorten it but never to `<= 0`
+/// (which would turn the watch loop into a busy loop).
+fn settle_ms_from(raw: Option<&str>) -> i32 {
+    raw.and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(1000)
+        .clamp(MIN_SETTLE_MS, 60_000)
 }
 
 /// Run pending VDF / Steam options sync while holding `steam-apply.lock` and
@@ -392,10 +422,7 @@ fn run_watch(once: bool) -> i32 {
     // Ensure wake folder exists for inotify
     let _ = wake_file_path().parent().map(fs::create_dir_all);
 
-    let settle_ms: i32 = env::var("NFUA_GAMES_SETTLE_MS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1000);
+    let settle_ms = settle_ms_from(env::var("NFUA_GAMES_SETTLE_MS").ok().as_deref());
     let wake_settle_ms: i32 = settle_ms.min(500);
 
     while !sig_pipe.terminated() && is_enabled() {
@@ -513,12 +540,12 @@ mod tests {
 
         // Profile steam_option == "on" -> true
         fs::write(
-            cfg.join("profiles/tf2.json"),
+            cfg.join("profiles/game440.json"),
             r#"{"steam_option": "on"}"#,
         )
         .unwrap();
         assert!(is_enabled_in(&cfg, &st));
-        let _ = fs::remove_file(cfg.join("profiles/tf2.json"));
+        let _ = fs::remove_file(cfg.join("profiles/game440.json"));
         assert!(!is_enabled_in(&cfg, &st));
 
         // settings.json steam_options_all == true -> true
@@ -526,5 +553,35 @@ mod tests {
         assert!(is_enabled_in(&cfg, &st));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_is_enabled_corrupt_inputs_fail_safe() {
+        let dir = PathBuf::from(format!("/tmp/nfua-rust-lab-steam-chaos-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = dir.join("cfg");
+        let st = dir.join("state");
+        fs::create_dir_all(cfg.join("profiles")).unwrap();
+        fs::create_dir_all(&st).unwrap();
+        // Truncated / wrong-typed JSON everywhere never panics and never enables
+        fs::write(cfg.join("settings.json"), "{\"steam_options_all\": tr").unwrap();
+        fs::write(st.join("steam-launch-options.json"), r#"{"games": [1, 2]}"#).unwrap();
+        fs::write(cfg.join("profiles/a.json"), r#"{"steam_option": true}"#).unwrap();
+        fs::write(cfg.join("profiles/b.json"), [0xff_u8, 0xfe, 0x00]).unwrap();
+        fs::write(cfg.join("profiles/c.txt"), r#"{"steam_option": "on"}"#).unwrap();
+        assert!(!is_enabled_in(&cfg, &st));
+        // Missing folders entirely
+        assert!(!is_enabled_in(&dir.join("nope"), &dir.join("nope2")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_settle_ms_never_busy_loops() {
+        assert_eq!(settle_ms_from(None), 1000);
+        assert_eq!(settle_ms_from(Some("250")), 250);
+        assert_eq!(settle_ms_from(Some("0")), MIN_SETTLE_MS);
+        assert_eq!(settle_ms_from(Some("-5")), MIN_SETTLE_MS);
+        assert_eq!(settle_ms_from(Some("junk")), 1000);
+        assert_eq!(settle_ms_from(Some("999999999")), 60_000);
     }
 }

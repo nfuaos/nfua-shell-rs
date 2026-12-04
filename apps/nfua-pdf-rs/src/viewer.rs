@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::icon_loader::IconPixmap;
 use nfua_common_rs::modern_ui::{self, ModernTokens};
-use nfua_common_rs::scrollbar::VScrollbar;
+use nfua_common_rs::scrollbar::{HScrollbar, VScrollbar};
 use nfua_common_rs::shm_surface::{
     ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_SPACE, XK_UP,
 };
@@ -111,6 +111,13 @@ struct Drag {
     scroll: (i32, i32),
 }
 
+/// Which scrollbar the pointer is on or dragging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bar {
+    V,
+    H,
+}
+
 struct Document {
     path: PathBuf,
     info: PdfInfo,
@@ -123,8 +130,10 @@ struct Document {
 struct FindState {
     open: bool,
     query: String,
-    hits: Vec<u32>,
+    hits: Vec<pdf::Match>,
     index: usize,
+    /// The old query counts as selected: typing replaces it, Backspace clears it.
+    replace_on_type: bool,
     serial: u64,
     pending: bool,
     error: Option<String>,
@@ -174,8 +183,8 @@ pub struct Viewer {
     hits: Vec<(Action, Area)>,
     hover: Option<Action>,
     drag: Option<Drag>,
-    sb_drag_grab: Option<i32>,
-    sb_hovered: bool,
+    sb_drag: Option<(Bar, i32)>,
+    sb_hovered: Option<Bar>,
     zoom_wheel: WheelCoalescer,
     flip_wheel: WheelCoalescer,
 
@@ -218,8 +227,8 @@ impl Viewer {
             hits: Vec::new(),
             hover: None,
             drag: None,
-            sb_drag_grab: None,
-            sb_hovered: false,
+            sb_drag: None,
+            sb_hovered: None,
             zoom_wheel: WheelCoalescer::new(),
             flip_wheel: WheelCoalescer::new(),
             toast: None,
@@ -299,16 +308,20 @@ impl Viewer {
         self.doc.as_ref().map_or(0, |d| d.info.pages)
     }
 
-    /// Displayed size of a page in points, including the user's rotation.
-    fn page_pt(&self, page: u32) -> (f32, f32) {
+    /// Displayed size of a page in points, with the page's own rotation but not the user's.
+    fn page_pt_unrotated(&self, page: u32) -> (f32, f32) {
         let Some(doc) = &self.doc else {
             return (612.0, 792.0);
         };
-        let size = doc
-            .sizes
+        doc.sizes
             .get(page.saturating_sub(1) as usize)
             .copied()
-            .unwrap_or((doc.info.page_w_pt, doc.info.page_h_pt));
+            .unwrap_or((doc.info.page_w_pt, doc.info.page_h_pt))
+    }
+
+    /// Displayed size of a page in points, including the user's rotation.
+    fn page_pt(&self, page: u32) -> (f32, f32) {
+        let size = self.page_pt_unrotated(page);
         if self.rotation % 2 == 1 {
             (size.1, size.0)
         } else {
@@ -557,7 +570,7 @@ impl Viewer {
                 match result {
                     Ok(hits) => {
                         // First match on the visible page or after it, else wrap to the start.
-                        self.find.index = hits.iter().position(|&p| p >= self.page).unwrap_or(0);
+                        self.find.index = hits.iter().position(|m| m.page >= self.page).unwrap_or(0);
                         self.find.hits = hits;
                         self.show_match();
                     }
@@ -628,8 +641,11 @@ impl Viewer {
 
     fn zoom_step(&mut self, dir: i32, anchor: Option<(i32, i32)>) {
         if self.doc.is_some() {
-            let zoom = pdf::step_zoom(self.zoom_for(self.page), dir);
-            self.set_mode(ZoomMode::Custom(zoom), anchor, Some(RERENDER_DELAY));
+            let current = self.zoom_for(self.page);
+            let zoom = pdf::step_zoom(current, dir);
+            if (zoom - current).abs() > 0.001 {
+                self.set_mode(ZoomMode::Custom(zoom), anchor, Some(RERENDER_DELAY));
+            }
         }
     }
 
@@ -674,12 +690,7 @@ impl Viewer {
             Action::ZoomReset => self.set_mode(ZoomMode::Custom(1.0), None, None),
             Action::FitWidth => self.set_mode(ZoomMode::FitWidth, None, None),
             Action::FitPage => self.set_mode(ZoomMode::FitPage, None, None),
-            Action::Rotate => {
-                self.rotation = (self.rotation + 1) % 4;
-                self.scroll_x = 0;
-                self.scroll_y = 0;
-                self.invalidate(None);
-            }
+            Action::Rotate => self.rotate(1),
             Action::Invert => {
                 // Cached pages flip in place when painted. Pending ones are flipped then too.
                 self.invert = !self.invert;
@@ -688,11 +699,13 @@ impl Viewer {
                 if self.find.open {
                     self.close_find();
                 } else {
-                    self.find.open = true;
-                    self.focus = Some(Focus::Find);
+                    self.open_find();
                 }
             }
-            Action::FindField => self.focus = Some(Focus::Find),
+            Action::FindField => {
+                self.focus = Some(Focus::Find);
+                self.find.replace_on_type = false;
+            }
             Action::FindPrev => self.step_match(-1),
             Action::FindNext => self.step_match(1),
             Action::FindClose => self.close_find(),
@@ -710,8 +723,42 @@ impl Viewer {
         }
     }
 
+    /// Rotate clockwise by `quarters` * 90 degrees (3 = counter-clockwise).
+    fn rotate(&mut self, quarters: u8) {
+        if self.doc.is_none() {
+            return;
+        }
+        self.rotation = (self.rotation + quarters) % 4;
+        self.scroll_x = 0;
+        self.scroll_y = 0;
+        self.invalidate(None);
+    }
+
+    /// Show and focus the find bar. An earlier query stays, selected, so typing replaces it.
+    fn open_find(&mut self) {
+        self.find.open = true;
+        self.focus = Some(Focus::Find);
+        self.find.replace_on_type = !self.find.query.is_empty();
+    }
+
+    /// Ctrl+F: open the find bar, or move the focus back into it. Only a focused bar closes.
+    fn find_shortcut(&mut self) {
+        if !self.enabled(Action::Find) {
+            return;
+        }
+        if self.focus == Some(Focus::Page) {
+            self.focus = None;
+        }
+        if self.find.open && self.focus == Some(Focus::Find) {
+            self.close_find();
+        } else {
+            self.open_find();
+        }
+    }
+
     fn close_find(&mut self) {
         self.find.open = false;
+        self.find.replace_on_type = false;
         if self.focus == Some(Focus::Find) {
             self.focus = None;
         }
@@ -740,21 +787,79 @@ impl Viewer {
         }
     }
 
+    /// Go to the current match and scroll it into view, clear of the find bar.
     fn show_match(&mut self) {
-        if let Some(&page) = self.find.hits.get(self.find.index) {
-            if page != self.page {
-                self.goto(page, Landing::Top);
-            }
+        let Some(page) = self.find.hits.get(self.find.index).map(|m| m.page) else {
+            return;
+        };
+        if page != self.page {
+            self.goto(page, Landing::Top);
         }
+        let Some(rect) = self.match_rects(self.find.index).into_iter().reduce(|a, b| Area {
+            x: a.x.min(b.x),
+            y: a.y.min(b.y),
+            w: (a.x + a.w).max(b.x + b.w) - a.x.min(b.x),
+            h: (a.y + a.h).max(b.y + b.h) - a.y.min(b.y),
+        }) else {
+            return;
+        };
+        let vp = self.viewport();
+        let covered = if self.find.open { self.find_bar_bottom() } else { vp.y };
+        let top = covered + self.px(8.0);
+        let bottom = vp.y + vp.h - self.px(24.0);
+        if rect.y < top || rect.y + rect.h > bottom {
+            // Place the match a third of the way down the free space.
+            let want = top + (bottom - top - rect.h).max(0) / 3;
+            self.scroll_y += rect.y - want;
+        }
+        let (left, right) = (vp.x + self.px(24.0), vp.x + vp.w - self.px(24.0));
+        if rect.x < left || rect.x + rect.w > right {
+            self.scroll_x += rect.x - (left + (right - left - rect.w).max(0) / 2);
+        }
+        self.clamp_scroll();
+    }
+
+    /// Screen rectangles of the words of match `index`, if it is on the shown page.
+    fn match_rects(&self, index: usize) -> Vec<Area> {
+        let Some(m) = self.find.hits.get(index).filter(|m| m.page == self.page) else {
+            return Vec::new();
+        };
+        let area = self.page_area();
+        let size = self.page_pt_unrotated(self.page);
+        let pad = self.px(1.0);
+        m.rects
+            .iter()
+            .map(|&r| {
+                let [x0, y0, x1, y1] = pdf::rotate_unit_rect(r, size, self.rotation);
+                let sx = |f: f32| area.x + (f * area.w as f32).round() as i32;
+                let sy = |f: f32| area.y + (f * area.h as f32).round() as i32;
+                Area {
+                    x: sx(x0) - pad,
+                    y: sy(y0) - pad,
+                    w: (sx(x1) - sx(x0)).max(1) + 2 * pad,
+                    h: (sy(y1) - sy(y0)).max(1) + 2 * pad,
+                }
+            })
+            .collect()
+    }
+
+    /// Lowest pixel row covered by the floating find bar.
+    fn find_bar_bottom(&self) -> i32 {
+        let vp = self.viewport();
+        vp.y + self.px(6.0) + self.px(BUTTON_H) + 2 * self.px(6.0)
     }
 
     pub fn paste_into_find(&mut self, text: &str) {
+        if std::mem::take(&mut self.find.replace_on_type) {
+            self.find.query.clear();
+        }
+        let room = 200usize.saturating_sub(self.find.query.chars().count());
         let clean: String = text
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .take(200)
             .collect();
-        self.find.query.push_str(clean.trim());
+        self.find.query.extend(clean.trim().chars().take(room));
         self.query_changed();
     }
 
@@ -765,7 +870,8 @@ impl Viewer {
             String::new()
         } else if self.find.pending {
             "Searching…".to_string()
-        } else if let Some(page) = self.find.hits.get(self.find.index) {
+        } else if let Some(m) = self.find.hits.get(self.find.index) {
+            let page = m.page;
             format!("Match {}/{} (p.{page})", self.find.index + 1, self.find.hits.len())
         } else {
             "No matches".to_string()
@@ -791,8 +897,8 @@ impl Viewer {
             XK_F3 => {
                 if self.find.open {
                     self.step_match(if key.shift { -1 } else { 1 });
-                } else {
-                    self.run(Action::Find);
+                } else if self.enabled(Action::Find) {
+                    self.open_find();
                 }
                 return true;
             }
@@ -826,9 +932,16 @@ impl Viewer {
                 return false;
             }
             Some('o') => Action::Open,
-            Some('r') => Action::Rotate,
+            Some('r' | 'R') if key.shift => {
+                self.rotate(3);
+                return true;
+            }
+            Some('r' | 'R') => Action::Rotate,
             Some('i') => Action::Invert,
-            Some('f') => Action::Find,
+            Some('f') => {
+                self.find_shortcut();
+                return true;
+            }
             Some('p') => Action::Print,
             Some('=' | '+') => Action::ZoomIn,
             Some('-') => Action::ZoomOut,
@@ -865,14 +978,26 @@ impl Viewer {
             XK_RETURN | XK_KP_ENTER => self.step_match(if key.shift { -1 } else { 1 }),
             XK_PAGE_UP | XK_PAGE_DOWN => return self.on_view_key(key),
             XK_BACKSPACE => {
-                if self.find.query.pop().is_some() {
+                let replace = std::mem::take(&mut self.find.replace_on_type);
+                let changed = if replace {
+                    self.find.query.clear();
+                    true
+                } else {
+                    self.find.query.pop().is_some()
+                };
+                if changed {
                     self.query_changed();
                 }
             }
             _ => match key.ch {
-                Some(c) if !c.is_control() && self.find.query.chars().count() < 200 => {
-                    self.find.query.push(c);
-                    self.query_changed();
+                Some(c) if !c.is_control() => {
+                    if std::mem::take(&mut self.find.replace_on_type) {
+                        self.find.query.clear();
+                    }
+                    if self.find.query.chars().count() < 200 {
+                        self.find.query.push(c);
+                        self.query_changed();
+                    }
                 }
                 _ => return false,
             },
@@ -963,10 +1088,21 @@ impl Viewer {
         let had_focus = self.focus.take().is_some();
         if let Some(sb) = self.vscrollbar() {
             if let Some((grab, jumped)) = sb.on_press(x, y) {
-                self.sb_drag_grab = Some(grab);
-                self.sb_hovered = true;
+                self.sb_drag = Some((Bar::V, grab));
+                self.sb_hovered = Some(Bar::V);
                 if let Some(ny) = jumped {
                     self.scroll_y = ny;
+                    self.clamp_scroll();
+                }
+                return true;
+            }
+        }
+        if let Some(sb) = self.hscrollbar() {
+            if let Some((grab, jumped)) = sb.on_press(x, y) {
+                self.sb_drag = Some((Bar::H, grab));
+                self.sb_hovered = Some(Bar::H);
+                if let Some(nx) = jumped {
+                    self.scroll_x = nx;
                     self.clamp_scroll();
                 }
                 return true;
@@ -983,18 +1119,24 @@ impl Viewer {
 
     pub fn on_release(&mut self) -> bool {
         self.drag = None;
-        self.sb_drag_grab.take().is_some()
+        self.sb_drag.take().is_some()
     }
 
     pub fn on_motion(&mut self, x: i32, y: i32) -> bool {
-        if let Some(grab) = self.sb_drag_grab {
-            if let Some(sb) = self.vscrollbar() {
-                let before = self.scroll_y;
-                self.scroll_y = sb.drag_scroll(y, grab);
-                self.clamp_scroll();
-                return before != self.scroll_y;
+        if let Some((bar, grab)) = self.sb_drag {
+            let before = (self.scroll_x, self.scroll_y);
+            match bar {
+                Bar::V => match self.vscrollbar() {
+                    Some(sb) => self.scroll_y = sb.drag_scroll(y, grab),
+                    None => return false,
+                },
+                Bar::H => match self.hscrollbar() {
+                    Some(sb) => self.scroll_x = sb.drag_scroll(x, grab),
+                    None => return false,
+                },
             }
-            return false;
+            self.clamp_scroll();
+            return before != (self.scroll_x, self.scroll_y);
         }
         if let Some(drag) = &self.drag {
             let before = (self.scroll_x, self.scroll_y);
@@ -1004,7 +1146,15 @@ impl Viewer {
             return before != (self.scroll_x, self.scroll_y);
         }
         let hover = self.action_at(x, y);
-        let sb_hov = hover.is_none() && self.vscrollbar().is_some_and(|sb| sb.hit_track(x, y));
+        let sb_hov = if hover.is_some() {
+            None
+        } else if self.vscrollbar().is_some_and(|sb| sb.hit_track(x, y)) {
+            Some(Bar::V)
+        } else if self.hscrollbar().is_some_and(|sb| sb.hit_track(x, y)) {
+            Some(Bar::H)
+        } else {
+            None
+        };
         let changed = hover != self.hover || sb_hov != self.sb_hovered;
         self.hover = hover;
         self.sb_hovered = sb_hov;
@@ -1012,8 +1162,8 @@ impl Viewer {
     }
 
     pub fn on_leave(&mut self) -> bool {
-        let changed = self.hover.take().is_some() || self.sb_hovered;
-        self.sb_hovered = false;
+        let changed = self.hover.take().is_some() || self.sb_hovered.is_some();
+        self.sb_hovered = None;
         changed
     }
 
@@ -1084,67 +1234,125 @@ impl Viewer {
         if self.invert && !self.tok.is_light {
             surf.stroke_rect(area.x - 1, area.y - 1, area.w + 2, area.h + 2, 1, self.tok.border_strong);
         }
+        self.draw_matches(surf, vp);
         self.draw_scroll_marker(surf, vp);
+    }
+
+    /// Thickness, edge gap, shortest thumb and pointer strip of both scrollbars.
+    fn bar_metrics(&self) -> (i32, i32, i32, i32) {
+        (
+            self.px(6.0).max(4),
+            self.px(2.0).max(2),
+            self.px(32.0).max(16),
+            (14.0 * self.scale).round() as i32,
+        )
     }
 
     fn vscrollbar(&self) -> Option<VScrollbar> {
         let vp = self.viewport();
-        let (_, max_y) = self.max_scroll();
+        let (max_x, max_y) = self.max_scroll();
         if max_y <= 0 || vp.h <= 16 {
             return None;
         }
-        let w = self.px(6.0).max(4);
-        let pad = self.px(2.0).max(2);
-        let min_thumb = self.px(32.0).max(16);
-        let min_hit_w = (14.0 * self.scale).round() as i32;
+        let (w, pad, min_thumb, min_hit) = self.bar_metrics();
+        // Stop above the horizontal bar, so the two never share the corner.
+        let corner = if max_x > 0 { w + pad } else { 0 };
         VScrollbar::compute(
             vp.x + vp.w - w - pad,
             vp.y + pad,
             w,
-            (vp.h - pad * 2).max(1),
+            (vp.h - pad * 2 - corner).max(1),
             vp.h,
             vp.h + max_y,
             self.scroll_y,
             min_thumb,
-            min_hit_w,
+            min_hit,
+        )
+    }
+
+    /// Shown when the page is wider than the window (zoomed in or turned sideways).
+    fn hscrollbar(&self) -> Option<HScrollbar> {
+        let vp = self.viewport();
+        let (max_x, max_y) = self.max_scroll();
+        if max_x <= 0 || vp.w <= 16 {
+            return None;
+        }
+        let (h, pad, min_thumb, min_hit) = self.bar_metrics();
+        let corner = if max_y > 0 { h + pad } else { 0 };
+        HScrollbar::compute(
+            vp.x + pad,
+            vp.y + vp.h - h - pad,
+            (vp.w - pad * 2 - corner).max(1),
+            h,
+            vp.w,
+            vp.w + max_x,
+            self.scroll_x,
+            min_thumb,
+            min_hit,
         )
     }
 
     fn draw_scroll_marker(&self, surf: &mut ShmSurface, _vp: Area) {
-        let Some(sb) = self.vscrollbar() else {
-            return;
-        };
+        if let Some(sb) = self.vscrollbar() {
+            let track = Area { x: sb.track_x, y: sb.track_y, w: sb.track_w, h: sb.track_h };
+            let thumb = Area { y: sb.thumb_y, h: sb.thumb_h, ..track };
+            self.draw_bar(surf, Bar::V, track, thumb);
+        }
+        if let Some(sb) = self.hscrollbar() {
+            let track = Area { x: sb.track_x, y: sb.track_y, w: sb.track_w, h: sb.track_h };
+            let thumb = Area { x: sb.thumb_x, w: sb.thumb_w, ..track };
+            self.draw_bar(surf, Bar::H, track, thumb);
+        }
+    }
+
+    fn draw_bar(&self, surf: &mut ShmSurface, bar: Bar, track: Area, thumb: Area) {
         let bg = canvas_color(&self.tok);
         let base = theme::ensure_visible_on_bg(self.tok.muted, bg, 3.0);
-        let dragging = self.sb_drag_grab.is_some();
-        if dragging || self.sb_hovered {
+        let dragging = self.sb_drag.is_some_and(|(b, _)| b == bar);
+        let hovered = self.sb_hovered == Some(bar);
+        let radius = track.w.min(track.h) / 2;
+        if dragging || hovered {
             let track_col = modern_ui::mix_rgb(bg, base, 0.22);
-            modern_ui::fill_rounded_rect(
-                surf,
-                sb.track_x,
-                sb.track_y,
-                sb.track_w,
-                sb.track_h,
-                sb.track_w / 2,
-                track_col,
-            );
+            modern_ui::fill_rounded_rect(surf, track.x, track.y, track.w, track.h, radius, track_col);
         }
         let color = if dragging {
             self.tok.accent
-        } else if self.sb_hovered {
+        } else if hovered {
             modern_ui::mix_rgb(base, self.tok.accent, 0.5)
         } else {
             base
         };
-        modern_ui::fill_rounded_rect(
-            surf,
-            sb.track_x,
-            sb.thumb_y,
-            sb.track_w,
-            sb.thumb_h,
-            sb.track_w / 2,
-            color,
-        );
+        modern_ui::fill_rounded_rect(surf, thumb.x, thumb.y, thumb.w, thumb.h, radius, color);
+    }
+
+    /// Tint every match on the shown page, the current one stronger and outlined.
+    fn draw_matches(&self, surf: &mut ShmSurface, vp: Area) {
+        if !self.find.open || self.find.hits.is_empty() {
+            return;
+        }
+        let line = self.px(1.0).max(1);
+        let (mark, current) = if self.invert {
+            ((0, 90, 200), (0, 120, 255))
+        } else {
+            ((255, 200, 0), (255, 120, 0))
+        };
+        for i in 0..self.find.hits.len() {
+            let is_current = i == self.find.index;
+            for r in self.match_rects(i) {
+                let x0 = r.x.max(vp.x);
+                let y0 = r.y.max(vp.y);
+                let x1 = (r.x + r.w).min(vp.x + vp.w);
+                let y1 = (r.y + r.h).min(vp.y + vp.h);
+                if x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
+                let (color, alpha) = if is_current { (current, 110) } else { (mark, 90) };
+                surf.blend_rect(x0, y0, x1 - x0, y1 - y0, color, alpha);
+                if is_current && r.y >= vp.y && r.y + r.h <= vp.y + vp.h {
+                    surf.stroke_rect(r.x, r.y, r.w, r.h, line, current);
+                }
+            }
+        }
     }
 
     fn draw_welcome(&mut self, surf: &mut ShmSurface) {
@@ -1381,18 +1589,28 @@ impl Viewer {
             self.draw_text_at(surf, input.x, input, "Find in document", FONT_PX, muted);
         } else {
             // Keep the end of a long query, with the caret, in view.
+            let selected = focused && self.find.replace_on_type;
             let mut shown = self.find.query.clone();
-            if focused {
+            if focused && !selected {
                 shown.push('|');
             }
             while self.label_width(&shown) > input.w && shown.chars().count() > 1 {
                 shown.remove(0);
             }
-            let ink = theme::ensure_visible_on_bg(self.tok.text, self.tok.card2, 4.5);
+            let mut ink = theme::ensure_visible_on_bg(self.tok.text, self.tok.card2, 4.5);
+            if selected {
+                // The kept query is selected: the next key press replaces it.
+                let sel_h = self.px(20.0).min(input.h);
+                let sel_w = self.label_width(&shown) + self.px(4.0);
+                let sel_y = input.y + (input.h - sel_h) / 2;
+                let fill = theme::ensure_visible_on_bg(self.tok.accent, self.tok.card2, 3.0);
+                surf.fill_rect(input.x - self.px(2.0), sel_y, sel_w.min(input.w), sel_h, fill);
+                ink = theme::contrast_ink(fill);
+            }
             self.draw_text_at(surf, input.x, input, &shown, FONT_PX, ink);
         }
         // The whole card swallows clicks, so they never start a drag on the page below.
-        let at = self.hits.len() - 3;
+        let at = self.hits.len().saturating_sub(3);
         self.hits.insert(at, (Action::FindField, bar));
     }
 
@@ -1560,5 +1778,194 @@ pub fn document_icon(size: u32) -> IconPixmap {
         w: s as u32,
         h: s as u32,
         rgba,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A viewer showing a 3 page Letter document, without starting any poppler tool.
+    fn viewer() -> Option<Viewer> {
+        let text = TextEngine::new(None)?;
+        let (notifier, _events, _wake) = Notifier::new().ok()?;
+        let mut v = Viewer::new(text, notifier, 2.0, 2000, 1520);
+        let path = PathBuf::from("/nonexistent/test.pdf");
+        v.doc = Some(Document {
+            path: path.clone(),
+            info: PdfInfo {
+                pages: 3,
+                title: String::new(),
+                page_w_pt: 612.0,
+                page_h_pt: 792.0,
+            },
+            sizes: Vec::new(),
+            searcher: Searcher::new(path, Arc::clone(&v.search_serial)),
+        });
+        Some(v)
+    }
+
+    fn key(sym: u32, ch: Option<char>, ctrl: bool, shift: bool) -> Key {
+        Key { sym, ch, ctrl, shift, alt: false }
+    }
+
+    fn typed(v: &mut Viewer, c: char) {
+        v.on_key(key(c as u32, Some(c), false, false));
+    }
+
+    fn found(v: &mut Viewer, hits: Vec<pdf::Match>) {
+        v.find.pending = true;
+        let serial = v.find.serial;
+        v.on_event(UiEvent::SearchDone { serial, result: Ok(hits) });
+    }
+
+    #[test]
+    fn test_ctrl_f_focuses_an_open_find_bar_instead_of_closing_it() {
+        let Some(mut v) = viewer() else { return };
+        let ctrl_f = key(u32::from('f'), None, true, false);
+        v.on_key(ctrl_f);
+        assert!(v.find.open && v.focus == Some(Focus::Find));
+        typed(&mut v, 'a');
+
+        // A click on the page takes the focus but leaves the bar open.
+        v.on_press(1000, 1000);
+        assert!(v.find.open && v.focus.is_none());
+        v.on_key(ctrl_f);
+        assert!(v.find.open, "regression: Ctrl+F used to close the bar here");
+        assert_eq!(v.focus, Some(Focus::Find));
+
+        // Pressed again while the field has the focus it still toggles the bar off.
+        v.on_key(ctrl_f);
+        assert!(!v.find.open && v.focus.is_none());
+    }
+
+    #[test]
+    fn test_reopened_find_replaces_the_old_query_on_typing() {
+        let Some(mut v) = viewer() else { return };
+        let ctrl_f = key(u32::from('f'), None, true, false);
+        v.on_key(ctrl_f);
+        for c in "needle".chars() {
+            typed(&mut v, c);
+        }
+        assert!(!v.find.replace_on_type, "a fresh query is typed normally");
+        v.on_key(key(XK_ESCAPE, None, false, false));
+        assert!(!v.find.open);
+
+        v.on_key(ctrl_f);
+        assert!(v.find.replace_on_type && v.find.query == "needle");
+        typed(&mut v, 'x');
+        assert_eq!(v.find.query, "x", "the kept query was replaced");
+        typed(&mut v, 'y');
+        assert_eq!(v.find.query, "xy", "only the first key replaces");
+
+        v.on_press(1000, 1000);
+        v.on_key(ctrl_f);
+        v.on_key(key(XK_BACKSPACE, None, false, false));
+        assert!(v.find.query.is_empty(), "Backspace clears a selected query at once");
+
+        // Clicking into the field puts the caret at the end instead.
+        for c in "ab".chars() {
+            typed(&mut v, c);
+        }
+        v.on_press(1000, 1000);
+        v.on_key(ctrl_f);
+        v.run(Action::FindField);
+        typed(&mut v, 'c');
+        assert_eq!(v.find.query, "abc");
+
+        // A paste respects the length limit of typed text.
+        v.find.query = "q".repeat(199);
+        v.paste_into_find("long text");
+        assert_eq!(v.find.query.chars().count(), 200);
+    }
+
+    #[test]
+    fn test_find_match_is_highlighted_and_scrolled_into_view() {
+        let Some(mut v) = viewer() else { return };
+        v.run(Action::Find);
+        v.find.query = "needle".to_string();
+        // Two hits on page 2: near the top and near the bottom.
+        found(
+            &mut v,
+            vec![
+                pdf::Match { page: 2, rects: vec![[100.0, 100.0, 150.0, 115.0]] },
+                pdf::Match { page: 2, rects: vec![[100.0, 700.0, 150.0, 715.0]] },
+            ],
+        );
+        assert_eq!(v.page, 2, "the first match after the shown page opens");
+        let vp = v.viewport();
+        let first = v.match_rects(0)[0];
+        assert!(first.y >= v.find_bar_bottom() && first.y + first.h <= vp.y + vp.h);
+
+        // The second hit is below the window at first: Enter scrolls it into view.
+        v.on_key(key(XK_RETURN, None, false, false));
+        assert_eq!(v.find.index, 1);
+        let second = v.match_rects(1)[0];
+        assert!(v.scroll_y > 0, "regression: a match on the same page used to stay off screen");
+        assert!(second.y >= v.find_bar_bottom() && second.y + second.h <= vp.y + vp.h);
+
+        // Only matches on the shown page get boxes, and the boxes turn with the page.
+        assert!(v.match_rects(5).is_empty());
+        v.rotate(1);
+        let turned = v.match_rects(0)[0];
+        let area = v.page_area();
+        assert!(turned.x > area.x + area.w / 2, "top left text moves to the right side");
+
+        let mut surf = ShmSurface::new_offscreen(2000, 1520);
+        v.render(&mut surf);
+    }
+
+    #[test]
+    fn test_wide_page_gets_a_draggable_horizontal_scrollbar() {
+        let Some(mut v) = viewer() else { return };
+        assert!(v.hscrollbar().is_none(), "a page fitted to the width needs none");
+        v.mode = ZoomMode::Custom(2.0);
+        v.clamp_scroll();
+        let (max_x, max_y) = v.max_scroll();
+        assert!(max_x > 0 && max_y > 0);
+        let h = v.hscrollbar().expect("horizontal bar");
+        let vbar = v.vscrollbar().expect("vertical bar");
+        assert!(h.track_x + h.track_w <= vbar.track_x, "the bars leave the corner free");
+        assert!(vbar.track_y + vbar.track_h <= h.track_y);
+
+        // Click near the right end of the track, then drag back to the left edge.
+        let y = h.track_y + h.track_h / 2;
+        assert!(v.on_press(h.track_x + h.track_w - 2, y));
+        assert!(v.scroll_x > max_x / 2);
+        v.on_motion(h.track_x - 500, y);
+        assert_eq!(v.scroll_x, 0);
+        assert!(v.on_release());
+        assert!(v.sb_drag.is_none());
+
+        // Hovering highlights the bar under the pointer only.
+        v.on_motion(h.track_x + 10, y);
+        assert_eq!(v.sb_hovered, Some(Bar::H));
+        v.on_motion(vbar.track_x + 1, vbar.thumb_y + 1);
+        assert_eq!(v.sb_hovered, Some(Bar::V));
+        assert!(v.on_leave());
+    }
+
+    #[test]
+    fn test_ctrl_shift_r_rotates_counter_clockwise() {
+        let Some(mut v) = viewer() else { return };
+        v.on_key(key(u32::from('r'), None, true, false));
+        assert_eq!(v.rotation, 1);
+        v.on_key(key(u32::from('r'), None, true, true));
+        v.on_key(key(u32::from('R'), None, true, true));
+        assert_eq!(v.rotation, 3);
+    }
+
+    #[test]
+    fn test_zoom_out_never_grows_a_page_fitted_below_the_smallest_step() {
+        let Some(mut v) = viewer() else { return };
+        v.mode = ZoomMode::FitPage;
+        v.resize(960, 640);
+        let fitted = v.zoom_for(1);
+        assert!(fitted < pdf::MIN_ZOOM);
+        assert_eq!(v.max_scroll(), (0, 0), "regression: Fit Page used to overflow a small window");
+        v.on_key(key(u32::from('-'), None, true, false));
+        assert_eq!(v.mode, ZoomMode::FitPage);
+        v.on_key(key(u32::from('='), None, true, false));
+        assert_eq!(v.mode, ZoomMode::Custom(pdf::MIN_ZOOM));
     }
 }

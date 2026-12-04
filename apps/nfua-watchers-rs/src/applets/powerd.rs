@@ -19,7 +19,8 @@ use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::paths;
 use crate::{
     app_dir_path, connect_system_safe, format_local_hms, in_hidden_test, is_live_session,
-    push_server_fds, send_notification, which_exe, SignalPipe,
+    name_owner_rule, peer_is_automation, push_server_fds, send_notification, signal_rule,
+    spawn_signal_fanin, which_exe, SignalPipe,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -1308,6 +1309,15 @@ impl DaemonState {
     }
 }
 
+/// Automation sessions (`CLAUDE*` / `NFUA_AUTOMATION` in the peer's environment) may never
+/// put the real PC to sleep or power it off through the control socket. Inside the hidden test
+/// harness every action is a stand-in, so nothing is refused there.
+fn do_action_refused(action: &str, peer_pid: u32) -> bool {
+    matches!(action, "sleep" | "hibernate" | "shutdown")
+        && !in_hidden_test()
+        && peer_is_automation(peer_pid)
+}
+
 fn handle_set_plan_timeouts(
     payload_str: &str,
     table: &KeyTable,
@@ -1445,118 +1455,128 @@ fn run_daemon() -> i32 {
         let b_clone = b.clone();
         let st_clone = Arc::clone(&shared);
         let tbl_clone = table.clone();
-        thread::spawn(move || {
-            let rule = zbus::MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .build();
-            let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &b_clone, None)
-            else {
-                return;
-            };
-            for msg_res in iter {
-                let Ok(msg) = msg_res else { break };
-                let hdr = msg.header();
-                let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
-                let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
-                let path = hdr.path().map(|p| p.as_str()).unwrap_or("");
+        // Only the signals this daemon acts on: a bare `type='signal'` rule would wake it for
+        // every broadcast on the system bus (systemd units, NetworkManager, ...).
+        const PROPS: &str = "org.freedesktop.DBus.Properties";
+        let rules = vec![
+            signal_rule(None, "org.freedesktop.login1.Manager", "PrepareForSleep", None, None),
+            name_owner_rule("org.freedesktop.login1"),
+            name_owner_rule(UP_DEST),
+            name_owner_rule(PPD_DEST),
+            name_owner_rule(PPD_LEGACY_DEST),
+            signal_rule(None, PROPS, "PropertiesChanged", Some(UP_PATH), None),
+            signal_rule(None, PROPS, "PropertiesChanged", Some(UP_DISPLAY), None),
+            signal_rule(None, PROPS, "PropertiesChanged", Some(PPD_PATH), None),
+            signal_rule(None, PROPS, "PropertiesChanged", Some(PPD_LEGACY_PATH), None),
+        ];
+        if let Some(signals) = spawn_signal_fanin(b, rules, "nfua-powerd") {
+            thread::spawn(move || {
+                for msg in signals {
+                    let hdr = msg.header();
+                    let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
+                    let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
+                    let path = hdr.path().map(|p| p.as_str()).unwrap_or("");
 
-                if iface == "org.freedesktop.login1.Manager" && member == "PrepareForSleep" {
-                    if let Ok(going_to_sleep) = msg.body().deserialize::<bool>() {
-                        if !going_to_sleep {
-                            if let Ok(mut st) = st_clone.lock() {
-                                st.handle_resume(&tbl_clone, Some(&b_clone));
+                    if iface == "org.freedesktop.login1.Manager" && member == "PrepareForSleep" {
+                        if let Ok(going_to_sleep) = msg.body().deserialize::<bool>() {
+                            if !going_to_sleep {
+                                if let Ok(mut st) = st_clone.lock() {
+                                    st.handle_resume(&tbl_clone, Some(&b_clone));
+                                }
                             }
                         }
+                        continue;
                     }
-                    continue;
-                }
 
-                if iface == "org.freedesktop.DBus" && member == "NameOwnerChanged" {
-                    if let Ok((name, _old, new_owner)) =
-                        msg.body().deserialize::<(String, String, String)>()
-                    {
-                        if name == "org.freedesktop.login1" && !new_owner.is_empty() {
-                            if let Ok(mut st) = st_clone.lock() {
-                                st.ensure_keys_inhibitor(Some(&b_clone), true);
-                                st.idle_fd = None;
-                                st.apply_dpms_and_cooling(&tbl_clone, Some(&b_clone), false);
-                            }
-                        } else if name == UP_DEST && !new_owner.is_empty() {
-                            let next_up = query_upower(&b_clone);
-                            if let Ok(mut st) = st_clone.lock() {
-                                st.upower = next_up;
-                                st.apply_dpms_and_cooling(&tbl_clone, Some(&b_clone), false);
-                            }
-                        } else if (name == PPD_DEST || name == PPD_LEGACY_DEST)
-                            && !new_owner.is_empty()
+                    if iface == "org.freedesktop.DBus" && member == "NameOwnerChanged" {
+                        if let Ok((name, _old, new_owner)) =
+                            msg.body().deserialize::<(String, String, String)>()
                         {
-                            if let Ok(mut st) = st_clone.lock() {
-                                st.apply_dpms_and_cooling(&tbl_clone, Some(&b_clone), false);
+                            if name == "org.freedesktop.login1" && !new_owner.is_empty() {
+                                if let Ok(mut st) = st_clone.lock() {
+                                    st.ensure_keys_inhibitor(Some(&b_clone), true);
+                                    st.idle_fd = None;
+                                    st.apply_dpms_and_cooling(&tbl_clone, Some(&b_clone), false);
+                                }
+                            } else if name == UP_DEST && !new_owner.is_empty() {
+                                let next_up = query_upower(&b_clone);
+                                if let Ok(mut st) = st_clone.lock() {
+                                    st.upower = next_up;
+                                    st.apply_dpms_and_cooling(&tbl_clone, Some(&b_clone), false);
+                                }
+                            } else if (name == PPD_DEST || name == PPD_LEGACY_DEST)
+                                && !new_owner.is_empty()
+                            {
+                                if let Ok(mut st) = st_clone.lock() {
+                                    st.apply_dpms_and_cooling(&tbl_clone, Some(&b_clone), false);
+                                }
                             }
                         }
+                        continue;
                     }
-                    continue;
-                }
 
-                if iface != "org.freedesktop.DBus.Properties" || member != "PropertiesChanged" {
-                    continue;
-                }
-                if path == PPD_PATH || path == PPD_LEGACY_PATH {
+                    if iface != "org.freedesktop.DBus.Properties" || member != "PropertiesChanged" {
+                        continue;
+                    }
+                    if path == PPD_PATH || path == PPD_LEGACY_PATH {
+                        if let Ok(mut st) = st_clone.lock() {
+                            st.apply_dpms_and_cooling(&tbl_clone, Some(&b_clone), false);
+                        }
+                        continue;
+                    }
+                    if path != UP_PATH && path != UP_DISPLAY {
+                        continue;
+                    }
+
+                    let next_up = query_upower(&b_clone);
                     if let Ok(mut st) = st_clone.lock() {
-                        st.apply_dpms_and_cooling(&tbl_clone, Some(&b_clone), false);
-                    }
-                    continue;
-                }
-                if path != UP_PATH && path != UP_DISPLAY {
-                    continue;
-                }
-
-                let next_up = query_upower(&b_clone);
-                if let Ok(mut st) = st_clone.lock() {
-                    let old_lid = st.upower.lid_closed;
-                    let old_warn = st.upower.battery_warning.clone();
-                    st.upower = next_up.clone();
-                    if next_up.lid_present && next_up.lid_closed != old_lid {
-                        st.handle_lid(next_up.lid_closed, &tbl_clone, Some(&b_clone));
-                    }
-                    if next_up.effective_on_battery()
-                        && next_up.battery_warning != old_warn
-                        && matches!(next_up.battery_warning.as_str(), "low" | "critical" | "action")
-                    {
-                        let pct = next_up.battery_percent.unwrap_or(0.0).round() as i64;
-                        let urgent = next_up.battery_warning != "low";
-                        let icon = if urgent { "battery-empty" } else { "battery-low" };
-                        let text = if urgent {
-                            format!(
-                                "Battery very low: {pct} % left. Plug in now or your PC will sleep or shut down soon."
-                            )
-                        } else {
-                            format!("Battery low: {pct} % left. Plug in your PC.")
-                        };
-                        let label = if urgent { "critical" } else { "low" };
-                        if !(label == "low" && matches!(old_warn.as_str(), "critical" | "action")) {
-                            st.warned.push(label.into());
-                            if st.warned.len() > 10 {
-                                let drain = st.warned.len() - 10;
-                                st.warned.drain(0..drain);
-                            }
-                            if !in_hidden_test() {
-                                let _ = send_notification(
-                                    "Power Options",
-                                    icon,
-                                    "Power Options",
-                                    &text,
-                                    urgent,
-                                    &[],
-                                    Some(APP),
-                                );
+                        let old_lid = st.upower.lid_closed;
+                        let old_warn = st.upower.battery_warning.clone();
+                        st.upower = next_up.clone();
+                        if next_up.lid_present && next_up.lid_closed != old_lid {
+                            st.handle_lid(next_up.lid_closed, &tbl_clone, Some(&b_clone));
+                        }
+                        if next_up.effective_on_battery()
+                            && next_up.battery_warning != old_warn
+                            && matches!(next_up.battery_warning.as_str(), "low" | "critical" | "action")
+                        {
+                            let pct = next_up.battery_percent.unwrap_or(0.0).round() as i64;
+                            let urgent = next_up.battery_warning != "low";
+                            let icon = if urgent { "battery-empty" } else { "battery-low" };
+                            let text = if urgent {
+                                format!(
+                                    "Battery very low: {pct} % left. Plug in now or your PC will sleep or shut down soon."
+                                )
+                            } else {
+                                format!("Battery low: {pct} % left. Plug in your PC.")
+                            };
+                            let label = if urgent { "critical" } else { "low" };
+                            if !(label == "low" && matches!(old_warn.as_str(), "critical" | "action")) {
+                                st.warned.push(label.into());
+                                if st.warned.len() > 10 {
+                                    let drain = st.warned.len() - 10;
+                                    st.warned.drain(0..drain);
+                                }
+                                if !in_hidden_test() {
+                                    let _ = send_notification(
+                                        "Power Options",
+                                        icon,
+                                        "Power Options",
+                                        &text,
+                                        urgent,
+                                        &[],
+                                        Some(APP),
+                                    );
+                                }
                             }
                         }
+                        st.sync_presentation_inhibitor(&tbl_clone, Some(&b_clone));
                     }
-                    st.sync_presentation_inhibitor(&tbl_clone, Some(&b_clone));
                 }
-            }
-        });
+            });
+        } else if let Ok(mut st) = shared.lock() {
+            st.push_error("D-Bus signal subscription failed (no resume / lid / plan events)");
+        }
     }
 
     // Bind Unix control socket + inotify watcher on config file
@@ -1656,7 +1676,7 @@ fn run_daemon() -> i32 {
             }
         }
 
-        server.poll_once(|line, _pid| {
+        server.poll_once(|line, peer_pid| {
             if line == "PING" {
                 return None;
             }
@@ -1674,6 +1694,11 @@ fn run_daemon() -> i32 {
                 let action = rest.trim();
                 if action.is_empty() {
                     return Some("ERR usage: DO <action>".into());
+                }
+                if do_action_refused(action, peer_pid) {
+                    return Some(format!(
+                        "ERR {action} refused: the request comes from an automation session"
+                    ));
                 }
                 let res = shared
                     .lock()
@@ -1888,5 +1913,32 @@ mod tests {
             Some(v) => env::set_var("NFUA_ALLOW_AUTOMATION_WRITE", v),
             None => env::remove_var("NFUA_ALLOW_AUTOMATION_WRITE"),
         }
+    }
+
+    #[test]
+    fn test_do_action_automation_gate() {
+        // Harmless actions are never gated
+        assert!(!do_action_refused("nothing", 0));
+        assert!(!do_action_refused("display_off", 0));
+        assert!(!do_action_refused("ask", 0));
+        // Power actions from an unknown peer fail closed (stand-ins inside the test harness)
+        for a in ["sleep", "hibernate", "shutdown"] {
+            assert_eq!(do_action_refused(a, 0), !in_hidden_test());
+            assert_eq!(do_action_refused(a, 999_999_999), !in_hidden_test());
+        }
+    }
+
+    #[test]
+    fn test_plan_normalization_malformed() {
+        assert_eq!(normalize_plan(None), None);
+        assert_eq!(normalize_plan(Some("")), None);
+        assert_eq!(normalize_plan(Some("  Max  ")), Some("max-performance"));
+        assert_eq!(normalize_plan(Some("\u{0}")), None);
+        assert_eq!(cooling_profile_for_plan("balanced", &[]), None);
+        assert_eq!(
+            cooling_profile_for_plan("power-saver", &["quiet".to_string()]),
+            Some("quiet".to_string())
+        );
+        assert_eq!(plan_to_lg_fan_mode("bogus"), None);
     }
 }

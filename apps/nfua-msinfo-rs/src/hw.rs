@@ -384,7 +384,8 @@ fn parse_udev(text: &str) -> Vec<UdevRec> {
             if b.len() < 3 || b[1] != b':' {
                 continue;
             }
-            let val = &line[3..];
+            // `get`: a multibyte char right after `X:` must not split mid-char (corrupt udev db).
+            let val = line.get(3..).unwrap_or("");
             match b[0] {
                 b'P' => devpath = Some(val.to_string()),
                 b'E' => {
@@ -1144,5 +1145,21 @@ impl Scan {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_udev_survives_corrupt_db() {
+        // A multibyte char right after `E:` used to slice mid-char and panic.
+        let db = "P:/devices/x\nE:\u{e9}ID=1\nE: GOOD=yes\n\u{442}:bad\nE\n\n\n\nP: /devices/y\nE: K=\u{456}\n";
+        let recs = parse_udev(db);
+        assert!(recs.iter().any(|r| r.get("GOOD") == "yes"));
+        assert!(recs.iter().any(|r| r.get("K") == "\u{456}"));
+        assert!(parse_udev("").is_empty() || parse_udev("").iter().all(|r| r.props.is_empty()));
+        assert_eq!(decode_enc("a\\x2\u{e9}b\\x41"), "a\\x2\u{e9}bA");
     }
 }

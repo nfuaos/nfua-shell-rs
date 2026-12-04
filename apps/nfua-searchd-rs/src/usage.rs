@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HALF_LIFE_S: f64 = 30.0 * 86_400.0;
+const MAX_SEARCHES: usize = 200;
+const MAX_KEY_BYTES: usize = 4096;
+const MAX_NAME_CHARS: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UseEntry {
@@ -80,6 +83,13 @@ impl UsageStore {
     }
 
     pub fn opened(&mut self, key: &str, name: &str, query: &str) {
+        // IPC input bounds: absurd keys are dropped, display names trimmed, so a misbehaving
+        // client cannot bloat `usage.json` (rewritten in full on every click).
+        if key.is_empty() || key.len() > MAX_KEY_BYTES {
+            return;
+        }
+        let name: String = name.chars().take(MAX_NAME_CHARS).collect();
+        let name = name.as_str();
         let now = now_secs();
         let entry = self.data.use_map.entry(key.to_string()).or_insert(UseEntry {
             n: 0.0,
@@ -111,6 +121,10 @@ impl UsageStore {
                 .or_insert(SearchEntry { last: now, n: 0 });
             se.last = now;
             se.n += 1;
+        }
+        // Keep the recent-search list bounded while the daemon stays resident (not only at load).
+        if self.data.searches.len() > MAX_SEARCHES * 2 {
+            self.prune();
         }
         self.save();
     }
@@ -196,7 +210,7 @@ impl UsageStore {
             m.retain(|_, p| p.last >= cutoff);
         }
         self.data.picks.retain(|_, m| !m.is_empty());
-        if self.data.searches.len() > 200 {
+        if self.data.searches.len() > MAX_SEARCHES {
             let mut rows: Vec<(f64, String)> = self
                 .data
                 .searches
@@ -204,7 +218,7 @@ impl UsageStore {
                 .map(|(q, s)| (s.last, q.clone()))
                 .collect();
             rows.sort_by(|a, b| b.0.total_cmp(&a.0));
-            for (_, old_q) in rows.into_iter().skip(200) {
+            for (_, old_q) in rows.into_iter().skip(MAX_SEARCHES) {
                 self.data.searches.remove(&old_q);
             }
         }
@@ -237,6 +251,37 @@ mod tests {
         // Persists across reload
         let u2 = UsageStore::load(path);
         assert!(u2.boost("file:/tmp/report.txt", now) > 5.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_usage_corrupt_file_and_hostile_ipc_inputs() {
+        let dir = std::env::temp_dir().join(format!("nfua-searchd-usage-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage.json");
+
+        // Truncated / wrong-typed JSON is moved aside and the store starts empty.
+        for bad in ["{\"use_map\": {\"a\": ", "[]", "{\"use_map\": 5}", "\u{0}"] {
+            fs::write(&path, bad).unwrap();
+            let u = UsageStore::load(path.clone());
+            assert_eq!(u.boost("a", now_secs()), 0.0);
+            assert!(dir.join("usage.json.broken").is_file());
+        }
+
+        let mut u = UsageStore::load(path.clone());
+        u.opened("", "empty", "q");
+        u.opened(&"k".repeat(MAX_KEY_BYTES + 1), "huge", "q");
+        assert!(u.top("", 10).is_empty());
+        u.opened("app:x", &"n".repeat(10_000), "q");
+        assert_eq!(u.data.use_map["app:x"].name.chars().count(), MAX_NAME_CHARS);
+
+        // The search list stays bounded while resident.
+        for i in 0..(MAX_SEARCHES * 2 + 5) {
+            u.opened("app:x", "x", &format!("query {i}"));
+        }
+        assert!(u.data.searches.len() <= MAX_SEARCHES * 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

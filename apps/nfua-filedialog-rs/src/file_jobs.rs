@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::fs_data::copy_recursive;
+use crate::wake::Wake;
 
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
 /// One job at a time: two pastes must not race for the same free `name (2)`.
@@ -41,12 +42,22 @@ pub fn wait_for_all() {
 pub struct JobWaker {
     tx: Sender<()>,
     rx: Receiver<()>,
+    wake: Wake,
 }
 
 impl JobWaker {
     pub fn new() -> Self {
         let (tx, rx) = channel();
-        Self { tx, rx }
+        Self {
+            tx,
+            rx,
+            wake: Wake::new(),
+        }
+    }
+
+    /// Readable when a job finished; the dialog loop polls it instead of a timer.
+    pub fn wake(&self) -> &Wake {
+        &self.wake
     }
 
     /// Run `work` on a background thread, then wake the dialog for a refresh.
@@ -54,16 +65,19 @@ impl JobWaker {
         RUNNING.fetch_add(1, Ordering::SeqCst);
         let guard = RunningGuard;
         let tx = self.tx.clone();
+        let wake = self.wake.clone();
         std::thread::spawn(move || {
             let _guard = guard;
             let _turn = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             work();
             let _ = tx.send(());
+            wake.notify();
         });
     }
 
     /// True when at least one job finished since the last call.
     pub fn take_finished(&self) -> bool {
+        self.wake.drain();
         self.rx.try_iter().count() > 0
     }
 }
@@ -132,9 +146,10 @@ mod tests {
         let (src, dest) = (vec![a.join("sub")], b.clone());
         waker.spawn(move || paste_into(&src, &dest, false));
         let t0 = Instant::now();
+        // The dialog blocks in poll() on the job's eventfd: no timer is needed to see the end.
         while !waker.take_finished() {
             assert!(t0.elapsed() < Duration::from_secs(10), "job never woke the dialog");
-            std::thread::sleep(Duration::from_millis(5));
+            crate::wake::poll_in(&[waker.wake().fd()], 10_000);
         }
         wait_for_all();
         assert_eq!(fs::read(b.join("sub/x.txt")).unwrap(), b"x");

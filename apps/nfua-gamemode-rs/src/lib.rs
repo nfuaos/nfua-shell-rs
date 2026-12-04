@@ -1177,4 +1177,266 @@ mod tests {
         let _ = child2.kill();
         let _ = child2.wait();
     }
+
+    fn write_bench_csv(dir: &Path, name: &str, frametime: f64) {
+        let mut body = String::from("os,cpu,gpu\nLinux,CPU,GPU\nfps,frametime,cpu_load\n");
+        for i in 0..200 {
+            let ft = frametime + (i % 7) as f64 * 0.1;
+            body.push_str(&format!("{:.1},{ft:.3},40\n", 1000.0 / ft));
+        }
+        fs::write(dir.join(name), body).unwrap();
+    }
+
+    #[test]
+    fn test_gui_benchmarks_page_lists_runs_and_keeps_selection() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let sb = Sandbox::new("gui-bench");
+        let logs = sb.dir.join("logs");
+        write_bench_csv(&logs, "cs2_2026-12-01_20-10-00.csv", 7.0);
+        write_bench_csv(&logs, "cs2_2026-12-02_20-10-00.csv", 6.0);
+        fs::write(
+            logs.join("labels.json"),
+            r#"{"cs2_2026-12-01_20-10-00.csv":"normal","cs2_2026-12-02_20-10-00.csv":"game"}"#,
+        )
+        .unwrap();
+
+        let mut st = gui::GuiState::load();
+        // Regression: rows were read from a "file" key that runs() never sets, so the
+        // page always said "no recordings" while --results listed them.
+        assert_eq!(st.bench_runs.len(), 2, "both recordings must be listed");
+        assert!(st.bench_runs.iter().all(|r| r.frames.len() == 200));
+        assert!(st.bench_runs.iter().all(|r| r.avg_fps > 100.0));
+        assert_eq!(st.bench_runs[0].id, "cs2_2026-12-02_20-10-00.csv");
+
+        // Select the older run, then a newer recording lands at the top of the list.
+        st.handle_action(gui::HitAction::SelectRun(1));
+        assert_eq!(st.bench_runs[st.selected_run].id, "cs2_2026-12-01_20-10-00.csv");
+        write_bench_csv(&logs, "cs2_2026-12-03_20-10-00.csv", 6.5);
+        st.refresh();
+        assert_eq!(st.bench_runs.len(), 3);
+        assert_eq!(
+            st.bench_runs[st.selected_run].id,
+            "cs2_2026-12-01_20-10-00.csv",
+            "selection must follow the run, not the row index"
+        );
+        assert_eq!(st.frame_cache.len(), 3);
+
+        // Typed runs (no log file) are listed too, without a chart.
+        fs::write(
+            logs.join("manual.json"),
+            r#"[{"id":"typed-1","t":1.0,"mode":"game","avg_fps":144.0,"low1_fps":90.0,"game":"cs2"}]"#,
+        )
+        .unwrap();
+        st.refresh();
+        let typed = st.bench_runs.iter().find(|r| r.id == "typed-1").expect("typed run listed");
+        assert!(typed.frames.is_empty());
+        assert_eq!(typed.avg_fps, 144.0);
+
+        // Idle refresh: an unchanged recordings folder is not re-parsed (marker survives)...
+        st.bench_runs[0].avg_fps = -1.0;
+        st.refresh();
+        assert_eq!(st.bench_runs[0].avg_fps, -1.0, "unchanged logs must not be re-parsed");
+        // ...but any change in the folder (here a relabel) is picked up on the next refresh.
+        fs::write(
+            logs.join("labels.json"),
+            r#"{"cs2_2026-12-01_20-10-00.csv":"game","cs2_2026-12-02_20-10-00.csv":"normal","x":"y"}"#,
+        )
+        .unwrap();
+        st.refresh();
+        assert!(st.bench_runs[0].avg_fps > 0.0);
+        let older = st.bench_runs.iter().find(|r| r.id == "cs2_2026-12-01_20-10-00.csv").unwrap();
+        assert_eq!(older.mode, "game", "relabel must show after the refresh");
+    }
+
+    #[test]
+    fn test_gui_survives_malformed_settings_logs_and_manifests() {
+        // Chaos: wrong-typed settings, junk / truncated / non-UTF-8 recordings and broken
+        // Steam manifests must never panic loading, refreshing, clicking or rendering.
+        let _g = ENV_LOCK.lock().unwrap();
+        let sb = Sandbox::new("gui-chaos");
+        use nfua_common_rs::modern_ui::ModernTokens;
+        use nfua_common_rs::shm_surface::ShmSurface;
+        use nfua_common_rs::text::TextEngine;
+        use std::os::unix::ffi::OsStrExt;
+        let logs = sb.dir.join("logs");
+        fs::create_dir_all(core::settings_path().parent().unwrap()).unwrap();
+        fs::write(
+            core::settings_path(),
+            r#"{"cpu_mode":5,"manual_game":"junk","game_allowlist":{"x":1},"game_blocklist":[null,7,"../../etc"],"process_nice":"x","mangohud_preset":[],"osd":"yes"}"#,
+        )
+        .unwrap();
+        fs::write(logs.join("empty.csv"), "").unwrap();
+        fs::write(logs.join("trunc_2026-12-01_20-10-00.csv"), "os,cpu\nfps,frametime\n12.").unwrap();
+        fs::write(logs.join(std::ffi::OsStr::from_bytes(b"bad\xff\xfename.csv")), b"\xff\x00").unwrap();
+        fs::write(logs.join("labels.json"), "[1,2").unwrap();
+        fs::write(logs.join("manual.json"), r#"{"not":"a list"}"#).unwrap();
+        let apps = sb.dir.join("home/.local/share/Steam/steamapps");
+        fs::create_dir_all(&apps).unwrap();
+        fs::write(apps.join("appmanifest_1.acf"), "\"AppState\"\n{\n\"appid\" \"1").unwrap();
+        fs::write(apps.join("appmanifest_2.acf"), b"\xff\xfe\x00").unwrap();
+        fs::write(apps.join("libraryfolders.vdf"), "\"path\" \"/nonexistent/../../\0\"\n").unwrap();
+
+        let mut st = gui::GuiState::load();
+        st.refresh();
+        let mut surf = ShmSurface::new_offscreen(1520, 1040);
+        let mut eng = TextEngine::new(None).expect("text engine");
+        for dark in [true, false] {
+            let tok = ModernTokens::from_mode_accent(dark, "#3898ff");
+            for page in gui::Page::ALL {
+                st.page = page;
+                gui::render_gui(&mut surf, &mut eng, &mut st, &tok, 2.0);
+                // Out-of-range indices from a stale hit map are ignored, not indexed.
+                for act in [
+                    gui::HitAction::SelectRun(999),
+                    gui::HitAction::ToggleGame(999),
+                    gui::HitAction::ToggleCore(999),
+                    gui::HitAction::CycleSetting("process_nice"),
+                    gui::HitAction::CycleSetting("mangohud_preset"),
+                    gui::HitAction::CpuPreset("physical"),
+                ] {
+                    st.handle_action(act);
+                }
+                gui::render_gui(&mut surf, &mut eng, &mut st, &tok, 2.0);
+            }
+        }
+        // Telemetry probes (they run processes) are skipped off the Overview and
+        // re-read as soon as the Overview is opened again.
+        st.handle_action(gui::HitAction::Nav(gui::Page::Settings));
+        st.telemetry.gpu_power = "marker".into();
+        st.refresh();
+        assert_eq!(st.telemetry.gpu_power, "marker", "no GPU probe off the Overview");
+        st.handle_action(gui::HitAction::Nav(gui::Page::Overview));
+        assert_ne!(st.telemetry.gpu_power, "marker", "Overview re-probes at once");
+
+        // A tiny surface (smaller than the minimum window) must not panic either.
+        let mut tiny = ShmSurface::new_offscreen(40, 30);
+        let tok = ModernTokens::from_mode_accent(true, "#3898ff");
+        for page in gui::Page::ALL {
+            st.page = page;
+            gui::render_gui(&mut tiny, &mut eng, &mut st, &tok, 2.0);
+        }
+    }
+
+    #[test]
+    fn test_gui_render_pages_and_cpu_presets_in_sandbox() {
+        // Runs inside the sandbox: GuiState::load() + presets write settings.json, which
+        // must never be the real one when the suite runs outside an agent session.
+        let _g = ENV_LOCK.lock().unwrap();
+        let _sb = Sandbox::new("gui-render");
+        use nfua_common_rs::modern_ui::ModernTokens;
+        use nfua_common_rs::shm_surface::ShmSurface;
+        use nfua_common_rs::text::TextEngine;
+        let mut surf = ShmSurface::new_offscreen(1520, 1040);
+        let mut eng = TextEngine::new(None).expect("text engine");
+        let tok = ModernTokens::from_mode_accent(false, "#3898ff");
+        let mut st = gui::GuiState::load();
+        assert!(st.may_act, "sandbox (test root) allows settings writes");
+        st.bench_runs.push(gui::BenchRunView {
+            id: "sample.csv".into(),
+            file: PathBuf::from("/nonexistent/sample.csv"),
+            game: "sample_game with a very long name that must be elided in the narrow window".into(),
+            mode: "game".into(),
+            avg_fps: 240.0,
+            low1_fps: 185.0,
+            low01_fps: 142.0,
+            worst_ms: 9.2,
+            stutters: 1,
+            frames: vec![4.1, 4.2, 4.0, 6.5, 4.1, 4.3, 4.2, 4.0],
+        });
+        for page in gui::Page::ALL {
+            st.page = page;
+            gui::render_gui(&mut surf, &mut eng, &mut st, &tok, 2.0);
+            assert!(!st.hits.is_empty(), "page {page:?} must register hit regions");
+            let right = surf.width() as i32;
+            for (r, act) in &st.hits {
+                assert!(r.x + r.w <= right, "{act:?} hit rect leaves the window");
+            }
+        }
+        // CPU tiles stay inside the content column at the minimum window width.
+        st.ncpu = 16;
+        st.page = gui::Page::CpuAffinity;
+        gui::render_gui(&mut surf, &mut eng, &mut st, &tok, 2.0);
+        let content_right = surf.width() as i32 - 48;
+        for (r, act) in &st.hits {
+            if let gui::HitAction::ToggleCore(_) = act {
+                assert!(r.x + r.w <= content_right, "{act:?} tile overflows the column");
+            }
+        }
+
+        // A preset that would tick every CPU is refused (no background core left).
+        let before = core::read_settings();
+        st.ncpu = 1;
+        st.apply_cpu_preset("half");
+        assert_eq!(core::read_settings(), before, "invalid mask must not be saved");
+        assert!(st.toast.contains("at least 1 core"));
+    }
+
+    #[test]
+    fn test_gui_manual_cpu_map_is_what_the_core_uses() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let sb = Sandbox::new("gui-manual");
+        // 8 cores without SMT, then 4 cores x 2 threads (siblings c, c+4).
+        let flat = make_fake_sys(
+            &sb.dir, "flat8", 8, &[(0..8).collect()], None, None, None, None, None, None, None,
+        );
+        env::set_var("NFUA_GAMEMODE_SYS", &flat);
+        let mut st = gui::GuiState::load();
+        assert_eq!(st.ncpu, 8, "tile count follows the core's CPU layout");
+
+        st.apply_cpu_preset("half");
+        let want: BTreeSet<usize> = (0..4).collect();
+        assert_eq!(st.game_cores, want);
+        // Regression: the map was saved under "8" while the core reads "<model>|0-7",
+        // so Game Mode ignored it ("no game cores chosen") and ran without a split.
+        let ch = core::cpu_choice(None);
+        assert_eq!(ch.kind, "manual");
+        assert!(ch.split, "{}", ch.reason);
+        assert_eq!(ch.game, want);
+        st.refresh();
+        assert_eq!(st.game_cores, want, "the view must not snap back after a refresh");
+
+        // Tile clicks go through the same path.
+        st.handle_action(gui::HitAction::ToggleCore(5));
+        assert_eq!(core::cpu_choice(None).game, BTreeSet::from([0, 1, 2, 3, 5]));
+
+        st.apply_cpu_preset("all");
+        assert_eq!(core::cpu_choice(None).kind, "off");
+        assert_eq!(st.game_cores.len(), 8);
+
+        // SMT: picking one thread per core widens to every CPU -> refused, nothing saved.
+        let smt = make_fake_sys(
+            &sb.dir,
+            "smt4x2",
+            8,
+            &[(0..8).collect()],
+            Some(&pairs(4, 4)),
+            None, None, None, None, None, None,
+        );
+        env::set_var("NFUA_GAMEMODE_SYS", &smt);
+        st.refresh();
+        // First Half = first 2 of 4 cores with both threads.
+        st.handle_action(gui::HitAction::CpuPreset("half"));
+        let ch = core::cpu_choice(None);
+        assert!(ch.split, "{}", ch.reason);
+        assert_eq!(ch.game, BTreeSet::from([0, 1, 4, 5]));
+        assert_eq!(st.game_cores, ch.game);
+        // From All, unticking one thread tile unticks its whole core (it used to be
+        // refused forever, because the sibling kept the core "ticked").
+        st.handle_action(gui::HitAction::CpuPreset("all"));
+        st.handle_action(gui::HitAction::ToggleCore(3));
+        let ch = core::cpu_choice(None);
+        assert!(ch.split, "{}", ch.reason);
+        assert_eq!(ch.rest, BTreeSet::from([3, 7]));
+        assert_eq!(st.game_cores, ch.game);
+        // Re-ticking the last background core would leave none: refused with a hint.
+        let split_before = core::read_settings();
+        st.handle_action(gui::HitAction::ToggleCore(7));
+        assert_eq!(core::read_settings(), split_before);
+        assert!(st.toast.contains("All Cores"), "{}", st.toast);
+        // One thread per core widens to every CPU -> refused, nothing saved.
+        let before = core::read_settings();
+        st.handle_action(gui::HitAction::CpuPreset("physical"));
+        assert_eq!(core::read_settings(), before, "a pick with no background CPU is not saved");
+        assert!(st.toast.contains("no CPU for background"), "{}", st.toast);
+    }
 }

@@ -497,7 +497,7 @@ fn dow_index(word: &str) -> Option<usize> {
     let cap = format!(
         "{}{}",
         prefix.chars().next()?.to_ascii_uppercase(),
-        prefix[1..].to_ascii_lowercase()
+        prefix.chars().skip(1).collect::<String>().to_ascii_lowercase()
     );
     DAY_ABBR.iter().position(|&d| d == cap)
 }
@@ -1339,5 +1339,16 @@ mod tests {
         let expected = mktime_local(2026, 6, 15, 10, 30, 0).unwrap();
         assert!((nxt - expected).abs() < 1.0);
         assert_eq!(cron_next("@reboot", Some(base)).unwrap(), None);
+    }
+
+    /// Non-ASCII day names (typed or found in a unit file) used to panic by byte-slicing
+    /// inside the first multi-byte character.
+    #[test]
+    fn non_ascii_day_names_do_not_panic() {
+        for expr in ["Пн *-*-* 10:00", "Пнд..Птн *-*-* 08:00", "Вт,Mon 09:00", "é *-*-* 1:00", "Mo"] {
+            let _ = calendar_text(expr);
+            let _ = split_calendar(expr);
+        }
+        assert!(!calendar_text("Mon *-*-* 10:00").is_empty());
     }
 }

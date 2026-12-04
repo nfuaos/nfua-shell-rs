@@ -524,8 +524,9 @@ struct Keymap {
 
 impl Keymap {
     fn load(conn: &RustConnection) -> Result<Self, Box<dyn std::error::Error>> {
-        let min = conn.setup().min_keycode;
-        let count = conn.setup().max_keycode - min + 1;
+        let (min, max) = (conn.setup().min_keycode, conn.setup().max_keycode);
+        // A server that sends min > max (or the full 0..=255 range) gets no wrap-around here.
+        let count = max.checked_sub(min).and_then(|d| d.checked_add(1)).ok_or("bad keycode range")?;
         let kb = conn.get_keyboard_mapping(min, count)?.reply()?;
         let mm = conn.get_modifier_mapping()?.reply()?;
         let mut km = Self {
@@ -579,7 +580,7 @@ impl Keymap {
     fn codes(&self, keysym: u32) -> (Vec<u8>, bool) {
         let in_columns = |cols: std::ops::Range<usize>| -> Vec<u8> {
             (0..self.syms.len() / self.per)
-                .map(|i| self.min + i as u8)
+                .map_while(|i| u8::try_from(usize::from(self.min) + i).ok())
                 .filter(|&c| {
                     let row = self.row(c);
                     cols.clone().any(|n| row.get(n) == Some(&keysym))

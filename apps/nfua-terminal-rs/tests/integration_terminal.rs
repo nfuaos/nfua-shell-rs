@@ -313,7 +313,7 @@ fn test_terminal_pty_seq_100k_and_200_hidpi_shot() {
     let get_val: serde_json::Value = serde_json::from_slice(&get_out.stdout).expect("get json");
     assert_eq!(get_val, "light");
 
-    // 3. Real Xvfb (:130..:139) 200% HiDPI render + TrueColor + Cyrillic + R26 ghost-text shot
+    // 3. Real Xvfb (:180..:184) 200% HiDPI render + TrueColor + Cyrillic + R26 ghost-text shot
     let (_disp_n, disp, _xvfb) = spawn_xvfb();
     let shot = tmp.0.join("term_light.png");
     let o2 = Command::new("prlimit")
@@ -1679,4 +1679,157 @@ fn test_live_pro_mouse_url_osc52_shortcuts_and_auto_disengage() {
 
     assert_eq!(ask_sock(&sock, "QUIT"), "OK");
     wait_child_exit_ok(&mut term, "pro features test quit");
+}
+
+fn zombie_children_of(parent: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            // `pid (comm) S ppid ...`: parse after the last ')'.
+            let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r.trim().to_string()) else {
+                continue;
+            };
+            let mut f = rest.split_whitespace();
+            let state = f.next().unwrap_or("");
+            let ppid: u32 = f.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+            if ppid == parent && state == "Z" {
+                out.push(pid);
+            }
+        }
+    }
+    out
+}
+
+/// Regression (manual QA 2026-12-03): keys whose keysym was mapped after launch
+/// (layout change, on-screen keyboard, synthetic input) were silently dropped
+/// because the keymap was never reloaded on MappingNotify; and closing a tab
+/// left its shell behind as a zombie until the terminal exited.
+#[test]
+fn test_live_keymap_change_and_closed_tab_reaped() {
+    let _guard = XVFB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_nfua-terminal-rs");
+    let (_disp_n, disp, _xvfb) = spawn_xvfb_on(Some(184));
+
+    let tmp = TmpDirGuard(
+        std::env::temp_dir().join(format!("nfua-rust-lab-term-keymap-{}", std::process::id())),
+    );
+    let home = tmp.0.join("home");
+    let cfg = home.join(".config");
+    let rt = tmp.0.join("rt");
+    fs::create_dir_all(cfg.join("nfua/terminal")).unwrap();
+    fs::create_dir_all(&rt).unwrap();
+    fs::write(
+        cfg.join("nfua/terminal/settings.json"),
+        r#"{"mode":"standard","theme":"dark","cursor_blink":false,"suggestions":false}"#,
+    )
+    .unwrap();
+
+    let sock = rt.join("term-keymap.sock");
+    let mut term = ProcGuard(Some(
+        Command::new(bin)
+            .args(["--standalone", "--", "/bin/bash", "--norc", "--noprofile"])
+            .env("DISPLAY", &disp)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_RUNTIME_DIR", &rt)
+            .env("NFUA_TERMINAL_SERVER", &sock)
+            .env("SHELL", "/bin/sh")
+            .env("LANG", "C.UTF-8")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn nfua-terminal-rs"),
+    ));
+    let term_pid = term.0.as_ref().unwrap().id();
+
+    wait_for_pong(&sock);
+    wait_for_screen_contains(&sock, "$", Duration::from_secs(3));
+
+    let (conn, _screen_num) = RustConnection::connect(Some(&disp)).expect("connect Xvfb");
+    let pkeys = PhysicalKeys::from_connection(&conn);
+    let st0: serde_json::Value = serde_json::from_str(&ask_sock(&sock, "STATUS")).unwrap();
+    let win = st0["win_id"].as_u64().unwrap() as u32;
+    let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
+    let _ = conn.flush();
+    std::thread::sleep(Duration::from_millis(80));
+
+    // 1. Map a spare keycode to Ukrainian `ї` AFTER the terminal started.
+    let min_kc = conn.setup().min_keycode;
+    let max_kc = conn.setup().max_keycode;
+    let map = conn
+        .get_keyboard_mapping(min_kc, max_kc - min_kc + 1)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let per = map.keysyms_per_keycode as usize;
+    let spare = (min_kc..=max_kc)
+        .rev()
+        .find(|&kc| {
+            let i = (kc - min_kc) as usize * per;
+            map.keysyms[i..i + per].iter().all(|&k| k == 0)
+        })
+        .expect("a spare keycode");
+    let mut syms = vec![0u32; per];
+    syms[0] = 0x06a7; // Ukrainian_yi
+    if per > 1 {
+        syms[1] = 0x06b7; // Ukrainian_YI
+    }
+    conn.change_keyboard_mapping(1, spare, per as u8, &syms).unwrap();
+    let _ = conn.sync();
+    std::thread::sleep(Duration::from_millis(150));
+
+    let ret_kc = pkeys.code_for_keysym(XK_RETURN).expect("Return");
+    xtest_type_ascii(&conn, &pkeys, "echo K");
+    xtest_key(&conn, spare);
+    xtest_key(&conn, spare);
+    xtest_type_ascii(&conn, &pkeys, "K");
+    std::thread::sleep(Duration::from_millis(60));
+    xtest_key(&conn, ret_kc);
+    wait_for_output_line(&sock, "KїїK", Duration::from_secs(3));
+
+    // 2. Open a tab, close it: its shell must be reaped, not left as a zombie.
+    let ctrl_kc = pkeys.code_for_keysym(0xffe3).expect("Control_L");
+    let shift_kc = pkeys.code_for_keysym(0xffe1).expect("Shift_L");
+    let t_kc = pkeys.code_for_keysym(b't' as u32).expect("t");
+    let w_kc = pkeys.code_for_keysym(b'w' as u32).expect("w");
+    xtest_combo(&conn, &[ctrl_kc, shift_kc], t_kc);
+    let dl = Instant::now() + Duration::from_secs(3);
+    loop {
+        let st: serde_json::Value = serde_json::from_str(&ask_sock(&sock, "STATUS")).unwrap();
+        if st["tabs"].as_u64() == Some(2) {
+            break;
+        }
+        assert!(Instant::now() < dl, "second tab did not open: {st}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    xtest_combo(&conn, &[ctrl_kc, shift_kc], w_kc);
+    let dl = Instant::now() + Duration::from_secs(4);
+    loop {
+        let st: serde_json::Value = serde_json::from_str(&ask_sock(&sock, "STATUS")).unwrap();
+        let zombies = zombie_children_of(term_pid);
+        if st["tabs"].as_u64() == Some(1) && zombies.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < dl,
+            "closed tab's shell left as zombie: tabs={} zombies={zombies:?}",
+            st["tabs"]
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Restore the keymap and quit.
+    conn.change_keyboard_mapping(1, spare, per as u8, &vec![0u32; per]).unwrap();
+    let _ = conn.flush();
+    if let Some(mut c) = term.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
 }

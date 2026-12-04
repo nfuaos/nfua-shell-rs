@@ -4,7 +4,16 @@ use crate::composite::Choice;
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::paths;
 use serde_json::{Map, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// `WM_CLASS` names of windows that flicker when shown through Present on the NVIDIA driver and
+/// stay still with plain copies (the Epic Games Launcher's CEF window). Only `auto` follows this.
+pub const COPY_ON_NVIDIA_CLASSES: &[&str] = &["EpicGamesLauncher", "epicgameslauncher"];
+
+/// True when the NVIDIA kernel driver is loaded under `root` (`/` live, a temp dir in tests).
+pub fn nvidia_driver_loaded(root: &Path) -> bool {
+    root.join("proc/driver/nvidia/version").exists() || root.join("sys/module/nvidia").is_dir()
+}
 
 /// How keyboard focus follows the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +83,8 @@ pub fn key_table() -> KeyTable {
         KeySpec::word(
             "auto",
             &["auto", "glx", "copy", "present"],
-            "how redirected windows are shown: auto = present where it works, else copy; present = changed area at \
+            "how redirected windows are shown: auto = present where it works, else copy (copy for the Epic Games \
+             Launcher on NVIDIA); present = changed area at \
              the vertical blank; copy = changed area at once; glx = whole window through OpenGL, else copy",
         ),
     );
@@ -138,6 +148,18 @@ impl WmConfig {
     }
 }
 
+impl WmConfig {
+    /// `auto` asks for plain copies instead of Present: the window is one of
+    /// [`COPY_ON_NVIDIA_CLASSES`] and the NVIDIA driver is loaded. An explicit backend always wins.
+    pub fn prefers_copy(&self, instance: &str, class: &str, nvidia: bool) -> bool {
+        self.composite_backend == Choice::Auto
+            && nvidia
+            && COPY_ON_NVIDIA_CLASSES
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(instance) || c.eq_ignore_ascii_case(class))
+    }
+}
+
 impl Default for WmConfig {
     fn default() -> Self {
         Self::from_map(&Map::new())
@@ -184,6 +206,31 @@ mod tests {
         let of = |v: &str| WmConfig::from_map(&map(json!({"selective_composite_backend": v}))).composite_backend;
         let words = ["auto", "glx", "copy", "present", "vulkan"];
         assert_eq!(words.map(of), [Choice::Auto, Choice::Glx, Choice::Copy, Choice::Present, Choice::Auto]);
+    }
+
+    #[test]
+    fn auto_copies_the_epic_launcher_on_nvidia_only() {
+        let auto = WmConfig::default();
+        assert!(auto.prefers_copy("epicgameslauncher", "EpicGamesLauncher", true));
+        assert!(auto.prefers_copy("x", "EPICGAMESLAUNCHER", true));
+        assert!(!auto.prefers_copy("epicgameslauncher", "EpicGamesLauncher", false), "other drivers keep present");
+        assert!(!auto.prefers_copy("steam", "Steam", true), "other windows keep present");
+        for word in ["glx", "copy", "present"] {
+            let c = WmConfig::from_map(&map(json!({"selective_composite_backend": word})));
+            assert!(!c.prefers_copy("epicgameslauncher", "EpicGamesLauncher", true), "{word} is the user's choice");
+        }
+    }
+
+    #[test]
+    fn the_nvidia_driver_is_found_under_a_root() {
+        let root = std::env::temp_dir().join(format!("nfua-wm-nvidia-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(!nvidia_driver_loaded(&root));
+        std::fs::create_dir_all(root.join("proc/driver/nvidia")).unwrap();
+        std::fs::write(root.join("proc/driver/nvidia/version"), "NVRM version: test\n").unwrap();
+        assert!(nvidia_driver_loaded(&root));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

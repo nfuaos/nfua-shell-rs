@@ -50,6 +50,7 @@ fn draw_live_slider_row(
     }
     y += llh + s(8);
 
+    let max = max.max(min);
     let clamped = val.clamp(min, max);
     let tw = s(300).min(w - s(110)).max(s(140));
     let th = s(24);
@@ -333,7 +334,7 @@ pub fn render_live_custom(
                 "Middle-click paste",
                 m.middle_paste,
                 "Off: middle-click does not paste highlighted text into terminals or apps.",
-                Some("Stored in: session XSETTINGS Gtk/EnablePrimaryPaste + ~/.config/gtk-3.0/settings.ini"),
+                Some("Stored in: session XSETTINGS Gtk/EnablePrimaryPaste + ~/.config/gtk-3.0 and gtk-4.0 settings.ini"),
                 view.show_details,
                 scale,
             );
@@ -548,7 +549,7 @@ pub fn render_live_custom(
                 let target_w = view
                     .gpu_pl_draft
                     .unwrap_or_else(|| gpu.current_w.round() as u32)
-                    .clamp(gpu.min_w.ceil() as u32, gpu.max_w.floor() as u32);
+                    .clamp(gpu.min_w.ceil() as u32, (gpu.max_w.floor() as u32).max(gpu.min_w.ceil() as u32));
                 let boot_s = gpu
                     .boot_w
                     .map(|w| format!("{w:.0} W (gpu-power-limit.service)"))
@@ -1237,13 +1238,7 @@ pub fn render_live_custom(
             );
 
             // Live formatted preview card
-            let preview_date = match dt.region_date_fmt.as_str() {
-                "YYYY-MM-DD" => "2026-12-02",
-                "MM/DD/YYYY" => "12/02/2026",
-                "DD/MM/YYYY" => "02/12/2026",
-                _ => "02.12.2026",
-            };
-            let preview_time = if dt.clock_mode == "12" { "7:05 PM" } else { "19:05" };
+            let (preview_date, preview_time) = region_preview_now(&dt.region_date_fmt, &dt.clock_mode);
             let preview_num = if dt.region_dates.starts_with("uk_") || dt.region_dates.starts_with("de_") || dt.region_dates.starts_with("pl_") {
                 "1 234 567,89"
             } else {
@@ -1730,5 +1725,60 @@ pub fn render_live_custom(
         }
 
         _ => y,
+    }
+}
+
+/// Today's local date and time in the chosen regional formats (the "Live" preview rows).
+fn region_preview_now(date_fmt: &str, clock_mode: &str) -> (String, String) {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&now, &mut tm);
+    }
+    format_region_preview(
+        date_fmt,
+        clock_mode,
+        (tm.tm_year + 1900, (tm.tm_mon + 1) as u32, tm.tm_mday as u32),
+        (tm.tm_hour as u32, tm.tm_min as u32),
+    )
+}
+
+/// Format a date and a time the way the Region page's preview shows them.
+pub fn format_region_preview(
+    date_fmt: &str,
+    clock_mode: &str,
+    (y, mo, d): (i32, u32, u32),
+    (h, mi): (u32, u32),
+) -> (String, String) {
+    let date = match date_fmt {
+        "YYYY-MM-DD" => format!("{y:04}-{mo:02}-{d:02}"),
+        "MM/DD/YYYY" => format!("{mo:02}/{d:02}/{y:04}"),
+        "DD/MM/YYYY" => format!("{d:02}/{mo:02}/{y:04}"),
+        _ => format!("{d:02}.{mo:02}.{y:04}"),
+    };
+    let time = if clock_mode == "12" {
+        let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+        format!("{h12}:{mi:02} {}", if h < 12 { "AM" } else { "PM" })
+    } else {
+        format!("{h:02}:{mi:02}")
+    };
+    (date, time)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_region_preview;
+
+    #[test]
+    fn test_region_preview_uses_the_given_date_not_a_fixed_sample() {
+        // Regression: the "Live date preview" always showed 02.12.2026 19:05.
+        let day = (2027, 3, 9);
+        assert_eq!(format_region_preview("DD.MM.YYYY", "24", day, (8, 4)), ("09.03.2027".into(), "08:04".into()));
+        assert_eq!(format_region_preview("YYYY-MM-DD", "24", day, (23, 59)).0, "2027-03-09");
+        assert_eq!(format_region_preview("MM/DD/YYYY", "24", day, (0, 0)).0, "03/09/2027");
+        assert_eq!(format_region_preview("DD/MM/YYYY", "24", day, (0, 0)).0, "09/03/2027");
+        assert_eq!(format_region_preview("", "12", day, (0, 5)).1, "12:05 AM");
+        assert_eq!(format_region_preview("", "12", day, (12, 30)).1, "12:30 PM");
+        assert_eq!(format_region_preview("", "12", day, (19, 5)).1, "7:05 PM");
     }
 }

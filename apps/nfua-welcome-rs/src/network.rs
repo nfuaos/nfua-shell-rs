@@ -303,22 +303,33 @@ pub fn now(rescan: bool) -> NetworkState {
     d
 }
 
+/// The `nmcli` command for a Wi-Fi connect plus what goes on its stdin. A password is never
+/// put on the command line (any local user can read `/proc/<pid>/cmdline`): `--ask` makes
+/// nmcli read it at its own "Password:" prompt, which takes the line from the stdin pipe.
+pub fn connect_command<'a>(ssid: &'a str, password: Option<&str>) -> (Vec<&'a str>, Option<String>) {
+    match password.filter(|p| !p.is_empty()) {
+        Some(pw) => (
+            vec!["nmcli", "--ask", "dev", "wifi", "connect", ssid],
+            Some(format!("{pw}\n")),
+        ),
+        None => (vec!["nmcli", "dev", "wifi", "connect", ssid], None),
+    }
+}
+
 pub fn connect(ssid: &str, password: Option<&str>) -> Result<Value, String> {
     safety::require().map_err(|e| e.0)?;
     if ssid.is_empty() || ssid.contains('\0') || ssid.contains('\n') || ssid.contains('\r') {
         return Err("invalid network name".to_string());
     }
-    let mut argv: Vec<&str> = vec!["nmcli", "dev", "wifi", "connect", ssid];
-    if let Some(pw) = password {
-        if !pw.is_empty() {
-            if pw.contains('\0') || pw.contains('\n') || pw.contains('\r') {
-                return Err("invalid password".to_string());
-            }
-            argv.push("password");
-            argv.push(pw);
+    let pw = password.filter(|p| !p.is_empty());
+    if let Some(pw) = pw {
+        if pw.contains('\0') || pw.contains('\n') || pw.contains('\r') {
+            return Err("invalid password".to_string());
         }
     }
-    let res = safety::run(&argv, 30, false).map_err(|e| e.0)?;
+    let (argv, input) = connect_command(ssid, pw);
+    let res = safety::run_with_input(&argv, input.as_deref().map(str::as_bytes), 30, false)
+        .map_err(|e| e.0)?;
     if res.code != 0 {
         Ok(json!({
             "ok": false,

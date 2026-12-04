@@ -1,5 +1,6 @@
 //! Fast native library discovery (< 20 ms cold scan!) for Steam (VDF/ACF/appinfo/shortcuts),
-//! local Games folder (`~/Games`), `.desktop` menu entries, `games.json`, Heroic, and Lutris.
+//! local Games folder (`~/Games`), `.desktop` menu entries, `games.json`, the Epic Games
+//! Launcher, and Heroic / Lutris (native and Flatpak).
 //! Also provides launch-option composition, R23 pending Steam setup detection & byte-preserving
 //! `localconfig.vdf` apply/undo, and `links` snapshot probing (`nfua-gamemode`, `nfua-presets`,
 //! `nfua-overlay`).
@@ -48,7 +49,7 @@ pub struct Covers {
 #[derive(Debug, Clone)]
 pub struct Game {
     pub id: String,
-    pub source: String, // "steam" | "shortcut" | "local" | "heroic" | "lutris"
+    pub source: String, // "steam" | "shortcut" | "local" | "epic" | "heroic" | "lutris"
     pub appid: String,
     pub name: String,
     pub sort_name: String,
@@ -96,6 +97,7 @@ impl Game {
     pub fn source_badge(&self) -> &'static str {
         match self.source.as_str() {
             "steam" | "shortcut" => "STEAM",
+            "epic" => "EPIC",
             "heroic" => "HEROIC",
             "lutris" => "LUTRIS",
             "local" => "OTHER",
@@ -107,6 +109,7 @@ impl Game {
         match self.source.as_str() {
             "steam" => "Steam",
             "shortcut" => "Steam (added)",
+            "epic" => "Epic Games",
             "heroic" => "Heroic",
             "lutris" => "Lutris",
             _ => {
@@ -240,6 +243,8 @@ pub struct SteamInfo {
     pub running: bool,
     pub libraries: Vec<SteamLibraryFolder>,
     pub tools: Vec<String>,
+    /// The `steam` program is installed (package / PATH), even without a per-user library.
+    pub program_installed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -938,7 +943,11 @@ fn read_own_playtime() -> HashMap<String, (u32, i64)> {
 
 fn scan_steam(with_running: bool) -> (Vec<Game>, SteamInfo) {
     let Some(sroot) = find_steam_root() else {
-        return (Vec::new(), SteamInfo::default());
+        let info = SteamInfo {
+            program_installed: steam_program_installed(),
+            ..SteamInfo::default()
+        };
+        return (Vec::new(), info);
     };
     let libs = steam_libraries(&sroot);
     let userdir = current_steam_user(&sroot);
@@ -1222,6 +1231,7 @@ fn scan_steam(with_running: bool) -> (Vec<Game>, SteamInfo) {
         running: with_running && steam_running(),
         libraries: libs,
         tools: tool_names,
+        program_installed: true,
     };
     (out, info)
 }
@@ -1657,6 +1667,22 @@ fn scan_local() -> (Vec<Game>, HashMap<String, String>) {
         }
     }
 
+    // 1b. Epic Games Launcher (native `com.epicgames.eglv2` + legacy `.item` manifests).
+    // Before the Games folder: Epic installs to `~/Games/<Title>` by default.
+    let mut epic_keys: HashMap<String, usize> = HashMap::new();
+    for g in scan_epic(&LauncherRoots::from_env()) {
+        if !seen_ids.insert(g.id.clone()) {
+            continue;
+        }
+        if !g.folder.is_empty() {
+            if let Ok(rp) = fs::canonicalize(&g.folder) {
+                seen_dirs.insert(rp);
+            }
+        }
+        epic_keys.insert(g.appid.clone(), out.len());
+        out.push(g);
+    }
+
     // 2. ~/Games folders
     let gdir = games_dir();
     if let Ok(rd) = fs::read_dir(&gdir) {
@@ -1802,6 +1828,24 @@ fn scan_local() -> (Vec<Game>, HashMap<String, String>) {
                 .collect();
             let Some(prog) = argv.first() else { continue };
             let prog_base = Path::new(prog).file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if is_bare_launcher_entry(&argv) {
+                continue; // the store app itself, not a game
+            }
+            if let Some(&idx) = epic_uri_key(&exec_raw).and_then(|k| epic_keys.get(&k)) {
+                // Epic's own "Create desktop shortcut": same game, keep one tile.
+                let eg = &mut out[idx];
+                if eg.desktop.is_empty() {
+                    eg.desktop = path.to_string_lossy().into_owned();
+                }
+                if eg.covers.icon.is_none() {
+                    if let Some(ic) = entry.get("Icon").filter(|i| i.starts_with('/')) {
+                        if Path::new(ic).is_file() {
+                            eg.covers.icon = Some(PathBuf::from(ic));
+                        }
+                    }
+                }
+                continue;
+            }
             if prog_base.starts_with("nfua-") {
                 continue;
             }
@@ -1936,133 +1980,482 @@ fn scan_local() -> (Vec<Game>, HashMap<String, String>) {
         }
     }
 
-    // 4. Heroic Games Launcher (`legendary/installed.json`, `gog_store/installed.json`, `sideload`)
-    let cfg_home = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".config"));
-    let heroic_leg = cfg_home.join("heroic/legendaryConfig/legendary/installed.json");
-    if let Ok(raw) = fs::read_to_string(&heroic_leg) {
-        if let Ok(Value::Object(map)) = serde_json::from_str(&raw) {
-            for (k, v) in map {
-                let title = v.get("title").and_then(Value::as_str).unwrap_or(&k).to_string();
-                let install_path = v.get("install_path").and_then(Value::as_str).unwrap_or("").to_string();
-                let sz = v.get("install_size").and_then(Value::as_u64).unwrap_or(0);
-                let gid = format!("heroic:{k}");
-                if seen_ids.insert(gid.clone()) {
-                    out.push(Game {
-                        id: gid,
-                        source: "heroic".into(),
-                        appid: k.clone(),
-                        sort_name: sort_name(&title),
-                        name: title,
-                        library: String::new(),
-                        library_label: String::new(),
-                        available: install_path.is_empty() || Path::new(&install_path).is_dir(),
-                        installed: true,
-                        installing: false,
-                        progress: None,
-                        updating: false,
-                        size: sz,
-                        updated: 0,
-                        playtime: 0,
-                        playtime_2wks: 0,
-                        last_played: 0,
-                        launch_options: String::new(),
-                        tool: "Heroic / Wine".into(),
-                        tool_why: "Heroic Launcher".into(),
-                        tool_internal: String::new(),
-                        tool_last: String::new(),
-                        tool_last_version: String::new(),
-                        compat: String::new(),
-                        prefix: String::new(),
-                        covers: if !install_path.is_empty() {
-                            find_folder_covers(Path::new(&install_path))
-                        } else {
-                            Covers::default()
-                        },
-                        launch: vec!["heroic".into(), format!("heroic://launch/legendary/{k}")],
-                        sandboxed: false,
-                        fixes: Vec::new(),
-                        launcher: "heroic".into(),
-                        desktop: String::new(),
-                        exe: v.get("executable").and_then(Value::as_str).unwrap_or("").to_string(),
-                        folder: install_path,
-                        own: false,
-                        favourite: false,
-                        hidden: false,
-                        running: false,
-                        needs_setup: false,
-                        arch: None,
-                    });
-                }
-            }
+    // 4. Heroic Games Launcher, native + Flatpak (`legendary/installed.json`)
+    let roots = LauncherRoots::from_env();
+    for g in scan_heroic(&roots) {
+        if seen_ids.insert(g.id.clone()) {
+            out.push(g);
         }
     }
 
-    // 5. Lutris (`~/.config/lutris/games.json`)
-    let lutris_json = cfg_home.join("lutris/games.json");
-    if let Ok(raw) = fs::read_to_string(&lutris_json) {
-        if let Ok(Value::Array(arr)) = serde_json::from_str(&raw) {
-            for v in arr {
-                let Some(name) = v.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let sl = v.get("slug").and_then(Value::as_str).unwrap_or(name);
-                let gid = format!("lutris:{sl}");
-                if seen_ids.insert(gid.clone()) {
-                    let installed = v.get("installed").and_then(Value::as_bool).unwrap_or(true);
-                    let folder = v.get("directory").and_then(Value::as_str).unwrap_or("").to_string();
-                    out.push(Game {
-                        id: gid,
-                        source: "lutris".into(),
-                        appid: sl.to_string(),
-                        sort_name: sort_name(name),
-                        name: name.to_string(),
-                        library: String::new(),
-                        library_label: String::new(),
-                        available: installed && (folder.is_empty() || Path::new(&folder).is_dir()),
-                        installed,
-                        installing: false,
-                        progress: None,
-                        updating: false,
-                        size: v.get("size").and_then(Value::as_u64).unwrap_or(0),
-                        updated: 0,
-                        playtime: v.get("playtime").and_then(Value::as_u64).unwrap_or(0) as u32,
-                        playtime_2wks: 0,
-                        last_played: v.get("lastplayed").and_then(Value::as_i64).unwrap_or(0),
-                        launch_options: String::new(),
-                        tool: v.get("runner").and_then(Value::as_str).unwrap_or("Lutris").to_string(),
-                        tool_why: "Lutris".into(),
-                        tool_internal: String::new(),
-                        tool_last: String::new(),
-                        tool_last_version: String::new(),
-                        compat: String::new(),
-                        prefix: String::new(),
-                        covers: if !folder.is_empty() {
-                            find_folder_covers(Path::new(&folder))
-                        } else {
-                            Covers::default()
-                        },
-                        launch: vec!["lutris".into(), format!("lutris:rungame/{sl}")],
-                        sandboxed: false,
-                        fixes: Vec::new(),
-                        launcher: "lutris".into(),
-                        desktop: String::new(),
-                        exe: String::new(),
-                        folder,
-                        own: false,
-                        favourite: false,
-                        hidden: false,
-                        running: false,
-                        needs_setup: false,
-                        arch: None,
-                    });
-                }
-            }
+    // 5. Lutris, native + Flatpak (`pga.db`, legacy `games.json`)
+    for g in scan_lutris(&roots) {
+        if seen_ids.insert(g.id.clone()) {
+            out.push(g);
         }
     }
 
     (out, steam_links)
+}
+
+// ---------------------------------------------------------------------------
+// Other launchers: Epic Games Launcher, Heroic, Lutris (native + Flatpak)
+// ---------------------------------------------------------------------------
+
+pub const HEROIC_FLATPAK: &str = "com.heroicgameslauncher.hgl";
+pub const LUTRIS_FLATPAK: &str = "net.lutris.Lutris";
+const EPIC_DATA_DIR: &str = "com.epicgames.eglv2";
+const EPIC_URI_PREFIX: &str = "com.epicgames.launcher://apps/";
+
+/// Base folders the launcher scanners read (all overridable for tests).
+#[derive(Debug, Clone)]
+pub struct LauncherRoots {
+    pub home: PathBuf,
+    pub config: PathBuf,
+    pub data: PathBuf,
+}
+
+impl LauncherRoots {
+    pub fn from_env() -> Self {
+        let home = home_dir();
+        let config = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        let data = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"));
+        Self { home, config, data }
+    }
+
+    /// `~/.var/app/<id>` (a Flatpak app's private home).
+    fn flatpak_home(&self, app_id: &str) -> PathBuf {
+        self.home.join(".var/app").join(app_id)
+    }
+}
+
+/// Any JSON file (object or array); `Null` when missing or broken.
+fn read_json(path: &Path) -> Value {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// A plain launcher-owned game; callers fill in what they know.
+fn launcher_game(id: String, source: &str, appid: &str, name: &str, folder: String) -> Game {
+    Game {
+        id,
+        source: source.into(),
+        appid: appid.to_string(),
+        sort_name: sort_name(name),
+        name: name.to_string(),
+        library: String::new(),
+        library_label: String::new(),
+        available: folder.is_empty() || Path::new(&folder).is_dir(),
+        installed: true,
+        installing: false,
+        progress: None,
+        updating: false,
+        size: 0,
+        updated: 0,
+        playtime: 0,
+        playtime_2wks: 0,
+        last_played: 0,
+        launch_options: String::new(),
+        tool: String::new(),
+        tool_why: String::new(),
+        tool_internal: String::new(),
+        tool_last: String::new(),
+        tool_last_version: String::new(),
+        compat: String::new(),
+        prefix: String::new(),
+        covers: if folder.is_empty() {
+            Covers::default()
+        } else {
+            find_folder_covers(Path::new(&folder))
+        },
+        launch: Vec::new(),
+        sandboxed: false,
+        fixes: Vec::new(),
+        launcher: String::new(),
+        desktop: String::new(),
+        exe: String::new(),
+        folder,
+        own: false,
+        favourite: false,
+        hidden: false,
+        running: false,
+        needs_setup: false,
+        arch: None,
+    }
+}
+
+/// Launch argv for a launcher URI: native binary, or `flatpak run <id> <uri>`.
+pub fn launcher_argv(native_bin: &str, flatpak: Option<&str>, uri: &str) -> Vec<String> {
+    match flatpak {
+        Some(id) => vec!["flatpak".into(), "run".into(), id.into(), uri.into()],
+        None => vec![native_bin.into(), uri.into()],
+    }
+}
+
+/// Seconds since the epoch for `YYYY-MM-DDTHH:MM:SS…` (UTC); `0` when unreadable.
+fn iso8601_to_unix(s: &str) -> i64 {
+    let b = s.as_bytes();
+    let num = |r: std::ops::Range<usize>| -> Option<i64> { s.get(r)?.parse().ok() };
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' {
+        return 0;
+    }
+    let (Some(y), Some(m), Some(d), Some(hh), Some(mm), Some(ss)) =
+        (num(0..4), num(5..7), num(8..10), num(11..13), num(14..16), num(17..19))
+    else {
+        return 0;
+    };
+    // Days from civil (H. Hinnant).
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = if y2 >= 0 { y2 } else { y2 - 399 } / 400;
+    let yoe = y2 - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400 + hh * 3600 + mm * 60 + ss
+}
+
+/// One installed Epic game, from either manifest format.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EpicInstall {
+    pub namespace: String,
+    pub item_id: String,
+    pub app_name: String,
+    pub title: String,
+    pub dir: String,
+    pub exe: String,
+    pub complete: bool,
+    pub size: u64,
+}
+
+impl EpicInstall {
+    /// `namespace:catalogItemId:appName`, the key the launcher's URIs and caches use.
+    pub fn key(&self) -> String {
+        format!("{}:{}:{}", self.namespace, self.item_id, self.app_name)
+    }
+}
+
+/// `com.epicgames.launcher://apps/<ns>:<item>:<app>?action=launch` (the form the launcher
+/// itself writes into its desktop shortcuts).
+pub fn epic_launch_uri(key: &str) -> String {
+    format!("{EPIC_URI_PREFIX}{key}?action=launch")
+}
+
+/// The `ns:item:app` key inside an Exec line that opens an Epic launch URI.
+fn epic_uri_key(exec: &str) -> Option<String> {
+    let at = exec.find(EPIC_URI_PREFIX)? + EPIC_URI_PREFIX.len();
+    let rest = &exec[at..];
+    let end = rest.find(|c: char| c == '?' || c == '"' || c == '\'' || c.is_whitespace()).unwrap_or(rest.len());
+    let key = rest[..end].replace("%3A", ":").replace("%3a", ":");
+    (key.split(':').count() == 3).then_some(key)
+}
+
+/// Parses the native launcher's `installations.jsonl`: a header line, then one record per
+/// state change; the last record of each `installationId` wins.
+pub fn parse_egl_installations(text: &str) -> Vec<EpicInstall> {
+    let mut order: Vec<String> = Vec::new();
+    let mut latest: HashMap<String, Option<EpicInstall>> = HashMap::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let Some(iid) = v.get("installationId").and_then(Value::as_str) else {
+            continue; // header
+        };
+        let gone = ["removed", "deleted", "uninstalled"]
+            .iter()
+            .any(|k| v.get(*k).and_then(Value::as_bool) == Some(true))
+            || v.get("state").and_then(Value::as_str) == Some("uninstalled");
+        let st = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let rec = EpicInstall {
+            namespace: st("namespace"),
+            item_id: st("itemId"),
+            app_name: st("artifactId"),
+            title: String::new(),
+            dir: st("dir"),
+            exe: st("launchExecutable"),
+            complete: v.get("complete").and_then(Value::as_bool).unwrap_or(true),
+            size: v.get("installSize").and_then(Value::as_u64).unwrap_or(0),
+        };
+        let ok = !gone && !rec.namespace.is_empty() && !rec.item_id.is_empty() && !rec.app_name.is_empty();
+        if !latest.contains_key(iid) {
+            order.push(iid.to_string());
+        }
+        latest.insert(iid.to_string(), ok.then_some(rec));
+    }
+    order.into_iter().filter_map(|k| latest.remove(&k).flatten()).collect()
+}
+
+/// Parses one legacy launcher manifest (`Manifests/*.item`).
+pub fn parse_egl_item(text: &str) -> Option<EpicInstall> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let st = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let rec = EpicInstall {
+        namespace: st("CatalogNamespace"),
+        item_id: st("CatalogItemId"),
+        app_name: st("AppName"),
+        title: st("DisplayName"),
+        dir: st("InstallLocation"),
+        exe: st("LaunchExecutable"),
+        complete: v.get("bIsIncompleteInstall").and_then(Value::as_bool) != Some(true),
+        size: v.get("InstallSize").and_then(Value::as_u64).unwrap_or(0),
+    };
+    (!rec.namespace.is_empty() && !rec.item_id.is_empty() && !rec.app_name.is_empty()).then_some(rec)
+}
+
+/// The launcher command: the user's own `epic-games-launcher.desktop` Exec when there is one
+/// (it may carry GPU environment fixes), else the plain binary.
+fn epic_launcher_cmd(roots: &LauncherRoots) -> Vec<String> {
+    let p = roots.data.join("applications/epic-games-launcher.desktop");
+    if let Ok(txt) = fs::read_to_string(&p) {
+        if let Some(exec) = parse_desktop_entry(&txt).get("Exec") {
+            let argv: Vec<String> = store::shell_split(exec)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|w| !(w.len() == 2 && w.starts_with('%')))
+                .collect();
+            if !argv.is_empty() {
+                return argv;
+            }
+        }
+    }
+    vec!["EpicGamesLauncher".into()]
+}
+
+/// Installed games of the Epic Games Launcher (read-only).
+pub fn scan_epic(roots: &LauncherRoots) -> Vec<Game> {
+    let eglv2 = roots.data.join(EPIC_DATA_DIR);
+    let mut installs = fs::read_to_string(eglv2.join("installations.jsonl"))
+        .map(|t| parse_egl_installations(&t))
+        .unwrap_or_default();
+    for mdir in [
+        roots.config.join("Epic/EpicGamesLauncher/Data/Manifests"),
+        eglv2.join("Manifests"),
+    ] {
+        let Ok(rd) = fs::read_dir(&mdir) else { continue };
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("item"))
+            .collect();
+        files.sort();
+        for f in files {
+            if let Some(rec) = fs::read_to_string(&f).ok().and_then(|t| parse_egl_item(&t)) {
+                if !installs.iter().any(|i| i.key() == rec.key()) {
+                    installs.push(rec);
+                }
+            }
+        }
+    }
+    if installs.is_empty() {
+        return Vec::new();
+    }
+
+    // Titles from the launcher's catalog cache; last played per account.
+    let catalog = read_json(&eglv2.join("cache/prod/catalog-cache.json"));
+    let played = read_json(&eglv2.join("last-played.json"));
+    let mut last_played: HashMap<String, i64> = HashMap::new();
+    if let Some(accts) = played.as_object() {
+        for per in accts.values() {
+            for (k, t) in per.as_object().into_iter().flatten() {
+                let ts = t.as_str().map(iso8601_to_unix).unwrap_or(0);
+                let e = last_played.entry(k.clone()).or_insert(0);
+                *e = (*e).max(ts);
+            }
+        }
+    }
+    let cmd = epic_launcher_cmd(roots);
+
+    installs
+        .into_iter()
+        .map(|rec| {
+            let key = rec.key();
+            let title = if !rec.title.is_empty() {
+                rec.title.clone()
+            } else {
+                catalog
+                    .pointer(&format!("/items/{}/item/title", rec.item_id))
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(&rec.app_name)
+                    .to_string()
+            };
+            let mut g = launcher_game(format!("epic:{}", rec.app_name), "epic", &key, &title, rec.dir.clone());
+            g.installed = rec.complete;
+            g.installing = !rec.complete;
+            g.size = rec.size;
+            g.last_played = last_played.get(&key).copied().unwrap_or(0);
+            g.tool = "Epic Games Launcher".into();
+            g.tool_why = "Epic Games Launcher".into();
+            g.exe = rec.exe;
+            g.launcher = "epic".into();
+            let mut argv = cmd.clone();
+            argv.push(epic_launch_uri(&key));
+            g.launch = argv;
+            g
+        })
+        .collect()
+}
+
+/// Heroic (Epic / legendary) games from the native and the Flatpak config folders.
+pub fn scan_heroic(roots: &LauncherRoots) -> Vec<Game> {
+    let mut out = Vec::new();
+    let homes = [
+        (roots.config.join("heroic"), None),
+        (roots.flatpak_home(HEROIC_FLATPAK).join("config/heroic"), Some(HEROIC_FLATPAK)),
+    ];
+    for (dir, flatpak) in homes {
+        let raw = read_json(&dir.join("legendaryConfig/legendary/installed.json"));
+        let Some(map) = raw.as_object() else { continue };
+        for (k, v) in map {
+            let title = v.get("title").and_then(Value::as_str).unwrap_or(k);
+            let install_path = v.get("install_path").and_then(Value::as_str).unwrap_or("").to_string();
+            let mut g = launcher_game(format!("heroic:{k}"), "heroic", k, title, install_path);
+            g.size = v.get("install_size").and_then(Value::as_u64).unwrap_or(0);
+            g.tool = "Heroic / Wine".into();
+            g.tool_why = if flatpak.is_some() { "Heroic Launcher (Flatpak)" } else { "Heroic Launcher" }.into();
+            g.exe = v.get("executable").and_then(Value::as_str).unwrap_or("").to_string();
+            g.launcher = "heroic".into();
+            g.launch = launcher_argv("heroic", flatpak, &format!("heroic://launch/legendary/{k}"));
+            out.push(g);
+        }
+    }
+    out
+}
+
+/// Lutris games: `pga.db` (the real library) and the legacy `games.json`, native + Flatpak.
+pub fn scan_lutris(roots: &LauncherRoots) -> Vec<Game> {
+    let mut out = Vec::new();
+    let fp = roots.flatpak_home(LUTRIS_FLATPAK);
+    let homes = [
+        (roots.data.join("lutris"), roots.config.join("lutris"), None),
+        (fp.join("data/lutris"), fp.join("config/lutris"), Some(LUTRIS_FLATPAK)),
+    ];
+    for (data, cfg, flatpak) in homes {
+        let why = if flatpak.is_some() { "Lutris (Flatpak)" } else { "Lutris" };
+        for row in crate::pgadb::read_table(&data.join("pga.db"), "games") {
+            let txt = |k: &str| row.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = txt("name");
+            let slug = txt("slug");
+            let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            if name.is_empty() || slug.is_empty() || row.get("installed").and_then(|v| v.as_i64()) != Some(1) {
+                continue;
+            }
+            let mut g = launcher_game(format!("lutris:{slug}"), "lutris", &slug, &name, txt("directory"));
+            g.last_played = row.get("lastplayed").and_then(|v| v.as_i64()).unwrap_or(0);
+            let hours = row.get("playtime").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            g.playtime = (hours.max(0.0) * 60.0).round() as u32;
+            g.tool = match txt("runner") {
+                r if r.is_empty() => "Lutris".into(),
+                r => r,
+            };
+            g.tool_why = why.into();
+            g.exe = txt("executable");
+            g.launcher = "lutris".into();
+            for (sub, slot) in [("coverart", 0), ("banners", 1)] {
+                let p = data.join(sub).join(format!("{slug}.jpg"));
+                if p.is_file() {
+                    match slot {
+                        0 => g.covers.portrait = g.covers.portrait.take().or(Some(p)),
+                        _ => g.covers.header = g.covers.header.take().or(Some(p)),
+                    }
+                }
+            }
+            let uri = if id > 0 { format!("lutris:rungameid/{id}") } else { format!("lutris:rungame/{slug}") };
+            g.launch = launcher_argv("lutris", flatpak, &uri);
+            out.push(g);
+        }
+        let raw = read_json(&cfg.join("games.json"));
+        for v in raw.as_array().into_iter().flatten() {
+            let Some(name) = v.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let sl = v.get("slug").and_then(Value::as_str).unwrap_or(name);
+            let installed = v.get("installed").and_then(Value::as_bool).unwrap_or(true);
+            let folder = v.get("directory").and_then(Value::as_str).unwrap_or("").to_string();
+            let mut g = launcher_game(format!("lutris:{sl}"), "lutris", sl, name, folder);
+            g.installed = installed;
+            g.available = installed && g.available;
+            g.size = v.get("size").and_then(Value::as_u64).unwrap_or(0);
+            g.playtime = v.get("playtime").and_then(Value::as_u64).unwrap_or(0) as u32;
+            g.last_played = v.get("lastplayed").and_then(Value::as_i64).unwrap_or(0);
+            g.tool = v.get("runner").and_then(Value::as_str).unwrap_or("Lutris").to_string();
+            g.tool_why = why.into();
+            g.launcher = "lutris".into();
+            g.launch = launcher_argv("lutris", flatpak, &format!("lutris:rungame/{sl}"));
+            out.push(g);
+        }
+    }
+    out
+}
+
+/// A menu entry that only opens a game launcher (Epic / Heroic / Lutris), native or Flatpak,
+/// possibly behind `env VAR=…`: not a game itself.
+pub fn is_bare_launcher_entry(argv: &[String]) -> bool {
+    const BINS: &[&str] = &["EpicGamesLauncher", "heroic", "lutris"];
+    let words: Vec<&str> = argv
+        .iter()
+        .map(String::as_str)
+        .skip_while(|w| *w == "env" || (w.contains('=') && !w.starts_with('-')))
+        .collect();
+    match words.as_slice() {
+        [bin] => BINS.contains(&Path::new(bin).file_name().and_then(|s| s.to_str()).unwrap_or("")),
+        ["flatpak", "run", rest @ ..] => {
+            let ids: Vec<&&str> = rest.iter().filter(|w| !w.starts_with('-')).collect();
+            ids.len() == 1 && [HEROIC_FLATPAK, LUTRIS_FLATPAK].contains(ids[0])
+        }
+        _ => false,
+    }
+}
+
+/// `steam` is installed as a program (package / PATH) even if no per-user Steam folder exists.
+fn steam_program_installed() -> bool {
+    if let Some(given) = env::var_os("NFUA_GAMES_STEAM_BIN") {
+        return !given.is_empty() && Path::new(&given).is_file();
+    }
+    crate::setup::find_exe("steam").is_some()
+        || ["/usr/games/steam", "/usr/bin/steam"].iter().any(|p| Path::new(p).is_file())
+}
+
+/// One-line Steam state for the side panel.
+pub fn steam_summary_text(info: &SteamInfo) -> String {
+    if info.root.is_some() {
+        let libs = &info.libraries;
+        let off = libs.iter().filter(|l| !l.available).count();
+        let mut t = format!(
+            "Steam {} · {} librar{}",
+            if info.running { "running" } else { "not running" },
+            libs.len(),
+            if libs.len() == 1 { "y" } else { "ies" }
+        );
+        if off > 0 {
+            t.push_str(&format!(" ({off} not connected)"));
+        }
+        t
+    } else if info.program_installed {
+        "Steam is installed — start it once to finish setup".into()
+    } else {
+        "Steam is not installed".into()
+    }
+}
+
+/// Empty-library message for the "All games" view.
+pub fn empty_library_text(info: &SteamInfo, games_dir: &Path) -> String {
+    let steam = if info.root.is_none() && info.program_installed {
+        "Steam is installed — start it once to finish setup, then its games appear here"
+    } else {
+        "Steam games appear here when Steam is installed"
+    };
+    format!(
+        "No games found. {steam}; also Epic, Heroic and Lutris games, games from {}, from game menu entries, or added here.",
+        games_dir.to_string_lossy()
+    )
 }
 
 fn parse_desktop_entry(txt: &str) -> HashMap<String, String> {
@@ -2652,4 +3045,225 @@ pub fn probe_links_snapshot() -> LinksSnapshot {
         }
     }
     snap
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+
+    /// A private temp folder per test (never the real HOME).
+    fn tmp_roots(tag: &str) -> LauncherRoots {
+        let base = env::temp_dir().join(format!("nfua-games-launchers-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        LauncherRoots {
+            home: base.clone(),
+            config: base.join(".config"),
+            data: base.join(".local/share"),
+        }
+    }
+
+    fn cleanup(r: &LauncherRoots) {
+        let _ = fs::remove_dir_all(&r.home);
+    }
+
+    /// Shape of the native launcher's `installations.jsonl` (header + state records).
+    fn journal(dir: &Path) -> String {
+        let d = dir.to_string_lossy();
+        [
+            r#"{"version":1,"writtenAt":"2026-12-02T23:54:22Z","entries":3}"#.to_string(),
+            format!(r#"{{"installationId":"AAA","complete":false,"dir":"{d}","namespace":"fn","itemId":"item1","artifactId":"Fortnite","launchExecutable":"Game/Bin/Boot.exe"}}"#),
+            format!(r#"{{"installationId":"AAA","complete":true,"dir":"{d}","namespace":"fn","itemId":"item1","artifactId":"Fortnite","launchExecutable":"Game/Bin/Boot.exe"}}"#),
+            r#"{"installationId":"BBB","complete":true,"dir":"/nowhere","namespace":"ns2","itemId":"item2","artifactId":"Gone"}"#.to_string(),
+            r#"{"installationId":"BBB","removed":true,"namespace":"ns2","itemId":"item2","artifactId":"Gone"}"#.to_string(),
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn egl_journal_last_record_wins_and_removed_drops() {
+        let v = parse_egl_installations(&journal(Path::new("/g/Fortnite")));
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].key(), "fn:item1:Fortnite");
+        assert!(v[0].complete);
+        assert_eq!(v[0].dir, "/g/Fortnite");
+    }
+
+    #[test]
+    fn native_epic_detected_with_title_last_played_and_uri() {
+        let r = tmp_roots("epic");
+        let egl = r.data.join(EPIC_DATA_DIR);
+        let game_dir = r.home.join("Games/Fortnite");
+        fs::create_dir_all(egl.join("cache/prod")).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(egl.join("installations.jsonl"), journal(&game_dir)).unwrap();
+        fs::write(
+            egl.join("cache/prod/catalog-cache.json"),
+            r#"{"items":{"item1":{"item":{"id":"item1","title":"Fortnite Test"}}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            egl.join("last-played.json"),
+            r#"{"acct":{"fn:item1:Fortnite":"2026-12-03T11:26:20.455286167+00:00"}}"#,
+        )
+        .unwrap();
+
+        let games = scan_epic(&r);
+        assert_eq!(games.len(), 1);
+        let g = &games[0];
+        assert_eq!(g.id, "epic:Fortnite");
+        assert_eq!(g.source, "epic");
+        assert_eq!(g.source_badge(), "EPIC");
+        assert_eq!(g.name, "Fortnite Test");
+        assert!(g.installed && g.available && !g.installing);
+        assert_eq!(g.last_played, 1_796_297_180);
+        assert_eq!(
+            g.launch,
+            vec![
+                "EpicGamesLauncher".to_string(),
+                "com.epicgames.launcher://apps/fn:item1:Fortnite?action=launch".to_string()
+            ]
+        );
+
+        // The user's launcher entry (GPU environment fix) is honoured for launches.
+        fs::create_dir_all(r.data.join("applications")).unwrap();
+        fs::write(
+            r.data.join("applications/epic-games-launcher.desktop"),
+            "[Desktop Entry]\nType=Application\nExec=env EGL_LINUX_GL=gpu GDK_GL=gles /usr/bin/EpicGamesLauncher %u\n",
+        )
+        .unwrap();
+        let g = scan_epic(&r).remove(0);
+        assert_eq!(
+            g.launch,
+            vec![
+                "env",
+                "EGL_LINUX_GL=gpu",
+                "GDK_GL=gles",
+                "/usr/bin/EpicGamesLauncher",
+                "com.epicgames.launcher://apps/fn:item1:Fortnite?action=launch"
+            ]
+        );
+        cleanup(&r);
+    }
+
+    #[test]
+    fn legacy_epic_item_manifest_detected() {
+        let r = tmp_roots("epic-item");
+        let m = r.config.join("Epic/EpicGamesLauncher/Data/Manifests");
+        fs::create_dir_all(&m).unwrap();
+        fs::write(
+            m.join("ABC.item"),
+            r#"{"DisplayName":"Item Game","AppName":"ItemApp","CatalogNamespace":"ns","CatalogItemId":"cid","InstallLocation":"/nowhere/ItemGame","LaunchExecutable":"Item.exe","InstallSize":42,"bIsIncompleteInstall":false}"#,
+        )
+        .unwrap();
+        let games = scan_epic(&r);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].name, "Item Game");
+        assert_eq!(games[0].appid, "ns:cid:ItemApp");
+        assert_eq!(games[0].size, 42);
+        assert!(!games[0].available);
+        cleanup(&r);
+    }
+
+    #[test]
+    fn epic_shortcut_exec_maps_to_its_game() {
+        let exec = r#""/usr/bin/EpicGamesLauncher" "com.epicgames.launcher://apps/fn:item1:Fortnite?action=launch""#;
+        assert_eq!(epic_uri_key(exec).as_deref(), Some("fn:item1:Fortnite"));
+        assert_eq!(
+            epic_uri_key("EpicGamesLauncher com.epicgames.launcher://apps/fn%3Aitem1%3AFortnite?action=launch&silent=true").as_deref(),
+            Some("fn:item1:Fortnite")
+        );
+        assert_eq!(epic_uri_key("steam steam://rungameid/10"), None);
+    }
+
+    #[test]
+    fn flatpak_heroic_detected_and_launched_through_flatpak() {
+        let r = tmp_roots("heroic");
+        let fp = r.home.join(".var/app/com.heroicgameslauncher.hgl/config/heroic/legendaryConfig/legendary");
+        fs::create_dir_all(&fp).unwrap();
+        fs::write(fp.join("installed.json"), r#"{"abc":{"title":"Flatpak Hero","install_size":7}}"#).unwrap();
+        let games = scan_heroic(&r);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].id, "heroic:abc");
+        assert_eq!(games[0].tool_why, "Heroic Launcher (Flatpak)");
+        assert_eq!(
+            games[0].launch,
+            vec!["flatpak", "run", "com.heroicgameslauncher.hgl", "heroic://launch/legendary/abc"]
+        );
+
+        // Native comes first, so the same game installed natively keeps the native launch.
+        let nat = r.config.join("heroic/legendaryConfig/legendary");
+        fs::create_dir_all(&nat).unwrap();
+        fs::write(nat.join("installed.json"), r#"{"abc":{"title":"Native Hero"}}"#).unwrap();
+        let games = scan_heroic(&r);
+        assert_eq!(games.len(), 2);
+        assert_eq!(games[0].launch, vec!["heroic", "heroic://launch/legendary/abc"]);
+        cleanup(&r);
+    }
+
+    #[test]
+    fn flatpak_lutris_pga_db_detected_and_launched_through_flatpak() {
+        let r = tmp_roots("lutris");
+        let data = r.home.join(".var/app/net.lutris.Lutris/data/lutris");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("pga.db"), include_bytes!("../tests/fixtures/lutris-pga.db")).unwrap();
+        let games = scan_lutris(&r);
+        // 120 rows, row 2 is not installed.
+        assert_eq!(games.len(), 119);
+        let g = games.iter().find(|g| g.id == "lutris:test-game-1").unwrap();
+        assert_eq!(g.name, "Test Game 1");
+        assert_eq!(g.tool, "wine");
+        assert_eq!(g.tool_why, "Lutris (Flatpak)");
+        assert_eq!(g.playtime, 90);
+        assert_eq!(g.last_played, 1_700_000_001);
+        assert!(!g.available);
+        assert_eq!(g.launch, vec!["flatpak", "run", "net.lutris.Lutris", "lutris:rungameid/1"]);
+        assert!(!games.iter().any(|g| g.id == "lutris:test-game-2"));
+        cleanup(&r);
+    }
+
+    #[test]
+    fn native_lutris_pga_db_launches_natively() {
+        let r = tmp_roots("lutris-native");
+        let data = r.data.join("lutris");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("pga.db"), include_bytes!("../tests/fixtures/lutris-pga.db")).unwrap();
+        let g = scan_lutris(&r).into_iter().find(|g| g.id == "lutris:test-game-3").unwrap();
+        assert_eq!(g.launch, vec!["lutris", "lutris:rungameid/3"]);
+        assert_eq!(g.tool_why, "Lutris");
+        cleanup(&r);
+    }
+
+    #[test]
+    fn steam_installed_but_not_started_wording() {
+        let mut info = SteamInfo::default();
+        assert_eq!(steam_summary_text(&info), "Steam is not installed");
+        assert!(empty_library_text(&info, Path::new("/g")).contains("when Steam is installed"));
+        info.program_installed = true;
+        assert_eq!(steam_summary_text(&info), "Steam is installed — start it once to finish setup");
+        let e = empty_library_text(&info, Path::new("/g"));
+        assert!(e.contains("Steam is installed — start it once to finish setup"));
+        assert!(!e.contains("not installed"));
+        info.root = Some(PathBuf::from("/s"));
+        assert!(steam_summary_text(&info).starts_with("Steam not running · 0 libraries"));
+    }
+
+    #[test]
+    fn bare_launcher_menu_entries_are_not_games() {
+        let v = |s: &[&str]| s.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert!(is_bare_launcher_entry(&v(&["/usr/bin/EpicGamesLauncher"])));
+        assert!(is_bare_launcher_entry(&v(&["env", "EGL_LINUX_GL=gpu", "GDK_GL=gles", "/usr/bin/EpicGamesLauncher"])));
+        assert!(is_bare_launcher_entry(&v(&["flatpak", "run", "--branch=stable", "com.heroicgameslauncher.hgl"])));
+        assert!(is_bare_launcher_entry(&v(&["lutris"])));
+        assert!(!is_bare_launcher_entry(&v(&["/usr/bin/EpicGamesLauncher", "com.epicgames.launcher://apps/a:b:c?action=launch"])));
+        assert!(!is_bare_launcher_entry(&v(&["flatpak", "run", "net.lutris.Lutris", "lutris:rungameid/3"])));
+        assert!(!is_bare_launcher_entry(&v(&["/opt/game/run.sh"])));
+    }
+
+    #[test]
+    fn iso8601_parses_utc_seconds() {
+        assert_eq!(iso8601_to_unix("1970-01-01T00:00:00Z"), 0);
+        assert_eq!(iso8601_to_unix("2026-12-03T11:26:20Z"), 1_796_297_180);
+        assert_eq!(iso8601_to_unix("garbage"), 0);
+    }
 }

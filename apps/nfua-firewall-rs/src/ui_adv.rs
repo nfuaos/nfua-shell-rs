@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use nfua_common_rs::modern_ui::{mix_rgb, ModernTokens};
-use nfua_common_rs::scrollbar::{HScrollbar, VScrollbar};
+use nfua_common_rs::scrollbar::{clamp_len, HScrollbar, VScrollbar};
 use nfua_common_rs::text::{FontRole, TextEngine};
 
 use crate::icons::FirewallIcons;
@@ -388,18 +388,18 @@ impl AdvView {
         if !qf_ok {
             return false;
         }
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let q = self.search_query.trim().to_lowercase();
         if q.is_empty() {
             return true;
         }
-        r.name.to_ascii_lowercase().contains(&q)
-            || r.group.to_ascii_lowercase().contains(&q)
-            || r.local_port.to_ascii_lowercase().contains(&q)
-            || r.remote_port.to_ascii_lowercase().contains(&q)
-            || r.protocol.to_ascii_lowercase().contains(&q)
-            || r.program.to_ascii_lowercase().contains(&q)
-            || r.remote_address.to_ascii_lowercase().contains(&q)
-            || r.action.to_ascii_lowercase().contains(&q)
+        r.name.to_lowercase().contains(&q)
+            || r.group.to_lowercase().contains(&q)
+            || r.local_port.to_lowercase().contains(&q)
+            || r.remote_port.to_lowercase().contains(&q)
+            || r.protocol.to_lowercase().contains(&q)
+            || r.program.to_lowercase().contains(&q)
+            || r.remote_address.to_lowercase().contains(&q)
+            || r.action.to_lowercase().contains(&q)
     }
 
     pub fn visible_rows_for(&self, state: &FirewallState, settings: &Settings) -> Vec<RuleRow> {
@@ -562,12 +562,12 @@ impl AdvView {
         // 3-pane layout widths
         let split_w = px(2, scale).max(2);
         let left_w = if self.show_tree {
-            px(self.tree_w_logical, scale).clamp(px(150, scale), w / 2)
+            clamp_len(px(self.tree_w_logical, scale), px(150, scale), w / 2)
         } else {
             0
         };
         let right_w = if self.show_actions {
-            px(self.actions_w_logical, scale).clamp(px(160, scale), w / 3)
+            clamp_len(px(self.actions_w_logical, scale), px(160, scale), w / 3)
         } else {
             0
         };

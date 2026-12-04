@@ -1791,6 +1791,9 @@ fn blit_thumb_rounded(
     pix: &IconPixmap,
     view_h: i32,
 ) {
+    if pix.w == 0 || pix.h == 0 || r.w <= 0 || r.h <= 0 {
+        return;
+    }
     let sw = surf.width() as i32;
     let sh = surf.height() as i32;
     let max_y = view_h.min(sh);
@@ -1800,6 +1803,19 @@ fn blit_thumb_rounded(
     let cy_t = r.y as f32 + rf;
     let cy_b = (r.y + r.h) as f32 - rf;
     let dst = surf.pixels_mut();
+
+    // Aspect-fill (center-crop) so 16:9, 4:3, and portrait wallpapers never stretch or distort
+    let src_w = pix.w as f32;
+    let src_h = pix.h as f32;
+    let dst_aspect = r.w as f32 / r.h as f32;
+    let src_aspect = src_w / src_h;
+    let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
+        let cw = src_h * dst_aspect;
+        ((src_w - cw) * 0.5, 0.0, cw, src_h)
+    } else {
+        let ch = src_w / dst_aspect;
+        (0.0, (src_h - ch) * 0.5, src_w, ch)
+    };
 
     for dy in 0..r.h {
         let py = r.y + dy;
@@ -1814,7 +1830,8 @@ fn blit_thumb_rounded(
         } else {
             0.0
         };
-        let sy = ((dy as u32) * pix.h / (r.h as u32).max(1)).min(pix.h - 1);
+        let sy = (crop_y + ((dy as f32 + 0.5) / r.h as f32) * crop_h)
+            .clamp(0.0, src_h - 1.0) as u32;
         for dx in 0..r.w {
             let px = r.x + dx;
             if px < 0 || px >= sw {
@@ -1833,7 +1850,8 @@ fn blit_thumb_rounded(
                     continue;
                 }
             }
-            let sx = ((dx as u32) * pix.w / (r.w as u32).max(1)).min(pix.w - 1);
+            let sx = (crop_x + ((dx as f32 + 0.5) / r.w as f32) * crop_w)
+                .clamp(0.0, src_w - 1.0) as u32;
             let si = ((sy * pix.w + sx) * 4) as usize;
             let di = ((py as usize) * (sw as usize) + (px as usize)) * 4;
             if di + 3 < dst.len() && si + 3 < pix.rgba.len() {
@@ -1853,9 +1871,19 @@ fn load_thumb_cached<'a>(
     h: u32,
 ) -> Option<&'a IconPixmap> {
     if !cache.contains_key(path) {
+        let target = w.max(h).max(64);
         let pix = fs::read(path)
             .ok()
-            .and_then(|bytes| decode_png_bytes(&bytes, w.max(h)));
+            .and_then(|bytes| decode_png_bytes(&bytes, target))
+            .or_else(|| {
+                crate::wallpaper::decode_thumbnail_rgba(path, target).map(|(pw, ph, rgba)| {
+                    IconPixmap {
+                        w: pw,
+                        h: ph,
+                        rgba,
+                    }
+                })
+            });
         cache.insert(path.to_path_buf(), pix);
     }
     cache.get(path).and_then(|o| o.as_ref())
@@ -2003,7 +2031,7 @@ fn draw_card_background(
             ) + sp(6, scale);
 
             let tgap = sp(6, scale);
-            let tw = ((inner_w - 4 * tgap) / 5).clamp(sp(60, scale), sp(96, scale));
+            let tw = ((inner_w - 4 * tgap) / 5).clamp(sp(60, scale), sp(128, scale));
             let th_px = (tw * 9 / 16).max(sp(44, scale));
             let count = st.avail_pictures.len().min(10);
             if count > 0 {
@@ -3278,7 +3306,9 @@ fn render_personalize_frame(
         let track = Rect::new(w - sb_w, sp(6, scale), sb_w, (view_h - sp(12, scale)).max(sp(24, scale)));
         let max_scroll = (content_h - view_h).max(1);
         let thumb_h = ((track.h as i64 * view_h as i64) / content_h as i64)
-            .clamp(sp(30, scale) as i64, track.h as i64) as i32;
+            .clamp(0, i64::from(i32::MAX)) as i32;
+        // A short window gives a track below the 30 px minimum thumb: never `min > max`.
+        let thumb_h = nfua_common_rs::scrollbar::clamp_len(thumb_h, sp(30, scale), track.h);
         let thumb_y =
             track.y + ((scroll_y as i64 * (track.h - thumb_h) as i64) / max_scroll as i64) as i32;
         let thumb_w = sp(6, scale).max(4);
@@ -4785,6 +4815,28 @@ mod tests {
                 None => env::remove_var("NFUA_SHELL_UI_STYLE"),
             }
             let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn test_personalize_frame_renders_tiny_windows_dark_and_light_without_panic() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sb = SandboxEnv::new("tiny");
+        let Some(mut text) = TextEngine::new(None) else {
+            return; // no fonts on this machine: nothing to render with
+        };
+        let mut st = PersonalizeState::load();
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            st.apps_mode = mode;
+            for scale in [1.0f32, 2.0] {
+                for (w, h) in [(1u32, 1u32), (24, 16), (120, 90), (588, 200)] {
+                    let mut surf = ShmSurface::new_offscreen(w, h);
+                    let mut thumbs = HashMap::new();
+                    for scroll in [0, 10_000] {
+                        let _ = render_personalize_frame(&mut surf, &mut text, &st, &mut thumbs, scale, scroll, None, None);
+                    }
+                }
+            }
         }
     }
 

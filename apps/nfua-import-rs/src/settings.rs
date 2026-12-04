@@ -388,4 +388,28 @@ mod tests {
         assert_eq!(validate_folder("~/Photos").unwrap(), "~/Photos");
         assert!(validate_folder("relative/path").is_err());
     }
+
+    #[test]
+    fn malformed_settings_values_fall_back_to_defaults() {
+        let raw: Map<String, Value> = serde_json::from_str(
+            r#"{"pictures": 42, "videos": "relative/dir", "pattern": null,
+                "gap_hours": -5, "only_new": "yes", "delete_after": [true],
+                "notify": {}, "theme": 7, "unknown": "x"}"#,
+        )
+        .unwrap();
+        let s = from_map(&raw);
+        let d = Settings::default();
+        assert_eq!(s.pictures, d.pictures);
+        assert_eq!(s.videos, d.videos);
+        assert_eq!(s.pattern, d.pattern);
+        assert_eq!(s.gap_hours, d.gap_hours);
+        assert_eq!(s.only_new, d.only_new);
+        assert_eq!(s.delete_after, d.delete_after);
+        assert_eq!(s.notify, d.notify);
+        assert_eq!(s.theme, d.theme);
+        for bad in [json!(1e308), json!(f64::MAX), json!(721), json!("NaN")] {
+            assert!(parse_key("gap_hours", &bad).is_err(), "{bad}");
+        }
+        assert_eq!(from_map(&Map::new()).gap_hours, d.gap_hours);
+    }
 }

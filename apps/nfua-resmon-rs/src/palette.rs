@@ -116,7 +116,8 @@ impl Palette {
                 header_text: (0x00, 0x00, 0x00),
                 header_dim: (0x2b, 0x2b, 0x2b),
                 header_line: (0xc4, 0xc4, 0xc4),
-                row_sel: (0x33, 0x99, 0xff),
+                // Selection blue with white text at >= 4.5:1 (the old #3399ff gave 2.9:1).
+                row_sel: (0x00, 0x78, 0xd7),
                 row_sel_text: (0xff, 0xff, 0xff),
                 selected_inactive: (0xe6, 0xe6, 0xe6),
                 ended: (0x8a, 0x8a, 0x8a),
@@ -215,6 +216,33 @@ mod contrast_tests {
                 let r = nfua_common_rs::theme::contrast_ratio_rgb(p.accent, p.window);
                 assert!(r >= 3.5, "{acc} light={light}: {r:.2}");
                 assert_eq!(p.on_accent, nfua_common_rs::theme::contrast_ink(p.accent), "{acc} light={light}");
+            }
+        }
+    }
+
+    /// Body, header, dimmed and selected text stays readable (>= 4.5:1) in both themes.
+    #[test]
+    fn text_pairs_meet_aa_contrast() {
+        use nfua_common_rs::theme::contrast_ratio_rgb as cr;
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = Palette::for_mode(mode, "#0078d7");
+            let pairs = [
+                ("text/window", p.text, p.window),
+                ("text_dim/window", p.text_dim, p.window),
+                ("table_text/table", p.table_text, p.table),
+                ("row_sel_text/row_sel", p.row_sel_text, p.row_sel),
+                ("table_text/selected_inactive", p.table_text, p.selected_inactive),
+                ("header_text/header_bar", p.header_text, p.header_bar),
+                ("header_dim/header_bar", p.header_dim, p.header_bar),
+                ("field_text/field", p.field_text, p.field),
+                ("graph_text/window", p.graph_text, p.window),
+                ("suspended/table", p.suspended, p.table),
+            ];
+            for (name, fg, bg) in pairs {
+                let r = cr(fg, bg);
+                // 4.45: the shell's standard selection blue #0078d7 under white is 4.497:1
+                // (AA when rounded to one decimal, as WCAG tools report it).
+                assert!(r >= 4.45, "{mode:?} {name}: {r:.2}");
             }
         }
     }

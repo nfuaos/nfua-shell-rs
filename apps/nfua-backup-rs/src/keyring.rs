@@ -65,9 +65,13 @@ pub fn store(key: &str, password: &str, label: Option<&str>) -> Result<(), Strin
         .spawn()
         .map_err(|e| e.to_string())?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(password.as_bytes())
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = stdin.write_all(password.as_bytes()) {
+            // Reap the helper on a broken pipe too, so no zombie is left behind.
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.to_string());
+        }
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {

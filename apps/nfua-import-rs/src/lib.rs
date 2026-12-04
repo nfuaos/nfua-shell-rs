@@ -6,6 +6,7 @@ mod devices;
 mod gioio;
 mod icons;
 mod importer;
+mod keytext;
 mod listing;
 mod media;
 mod options_dlg;
@@ -583,6 +584,70 @@ Volume(4): Canon EOS R6
             }
         }
         for (k, v) in extra_agent {
+            std::env::set_var(k, v);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_all_duplicate_group_leaves_no_empty_folder() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let root = mk_sandbox("emptydir");
+        let src = root.join("card");
+        let dcim = src.join("DCIM/100PHOTO");
+        let pic_dst = root.join("Pictures");
+        let vid_dst = root.join("Videos");
+        for d in [&dcim, &pic_dst, &vid_dst, &root.join("cfg"), &root.join("state")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(dcim.join("IMG_20261120_100000.jpg"), b"PHOTO_ONE_BODY").unwrap();
+        fs::write(dcim.join("IMG_20261120_110000.jpg"), b"PHOTO_TWO_BODY").unwrap();
+
+        let keys = ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "NFUA_IMPORT_TEST", "NFUA_IMPORT_FENCE", "NFUA_AUTOMATION"];
+        let saved: Vec<(&str, Option<String>)> = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        let agent: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| k.starts_with("CLAUDE") || k.starts_with("ANTIGRAVITY_") || k.starts_with("AGY_"))
+            .collect();
+        for (k, _) in &agent {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("XDG_CONFIG_HOME", root.join("cfg"));
+        std::env::set_var("XDG_STATE_HOME", root.join("state"));
+        std::env::set_var("NFUA_IMPORT_TEST", "1");
+        std::env::set_var("NFUA_IMPORT_FENCE", &root);
+        std::env::remove_var("NFUA_AUTOMATION");
+
+        let mut sett = settings::Settings::default();
+        sett.pictures = pic_dst.to_string_lossy().into_owned();
+        sett.videos = vid_dst.to_string_lossy().into_owned();
+        sett.notify = false;
+        let dev = devices::folder_device(&src);
+        let files = scan::scan(&dev, None::<fn(usize, &str) -> bool>).unwrap();
+
+        // 1st import into a named folder.
+        let mut p1 = plan::build(dev.clone(), &files, &sett, &state::State::load(), false);
+        p1.groups[0].name = "Trip".into();
+        let r1 = importer::run(&dev, &p1, &sett, None::<fn(importer::ImportProgress)>, None, None, Some(false)).unwrap();
+        assert_eq!(r1.imported, 2);
+        assert!(pic_dst.join("2026-11-20 Trip").is_dir());
+
+        // 2nd import of the same items with no name: all duplicates, so the plain
+        // dated folder must not be left behind empty.
+        let p2 = plan::build(dev.clone(), &files, &sett, &state::State::load(), true);
+        let r2 = importer::run(&dev, &p2, &sett, None::<fn(importer::ImportProgress)>, None, None, Some(false)).unwrap();
+        assert_eq!(r2.duplicates, 2);
+        assert_eq!(r2.imported, 0);
+        assert!(!pic_dst.join("2026-11-20").exists(), "empty target folder left behind");
+        // A folder that already existed (and holds the imports) is untouched.
+        assert!(pic_dst.join("2026-11-20 Trip/IMG_20261120_100000.jpg").is_file());
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        for (k, v) in agent {
             std::env::set_var(k, v);
         }
         let _ = fs::remove_dir_all(&root);

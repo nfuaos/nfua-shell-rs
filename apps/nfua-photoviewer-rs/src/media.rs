@@ -290,6 +290,9 @@ pub struct DecodedImage {
     pub bit_depth: String,
     pub has_alpha: bool,
     pub is_svg: bool,
+    /// Intrinsic size of a vector picture (SVG `width` × `height`), which is rasterized larger
+    /// than that for crisp zooming: Properties / Info must report this, not the raster size.
+    pub vector_size: Option<(u32, u32)>,
     /// Animated GIF frames (if > 1).
     pub frames: Vec<AnimFrame>,
     pub cur_frame: usize,
@@ -303,12 +306,18 @@ impl DecodedImage {
         self.has_alpha = detect_alpha(&self.rgba);
     }
 
+    /// Picture dimensions shown to the user (the intrinsic size for vector pictures).
+    pub fn display_size(&self) -> (u32, u32) {
+        self.vector_size.unwrap_or((self.w, self.h))
+    }
+
     pub fn rotate_cw(&mut self) {
         let (nw, nh) = (self.h, self.w);
         self.rgba = rotate_rgba_cw(self.w, self.h, &self.rgba);
         for f in &mut self.frames {
             f.rgba = rotate_rgba_cw(self.w, self.h, &f.rgba);
         }
+        self.vector_size = self.vector_size.map(|(w, h)| (h, w));
         self.w = nw;
         self.h = nh;
         self.rebuild_derived();
@@ -320,6 +329,7 @@ impl DecodedImage {
         for f in &mut self.frames {
             f.rgba = rotate_rgba_ccw(self.w, self.h, &f.rgba);
         }
+        self.vector_size = self.vector_size.map(|(w, h)| (h, w));
         self.w = nw;
         self.h = nh;
         self.rebuild_derived();
@@ -624,6 +634,7 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
                         bit_depth: "8-bit".into(),
                         has_alpha: false,
                         is_svg: false,
+                        vector_size: None,
                         frames,
                         cur_frame: 0,
                         histogram: HistogramData {
@@ -673,6 +684,7 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
         bit_depth: bit_depth.into(),
         has_alpha: false,
         is_svg: false,
+        vector_size: None,
         frames: Vec::new(),
         cur_frame: 0,
         histogram: HistogramData {
@@ -714,6 +726,10 @@ fn try_decode_svg_bytes(bytes: &[u8]) -> Option<DecodedImage> {
         bit_depth: "Vector".into(),
         has_alpha: true,
         is_svg: true,
+        vector_size: Some((
+            (sz.width().round() as u32).max(1),
+            (sz.height().round() as u32).max(1),
+        )),
         frames: Vec::new(),
         cur_frame: 0,
         histogram: HistogramData {
@@ -1313,10 +1329,20 @@ pub fn turned_orientation(orientation: u16, quarter_turns: i32) -> u16 {
 
 /// Persist rotation to disk: lossless EXIF orientation patch for JPEG, atomic re-save for
 /// PNG/BMP/TGA/QOI, or `Ok(false)` (screen-only) for SVG/GIF/read-only.
+/// True for a path inside a `/tmp/nfua-rust-lab-*` test sandbox. `..` components are
+/// refused, so `/tmp/nfua-rust-lab-x/../../home/...` can't slip past the automation write gate,
+/// and a symlink inside the sandbox must not resolve to a file outside it.
+pub fn in_test_sandbox(path: &Path) -> bool {
+    const PREFIX: &str = "/tmp/nfua-rust-lab-";
+    path.to_string_lossy().starts_with(PREFIX)
+        && !path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        && fs::canonicalize(path).map_or(true, |real| real.to_string_lossy().starts_with(PREFIX))
+}
+
 pub fn save_rotated_image(path: &Path, img: &DecodedImage, quarter_turns: i32) -> Result<bool, String> {
     if paths::in_automation() && env::var("NFUA_PHOTOVIEWER_ALLOW_WRITE").as_deref() != Ok("1") {
         // Still allow writes inside `/tmp/nfua-rust-lab-*` test sandboxes
-        if !path.to_string_lossy().starts_with("/tmp/nfua-rust-lab-") {
+        if !in_test_sandbox(path) {
             return Ok(false);
         }
     }
@@ -1885,12 +1911,12 @@ pub struct TrashedEntry {
 }
 
 pub fn move_to_trash(path: &Path) -> Result<TrashedEntry, String> {
-    if paths::in_automation() && !path.to_string_lossy().starts_with("/tmp/nfua-rust-lab-") {
+    if paths::in_automation() && !in_test_sandbox(path) {
         return Err("Refused to delete outside sandbox during automation".into());
     }
     // Prefer freedesktop home trash directly inside private test HOME or try `gio trash` first
     let use_direct = env::var("XDG_DATA_HOME").is_ok()
-        && path.to_string_lossy().starts_with("/tmp/nfua-rust-lab-");
+        && in_test_sandbox(path);
     if !use_direct {
         if let Ok(st) = Command::new("gio").args(["trash", "--"]).arg(path).status() {
             if st.success() && !path.exists() {

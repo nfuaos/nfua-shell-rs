@@ -1101,7 +1101,8 @@ pub struct UdevHotplugMonitor {
 }
 
 impl UdevHotplugMonitor {
-    pub fn start() -> Option<Self> {
+    /// `waker` (if any) is poked after each hotplug event so the main loop wakes at once.
+    pub fn start(waker: Option<crate::Waker>) -> Option<Self> {
         let mut child = Command::new("udevadm")
             .args(["monitor", "--udev", "--subsystem-match=block"])
             .stdin(Stdio::null())
@@ -1134,6 +1135,9 @@ impl UdevHotplugMonitor {
                                     || t.contains(" change "))
                             {
                                 let _ = tx.send(());
+                                if let Some(w) = &waker {
+                                    w.wake();
+                                }
                             }
                         }
                     }

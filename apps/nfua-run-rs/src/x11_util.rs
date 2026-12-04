@@ -20,7 +20,7 @@ use x11rb::protocol::render::{self, ConnectionExt as RenderExt, CreatePictureAux
 use x11rb::protocol::shape::{ConnectionExt as ShapeExt, SK, SO};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent, ClipOrdering,
-    ConfigureWindowAux, ConnectionExt, CreateGCAux, EventMask, ImageFormat, InputFocus, KeyButMask,
+    ConfigureWindowAux, ConnectionExt, CreateGCAux, EventMask, ImageFormat, InputFocus,
     PropMode, Rectangle, SelectionNotifyEvent, SelectionRequestEvent, StackMode, Window,
 };
 use x11rb::protocol::Event;
@@ -390,16 +390,15 @@ pub fn query_frame_extents(
         .reply()
         .ok()?;
     let mut vals = rep.value32()?;
-    let left = vals.next()? as i32;
-    let right = vals.next()? as i32;
-    let top = vals.next()? as i32;
-    let bottom = vals.next()? as i32;
-    Some(FrameExtents {
-        left,
-        right,
-        top,
-        bottom,
-    })
+    // CARDINALs from the window manager: saturate before the sanity clamp so a bogus huge
+    // value cannot wrap negative or overflow the placement math.
+    let mut next = || vals.next().map(|v| i32::try_from(v).unwrap_or(i32::MAX));
+    let left = next()?;
+    let right = next()?;
+    let top = next()?;
+    let bottom = next()?;
+    let sane = crate::config_store::sane_frame_extents(top, bottom, left);
+    Some(FrameExtents { right: right.clamp(0, crate::config_store::FRAME_EDGE_MAX), ..sane })
 }
 
 /// Query inner client origin on root screen via `translate_coordinates`.
@@ -639,153 +638,4 @@ pub fn read_clipboard(
         }
     }
     None
-}
-
-// ---------------------------------------------------------------------------
-// US + Ukrainian Cyrillic KeyPress character decoder
-// ---------------------------------------------------------------------------
-
-pub fn decode_keypress_char(conn: &RustConnection, keycode: u8, state: KeyButMask) -> Option<char> {
-    let min_kc = conn.setup().min_keycode;
-    if keycode < min_kc {
-        return None;
-    }
-    let rep = conn.get_keyboard_mapping(keycode, 1).ok()?.reply().ok()?;
-    let syms = &rep.keysyms;
-    if syms.is_empty() {
-        return None;
-    }
-    let shift = state.contains(KeyButMask::SHIFT);
-    let caps = state.contains(KeyButMask::LOCK);
-    let group = ((u16::from(state) >> 13) & 0x3) as usize;
-    let base_col = if group * 2 < syms.len() && syms[group * 2] != 0 {
-        group * 2
-    } else {
-        0
-    };
-    let unshifted = syms.get(base_col).copied().unwrap_or(0);
-    let shifted = syms.get(base_col + 1).copied().unwrap_or(0);
-    let sym = if shift && shifted != 0 {
-        shifted
-    } else {
-        unshifted
-    };
-    let ch = keysym_to_char(sym)?;
-    if caps && ch.is_alphabetic() {
-        if shift {
-            ch.to_lowercase().next()
-        } else {
-            ch.to_uppercase().next()
-        }
-    } else {
-        Some(ch)
-    }
-}
-
-pub fn keysym_to_char(sym: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&sym) || (0x00a0..=0x00ff).contains(&sym) {
-        return char::from_u32(sym);
-    }
-    if (0x0100_0000..=0x0110_ffff).contains(&sym) {
-        return char::from_u32(sym - 0x0100_0000);
-    }
-    let cyr = match sym {
-        0x06a1 => 'ђ',
-        0x06a2 => 'ѓ',
-        0x06a3 => 'ё',
-        0x06a4 => 'є',
-        0x06a5 => 'ѕ',
-        0x06a6 => 'і',
-        0x06a7 => 'ї',
-        0x06a8 => 'ј',
-        0x06a9 => 'љ',
-        0x06aa => 'њ',
-        0x06ab => 'ћ',
-        0x06ac => 'ќ',
-        0x06ad => 'ґ',
-        0x06ae => 'ў',
-        0x06af => 'џ',
-        0x06b0 => '№',
-        0x06b1 => 'Ђ',
-        0x06b2 => 'Ѓ',
-        0x06b3 => 'Ё',
-        0x06b4 => 'Є',
-        0x06b5 => 'Ѕ',
-        0x06b6 => 'І',
-        0x06b7 => 'Ї',
-        0x06b8 => 'Ј',
-        0x06b9 => 'Љ',
-        0x06ba => 'Њ',
-        0x06bb => 'Ћ',
-        0x06bc => 'Ќ',
-        0x06bd => 'Ґ',
-        0x06be => 'Ў',
-        0x06bf => 'Џ',
-        0x06c0 => 'ю',
-        0x06c1 => 'а',
-        0x06c2 => 'б',
-        0x06c3 => 'ц',
-        0x06c4 => 'д',
-        0x06c5 => 'е',
-        0x06c6 => 'ф',
-        0x06c7 => 'г',
-        0x06c8 => 'х',
-        0x06c9 => 'и',
-        0x06ca => 'й',
-        0x06cb => 'к',
-        0x06cc => 'л',
-        0x06cd => 'м',
-        0x06ce => 'н',
-        0x06cf => 'о',
-        0x06d0 => 'п',
-        0x06d1 => 'я',
-        0x06d2 => 'р',
-        0x06d3 => 'с',
-        0x06d4 => 'т',
-        0x06d5 => 'у',
-        0x06d6 => 'ж',
-        0x06d7 => 'в',
-        0x06d8 => 'ь',
-        0x06d9 => 'ы',
-        0x06da => 'з',
-        0x06db => 'ш',
-        0x06dc => 'э',
-        0x06dd => 'щ',
-        0x06de => 'ч',
-        0x06df => 'ъ',
-        0x06e0 => 'Ю',
-        0x06e1 => 'А',
-        0x06e2 => 'Б',
-        0x06e3 => 'Ц',
-        0x06e4 => 'Д',
-        0x06e5 => 'Е',
-        0x06e6 => 'Ф',
-        0x06e7 => 'Г',
-        0x06e8 => 'Х',
-        0x06e9 => 'И',
-        0x06ea => 'Й',
-        0x06eb => 'К',
-        0x06ec => 'Л',
-        0x06ed => 'М',
-        0x06ee => 'Н',
-        0x06ef => 'О',
-        0x06f0 => 'П',
-        0x06f1 => 'Я',
-        0x06f2 => 'Р',
-        0x06f3 => 'С',
-        0x06f4 => 'Т',
-        0x06f5 => 'У',
-        0x06f6 => 'Ж',
-        0x06f7 => 'В',
-        0x06f8 => 'Ь',
-        0x06f9 => 'Ы',
-        0x06fa => 'З',
-        0x06fb => 'Ш',
-        0x06fc => 'Э',
-        0x06fd => 'Щ',
-        0x06fe => 'Ч',
-        0x06ff => 'Ъ',
-        _ => return None,
-    };
-    Some(cyr)
 }

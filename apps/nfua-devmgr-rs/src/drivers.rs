@@ -617,7 +617,31 @@ pub fn parse_ubuntu_drivers_devices(text: &str) -> Vec<DriverDevice> {
             _ => {}
         }
     }
+    for d in &mut out {
+        sort_choices(&mut d.choices);
+    }
     out
+}
+
+/// The driver tool prints its choices in hash order, so the same machine showed a
+/// different list order on every launch. Sort them stably: vendor drivers first, newest
+/// branch first, desktop before server, open before proprietary; built-in drivers last.
+pub fn sort_choices(choices: &mut [DriverChoice]) {
+    fn branch_num(c: &DriverChoice) -> u64 {
+        c.branch
+            .as_deref()
+            .and_then(|b| b.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+    choices.sort_by(|a, b| {
+        a.builtin
+            .cmp(&b.builtin)
+            .then_with(|| a.family.cmp(&b.family))
+            .then_with(|| branch_num(b).cmp(&branch_num(a)))
+            .then_with(|| a.server.cmp(&b.server))
+            .then_with(|| (a.open != Some(true)).cmp(&(b.open != Some(true))))
+            .then_with(|| a.package.cmp(&b.package))
+    });
 }
 
 pub fn parse_ubuntu_drivers_list(text: &str) -> HashMap<String, Option<String>> {
@@ -1796,8 +1820,7 @@ pub fn execute_driver_plan(plan: &DriverPlan) -> Result<String, String> {
         plan.to
     );
 
-    if chk.installer_jobs && chk.restore_enabled {
-        let inst = chk.installer_path.unwrap();
+    if let (true, true, Some(inst)) = (chk.installer_jobs, chk.restore_enabled, chk.installer_path.clone()) {
         let mut args: Vec<String> = vec!["--packages".into()];
         if !plan.install.is_empty() {
             args.push("--install".into());

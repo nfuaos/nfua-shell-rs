@@ -36,7 +36,8 @@ Keys:
   Ctrl+O open, Ctrl+P print, Ctrl+F find (Enter / Shift+Enter / F3 for the matches)
   Page Up / Page Down / Space / arrows / Home / End to move
   Ctrl+Wheel, Ctrl++ / Ctrl+- / Ctrl+0 to zoom, drag to pan
-  Ctrl+R rotate, Ctrl+I invert, F11 fullscreen, Esc close, Ctrl+Q quit";
+  Ctrl+R rotate clockwise, Ctrl+Shift+R counter-clockwise, Ctrl+I invert
+  F11 fullscreen, Esc close, Ctrl+Q quit";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Options {
@@ -259,17 +260,69 @@ mod tests {
         assert_eq!(sizes, vec![(612.0, 792.0), (612.0, 792.0), (200.0, 100.0)]);
     }
 
+    /// `pdftotext -bbox` style page with one word per `(text, x0, y0, x1, y1)`.
+    fn bbox_page(words: &[(&str, f32, f32, f32, f32)]) -> String {
+        let mut out = String::from("  <page width=\"612.000000\" height=\"792.000000\">\n");
+        for (w, x0, y0, x1, y1) in words {
+            out += &format!("    <word xMin=\"{x0}\" yMin=\"{y0}\" xMax=\"{x1}\" yMax=\"{y1}\">{w}</word>\n");
+        }
+        out + "  </page>\n"
+    }
+
     #[test]
     fn test_search_page_matches_case_insensitive() {
-        let pages: Vec<String> = ["Hello World\nhello  again", "nothing here", "Привіт,\nСВІТЕ! HELLO\nWORLD"]
-            .iter()
-            .map(|p| pdf::fold_text(p))
-            .collect();
-        assert_eq!(pdf::search_folded(&pages, "hello"), vec![1, 1, 3]);
-        assert_eq!(pdf::search_folded(&pages, "hello world"), vec![1, 3], "across a line break");
-        assert_eq!(pdf::search_folded(&pages, "привіт, світе"), vec![3]);
-        assert!(pdf::search_folded(&pages, "missing").is_empty());
-        assert!(pdf::search_folded(&pages, "  ").is_empty());
+        let doc = format!(
+            "<!DOCTYPE html><html><head><title></title></head><body><doc>\n{}{}{}{}</doc></body></html>",
+            bbox_page(&[("Hello", 10.0, 10.0, 40.0, 20.0), ("World", 45.0, 10.0, 80.0, 20.0),
+                        ("hello", 10.0, 30.0, 40.0, 40.0), ("again", 45.0, 30.0, 80.0, 40.0)]),
+            bbox_page(&[("nothing", 1.0, 1.0, 2.0, 2.0), ("here", 3.0, 1.0, 4.0, 2.0)]),
+            bbox_page(&[("Привіт,", 10.0, 10.0, 50.0, 20.0), ("СВІТЕ!", 55.0, 10.0, 90.0, 20.0),
+                        ("HELLO", 10.0, 30.0, 40.0, 40.0), ("WORLD", 10.0, 50.0, 40.0, 60.0)]),
+            bbox_page(&[("R&amp;D", 1.0, 1.0, 5.0, 2.0), ("&lt;tag&gt;", 6.0, 1.0, 9.0, 2.0),
+                        ("caf&#233;", 10.0, 1.0, 12.0, 2.0), ("&bogus;x", 13.0, 1.0, 14.0, 2.0)]),
+        );
+        let pages = pdf::parse_bbox_pages(&doc);
+        assert_eq!(pages.len(), 4, "a page without matches still counts");
+        let on = |q: &str| pdf::search_words(&pages, q).iter().map(|m| m.page).collect::<Vec<_>>();
+        assert_eq!(on("hello"), vec![1, 1, 3]);
+        assert_eq!(on("hello world"), vec![1, 3], "across a line break");
+        assert_eq!(on("привіт, світе"), vec![3]);
+        assert_eq!(on("r&d <tag> café &bogus;x"), vec![4], "entities are decoded");
+        assert!(on("missing").is_empty());
+        assert!(on("  ").is_empty());
+
+        // Every match carries the boxes of the words it touches, for the highlight.
+        let hits = pdf::search_words(&pages, "lo wor");
+        assert_eq!(hits[0].rects, vec![[10.0, 10.0, 40.0, 20.0], [45.0, 10.0, 80.0, 20.0]]);
+        assert_eq!(hits[1].rects, vec![[10.0, 30.0, 40.0, 40.0], [10.0, 50.0, 40.0, 60.0]]);
+        assert_eq!(pdf::search_words(&pages, "gai")[0].rects, vec![[45.0, 30.0, 80.0, 40.0]]);
+
+        // Broken or cut output never panics.
+        for cut in [doc.len() / 3, doc.len() / 2, doc.len() - 9] {
+            let mut at = cut;
+            while !doc.is_char_boundary(at) {
+                at -= 1;
+            }
+            let _ = pdf::parse_bbox_pages(&doc[..at]);
+        }
+        assert!(pdf::parse_bbox_pages("").is_empty());
+        let odd = pdf::parse_bbox_pages("<page><word xMin=\"x\">a</word><word xMin=\"1\" yMin=\"1\" xMax=\"2\" yMax=\"2\">&#xD800;&amp</word>");
+        assert_eq!(odd.len(), 1);
+        assert_eq!(odd[0].text, "&#xd800;&amp", "bad numbers and boxes are skipped, odd entities kept");
+    }
+
+    #[test]
+    fn test_match_boxes_follow_the_user_rotation() {
+        // A box in the top left corner of a 100 x 200 pt page.
+        let rect = [10.0, 20.0, 30.0, 40.0];
+        let size = (100.0, 200.0);
+        let close = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+        assert!(close(pdf::rotate_unit_rect(rect, size, 0), [0.1, 0.1, 0.3, 0.2]));
+        // Clockwise: the top left corner moves to the top right.
+        assert!(close(pdf::rotate_unit_rect(rect, size, 1), [0.8, 0.1, 0.9, 0.3]));
+        assert!(close(pdf::rotate_unit_rect(rect, size, 2), [0.7, 0.8, 0.9, 0.9]));
+        assert!(close(pdf::rotate_unit_rect(rect, size, 3), [0.1, 0.7, 0.2, 0.9]));
+        assert!(close(pdf::rotate_unit_rect(rect, size, 4), pdf::rotate_unit_rect(rect, size, 0)));
     }
 
     #[test]
@@ -313,7 +366,11 @@ mod tests {
         // 612 pt at 96 DPI are 816 px.
         assert!((pdf::fit_width_zoom(612.0, 816, 1.0) - 1.0).abs() < 1e-4);
         assert!((pdf::fit_width_zoom(612.0, 1632, 2.0) - 1.0).abs() < 1e-4);
-        assert_eq!(pdf::fit_width_zoom(612.0, 10, 1.0), pdf::MIN_ZOOM);
+        assert_eq!(pdf::fit_width_zoom(612.0, 1, 1.0), pdf::MIN_FIT_ZOOM);
+        // Regression: a fitted page shrinks below the smallest zoom step, so it still fits a
+        // window at its minimum size (480 x 320 at 200 %: 496 px left for the page height).
+        let fit = pdf::fit_page_zoom((612.0, 792.0), (896, 496), 2.0);
+        assert!(fit < pdf::MIN_ZOOM && pdf::page_px((612.0, 792.0), pdf::dpi_for_zoom(fit, 2.0)).1 <= 496);
         assert_eq!(pdf::fit_width_zoom(10.0, 5000, 1.0), pdf::MAX_ZOOM);
         // 792 pt are 1056 px: height limits the page here.
         let fit = pdf::fit_page_zoom((612.0, 792.0), (816, 528), 1.0);
@@ -321,7 +378,7 @@ mod tests {
 
         assert_eq!(pdf::dpi_for_zoom(1.0, 2.0), 192.0);
         assert_eq!(pdf::dpi_for_zoom(99.0, 1.0), 384.0);
-        assert_eq!(pdf::dpi_for_zoom(0.01, 1.0), 24.0);
+        assert!((pdf::dpi_for_zoom(0.01, 1.0) - 96.0 * pdf::MIN_FIT_ZOOM).abs() < 1e-4);
         assert_eq!(pdf::page_px((612.0, 792.0), 72.0), (612, 792));
 
         // Normal pages keep their resolution, posters are capped.
@@ -336,6 +393,9 @@ mod tests {
         assert_eq!(pdf::step_zoom(0.94, 1), 1.0);
         assert_eq!(pdf::step_zoom(4.0, 1), 4.0);
         assert_eq!(pdf::step_zoom(0.25, -1), 0.25);
+        // Zooming out of a page fitted below the smallest step must not make it bigger.
+        assert_eq!(pdf::step_zoom(0.12, -1), 0.12);
+        assert_eq!(pdf::step_zoom(0.12, 1), 0.25);
     }
 
     #[test]
@@ -380,21 +440,64 @@ mod tests {
     }
 
     #[test]
-    fn test_typed_characters_latin_and_cyrillic() {
-        for (sym, want) in [
-            (0x61, 'a'),
-            (0x06c1, 'а'),
-            (0x06df, 'ъ'),
-            (0x06e0, 'Ю'),
-            (0x06ff, 'Ъ'),
-            (0x06d8, 'ь'),
-            (0x06a7, 'ї'),
-            (0x06bd, 'Ґ'),
-            (0x0100_0491, 'ґ'),
+    fn test_typed_characters_follow_the_active_layout() {
+        use nfua_common_rs::xkb::{CoreKeymap, DEFAULT_LEVEL3_MASK};
+        // Keycodes 10.. with `us,ua` columns: G1L1 G1L2 G2L1 G2L2 G1L3 G1L4.
+        let map = CoreKeymap::from_parts(
+            10,
+            6,
+            vec![
+                0x61, 0x41, 0x06c6, 0x06e6, 0, 0, // a A ф Ф
+                0x75, 0x55, 0x06c7, 0x06e7, 0x0100_0491, 0x0100_0490, // u U г Г (AltGr ґ Ґ)
+                0x73, 0x53, 0x06a6, 0x06b6, 0, 0, // s S і І
+                0xff9c, 0xffb1, 0, 0, 0, 0, // KP_End / KP_1
+                0xff0d, 0, 0, 0, 0, 0, // Return
+            ],
+        );
+        let keys = window::TextKeys::from_parts(map, DEFAULT_LEVEL3_MASK);
+        let (shift, caps, num, altgr, ua) = (1u16, 1 << 1, 1 << 4, 1 << 7, 1 << 13);
+        for (code, state, want) in [
+            (10, 0, Some('a')),
+            (10, shift, Some('A')),
+            (10, caps, Some('A')),
+            (10, caps | shift, Some('a')),
+            (10, ua, Some('ф')),
+            (10, ua | shift, Some('Ф')),
+            (11, ua, Some('г')),
+            (11, ua | altgr, Some('ґ')),
+            (11, ua | altgr | shift, Some('Ґ')),
+            (12, ua, Some('і')),
+            (12, ua | caps, Some('І')),
+            (13, num, Some('1')),
+            (13, 0, None),
+            (14, 0, None),
+            (99, 0, None),
         ] {
-            assert_eq!(window::keysym_to_char(sym), Some(want), "keysym {sym:#x}");
+            assert_eq!(keys.typed_char(code, state), want, "keycode {code} state {state:#x}");
         }
-        assert_eq!(window::keysym_to_char(0xff0d), None);
+        // Only the Ukrainian alphabet is decoded from the legacy Cyrillic keysyms.
+        for sym in [0x06a3u32, 0x06b3, 0x06d9, 0x06dc, 0x06df, 0x06f9, 0x06fc, 0x06ff, 0x06ae] {
+            assert_eq!(nfua_common_rs::xkb::keysym_to_char(sym), None, "keysym {sym:#x}");
+        }
+        let empty = window::TextKeys::from_parts(CoreKeymap::default(), DEFAULT_LEVEL3_MASK);
+        assert_eq!(empty.typed_char(10, 0), None, "no keymap never panics");
+    }
+
+    #[test]
+    fn test_hostile_word_boxes_stay_on_the_page() {
+        // Finite but absurd numbers from a broken `-bbox` dump must not overflow screen maths.
+        for rect in [[-1e30, -1e30, 1e30, 1e30], [1e9, 1e9, 2e9, 2e9], [5.0, 5.0, 1.0, 1.0]] {
+            for (size, q) in [((612.0, 792.0), 0u8), ((0.0, 0.0), 1), ((1e-9, 1e-9), 3)] {
+                let r = pdf::rotate_unit_rect(rect, size, q);
+                assert!(r.iter().all(|v| (0.0..=1.0).contains(v)), "{rect:?} {size:?} {q}: {r:?}");
+                assert!(r[0] <= r[2] && r[1] <= r[3], "ordered: {r:?}");
+            }
+        }
+        let doc = "<page><word xMin=\"-1e38\" yMin=\"0\" xMax=\"3e38\" yMax=\"1e38\">big</word>";
+        let pages = pdf::parse_bbox_pages(doc);
+        let hit = &pdf::search_words(&pages, "big")[0];
+        let r = pdf::rotate_unit_rect(hit.rects[0], (612.0, 792.0), 2);
+        assert_eq!(r, [0.0, 0.0, 1.0, 1.0]);
     }
 
     #[test]

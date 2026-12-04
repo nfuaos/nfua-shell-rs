@@ -1753,7 +1753,26 @@ pub fn check_antivirus(p: &Probe) -> Tile {
 // 10. CPU Mitigations
 // ============================================================================
 
+/// Display names for sysfs vulnerability files whose plain title case reads wrong
+/// ("Tsa", "Mds", "L1tf", "Spec Rstack Overflow").
+const VULN_NAMES: &[(&str, &str)] = &[
+    ("itlb_multihit", "iTLB Multihit"),
+    ("l1tf", "L1TF"),
+    ("mds", "MDS"),
+    ("mmio_stale_data", "MMIO Stale Data"),
+    ("reg_file_data_sampling", "RFDS"),
+    ("spec_rstack_overflow", "SRSO"),
+    ("spec_store_bypass", "Speculative Store Bypass"),
+    ("srbds", "SRBDS"),
+    ("tsa", "TSA"),
+    ("tsx_async_abort", "TSX Async Abort"),
+    ("vmscape", "VMScape"),
+];
+
 fn title_case_vuln(name: &str) -> String {
+    if let Some((_, nice)) = VULN_NAMES.iter().find(|(k, _)| *k == name) {
+        return (*nice).to_string();
+    }
     name.split('_')
         .map(|w| {
             let mut chars = w.chars();
@@ -1765,6 +1784,9 @@ fn title_case_vuln(name: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+/// How many per-vulnerability rows the CPU Mitigations page lists.
+pub const MITIGATION_ROWS: usize = 6;
 
 pub fn check_mitigations(p: &Probe) -> Tile {
     let cmdline = p.read("/proc/cmdline").unwrap_or_default();
@@ -1783,7 +1805,9 @@ pub fn check_mitigations(p: &Probe) -> Tile {
     let mut mitigated = 0usize;
     let mut vulnerable = 0usize;
     let mut not_affected = 0usize;
-    let mut sample_rows: Vec<(String, String)> = Vec::new();
+    // (priority, row): vulnerable first, then mitigated, then not affected, so the
+    // capped detail list never hides the entries that actually need attention.
+    let mut ranked: Vec<(u8, (String, String))> = Vec::new();
     for name in &vulns {
         let val = p
             .read(&format!("{vuln_dir}/{name}"))
@@ -1791,17 +1815,24 @@ pub fn check_mitigations(p: &Probe) -> Tile {
             .trim()
             .to_string();
         let low = val.to_lowercase();
-        if low.starts_with("not affected") {
+        let rank = if low.starts_with("not affected") {
             not_affected += 1;
+            2
         } else if low.starts_with("vulnerable") {
             vulnerable += 1;
+            0
         } else if !val.is_empty() {
             mitigated += 1;
-        }
-        if sample_rows.len() < 6 && !val.is_empty() {
-            sample_rows.push((title_case_vuln(name), val.chars().take(120).collect()));
-        }
+            1
+        } else {
+            continue;
+        };
+        ranked.push((rank, (title_case_vuln(name), val.chars().take(120).collect())));
     }
+    // Stable sort keeps the alphabetical order inside each group.
+    ranked.sort_by_key(|(rank, _)| *rank);
+    let sample_rows: Vec<(String, String)> =
+        ranked.into_iter().take(MITIGATION_ROWS).map(|(_, row)| row).collect();
 
     let mode_off = !off_flags.is_empty() || (vulnerable > 0 && mitigated == 0 && !vulns.is_empty());
     let mut rows = vec![(
@@ -2016,6 +2047,7 @@ pub fn summary(tiles: &[Tile]) -> Summary {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::collections::HashMap;
 
     #[test]
     fn test_hsi_level() {
@@ -2061,5 +2093,70 @@ mod tests {
         tiles[0].status = "Incoming allowed".into();
         apply_dismissed(&mut tiles, &dis);
         assert!(!tiles[0].dismissed);
+    }
+
+    /// Regression (2026-12-04 manual QA): the detail list showed the first six entries
+    /// alphabetically, all "Not affected", and hid every "Vulnerable" one.
+    #[test]
+    fn test_mitigation_rows_list_vulnerable_entries_first() {
+        let root = std::env::temp_dir().join(format!(
+            "nfua-security-mitig-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let vdir = root.join("sys/devices/system/cpu/vulnerabilities");
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::create_dir_all(root.join("proc")).unwrap();
+        std::fs::write(root.join("proc/cmdline"), "quiet mitigations=off\n").unwrap();
+        let entries = [
+            ("aaa", "Not affected"),
+            ("bbb", "Not affected"),
+            ("ccc", "Not affected"),
+            ("ddd", "Not affected"),
+            ("eee", "Not affected"),
+            ("fff", "Not affected"),
+            ("ggg", "Not affected"),
+            ("mmm", "Mitigation: something"),
+            ("yyy", "Vulnerable"),
+            ("zzz", "Vulnerable: no barriers"),
+        ];
+        for (n, v) in entries {
+            std::fs::write(vdir.join(n), format!("{v}\n")).unwrap();
+        }
+        let mut env = HashMap::new();
+        env.insert("NFUA_SYSROOT".to_string(), root.to_string_lossy().into_owned());
+        let tile = check_mitigations(&crate::probes::Probe::from_env(env));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let names: Vec<&str> = tile.details.iter().map(|r| r[0].as_str()).collect();
+        let cpu_rows: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| !matches!(*n, "Current boot" | "Kernel flag" | "CPU checks"))
+            .collect();
+        assert_eq!(cpu_rows.len(), MITIGATION_ROWS);
+        assert_eq!(&cpu_rows[..3], &["Yyy", "Zzz", "Mmm"], "rows: {names:?}");
+        assert!(tile
+            .details
+            .iter()
+            .any(|r| r[0] == "CPU checks" && r[1] == "1 mitigated, 2 vulnerable, 7 not affected"));
+    }
+
+    /// Stage-1 polish: sysfs names read as proper acronyms, unknown ones fall back to title case.
+    #[test]
+    fn test_vulnerability_display_names() {
+        assert_eq!(title_case_vuln("tsa"), "TSA");
+        assert_eq!(title_case_vuln("mds"), "MDS");
+        assert_eq!(title_case_vuln("l1tf"), "L1TF");
+        assert_eq!(title_case_vuln("spec_rstack_overflow"), "SRSO");
+        assert_eq!(title_case_vuln("itlb_multihit"), "iTLB Multihit");
+        assert_eq!(title_case_vuln("spectre_v2"), "Spectre V2");
+        assert_eq!(title_case_vuln("some_new_bug"), "Some New Bug");
+        assert_eq!(title_case_vuln(""), "");
+        assert_eq!(title_case_vuln("__"), "  ");
+        for (k, v) in VULN_NAMES {
+            assert!(v.chars().count() <= 24, "{k} display name too long for the key column");
+        }
     }
 }

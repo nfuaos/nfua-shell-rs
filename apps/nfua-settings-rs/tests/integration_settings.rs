@@ -44,6 +44,15 @@ impl Drop for ProcGuard {
     }
 }
 
+static DISPLAY_ALLOC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn spawn_free_xvfb() -> (u32, ProcGuard) {
+    let _guard = DISPLAY_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let disp_n = free_display_in_slice();
+    let xvfb = spawn_xvfb(disp_n);
+    (disp_n, xvfb)
+}
+
 fn free_display_in_slice() -> u32 {
     for d in 330..=334 {
         let lock = PathBuf::from(format!("/tmp/.X{d}-lock"));
@@ -251,9 +260,8 @@ fn test_cli_hooks_and_list_pages_contract() {
 
 #[test]
 fn test_settings_pages_shots_and_live_xtest_interaction() {
-    let disp_n = free_display_in_slice();
+    let (disp_n, _xvfb) = spawn_free_xvfb();
     let disp = format!(":{disp_n}");
-    let _xvfb = spawn_xvfb(disp_n);
 
     let (tmp, cfg, data, rt, sock) = setup_sandbox("xtest");
     let bin = env!("CARGO_BIN_EXE_nfua-settings-rs");
@@ -479,4 +487,151 @@ fn saved_per_monitor_layout_is_planned_and_never_applied_in_a_harness() {
     let calls = fs::read_to_string(&log).unwrap();
     assert!(calls.lines().all(|l| l.starts_with("--verbose")), "only reads: {calls}");
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn test_mouse_properties_independent_instance_and_tabs() {
+    let (disp_n, _xvfb) = spawn_free_xvfb();
+    let disp = format!(":{disp_n}");
+    let (tmp, cfg, data, rt, _) = setup_sandbox("mouseprops");
+    let uid = unsafe { libc::getuid() };
+    let settings_sock = rt.join(format!("nfua-settings-{uid}.sock"));
+    let mp_sock = rt.join(format!("nfua-mouseprops-{uid}.sock"));
+    let bin = env!("CARGO_BIN_EXE_nfua-settings-rs");
+
+    // 1. Capture a --mouse --tab pointers screenshot on hidden Xvfb
+    let shot_png = tmp.join("mouseprops-pointers.png");
+    let shot_out = Command::new(bin)
+        .args(["--mouse", "--tab", "pointers", "--shot"])
+        .arg(&shot_png)
+        .env("DISPLAY", &disp)
+        .env("HOME", &tmp)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("XDG_DATA_HOME", &data)
+        .env("XDG_RUNTIME_DIR", &rt)
+        .env("NFUA_SCALE_FACTOR", "2")
+        .env("NFUA_SETTINGS_DRY_RUN", "1")
+        .env_remove("SESSION_MANAGER")
+        .env_remove("QT_SCREEN_SCALE_FACTORS")
+        .output()
+        .expect("run --mouse --shot");
+    assert!(
+        shot_out.status.success(),
+        "mouseprops --shot failed: {}",
+        String::from_utf8_lossy(&shot_out.stderr)
+    );
+    assert!(shot_png.is_file(), "mouseprops screenshot PNG missing");
+    let shot_j: Value = serde_json::from_slice(&shot_out.stdout).unwrap();
+    assert_eq!(shot_j["page"], "mouse-properties");
+    assert_eq!(shot_j["tab"], "pointers");
+
+    // 2. Launch modern Settings on the Mouse page
+    let settings_child = Command::new(bin)
+        .args(["--page", "mouse"])
+        .env("DISPLAY", &disp)
+        .env("HOME", &tmp)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("XDG_DATA_HOME", &data)
+        .env("XDG_RUNTIME_DIR", &rt)
+        .env("NFUA_SCALE_FACTOR", "2")
+        .env("NFUA_SETTINGS_DRY_RUN", "1")
+        .env_remove("SESSION_MANAGER")
+        .env_remove("QT_SCREEN_SCALE_FACTORS")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn modern nfua-settings");
+    let mut settings_guard = ProcGuard {
+        child: Some(settings_child),
+        disp_n: None,
+    };
+
+    let t0 = Instant::now();
+    while !settings_sock.exists() && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(settings_sock.exists(), "modern nfua-settings socket did not appear");
+    let st_mod: Value = serde_json::from_str(&ask_sock(&settings_sock, "STATUS")).unwrap();
+    assert_eq!(st_mod["page"], "mouse");
+
+    // 3. Launch classic Mouse Properties (`--mouse --tab pointers`) WHILE modern Settings is open!
+    let mp_child = Command::new(bin)
+        .args(["--mouse", "--tab", "pointers"])
+        .env("DISPLAY", &disp)
+        .env("HOME", &tmp)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("XDG_DATA_HOME", &data)
+        .env("XDG_RUNTIME_DIR", &rt)
+        .env("NFUA_SCALE_FACTOR", "2")
+        .env("NFUA_SETTINGS_DRY_RUN", "1")
+        .env_remove("SESSION_MANAGER")
+        .env_remove("QT_SCREEN_SCALE_FACTORS")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn classic nfua-mouseprops");
+    let mut mp_guard = ProcGuard {
+        child: Some(mp_child),
+        disp_n: None,
+    };
+
+    let t1 = Instant::now();
+    while !mp_sock.exists() && t1.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        mp_sock.exists(),
+        "nfua-mouseprops socket did not appear alongside modern Settings"
+    );
+    let st_mp: Value = serde_json::from_str(&ask_sock(&mp_sock, "STATUS")).unwrap();
+    assert_eq!(st_mp["running"], true);
+    assert_eq!(st_mp["page"], "mouse-properties");
+    assert_eq!(st_mp["tab"], "pointers");
+
+    // 4. Second `--mouse --tab wheel` hands over to the running Mouse Properties window
+    let handover = Command::new(bin)
+        .args(["--mouse", "--tab", "wheel"])
+        .env("DISPLAY", &disp)
+        .env("HOME", &tmp)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("XDG_DATA_HOME", &data)
+        .env("XDG_RUNTIME_DIR", &rt)
+        .env("NFUA_SCALE_FACTOR", "2")
+        .env("NFUA_SETTINGS_DRY_RUN", "1")
+        .output()
+        .expect("handover --mouse --tab wheel");
+    assert!(handover.status.success());
+    let st_mp2: Value = serde_json::from_str(&ask_sock(&mp_sock, "STATUS")).unwrap();
+    assert_eq!(st_mp2["tab"], "wheel");
+
+    // 5. Quit Mouse Properties; modern Settings must stay alive on page "mouse"
+    assert_eq!(ask_sock(&mp_sock, "QUIT"), "OK");
+    if let Some(mut c) = mp_guard.child.take() {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            if let Ok(Some(_)) = c.try_wait() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let st_mod2: Value = serde_json::from_str(&ask_sock(&settings_sock, "STATUS")).unwrap();
+    assert_eq!(st_mod2["running"], true);
+    assert_eq!(st_mod2["page"], "mouse");
+
+    assert_eq!(ask_sock(&settings_sock, "QUIT"), "OK");
+    if let Some(mut c) = settings_guard.child.take() {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            if let Ok(Some(_)) = c.try_wait() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let _ = fs::remove_dir_all(&tmp);
 }

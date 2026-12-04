@@ -756,6 +756,14 @@ pub fn run_saver() -> i32 {
                 break;
             }
         }
+        // X server gone: the hang-up would wake poll() at once forever (busy spin).
+        if x_fd_hung_up(pfds[2].revents) {
+            eprintln!(
+                "lockui: saver at {},{}: X connection closed, leaving",
+                win_rect.x, win_rect.y
+            );
+            break;
+        }
         if pfds[1].revents & libc::POLLIN != 0 {
             wake_pipe.drain();
             if let Ok(mut u) = updates.lock() {
@@ -1197,6 +1205,45 @@ pub fn run_saver() -> i32 {
 // Preview Mode (`--preview`): zero-grab interactive window with CursorManager & About dialog
 // ---------------------------------------------------------------------------
 
+/// True for keysyms that type a character: Latin-1, the legacy 8-bit sets
+/// (Cyrillic `0x6a1..=0x6ff` for the Ukrainian layout, Greek, …) and Unicode keysyms.
+/// Function / modifier / keypad keysyms (`0xfexx`, `0xffxx`) are not printable.
+pub fn keysym_is_printable(ks: u32) -> bool {
+    match ks {
+        0x20..=0x7e | 0xa0..=0xff => true,
+        0x100..=0x20ff => true,
+        0x0100_0000..=0x0110_ffff => {
+            let cp = ks - 0x0100_0000;
+            cp >= 0x20 && !(0x7f..=0x9f).contains(&cp)
+        }
+        _ => false,
+    }
+}
+
+/// Ctrl+A / Ctrl+U clear the password box on the Latin AND the Ukrainian layout
+/// (the physical A key gives Cyrillic_ef, the U key Cyrillic_ghe).
+pub fn keysym_is_clear_chord(ks: u32) -> bool {
+    matches!(ks, 0x61 | 0x41 | 0x75 | 0x55 | 0x6c6 | 0x6e6 | 0x6c7 | 0x6e7)
+}
+
+/// True when poll() reports the X socket as closed or broken (`POLLHUP` / `POLLERR` /
+/// `POLLNVAL`). Those bits are always reported, so ignoring them makes a poll loop spin.
+pub fn x_fd_hung_up(revents: libc::c_short) -> bool {
+    revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
+/// Preview poll timeout: 8 ms frames while animating; otherwise sleep until an event
+/// (`-1`) when the config file is watched with inotify, else a 1 s stat poll.
+pub fn preview_poll_timeout_ms(animating: bool, have_watcher: bool) -> i32 {
+    if animating {
+        8
+    } else if have_watcher {
+        -1
+    } else {
+        1000
+    }
+}
+
 pub fn run_preview() -> i32 {
     shm_surface::configure_glibc_allocator();
     let sig_pipe = match SignalPipe::install(false, false) {
@@ -1272,6 +1319,24 @@ pub fn run_preview() -> i32 {
         layout_codes.first().map(String::as_str).unwrap_or("us"),
         Some(&evdev_map),
     );
+    // Track the real keyboard group and Caps Lock like the saver does, so the
+    // layout indicator and the "Caps Lock is on" hint are truthful in the preview.
+    let xkb = XkbMonitor::open(None);
+    let xkb_label = |g: usize| {
+        let code = layout_codes
+            .get(g)
+            .or_else(|| layout_codes.first())
+            .map(String::as_str)
+            .unwrap_or("us");
+        settings::layout_label(code, Some(&evdev_map))
+    };
+    if let Some(ref xm) = xkb {
+        let (g, caps) = xm.state();
+        layout_idx = g;
+        view.layout = xkb_label(g);
+        view.caps = caps;
+    }
+    let minute_fd = MinuteTimerFd::new();
     view.sleep_ok = x11_util::can_suspend();
     view.net_up = x11_util::network_up();
 
@@ -1291,23 +1356,76 @@ pub fn run_preview() -> i32 {
     let _ = surf.present(&conn, win.window, win.gc, win.depth);
     let _ = conn.flush();
 
+    // inotify on the config file: zero idle wakeups. Without inotify fall back to a
+    // 1 s stat poll (the old behaviour).
+    let mut cfg_watcher = FileWatcher::new(std::slice::from_ref(&cfg_path)).ok();
     let mut last_cfg_poll = Instant::now();
     let mut running = true;
     let mut dirty = false;
 
     while running && !sig_pipe.terminated() {
-        let timeout_ms: i32 = if view.is_animating() { 8 } else { 250 };
-        let mut pfds = [
+        let timeout_ms: i32 = preview_poll_timeout_ms(view.is_animating(), cfg_watcher.is_some());
+        let mut pfds = vec![
             libc::pollfd { fd: sig_pipe.raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 },
         ];
-        unsafe {
-            libc::poll(pfds.as_mut_ptr(), 2, timeout_ms);
+        let ino_idx = cfg_watcher.as_ref().map(|w| {
+            pfds.push(libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            pfds.len() - 1
+        });
+        let xkb_idx = xkb.as_ref().map(|xm| {
+            pfds.push(libc::pollfd { fd: xm.raw_fd(), events: libc::POLLIN, revents: 0 });
+            pfds.len() - 1
+        });
+        let min_idx = minute_fd.as_ref().map(|m| {
+            pfds.push(libc::pollfd { fd: m.raw_fd(), events: libc::POLLIN, revents: 0 });
+            pfds.len() - 1
+        });
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            break;
         }
         if pfds[0].revents & libc::POLLIN != 0 {
             sig_pipe.drain();
             if sig_pipe.terminated() {
                 break;
+            }
+        }
+        // X server gone: poll() would report the hang-up at once on every turn and
+        // the loop would spin a core. Leave instead.
+        if x_fd_hung_up(pfds[1].revents) {
+            eprintln!("nfua-lockscreen --preview: X connection closed, leaving");
+            break;
+        }
+        let mut cfg_changed = false;
+        if let Some(i) = ino_idx {
+            if pfds[i].revents & libc::POLLIN != 0 {
+                if let Some(ref mut w) = cfg_watcher {
+                    let _ = w.drain_changes();
+                }
+                cfg_changed = true;
+            }
+        }
+        if let (Some(i), Some(xm)) = (xkb_idx, xkb.as_ref()) {
+            if pfds[i].revents & libc::POLLIN != 0 {
+                xm.drain();
+                let (g, caps) = xm.state();
+                let lbl = xkb_label(g);
+                if lbl != view.layout || caps != view.caps {
+                    layout_idx = g;
+                    view.layout = lbl;
+                    view.caps = caps;
+                    dirty = true;
+                }
+            }
+        }
+        if let (Some(i), Some(m)) = (min_idx, minute_fd.as_ref()) {
+            if pfds[i].revents & libc::POLLIN != 0 {
+                // The clock must advance even while the preview sits idle.
+                m.drain_and_rearm();
+                view.net_up = x11_util::network_up();
+                view.refresh_slideshow_if_needed();
+                dirty = true;
             }
         }
 
@@ -1330,6 +1448,11 @@ pub fn run_preview() -> i32 {
                     if cm.data.as_data32()[0] == win.wm_delete_window {
                         running = false;
                     }
+                }
+                // Window destroyed from outside (e.g. a WM kill): quit instead of
+                // lingering as an invisible process.
+                Event::DestroyNotify(dn) if dn.window == win.window => {
+                    running = false;
                 }
                 Event::LeaveNotify(_) => {
                     if view.hover.take().is_some() {
@@ -1402,11 +1525,14 @@ pub fn run_preview() -> i32 {
                                 }
                                 "layout" => {
                                     layout_idx = (layout_idx + 1) % layout_codes.len().max(1);
-                                    let code = layout_codes
-                                        .get(layout_idx)
-                                        .map(String::as_str)
-                                        .unwrap_or("us");
-                                    view.layout = settings::layout_label(code, Some(&evdev_map));
+                                    match xkb.as_ref() {
+                                        // Switch the real group (as the saver does); the
+                                        // XKB event then refreshes the indicator.
+                                        Some(xm) if layout_codes.len() >= 2 => {
+                                            xm.lock_group(layout_idx);
+                                        }
+                                        _ => view.layout = xkb_label(layout_idx),
+                                    }
                                 }
                                 "power" => view.power_menu = !view.power_menu,
                                 "a11y" => view.a11y_menu = !view.a11y_menu,
@@ -1492,7 +1618,7 @@ pub fn run_preview() -> i32 {
                     match view.state {
                         LockState::Lock => {
                             view.to_signin();
-                            if (0x21..=0x7e).contains(&ks) && !ctrl {
+                            if keysym_is_printable(ks) && ks != XK_SPACE && !ctrl {
                                 view.dots = 1;
                             }
                             dirty = true;
@@ -1511,6 +1637,8 @@ pub fn run_preview() -> i32 {
                         }
                         _ => {
                             if ks == XK_ESCAPE {
+                                // Cancel wipes the typed password, like the auth module does.
+                                view.dots = 0;
                                 view.to_lock();
                             } else if matches!(ks, XK_RETURN | XK_KP_ENTER) {
                                 if view.dots > 0 {
@@ -1527,9 +1655,9 @@ pub fn run_preview() -> i32 {
                                 } else {
                                     view.dots = view.dots.saturating_sub(1);
                                 }
-                            } else if ctrl && matches!(ks, 0x75 | 0x55 | 0x61 | 0x41) {
+                            } else if ctrl && keysym_is_clear_chord(ks) {
                                 view.dots = 0;
-                            } else if (0x20..=0x7e).contains(&ks) && !ctrl {
+                            } else if keysym_is_printable(ks) && !ctrl {
                                 view.dots = view.dots.saturating_add(1);
                             }
                             dirty = true;
@@ -1540,7 +1668,9 @@ pub fn run_preview() -> i32 {
             }
         }
 
-        if last_cfg_poll.elapsed() >= Duration::from_secs(1) {
+        if cfg_changed
+            || (cfg_watcher.is_none() && last_cfg_poll.elapsed() >= Duration::from_secs(1))
+        {
             last_cfg_poll = Instant::now();
             let sig = settings::file_signature(&cfg_path);
             if sig != cfg_sig {

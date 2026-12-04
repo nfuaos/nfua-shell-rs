@@ -277,7 +277,10 @@ impl SearchdLink {
                     }
                     Ok(n) => {
                         self.read_buf.extend_from_slice(&chunk[..n]);
-                        if self.read_buf.len() > 2 * 1024 * 1024 {
+                        take_complete_lines(&mut self.read_buf, &mut raw_lines);
+                        // Only an unterminated partial line counts against the cap, so a burst
+                        // of many valid replies never drops a healthy connection.
+                        if self.read_buf.len() > MAX_PARTIAL_LINE {
                             disconnected = true;
                             break;
                         }
@@ -289,10 +292,6 @@ impl SearchdLink {
                         break;
                     }
                 }
-            }
-            while let Some(pos) = self.read_buf.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = self.read_buf.drain(..=pos).collect();
-                raw_lines.push(line);
             }
         }
         if disconnected {
@@ -1176,9 +1175,47 @@ fn parse_unary(toks: &[MathTok], pos: &mut usize) -> Option<f64> {
     }
 }
 
+/// Largest unterminated reply line kept from the backend before the link is dropped.
+const MAX_PARTIAL_LINE: usize = 2 * 1024 * 1024;
+
+/// Move every complete `\n`-terminated line out of `buf` into `out` (partial tail stays).
+fn take_complete_lines(buf: &mut Vec<u8>, out: &mut Vec<Vec<u8>>) {
+    let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+        return;
+    };
+    let rest = buf.split_off(last_nl + 1);
+    let done = std::mem::replace(buf, rest);
+    out.extend(done.split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(<[u8]>::to_vec));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_take_complete_lines_keeps_partial_tail_and_handles_garbage() {
+        let mut buf = b"{\"a\":1}\n\n{\"b\":2}\n{\"c\"".to_vec();
+        let mut out = Vec::new();
+        take_complete_lines(&mut buf, &mut out);
+        assert_eq!(out, vec![b"{\"a\":1}".to_vec(), b"{\"b\":2}".to_vec()]);
+        assert_eq!(buf, b"{\"c\"".to_vec(), "partial line stays buffered");
+        // No newline: nothing taken
+        take_complete_lines(&mut buf, &mut out);
+        assert_eq!(out.len(), 2);
+        // Invalid UTF-8 / truncated JSON lines are passed through and later skipped by serde
+        let mut buf = vec![0xff, 0xfe, b'\n', b'{', b'\n'];
+        let mut out = Vec::new();
+        take_complete_lines(&mut buf, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(buf.is_empty());
+        assert!(out.iter().all(|l| serde_json::from_slice::<Value>(l).is_err()));
+        // Many complete lines larger in total than the cap leave nothing behind
+        let line = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(1024));
+        let mut buf = line.repeat(MAX_PARTIAL_LINE / 1024 + 8).into_bytes();
+        let mut out = Vec::new();
+        take_complete_lines(&mut buf, &mut out);
+        assert!(buf.is_empty() && out.len() > MAX_PARTIAL_LINE / 1100);
+    }
 
     #[test]
     fn test_eval_math_expr_comprehensive() {

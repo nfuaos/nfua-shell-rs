@@ -48,13 +48,13 @@ extern "C" fn on_term_signal(_sig: libc::c_int) {
     }
 }
 
-struct WakePipe {
-    read_fd: RawFd,
+pub(crate) struct WakePipe {
+    pub(crate) read_fd: RawFd,
     write_fd: RawFd,
 }
 
 impl WakePipe {
-    fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         let mut fds = [0i32; 2];
         // SAFETY: Standard POSIX `pipe2` with CLOEXEC | NONBLOCK.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
@@ -66,7 +66,7 @@ impl WakePipe {
         })
     }
 
-    fn drain(&self) {
+    pub(crate) fn drain(&self) {
         let mut buf = [0u8; 64];
         // SAFETY: Non-blocking drain loop.
         unsafe {
@@ -82,6 +82,46 @@ impl Drop for WakePipe {
             libc::close(self.read_fd);
             libc::close(self.write_fd);
         }
+    }
+}
+
+/// SIGTERM / SIGINT / SIGHUP routed into a self-pipe, so a `poll(2)` loop wakes and exits
+/// cleanly (window geometry saved, sockets removed) instead of dying mid-write.
+pub(crate) struct TermSignals {
+    pipe: WakePipe,
+}
+
+impl TermSignals {
+    pub(crate) fn install() -> io::Result<Self> {
+        let pipe = WakePipe::new()?;
+        TERM_FLAG.store(false, Ordering::SeqCst);
+        SIG_WRITE_FD.store(pipe.write_fd, Ordering::SeqCst);
+        // SAFETY: Standard async-signal-safe handler registration.
+        unsafe {
+            libc::signal(libc::SIGTERM, on_term_signal as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGINT, on_term_signal as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGHUP, on_term_signal as *const () as libc::sighandler_t);
+        }
+        Ok(Self { pipe })
+    }
+
+    pub(crate) fn read_fd(&self) -> RawFd {
+        self.pipe.read_fd
+    }
+
+    pub(crate) fn drain(&self) {
+        self.pipe.drain();
+    }
+
+    pub(crate) fn requested() -> bool {
+        TERM_FLAG.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for TermSignals {
+    fn drop(&mut self) {
+        // The pipe closes right after this: a late signal must not write into a reused fd.
+        SIG_WRITE_FD.store(-1, Ordering::SeqCst);
     }
 }
 
@@ -1228,21 +1268,13 @@ pub fn run_daemon() -> i32 {
         }
     };
 
-    let sig_pipe = match WakePipe::new() {
+    let sig_pipe = match TermSignals::install() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{APP}: signal pipe error: {e}");
             return 1;
         }
     };
-    TERM_FLAG.store(false, Ordering::SeqCst);
-    SIG_WRITE_FD.store(sig_pipe.write_fd, Ordering::Relaxed);
-    // SAFETY: Standard async-signal-safe handler registration.
-    unsafe {
-        libc::signal(libc::SIGTERM, on_term_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_term_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGHUP, on_term_signal as *const () as libc::sighandler_t);
-    }
 
     let bus = match power::safe_system_bus() {
         Ok(b) => Some(b),
@@ -1360,7 +1392,7 @@ pub fn run_daemon() -> i32 {
     let mut quit = false;
     while !quit && !TERM_FLAG.load(Ordering::Relaxed) {
         let mut pfds = vec![libc::pollfd {
-            fd: sig_pipe.read_fd,
+            fd: sig_pipe.read_fd(),
             events: libc::POLLIN,
             revents: 0,
         }];
@@ -1533,4 +1565,38 @@ pub fn run_daemon() -> i32 {
     drop(server);
     let _ = fs::remove_file(&sock_path);
     handler.exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn term_signal_wakes_the_poll_loop_and_drop_disarms_it() {
+        let term = TermSignals::install().expect("self-pipe");
+        assert!(!TermSignals::requested());
+        // SAFETY: The handler installed above only sets a flag and writes one byte.
+        unsafe {
+            libc::raise(libc::SIGTERM);
+        }
+        assert!(TermSignals::requested());
+        let mut pfd = libc::pollfd {
+            fd: term.read_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: Valid single pollfd, zero timeout.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        assert_eq!(rc, 1, "the signal must wake poll(2)");
+        term.drain();
+        drop(term);
+        assert_eq!(SIG_WRITE_FD.load(Ordering::SeqCst), -1, "a late signal must not hit a reused fd");
+        TERM_FLAG.store(false, Ordering::SeqCst);
+        // SAFETY: Restore the default disposition for the rest of the test binary.
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        }
+    }
 }

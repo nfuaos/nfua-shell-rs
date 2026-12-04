@@ -146,7 +146,7 @@ pub fn default_start_menu() -> Vec<String> {
     let editor = default_editor();
     vec![
         "Terminal=xfce4-terminal".to_string(),
-        format!("Notepad={editor}"),
+        format!("Text editor={editor}"),
         "Task Manager=nfua-taskmgr --show".to_string(),
         "Explorer here=nfua-explorer %P".to_string(),
     ]
@@ -207,7 +207,7 @@ fn parse_legacy_cols_px(v: &str) -> Option<[i32; 3]> {
 impl CommanderSettings {
     pub fn from_json_str(raw: &str) -> Result<Self, serde_json::Error> {
         let val: Value = serde_json::from_str(raw)?;
-        let mut s: CommanderSettings = serde_json::from_value(val.clone())?;
+        let mut s = Self::from_value_lenient(&val)?;
         if let Some(obj) = val.as_object() {
             let has_font_size = obj.contains_key("font_size");
             let has_font_px = obj.contains_key("font_px");
@@ -227,6 +227,27 @@ impl CommanderSettings {
         }
         s.sanitize();
         Ok(s)
+    }
+
+    /// Deserialize settings, keeping every valid key even when some keys have the wrong type
+    /// (for example a hand-edited `"show_hidden": "yes"`): those fall back to their defaults
+    /// instead of throwing the whole file away, which the next save would then overwrite.
+    /// A non-object document is still an error.
+    fn from_value_lenient(val: &Value) -> Result<Self, serde_json::Error> {
+        if let Ok(s) = serde_json::from_value::<Self>(val.clone()) {
+            return Ok(s);
+        }
+        let Some(src) = val.as_object() else {
+            return serde_json::from_value::<Self>(val.clone());
+        };
+        let mut merged = serde_json::Map::new();
+        for (k, v) in src {
+            merged.insert(k.clone(), v.clone());
+            if serde_json::from_value::<Self>(Value::Object(merged.clone())).is_err() {
+                merged.remove(k);
+            }
+        }
+        serde_json::from_value(Value::Object(merged))
     }
 
     pub fn load() -> Self {
@@ -390,6 +411,14 @@ impl CommanderSettings {
         }
         if self.start_menu.is_empty() {
             self.start_menu = default_start_menu();
+        }
+        // Hand-edited / corrupt column widths: same bounds as dragging a header divider.
+        for widths in [&mut self.left_col_widths, &mut self.right_col_widths] {
+            if let Some(w) = widths.as_mut() {
+                for v in w.iter_mut() {
+                    *v = (*v).clamp(36, 400);
+                }
+            }
         }
         if self.cmd_history.len() > 50 {
             self.cmd_history.truncate(50);

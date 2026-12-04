@@ -37,10 +37,9 @@ use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::json;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, Window};
+use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, Mapping, Window};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
@@ -502,6 +501,56 @@ fn compute_layout(w: i32, h: i32, has_corrupt: bool, splitter_ratio: f32, scale:
         sim_btn,
         preview_out_r,
     }
+}
+
+/// Defers the main-window repaint while more X events are already queued, so a burst of
+/// events costs one repaint instead of one per event.
+#[derive(Debug, Default)]
+pub(crate) struct PaintCoalescer {
+    owed: bool,
+}
+
+impl PaintCoalescer {
+    /// A repaint was requested but deferred.
+    #[cfg(test)]
+    pub(crate) fn owed(&self) -> bool {
+        self.owed
+    }
+
+    /// Record one handled event; returns true when the window must be painted now.
+    pub(crate) fn should_paint(&mut self, dirty: bool, more_queued: bool) -> bool {
+        let want = dirty || self.owed;
+        if want && more_queued {
+            self.owed = true;
+            return false;
+        }
+        self.owed = false;
+        want
+    }
+
+    /// After handling one event: peek for a queued follow-up event (stashed in `pending`) and
+    /// return true when the window must be painted now.
+    pub(crate) fn settle(
+        &mut self,
+        conn: &RustConnection,
+        dirty: bool,
+        pending: &mut Option<Event>,
+    ) -> bool {
+        let more_queued = (dirty || self.owed)
+            && match conn.poll_for_event() {
+                Ok(Some(next)) => {
+                    *pending = Some(next);
+                    true
+                }
+                _ => false,
+            };
+        self.should_paint(dirty, more_queued)
+    }
+}
+
+/// Next event to handle: the one stashed by [`PaintCoalescer::settle`], else block for one.
+pub(crate) fn next_event(conn: &RustConnection, pending: &mut Option<Event>) -> Option<Event> {
+    pending.take().or_else(|| conn.wait_for_event().ok())
 }
 
 fn render_main(
@@ -1361,7 +1410,10 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, cur_w, cur_h);
 
-    let keys = PhysicalKeys::from_connection(&conn);
+    // XKB-aware connection: the active layout group arrives in the KeyPress state bits.
+    let xkb_event = crate::keymap::enable_xkb_text_input(&conn);
+    let mut keys = PhysicalKeys::from_connection(&conn);
+    crate::keymap::reload(&conn);
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut st = AppState::new(None);
     if let Some(ov) = theme_override {
@@ -1379,8 +1431,10 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
     let _ = surf.present(&conn, win, gc, depth);
 
     let mut running = true;
+    let mut pending_ev: Option<Event> = None;
+    let mut paint = PaintCoalescer::default();
     while running {
-        let Ok(ev) = conn.wait_for_event() else {
+        let Some(ev) = next_event(&conn, &mut pending_ev) else {
             break;
         };
 
@@ -1411,6 +1465,17 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                 dirty = true;
             }
             Event::SelectionRequest(req) => { let _ = clip.handle_selection_request(&conn, &req); }
+            Event::MappingNotify(m) if m.request != Mapping::POINTER => {
+                // Layout reconfigured (setxkbmap, new keyboard): re-read both key tables.
+                keys = PhysicalKeys::from_connection(&conn);
+                crate::keymap::reload(&conn);
+            }
+            Event::Unknown(ref raw)
+                if xkb_event.is_some_and(|code| crate::keymap::is_xkb_keymap_change(raw, code)) =>
+            {
+                keys = PhysicalKeys::from_connection(&conn);
+                crate::keymap::reload(&conn);
+            }
             Event::SelectionClear(sc_ev) => clip.handle_selection_clear(&sc_ev),
             Event::ClientMessage(cm)
                 if cm.window == win && cm.data.as_data32()[0] == wm_delete =>
@@ -2164,7 +2229,7 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
             ) {
                 let trimmed = path_str.trim();
                 if !trimmed.is_empty() {
-                    match store::import_file(&PathBuf::from(trimmed), None, false, false, None) {
+                    match store::import_file(&store::expand_user_path(trimmed), None, false, false, None) {
                         Ok((merged, summary)) => {
                             st.rules = merged;
                             let _ = daemon::reload_daemon(Duration::from_millis(300));
@@ -2193,7 +2258,9 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
             let mut rep = || {
                 let _ = surf.present(&conn, win, gc, depth);
             };
-            let default_exp = nfua_common_rs::paths::home_dir()
+            let home = nfua_common_rs::paths::home_dir();
+            let docs = home.join("Documents");
+            let default_exp = if docs.is_dir() { docs } else { home }
                 .join("nfua-macros-export.json")
                 .to_string_lossy()
                 .into_owned();
@@ -2211,12 +2278,20 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                 &mut rep,
             ) {
                 let trimmed = path_str.trim();
-                if !trimmed.is_empty() {
-                    match store::export_bundle(&st.rules, &PathBuf::from(trimmed)) {
+                let dest = store::expand_user_path(trimmed);
+                if trimmed.is_empty() {
+                    // Empty path: nothing to do.
+                } else if let Err(why) = gate::export_target_allowed(&dest, None) {
+                    editor_ui::show_info_dialog(
+                        &conn, screen_num, win, &mut text_eng, &pal, scale, model::NAME, &why, true, &mut rep,
+                    );
+                } else {
+                    match store::export_bundle(&st.rules, &dest) {
                         Ok(_) => {
                             let msg = format!(
-                                "Exported {} rule(s) to {trimmed}.",
-                                st.rules.len()
+                                "Exported {} rule(s) to {}.",
+                                st.rules.len(),
+                                dest.display()
                             );
                             editor_ui::show_info_dialog(
                                 &conn, screen_num, win, &mut text_eng, &pal, scale, model::NAME, &msg, false, &mut rep,
@@ -2250,7 +2325,9 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
             dirty = true;
         }
 
-        if dirty {
+        // Handle every queued event (fast typing, key repeat, motion bursts) before one repaint:
+        // a full 200% repaint per key made the text fields lag ~1 s behind 20 quick keys.
+        if paint.settle(&conn, dirty, &mut pending_ev) {
             render_main(&mut surf, &mut text_eng, &mut st, &pal, mouse, scale);
             let _ = surf.present(&conn, win, gc, depth);
         }
@@ -2270,4 +2347,40 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
     let _ = conn.destroy_window(win);
     let _ = conn.flush();
     0
+}
+
+#[cfg(test)]
+mod paint_coalescer_tests {
+    use super::PaintCoalescer;
+
+    #[test]
+    fn burst_of_dirty_events_paints_once_at_the_end() {
+        let mut p = PaintCoalescer::default();
+        // 20 queued key presses: only the last one (queue empty) paints.
+        let mut paints = 0;
+        for i in 0..20 {
+            if p.should_paint(true, i < 19) {
+                paints += 1;
+            }
+        }
+        assert_eq!(paints, 1);
+        assert!(!p.owed());
+    }
+
+    #[test]
+    fn deferred_paint_survives_a_trailing_clean_event() {
+        let mut p = PaintCoalescer::default();
+        assert!(!p.should_paint(true, true));
+        assert!(p.owed());
+        // The next event changes nothing, but the owed paint still happens once the queue drains.
+        assert!(p.should_paint(false, false));
+        assert!(!p.should_paint(false, false));
+    }
+
+    #[test]
+    fn single_event_paints_immediately() {
+        let mut p = PaintCoalescer::default();
+        assert!(p.should_paint(true, false));
+        assert!(!p.should_paint(false, false));
+    }
 }

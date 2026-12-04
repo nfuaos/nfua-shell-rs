@@ -622,11 +622,18 @@ impl WindowTracker {
             .filter(|r| r.format == 8 && !r.value.is_empty())
             .map(|r| String::from_utf8_lossy(&r.value).into_owned())
             .unwrap_or_default();
+        // WM_NAME may be STRING (ISO-8859-1) or COMPOUND_TEXT, not just UTF-8 (legacy X apps).
         let t2 = c_wm_name
             .reply()
             .ok()
             .filter(|r| r.format == 8 && !r.value.is_empty())
-            .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+            .map(|r| {
+                crate::xtext::decode_text_property(
+                    r.type_ == self.atoms.utf8_string,
+                    r.type_ == u32::from(AtomEnum::STRING),
+                    &r.value,
+                )
+            })
             .unwrap_or_default();
         let title = if !t1.trim().is_empty() {
             t1

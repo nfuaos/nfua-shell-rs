@@ -189,6 +189,8 @@ pub struct UiState {
     pub hover_xy: (i32, i32),
     pub last_hover_target: Option<HitTarget>,
     pub dragging_scroll: bool,
+    /// Pointer offset inside the thumb when a vertical thumb drag started.
+    pub scroll_grab_off: i32,
     pub scroll_track_y: i32,
     pub scroll_track_h: i32,
     pub last_total_rows: usize,
@@ -206,6 +208,8 @@ pub struct UiState {
     pub last_table_total_w_log: i32,
     pub last_table_view_w_log: i32,
     pub dragging_hscroll: bool,
+    /// Pointer offset inside the thumb when a horizontal thumb drag started.
+    pub hscroll_grab_off: i32,
     pub hscroll_track_x: i32,
     pub hscroll_track_w: i32,
     pub active_col_drag: Option<(TableKind, usize)>,
@@ -249,6 +253,7 @@ impl Default for UiState {
             hover_xy: (-1, -1),
             last_hover_target: None,
             dragging_scroll: false,
+            scroll_grab_off: 0,
             scroll_track_y: 0,
             scroll_track_h: 1,
             last_total_rows: 0,
@@ -266,6 +271,7 @@ impl Default for UiState {
             last_table_total_w_log: 0,
             last_table_view_w_log: 1043,
             dragging_hscroll: false,
+            hscroll_grab_off: 0,
             hscroll_track_x: 0,
             hscroll_track_w: 1,
             active_col_drag: None,
@@ -590,6 +596,32 @@ fn push_col_divider_hits(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Thumb `(start, length)` along a scrollbar track, in pixels. Shared by
+/// painting and by thumb dragging so both always agree.
+pub fn scrollbar_thumb(track_start: i32, track_len: i32, offset: i64, max_offset: i64, view: f64, total: f64) -> (i32, i32) {
+    let len = if total > 0.0 {
+        ((track_len as f64 * view / total).round() as i32).clamp(24.min(track_len), track_len.max(1))
+    } else {
+        track_len
+    };
+    let max = max_offset.max(1);
+    let frac = offset.clamp(0, max) as f64 / max as f64;
+    (track_start + ((track_len - len) as f64 * frac).round() as i32, len)
+}
+
+/// Scroll offset for a thumb drag: the thumb keeps the spot where it was
+/// grabbed (`grab_off` px from its start) under the pointer, and the full
+/// range is covered by the track length minus the thumb length, so the last
+/// row is reachable without dragging past the track end.
+pub fn scroll_offset_for_drag(pointer: i32, grab_off: i32, track_start: i32, track_len: i32, thumb_len: i32, max_offset: i64) -> i64 {
+    let room = track_len - thumb_len;
+    if max_offset <= 0 || room <= 0 {
+        return 0;
+    }
+    let frac = ((pointer - grab_off - track_start) as f64 / room as f64).clamp(0.0, 1.0);
+    (frac * max_offset as f64).round() as i64
+}
+
 fn draw_hscrollbar(
     surf: &mut ShmSurface,
     x: i32,
@@ -605,10 +637,14 @@ fn draw_hscrollbar(
 ) {
     surf.fill_rect(x, y, w, h, pal.scroll_bg);
     if total_w > view_w && w > 16 {
-        let thumb_w = ((w as f64 * view_w as f64 / total_w as f64).round() as i32).clamp(24, w);
-        let max_scroll = (total_w - view_w).max(1);
-        let frac = (h_scroll.clamp(0, max_scroll) as f64) / (max_scroll as f64);
-        let thumb_x = x + ((w - thumb_w) as f64 * frac).round() as i32;
+        let (thumb_x, thumb_w) = scrollbar_thumb(
+            x,
+            w,
+            h_scroll as i64,
+            (total_w - view_w) as i64,
+            view_w as f64,
+            total_w as f64,
+        );
         let hov = pt_in(hover_xy.0, hover_xy.1, thumb_x, y, thumb_w, h);
         surf.fill_rect(
             thumb_x,
@@ -841,10 +877,14 @@ fn draw_scrollbar(
 ) {
     surf.fill_rect(x, y, w, h, pal.scroll_bg);
     if total_rows > vis_rows && h > 16 {
-        let thumb_h = ((h as f64 * vis_rows as f64 / total_rows as f64).round() as i32).clamp(24, h);
-        let max_scroll = total_rows.saturating_sub(vis_rows).max(1);
-        let frac = (scroll_row.min(max_scroll) as f64) / (max_scroll as f64);
-        let thumb_y = y + ((h - thumb_h) as f64 * frac).round() as i32;
+        let (thumb_y, thumb_h) = scrollbar_thumb(
+            y,
+            h,
+            scroll_row as i64,
+            total_rows.saturating_sub(vis_rows) as i64,
+            vis_rows as f64,
+            total_rows as f64,
+        );
         let hov = pt_in(hover_xy.0, hover_xy.1, x, thumb_y, w, thumb_h);
         surf.fill_rect(x + 1, thumb_y, (w - 2).max(2), thumb_h, if hov { pal.scroll_hover } else { pal.scroll_handle });
         hits.push(HitRect {
@@ -1088,6 +1128,51 @@ pub fn render_frame(
     hits
 }
 
+/// Sort quanta = the precision each column is shown with. Values that look
+/// the same on screen compare equal, so the stable tie-break below decides
+/// their order instead of sub-display jitter (0.012% vs 0.009% CPU) that
+/// would reshuffle rows on every refresh tick.
+pub(crate) const CPU_QUANTUM: f64 = 0.1; // "0.3%"
+pub(crate) const MEM_KB_QUANTUM: f64 = 102.4; // "12.3 MB"
+pub(crate) const DISK_BPS_QUANTUM: f64 = 0.1 * 1024.0 * 1024.0; // "0.1 MB/s"
+pub(crate) const NET_BPS_QUANTUM: f64 = 0.1 * 1_000_000.0 / 8.0; // "0.1 Mbps"
+pub(crate) const GPU_QUANTUM: f64 = 1.0; // "3%"
+
+/// Compares two values by what the user sees (rounded to `quantum`).
+pub(crate) fn cmp_shown(a: f64, b: f64, quantum: f64) -> std::cmp::Ordering {
+    let qa = (a / quantum).round();
+    let qb = (b / quantum).round();
+    qa.partial_cmp(&qb).unwrap_or(std::cmp::Ordering::Equal)
+}
+
+fn directed(ord: std::cmp::Ordering, asc: bool) -> std::cmp::Ordering {
+    if asc {
+        ord
+    } else {
+        ord.reverse()
+    }
+}
+
+/// Primary sort key of a process group for the Processes / Users tabs.
+pub(crate) fn cmp_group_metric(a: &ProcGroup, b: &ProcGroup, col: SortCol) -> std::cmp::Ordering {
+    match col {
+        SortCol::Cpu => cmp_shown(a.cpu_pct as f64, b.cpu_pct as f64, CPU_QUANTUM),
+        SortCol::Memory => cmp_shown(a.mem_kb as f64, b.mem_kb as f64, MEM_KB_QUANTUM),
+        SortCol::Disk => cmp_shown(a.disk_bps, b.disk_bps, DISK_BPS_QUANTUM),
+        SortCol::Network => cmp_shown(a.net_bps, b.net_bps, NET_BPS_QUANTUM),
+        SortCol::Gpu => cmp_shown(a.gpu_pct as f64, b.gpu_pct as f64, GPU_QUANTUM),
+        _ => cmp_group_name(a, b),
+    }
+}
+
+/// Fixed tie-break (always A to Z, then by key) shared by every column.
+pub(crate) fn cmp_group_name(a: &ProcGroup, b: &ProcGroup) -> std::cmp::Ordering {
+    a.display_name
+        .to_ascii_lowercase()
+        .cmp(&b.display_name.to_ascii_lowercase())
+        .then_with(|| a.key.cmp(&b.key))
+}
+
 fn build_processes_flat<'a>(tel: &'a Telemetry, cfg: &TaskMgrConfig, ui: &UiState) -> Vec<FlatProcRow<'a>> {
     let q = ui.search_text.trim().to_ascii_lowercase();
     let filter_group = |g: &&ProcGroup| -> bool {
@@ -1100,34 +1185,7 @@ fn build_processes_flat<'a>(tel: &'a Telemetry, cfg: &TaskMgrConfig, ui: &UiStat
                 .any(|c| c.pid.to_string().contains(&q) || c.name.to_ascii_lowercase().contains(&q))
     };
     let cmp_group = |a: &&ProcGroup, b: &&ProcGroup| -> std::cmp::Ordering {
-        let ord = match ui.sort_col {
-            SortCol::Cpu => a
-                .cpu_pct
-                .partial_cmp(&b.cpu_pct)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            SortCol::Memory => a.mem_kb.cmp(&b.mem_kb),
-            SortCol::Disk => a
-                .disk_bps
-                .partial_cmp(&b.disk_bps)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            SortCol::Network => a
-                .net_bps
-                .partial_cmp(&b.net_bps)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            SortCol::Gpu => a
-                .gpu_pct
-                .partial_cmp(&b.gpu_pct)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            _ => a
-                .display_name
-                .to_ascii_lowercase()
-                .cmp(&b.display_name.to_ascii_lowercase()),
-        };
-        if ui.sort_asc {
-            ord
-        } else {
-            ord.reverse()
-        }
+        directed(cmp_group_metric(a, b, ui.sort_col), ui.sort_asc).then_with(|| cmp_group_name(a, b))
     };
 
     let mut apps: Vec<&ProcGroup> = tel
@@ -2236,7 +2294,11 @@ fn render_performance(
         let sb_w = s(13).min((side_right_gap - s(3)).max(s(6)));
         let sb_x = side_w - sb_w - (if summary { s(2) } else { s(3) });
         surf.fill_rect(sb_x, body_y, sb_w, body_h, pal.scroll_bg);
-        let thumb_h = ((body_h as f64 * vis_cards as f64 / cards.len().max(1) as f64).round() as i32).clamp(s(22), body_h);
+        let thumb_h = nfua_common_rs::scrollbar::clamp_len(
+            (body_h as f64 * vis_cards as f64 / cards.len().max(1) as f64).round() as i32,
+            s(22),
+            body_h,
+        );
         let frac = (ui.perf_side_scroll.min(max_side_scroll.max(1)) as f64) / (max_side_scroll.max(1) as f64);
         let thumb_y = body_y + ((body_h - thumb_h) as f64 * frac).round() as i32;
         surf.fill_rect(sb_x + 1, thumb_y, (sb_w - 2).max(2), thumb_h, pal.scroll_handle);
@@ -2245,7 +2307,7 @@ fn render_performance(
     if let Some(ins) = ui.drag_side_insert {
         if ins >= ui.perf_side_scroll {
             let rel = ins - ui.perf_side_scroll;
-            let iy = (body_y + top_pad + (rel as i32) * card_h).clamp(body_y, body_y + body_h - s(2));
+            let iy = (body_y + top_pad + (rel as i32) * card_h).clamp(body_y, body_y + (body_h - s(2)).max(0));
             let thick = s(2).max(2);
             surf.fill_rect(s(4), iy, card_w - s(8), thick, pal.link);
         }
@@ -2781,23 +2843,16 @@ fn build_details_rows<'a>(tel: &'a Telemetry, ui: &UiState) -> Vec<&'a ProcEntry
     rows.sort_by(|a, b| {
         let ord = match ui.sort_col {
             SortCol::Pid => a.pid.cmp(&b.pid),
-            SortCol::Cpu => a
-                .cpu_pct
-                .partial_cmp(&b.cpu_pct)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            SortCol::Memory => a.mem_kb.cmp(&b.mem_kb),
+            SortCol::Cpu => cmp_shown(a.cpu_pct as f64, b.cpu_pct as f64, CPU_QUANTUM),
+            SortCol::Memory => cmp_shown(a.mem_kb as f64, b.mem_kb as f64, MEM_KB_QUANTUM),
             SortCol::User => a.user.cmp(&b.user),
-            _ => a
-                .name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then(a.pid.cmp(&b.pid)),
+            _ => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
         };
-        if ui.sort_asc {
-            ord
-        } else {
-            ord.reverse()
-        }
+        // Equal shown values keep a fixed order (name, then PID) so rows do
+        // not swap places on every refresh tick.
+        directed(ord, ui.sort_asc)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then(a.pid.cmp(&b.pid))
     });
     rows
 }
@@ -2960,7 +3015,7 @@ fn render_details(
         }
         let by = ry + (row_h - llh) / 2 + la;
         if c_name > 0 {
-            draw_cell_text_left(surf, text, x_name + s(26), by, x_name + c_name - s(4), tw, &p.name, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+            draw_cell_text_left(surf, text, x_name + s(26), by, x_name + c_name - s(4), tw, crate::telemetry::full_process_name(&p.name, &p.cmdline), 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
         }
         if c_pid > 0 {
             draw_cell_text_right(surf, text, x_pid + c_pid - s(6), by, x_pid + s(2), x_pid + c_pid - s(2), tw, &p.pid.to_string(), 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
@@ -3280,11 +3335,7 @@ fn build_app_history_rows<'a>(tel: &'a Telemetry, ui: &UiState) -> Vec<(&'a Stri
                 .partial_cmp(&b.cpu_secs)
                 .unwrap_or(std::cmp::Ordering::Equal),
         };
-        if ui.app_hist_asc {
-            ord
-        } else {
-            ord.reverse()
-        }
+        directed(ord, ui.app_hist_asc).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
     rows
 }
@@ -3429,30 +3480,7 @@ enum FlatUserRow<'a> {
 
 fn build_users_flat<'a>(tel: &'a Telemetry, ui: &UiState) -> Vec<FlatUserRow<'a>> {
     let cmp_group = |a: &&ProcGroup, b: &&ProcGroup| -> std::cmp::Ordering {
-        let ord = match ui.sort_col {
-            SortCol::Cpu => a
-                .cpu_pct
-                .partial_cmp(&b.cpu_pct)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            SortCol::Memory => a.mem_kb.cmp(&b.mem_kb),
-            SortCol::Disk => a
-                .disk_bps
-                .partial_cmp(&b.disk_bps)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            SortCol::Network => a
-                .net_bps
-                .partial_cmp(&b.net_bps)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            _ => a
-                .display_name
-                .to_ascii_lowercase()
-                .cmp(&b.display_name.to_ascii_lowercase()),
-        };
-        if ui.sort_asc {
-            ord
-        } else {
-            ord.reverse()
-        }
+        directed(cmp_group_metric(a, b, ui.sort_col), ui.sort_asc).then_with(|| cmp_group_name(a, b))
     };
 
     let mut flat: Vec<FlatUserRow> = Vec::new();
@@ -3928,7 +3956,7 @@ pub fn auto_fit_column(
             let rows = build_details_rows(tel, ui);
             for p in rows.iter().skip(ui.scroll_row).take(vis_n) {
                 let w = match col {
-                    0 => s(34) + meas(&p.name, 9.0),
+                    0 => s(34) + meas(crate::telemetry::full_process_name(&p.name, &p.cmdline), 9.0),
                     1 => pad + meas(&p.pid.to_string(), 9.0),
                     2 => pad + meas(&p.status, 9.0),
                     3 => pad + meas(&p.user, 9.0),

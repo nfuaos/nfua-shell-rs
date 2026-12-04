@@ -341,7 +341,9 @@ pub fn queue_name(text: &str) -> String {
             prev_us = true;
         }
     }
-    let trimmed = out.trim_matches('_');
+    // No leading '-': the queue name is later passed as a bare positional argument
+    // (`cupsdisable NAME`, `cancel -a NAME`), where "-x..." would read as an option.
+    let trimmed = out.trim_start_matches(['_', '-']).trim_end_matches('_');
     let s = if trimmed.is_empty() { "Printer" } else { trimmed };
     s.chars().take(127).collect()
 }
@@ -770,5 +772,19 @@ mod tests {
     fn test_queue_name_sanitizes() {
         assert_eq!(queue_name("Print Co LaserJet 100"), "Print_Co_LaserJet_100");
         assert_eq!(queue_name("  !!!  "), "Printer");
+    }
+
+    #[test]
+    fn test_queue_name_never_reads_as_an_option() {
+        assert_eq!(queue_name("-x evil"), "x_evil");
+        assert_eq!(queue_name("--all"), "all");
+        assert_eq!(queue_name("_-_-"), "Printer");
+        assert_eq!(queue_name("Принтер"), "Printer");
+        assert_eq!(queue_name("a/../../etc"), "a_etc");
+        let long = queue_name(&"A".repeat(10_000));
+        assert_eq!(long.len(), 127);
+        for n in ["-x", "\u{0}-y", "\t-z"] {
+            assert!(!queue_name(n).starts_with('-'), "{n}");
+        }
     }
 }

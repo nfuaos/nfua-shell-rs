@@ -4,6 +4,7 @@ use crate::icons;
 use crate::theme_pal::{px, Palette, Rgb};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DELETE, XK_END, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT,
 };
@@ -541,6 +542,30 @@ pub fn draw_link(
     Rect::new(x, y, tw, lh + px(2, scale))
 }
 
+/// Scrollbar thumb `(y, h)`: panic-free for any track (a 28 px minimum thumb in a 10 px track,
+/// negative or huge scroll offsets) — the thumb always stays inside the track.
+pub fn thumb_geometry(
+    track_y: i32,
+    track_h: i32,
+    content_h: i32,
+    viewport_h: i32,
+    scroll_y: i32,
+    min_thumb: i32,
+    pad: i32,
+) -> (i32, i32) {
+    let track_h = track_h.max(1);
+    let content_h = content_h.max(1);
+    let raw = ((viewport_h.max(0) as f64 / content_h as f64) * track_h as f64).round() as i32;
+    let thumb_h = clamp_len(raw, min_thumb, track_h);
+    let max_scroll = (content_h - viewport_h).max(1);
+    let usable = (track_h - thumb_h).max(1);
+    let frac = (scroll_y as f64 / max_scroll as f64).clamp(0.0, 1.0);
+    let y = track_y + (frac * usable as f64).round() as i32;
+    let lo = track_y + pad.min((track_h - thumb_h).max(0) / 2);
+    let hi = (track_y + track_h - thumb_h - pad).max(lo);
+    (y.clamp(lo, hi), thumb_h)
+}
+
 /// Draw a sleek vertical scrollbar track & rounded pill thumb, returning the thumb `Rect`.
 pub fn draw_scrollbar(
     surf: &mut ShmSurface,
@@ -556,17 +581,12 @@ pub fn draw_scrollbar(
         return None;
     }
     surf.fill_rect(track.x, track.y, track.w, track.h, pal.scrollbar_track);
-    let min_thumb = px(28, scale);
-    let thumb_h = ((viewport_h as f64 / content_h as f64) * track.h as f64)
-        .round()
-        .max(min_thumb as f64) as i32;
-    let max_scroll = (content_h - viewport_h).max(1);
-    let usable = (track.h - thumb_h).max(1);
-    let thumb_y = track.y + ((scroll_y as f64 / max_scroll as f64) * usable as f64).round() as i32;
     let pad = px(3, scale);
+    let (thumb_y, thumb_h) =
+        thumb_geometry(track.y, track.h, content_h, viewport_h, scroll_y, px(28, scale), pad);
     let thumb = Rect::new(
         track.x + pad,
-        thumb_y.clamp(track.y + pad, (track.bottom() - thumb_h - pad).max(track.y)),
+        thumb_y,
         (track.w - pad * 2).max(px(4, scale)),
         thumb_h,
     );
@@ -808,7 +828,11 @@ impl TextInput {
                 true
             }
             _ => {
-                if let Some(ch) = keysym_to_char(sym) {
+                // Typed characters follow the ACTIVE layout group (Ukrainian layout types
+                // Cyrillic); the cached group-0 table is only the fallback.
+                let typed = crate::typing::typed_char(conn, detail, state)
+                    .unwrap_or_else(|()| keysym_to_char(sym));
+                if let Some(ch) = typed {
                     let mut buf = [0u8; 4];
                     self.insert_str(ch.encode_utf8(&mut buf));
                     true
@@ -984,80 +1008,6 @@ impl TextInput {
     }
 }
 
-/// Convert an X11 keysym into a printable Unicode character (ASCII + Latin-1 + Unicode + Cyrillic).
-pub fn keysym_to_char(sym: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&sym) || (0x00a0..=0x00ff).contains(&sym) {
-        return char::from_u32(sym);
-    }
-    if (0x0100_0100..=0x0110_ffff).contains(&sym) {
-        return char::from_u32(sym - 0x0100_0000);
-    }
-    // Common X11 Cyrillic keysyms (0x06a0..=0x06ff)
-    match sym {
-        0x06c1 => Some('а'),
-        0x06c2 => Some('б'),
-        0x06d7 => Some('в'),
-        0x06c7 => Some('г'),
-        0x06c4 => Some('д'),
-        0x06c5 => Some('е'),
-        0x06a4 => Some('є'),
-        0x06d6 => Some('ж'),
-        0x06da => Some('з'),
-        0x06c9 => Some('и'),
-        0x06a6 => Some('і'),
-        0x06a7 => Some('ї'),
-        0x06ca => Some('й'),
-        0x06cb => Some('к'),
-        0x06cc => Some('л'),
-        0x06cd => Some('м'),
-        0x06ce => Some('н'),
-        0x06cf => Some('о'),
-        0x06d0 => Some('п'),
-        0x06d2 => Some('р'),
-        0x06d3 => Some('с'),
-        0x06d4 => Some('т'),
-        0x06d5 => Some('у'),
-        0x06c6 => Some('ф'),
-        0x06c8 => Some('х'),
-        0x06c3 => Some('ц'),
-        0x06de => Some('ч'),
-        0x06db => Some('ш'),
-        0x06dd => Some('щ'),
-        0x06d8 => Some('ь'),
-        0x06c0 => Some('ю'),
-        0x06d1 => Some('я'),
-        0x06e1 => Some('А'),
-        0x06e2 => Some('Б'),
-        0x06f7 => Some('В'),
-        0x06e7 => Some('Г'),
-        0x06e4 => Some('Д'),
-        0x06e5 => Some('Е'),
-        0x06b4 => Some('Є'),
-        0x06f6 => Some('Ж'),
-        0x06fa => Some('З'),
-        0x06e9 => Some('И'),
-        0x06b6 => Some('І'),
-        0x06b7 => Some('Ї'),
-        0x06ea => Some('Й'),
-        0x06eb => Some('К'),
-        0x06ec => Some('Л'),
-        0x06ed => Some('М'),
-        0x06ee => Some('Н'),
-        0x06ef => Some('О'),
-        0x06f0 => Some('П'),
-        0x06f2 => Some('Р'),
-        0x06f3 => Some('С'),
-        0x06f4 => Some('Т'),
-        0x06f5 => Some('У'),
-        0x06e6 => Some('Ф'),
-        0x06e8 => Some('Х'),
-        0x06e3 => Some('Ц'),
-        0x06fe => Some('Ч'),
-        0x06fb => Some('Ш'),
-        0x06fd => Some('Щ'),
-        0x06f8 => Some('Ь'),
-        0x06e0 => Some('Ю'),
-        0x06f1 => Some('Я'),
-        _ => None,
-    }
-}
+/// Convert an X11 keysym into a printable Unicode character (ASCII, Latin-1, keypad, Unicode
+/// and the full legacy Cyrillic block, including `ґ` / `Ґ`).
+pub use crate::typing::keysym_to_char;

@@ -19,6 +19,51 @@ use nfua_common_rs::paths::{self, XdgKind};
 
 use crate::archive::ArchiveVfs;
 
+/// Read / write ends of the background-wake pipe (`-1` until [`init_main_loop_wake`]).
+/// Worker threads (folder scans, folder sizes, file operations) write one byte after they
+/// hand a result to the main loop, so the loop can sleep in `poll(2)` without a timeout.
+static WAKE_RX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static WAKE_TX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Create the background-wake pipe once; returns its read end (or `-1` if unavailable).
+pub fn init_main_loop_wake() -> i32 {
+    let rx = WAKE_RX.load(AtomicOrdering::SeqCst);
+    if rx >= 0 {
+        return rx;
+    }
+    let mut fds = [-1i32; 2];
+    // SAFETY: `fds` is a valid 2-element array for pipe2(2).
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return -1;
+    }
+    WAKE_TX.store(fds[1], AtomicOrdering::SeqCst);
+    WAKE_RX.store(fds[0], AtomicOrdering::SeqCst);
+    fds[0]
+}
+
+/// Wake the main loop (no-op before [`init_main_loop_wake`]; a full pipe already wakes it).
+pub fn wake_main_loop() {
+    let fd = WAKE_TX.load(AtomicOrdering::SeqCst);
+    if fd >= 0 {
+        let b = 1u8;
+        // SAFETY: non-blocking write of one byte from a valid buffer.
+        unsafe {
+            libc::write(fd, (&b as *const u8).cast(), 1);
+        }
+    }
+}
+
+/// Empty the wake pipe after `poll(2)` reported it readable.
+pub fn drain_main_loop_wake() {
+    let fd = WAKE_RX.load(AtomicOrdering::SeqCst);
+    if fd < 0 {
+        return;
+    }
+    let mut buf = [0u8; 64];
+    // SAFETY: non-blocking reads into a valid buffer until the pipe is empty.
+    while unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+}
+
 pub const ARCHIVE_EXTS: &[&str] = &[
     ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".tbz", ".txz", ".tzst", ".tar",
     ".zip", ".7z", ".rar", ".iso", ".cab", ".gz", ".bz2", ".xz", ".zst", ".cbz", ".cbr", ".jar",
@@ -272,10 +317,6 @@ fn norm_char(c: char, out: &mut String) {
                 out.push('е');
                 out.push('\u{ffff}');
             }
-            'ё' => {
-                out.push('е');
-                out.push('\u{fffe}');
-            }
             'і' => {
                 out.push('и');
                 out.push('\u{fffe}');
@@ -383,6 +424,20 @@ impl Default for RegionFormat {
 }
 
 impl RegionFormat {
+    /// Shell-wide region settings file (`$NFUA_SHELL_REGION_FILE` or `<config>/nfua/shell/region.json`).
+    pub fn config_file() -> PathBuf {
+        env::var("NFUA_SHELL_REGION_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                paths::xdg_base(XdgKind::Config)
+                    .join("nfua")
+                    .join("shell")
+                    .join("region.json")
+            })
+    }
+
     pub fn uk_ua() -> Self {
         Self {
             group: " ".to_string(),
@@ -522,16 +577,7 @@ impl RegionFormat {
             }
         }
 
-        let cfg = env::var("NFUA_SHELL_REGION_FILE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                paths::xdg_base(XdgKind::Config)
-                    .join("nfua")
-                    .join("shell")
-                    .join("region.json")
-            });
+        let cfg = Self::config_file();
 
         if let Ok(raw) = fs::read_to_string(&cfg) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -1040,13 +1086,136 @@ pub struct DirSizeResult {
     pub bytes: u64,
 }
 
+/// In-panel rename editor (Shift+F6 / F2). While `sel_all` is set, characters
+/// `0..sel_end` are selected: on open that is the name without its extension, so
+/// typing replaces the name and keeps `.txt` (folders select the whole name).
 #[derive(Debug, Clone)]
 pub struct InlineEdit {
     pub text: String,
     pub cursor: usize,
     pub sel_all: bool,
+    pub sel_end: usize,
     pub original: String,
     pub entry_path: PathBuf,
+}
+
+/// Length in chars of the part of `name` the rename editor pre-selects.
+pub fn rename_stem_len(name: &str, is_dir: bool) -> usize {
+    let len = name.chars().count();
+    if is_dir {
+        return len;
+    }
+    match name.rfind('.') {
+        // A leading dot (".bashrc") is part of the name, not an extension separator.
+        Some(b) if b > 0 => name[..b].chars().count(),
+        _ => len,
+    }
+}
+
+impl InlineEdit {
+    pub fn new(name: &str, is_dir: bool, entry_path: PathBuf) -> Self {
+        let stem = rename_stem_len(name, is_dir);
+        Self {
+            text: name.to_string(),
+            cursor: stem,
+            sel_all: stem > 0,
+            sel_end: stem,
+            original: name.to_string(),
+            entry_path,
+        }
+    }
+
+    /// Selected char range, if any.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let end = self.sel_end.min(self.text.chars().count());
+        (self.sel_all && end > 0).then_some((0, end))
+    }
+
+    fn take_selection(&mut self) -> bool {
+        let Some((a, b)) = self.selection() else {
+            self.sel_all = false;
+            return false;
+        };
+        let mut chs: Vec<char> = self.text.chars().collect();
+        chs.drain(a..b);
+        self.text = chs.into_iter().collect();
+        self.cursor = a;
+        self.sel_all = false;
+        true
+    }
+
+    pub fn insert_char(&mut self, c: char) {
+        self.take_selection();
+        let mut chs: Vec<char> = self.text.chars().collect();
+        let pos = self.cursor.min(chs.len());
+        chs.insert(pos, c);
+        self.text = chs.into_iter().collect();
+        self.cursor = pos + 1;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.take_selection() || self.cursor == 0 {
+            return;
+        }
+        let mut chs: Vec<char> = self.text.chars().collect();
+        let pos = self.cursor.min(chs.len());
+        if pos > 0 {
+            chs.remove(pos - 1);
+            self.cursor = pos - 1;
+        }
+        self.text = chs.into_iter().collect();
+    }
+
+    pub fn delete(&mut self) {
+        if self.take_selection() {
+            return;
+        }
+        let mut chs: Vec<char> = self.text.chars().collect();
+        if self.cursor < chs.len() {
+            chs.remove(self.cursor);
+            self.text = chs.into_iter().collect();
+        }
+    }
+
+    pub fn left(&mut self) {
+        if let Some((a, _)) = self.selection() {
+            self.cursor = a;
+        } else {
+            self.cursor = self.cursor.saturating_sub(1);
+        }
+        self.sel_all = false;
+    }
+
+    pub fn right(&mut self) {
+        if let Some((_, b)) = self.selection() {
+            self.cursor = b;
+        } else {
+            self.cursor = (self.cursor + 1).min(self.text.chars().count());
+        }
+        self.sel_all = false;
+    }
+
+    pub fn home(&mut self) {
+        self.cursor = 0;
+        self.sel_all = false;
+    }
+
+    pub fn end(&mut self) {
+        self.cursor = self.text.chars().count();
+        self.sel_all = false;
+    }
+}
+
+/// True when renaming `src` to `dst` would replace a different existing entry.
+/// (Same inode = case-only rename on a case-insensitive mount, or a hard link: allowed.)
+pub fn rename_would_replace(src: &Path, dst: &Path) -> bool {
+    let Ok(dm) = fs::symlink_metadata(dst) else {
+        return false;
+    };
+    match fs::symlink_metadata(src) {
+        Ok(sm) => !(sm.dev() == dm.dev() && sm.ino() == dm.ino()),
+        Err(_) => true,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1677,6 +1846,7 @@ impl PanelState {
             };
             let _ = done_tx.send(res.clone());
             let _ = tx.send(res);
+            wake_main_loop();
         });
 
         // Fast-wait 80ms so local directories feel instant/synchronous without stalling on dead mounts
@@ -1903,6 +2073,7 @@ impl PanelState {
                     name,
                     bytes,
                 });
+                wake_main_loop();
             }
         });
     }
@@ -2258,6 +2429,7 @@ fn resolve_file_conflict(
     if let Ok(mut slot) = prog.pending_conflict.lock() {
         *slot = Some((prompt, tx));
     }
+    wake_main_loop();
     let choice = loop {
         if prog.cancelled.load(AtomicOrdering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
@@ -2691,6 +2863,7 @@ fn spawn_file_op_inner(
             let _ = fs::remove_dir_all(tmp);
         }
         p.done.store(true, AtomicOrdering::Release);
+        wake_main_loop();
     });
     prog
 }
@@ -2752,4 +2925,87 @@ pub fn split_shell_words(cmd: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+#[cfg(test)]
+mod inline_rename_tests {
+    use super::*;
+
+    fn ed(name: &str, is_dir: bool) -> InlineEdit {
+        InlineEdit::new(name, is_dir, PathBuf::from("/x").join(name))
+    }
+
+    #[test]
+    fn stem_excludes_extension() {
+        assert_eq!(rename_stem_len("file_07.txt", false), 7);
+        assert_eq!(rename_stem_len("archive.tar.gz", false), 11);
+        assert_eq!(rename_stem_len("Нотатки.txt", false), 7);
+        assert_eq!(rename_stem_len(".bashrc", false), 7);
+        assert_eq!(rename_stem_len("noext", false), 5);
+        assert_eq!(rename_stem_len("folder.d", true), 8);
+    }
+
+    #[test]
+    fn typing_replaces_name_and_keeps_extension() {
+        let mut e = ed("file_07.txt", false);
+        assert_eq!(e.selection(), Some((0, 7)));
+        for c in "звіт".chars() {
+            e.insert_char(c);
+        }
+        assert_eq!(e.text, "звіт.txt");
+        assert_eq!(e.cursor, 4);
+    }
+
+    #[test]
+    fn folder_typing_replaces_whole_name() {
+        let mut e = ed("beta.old", true);
+        e.insert_char('x');
+        assert_eq!(e.text, "x");
+    }
+
+    #[test]
+    fn editing_keys() {
+        let mut e = ed("abc.txt", false);
+        e.right(); // collapse selection to its end
+        assert_eq!((e.cursor, e.sel_all), (3, false));
+        e.backspace();
+        assert_eq!(e.text, "ab.txt");
+        e.home();
+        e.delete();
+        assert_eq!(e.text, "b.txt");
+        e.end();
+        e.insert_char('!');
+        assert_eq!(e.text, "b.txt!");
+        let mut e = ed("abc.txt", false);
+        e.left();
+        assert_eq!(e.cursor, 0);
+        let mut e = ed("abc.txt", false);
+        e.backspace();
+        assert_eq!((e.text.as_str(), e.cursor), (".txt", 0));
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let d = env::temp_dir().join(format!("nfua-cmd-rename-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn rename_onto_existing_entry_is_detected() {
+        let d = scratch("exists");
+        let a = d.join("a.txt");
+        let b = d.join("b.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        assert!(rename_would_replace(&a, &b));
+        assert!(!rename_would_replace(&a, &d.join("c.txt")));
+        fs::create_dir(d.join("sub")).unwrap();
+        assert!(rename_would_replace(&a, &d.join("sub")));
+        // a hard link to the same file is not "another" entry
+        fs::hard_link(&a, d.join("a-link.txt")).unwrap();
+        assert!(!rename_would_replace(&a, &d.join("a-link.txt")));
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        fs::remove_dir_all(&d).unwrap();
+    }
 }

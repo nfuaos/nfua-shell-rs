@@ -236,4 +236,48 @@ mod tests {
         assert_eq!(light.text, (0x17, 0x19, 0x23));
         assert_eq!(light.dim, (0x60, 0x67, 0x7a));
     }
+
+    fn luminance(c: Rgb) -> f64 {
+        let ch = |v: u8| {
+            let s = f64::from(v) / 255.0;
+            if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * ch(c.0) + 0.7152 * ch(c.1) + 0.0722 * ch(c.2)
+    }
+
+    fn contrast(a: Rgb, b: Rgb) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn test_dark_and_light_text_contrast_is_legible() {
+        for light in [false, true] {
+            for accent in ["#3898ff", "#0078d7", "#ffd400", "#10b981", "#7c3aed"] {
+                let p = Palette::for_mode(light, accent);
+                let pairs = [
+                    ("text/bg", p.text, p.bg, 7.0),
+                    ("text/nav", p.text, p.nav, 7.0),
+                    ("text/panel", p.text, p.panel, 7.0),
+                    ("text/sel", p.text, p.sel, 4.5),
+                    ("text/hover", p.text, p.hover, 4.5),
+                    ("dim/bg", p.dim, p.bg, 4.5),
+                    ("dim/chrome", p.head_text, p.chrome, 4.5),
+                    ("placeholder/field", p.placeholder, p.field, 4.5),
+                    // Ink on accent comes from `nfua-common-rs` tokens and is only used for
+                    // short bold labels (WCAG large-text floor).
+                    ("on_accent/accent", p.on_accent, p.accent, 3.0),
+                ];
+                for (name, fg, bg, min) in pairs {
+                    let c = contrast(fg, bg);
+                    assert!(c >= min, "light={light} accent={accent} {name}: {c:.2} < {min}");
+                }
+                for lvl in 1..=4u8 {
+                    let (_, badge_bg, _, badge_fg) = p.severity_colors(lvl);
+                    let c = contrast(badge_fg, badge_bg);
+                    assert!(c >= 4.5, "light={light} severity {lvl} badge: {c:.2}");
+                }
+            }
+        }
+    }
 }

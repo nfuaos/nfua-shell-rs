@@ -33,6 +33,7 @@ use crate::dialogs_ui::{
     ModalWin,
 };
 use crate::fs_ops;
+use crate::fs_ops::SpawnReaped as _;
 use crate::icons::ExplorerIcons;
 use crate::theme_pal::ExplorerPalette;
 
@@ -484,7 +485,7 @@ pub fn launch_desktop_app(app: &DesktopApp, paths: &[PathBuf]) -> Result<(), Str
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_reaped()
             .is_ok()
         {
             nfua_common_rs::x11::notify_app_starting(nfua_common_rs::x11::app_starting_timeout_ms(&app.exec));
@@ -530,7 +531,7 @@ pub fn launch_desktop_app(app: &DesktopApp, paths: &[PathBuf]) -> Result<(), Str
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_reaped()
         .map(|_| {
             nfua_common_rs::x11::notify_app_starting(nfua_common_rs::x11::app_starting_timeout_ms(&bin));
         })

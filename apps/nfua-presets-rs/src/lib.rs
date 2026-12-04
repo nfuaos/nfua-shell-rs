@@ -14,6 +14,7 @@
 
 mod configurator;
 mod model;
+mod typing;
 mod wheel_render;
 
 use std::env;
@@ -356,6 +357,8 @@ fn run_app(initial: InitialMode) -> i32 {
     let scale = detect_scale_strict(Some(&conn), screen_num);
     let side = (SIDE_LOGICAL * scale).round() as u32;
     let phys_keys = PhysicalKeys::from_connection(&conn);
+    // Core key events then carry the active layout group (bits 13-14) for typed text.
+    typing::enable_xkb_group_reporting(&conn);
     let keys = key_table();
 
     let (wheel_win, wheel_gc) = match create_popup_window(
@@ -615,7 +618,17 @@ fn run_app(initial: InitialMode) -> i32 {
         let mut close_editor = false;
         let mut open_editor_tab: Option<ConfigTab> = None;
 
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        let mut x_lost = false;
+        loop {
+            // A dead X connection keeps the fd readable forever; leave instead of spinning.
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(_) => {
+                    x_lost = true;
+                    break;
+                }
+            };
             // Route Configurator window events first when target matches editor window
             let ed_win = editor.as_ref().map(|e| e.win.window);
             match &ev {
@@ -891,6 +904,10 @@ fn run_app(initial: InitialMode) -> i32 {
                 }
                 _ => {}
             }
+        }
+        if x_lost {
+            eprintln!("{APP}: X connection lost, exiting");
+            break;
         }
 
         if let Some(tab) = open_editor_tab {

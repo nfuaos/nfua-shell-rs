@@ -480,7 +480,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 fn thumb_cache_file(path: &Path, mtime: i64, size: u64, px: u32) -> PathBuf {
-    let key_s = format!("{}|{}|{}|{}", path.to_string_lossy(), mtime, size, px);
+    let key_s = format!("v2|{}|{}|{}|{}", path.to_string_lossy(), mtime, size, px);
     let h = fnv1a64(key_s.as_bytes());
     thumb_cache_dir().join(format!("{h:016x}.png"))
 }
@@ -746,6 +746,19 @@ fn scan_folder_media_inner(dir: &Path, max_pics: usize, depth: usize) -> Vec<Pat
     out
 }
 
+/// Build the ffmpeg video-filter string for media thumbnails:
+/// - Video files use aspect-fill center-crop so 16:9 / ultrawide frames fill the square filmstrip frame cleanly.
+/// - Still images preserve original aspect ratio (`decrease`).
+pub(crate) fn ffmpeg_thumb_vf(ext: &str, sz: u32) -> String {
+    if fs_ops::is_video_ext(ext) {
+        format!(
+            "scale={sz}:{sz}:force_original_aspect_ratio=increase,crop={sz}:{sz}:(iw-{sz})/2:(ih-{sz})/2"
+        )
+    } else {
+        format!("scale={sz}:{sz}:force_original_aspect_ratio=decrease")
+    }
+}
+
 /// Decode an image (PNG/SVG natively in Rust; JPG/WEBP/GIF/BMP/video via ffmpeg PNG pipe).
 pub fn decode_media_thumb(path: &Path, target_px: u32) -> Option<IconPixmap> {
     let ext = path
@@ -757,23 +770,33 @@ pub fn decode_media_thumb(path: &Path, target_px: u32) -> Option<IconPixmap> {
         return icon_loader::decode_icon_file(path, target_px.clamp(32, 512));
     }
     let sz = target_px.clamp(32, 512);
-    let vf = format!("scale={sz}:{sz}:force_original_aspect_ratio=decrease");
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-loglevel", "error", "-nostdin"]);
-    if fs_ops::is_video_ext(&ext) {
-        cmd.args(["-ss", "00:00:01"]);
-    }
-    cmd.arg("-i")
-        .arg(path)
-        .args(["-frames:v", "1", "-vf", &vf, "-f", "image2pipe", "-vcodec", "png", "-"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let out = cmd.output().ok()?;
-    if !out.status.success() || out.stdout.is_empty() {
-        return None;
-    }
-    icon_loader::decode_png_bytes(&out.stdout, sz)
+    let is_video = fs_ops::is_video_ext(&ext);
+    let vf = ffmpeg_thumb_vf(&ext, sz);
+    let run_ffmpeg = |seek_sec: Option<&str>| -> Option<Vec<u8>> {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-loglevel", "error", "-nostdin"]);
+        if let Some(ss) = seek_sec {
+            cmd.args(["-ss", ss]);
+        }
+        cmd.arg("-i")
+            .arg(path)
+            .args(["-frames:v", "1", "-vf", &vf, "-f", "image2pipe", "-vcodec", "png", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let out = cmd.output().ok()?;
+        if out.status.success() && !out.stdout.is_empty() {
+            Some(out.stdout)
+        } else {
+            None
+        }
+    };
+    let png_bytes = if is_video {
+        run_ffmpeg(Some("00:00:01")).or_else(|| run_ffmpeg(Some("00:00:00")))
+    } else {
+        run_ffmpeg(None)
+    }?;
+    icon_loader::decode_png_bytes(&png_bytes, sz)
 }
 
 fn build_folder_preview(dir: &Path, px: u32, folder_set: &str, base: &IconPixmap) -> Option<IconPixmap> {
@@ -1192,6 +1215,92 @@ mod tests {
         // Empty folder returns None (uses plain folder icon)
         assert!(icons.load_folder_preview_sync(&empty, 1, 144).is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_video_thumbnail_aspect_fill_crop_and_v2_cache_key() {
+        // 1. Video uses aspect-fill center-crop; still images preserve aspect ratio (decrease)
+        assert_eq!(
+            ffmpeg_thumb_vf("mp4", 96),
+            "scale=96:96:force_original_aspect_ratio=increase,crop=96:96:(iw-96)/2:(ih-96)/2"
+        );
+        assert_eq!(
+            ffmpeg_thumb_vf("mkv", 192),
+            "scale=192:192:force_original_aspect_ratio=increase,crop=192:192:(iw-192)/2:(ih-192)/2"
+        );
+        assert_eq!(
+            ffmpeg_thumb_vf("jpg", 96),
+            "scale=96:96:force_original_aspect_ratio=decrease"
+        );
+        assert_eq!(
+            ffmpeg_thumb_vf("webp", 128),
+            "scale=128:128:force_original_aspect_ratio=decrease"
+        );
+
+        // 2. Versioned cache key differs from legacy v1 unversioned key
+        let sample_p = Path::new("/tmp/sample_clip.mp4");
+        let legacy_h = fnv1a64(format!("{}|{}|{}|{}", sample_p.display(), 123, 456, 96).as_bytes());
+        let v2_path = thumb_cache_file(sample_p, 123, 456, 96);
+        assert_ne!(
+            v2_path.file_name().and_then(|s| s.to_str()),
+            Some(format!("{legacy_h:016x}.png").as_str()),
+            "thumb_cache_file must use v2 version prefix to invalidate letterboxed thumbs"
+        );
+
+        // 3. End-to-end 16:9 synthetic video -> square 96x96 thumb with filmstrip sprockets and full top/bottom content
+        let dir = PathBuf::from(format!("/tmp/nfua-explorer-test-vthumb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vid = dir.join("wide16x9.mp4");
+        let gen = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x2288ee:s=320x180:d=1.5",
+                "-c:v",
+                "mpeg4",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&vid)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if gen.map(|s| s.success()).unwrap_or(false) && vid.is_file() {
+            let mut icons = ExplorerIcons::new("classic");
+            let pix = icons
+                .load_thumb_sync(&vid, 96)
+                .expect("16:9 video must decode into a 96x96 thumbnail");
+            assert_eq!(pix.w, 96);
+            assert_eq!(pix.h, 96);
+
+            let px_at = |x: u32, y: u32| -> (u8, u8, u8, u8) {
+                let i = ((y * pix.w + x) * 4) as usize;
+                (pix.rgba[i], pix.rgba[i + 1], pix.rgba[i + 2], pix.rgba[i + 3])
+            };
+            // Top and bottom interior rows (x=48, y=2 and y=93) must be opaque blue video content, NOT transparent/dark letterbox bars!
+            let top = px_at(48, 2);
+            let bot = px_at(48, 93);
+            assert_eq!(top.3, 255, "top edge must be opaque, got {top:?}");
+            assert_eq!(bot.3, 255, "bottom edge must be opaque, got {bot:?}");
+            assert!(
+                top.2 > 160 && top.0 < 90,
+                "top row must contain cropped blue video frame, got {top:?}"
+            );
+            assert!(
+                bot.2 > 160 && bot.0 < 90,
+                "bottom row must contain cropped blue video frame, got {bot:?}"
+            );
+            // Left and right edges must have filmstrip sprocket overlay (alpha 230)
+            assert_eq!(px_at(0, 10).3, 230, "left filmstrip edge expected");
+            assert_eq!(px_at(95, 10).3, 230, "right filmstrip edge expected");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -949,7 +949,7 @@ pub fn draw_checkbox(
     let sz = sc(16.0, scale);
     let row_h = sc(24.0, scale);
     let by = y + (row_h - sz) / 2;
-    let r = sc(4.0, scale).clamp(2, sz / 3);
+    let r = nfua_common_rs::scrollbar::clamp_len(sc(4.0, scale), 2, sz / 3);
     let bthick = sc(1.0, scale).max(1);
     if checked {
         let fill = if enabled {

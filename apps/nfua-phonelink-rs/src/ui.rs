@@ -296,31 +296,39 @@ pub fn wrap_lines(
             } else {
                 format!("{cur} {word}")
             };
-            let w = text_engine
+            if text_engine
                 .layout_line(&cand, logical_px, scale, role)
-                .width_phys;
-            if w <= limit || cur.is_empty() {
-                if w <= limit {
-                    cur = cand;
-                } else {
-                    // Single long token (e.g. hex fingerprint) -> split by character
-                    for ch in word.chars() {
-                        let mut next = cur.clone();
-                        next.push(ch);
-                        let nw = text_engine
-                            .layout_line(&next, logical_px, scale, role)
-                            .width_phys;
-                        if nw > limit && !cur.is_empty() {
-                            out.push(cur);
-                            cur = ch.to_string();
-                        } else {
-                            cur = next;
-                        }
-                    }
-                }
-            } else {
-                out.push(cur);
+                .width_phys
+                <= limit
+            {
+                cur = cand;
+                continue;
+            }
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            if text_engine
+                .layout_line(word, logical_px, scale, role)
+                .width_phys
+                <= limit
+            {
                 cur = word.to_string();
+                continue;
+            }
+            // Single long token (e.g. hex fingerprint) -> split by character, also when it
+            // follows other words on the line (it used to overflow and get clipped then).
+            for ch in word.chars() {
+                let mut next = cur.clone();
+                next.push(ch);
+                let nw = text_engine
+                    .layout_line(&next, logical_px, scale, role)
+                    .width_phys;
+                if nw > limit && !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    cur.push(ch);
+                } else {
+                    cur = next;
+                }
             }
         }
         if !cur.is_empty() {
@@ -331,6 +339,108 @@ pub fn wrap_lines(
         out.push(String::new());
     }
     out
+}
+
+/// True when a row `[y, y + h)` shows at least one pixel inside the viewport `[top, bottom)`.
+pub fn row_intersects(y: i32, h: i32, top: i32, bottom: i32) -> bool {
+    y + h > top && y < bottom
+}
+
+/// The part of `r` inside the vertical band `[top, bottom)`, or `None` when nothing is left.
+pub fn clip_rect_v(r: Rect, top: i32, bottom: i32) -> Option<Rect> {
+    let y0 = r.y.max(top);
+    let y1 = (r.y + r.h).min(bottom);
+    (y1 > y0 && r.w > 0).then_some(Rect {
+        x: r.x,
+        y: y0,
+        w: r.w,
+        h: y1 - y0,
+    })
+}
+
+/// Saved copy of a rectangle of the back buffer, put back after drawing that may overflow.
+pub struct PixelBand {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    data: Vec<u8>,
+}
+
+impl PixelBand {
+    pub fn save(surf: &ShmSurface, x: i32, y: i32, w: i32, h: i32) -> Self {
+        let sw = surf.width() as i32;
+        let sh = surf.height() as i32;
+        let x0 = x.clamp(0, sw);
+        let y0 = y.clamp(0, sh);
+        let x1 = (x + w).clamp(0, sw);
+        let y1 = (y + h).clamp(0, sh);
+        let (w, h) = ((x1 - x0).max(0), (y1 - y0).max(0));
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        let px = surf.pixels();
+        for row in y0..y0 + h {
+            let off = ((row * sw + x0) * 4) as usize;
+            data.extend_from_slice(&px[off..off + (w * 4) as usize]);
+        }
+        Self {
+            x: x0,
+            y: y0,
+            w,
+            h,
+            data,
+        }
+    }
+
+    pub fn restore(&self, surf: &mut ShmSurface) {
+        if self.w <= 0 || self.h <= 0 {
+            return;
+        }
+        let sw = surf.width() as i32;
+        let row_bytes = (self.w * 4) as usize;
+        let px = surf.pixels_mut();
+        for (i, row) in (self.y..self.y + self.h).enumerate() {
+            let off = ((row * sw + self.x) * 4) as usize;
+            px[off..off + row_bytes].copy_from_slice(&self.data[i * row_bytes..(i + 1) * row_bytes]);
+        }
+    }
+}
+
+/// Collapse newlines, tabs and runs of spaces into single spaces so phone-supplied text
+/// (notification bodies, device names) renders as one clean line.
+pub fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Single-line text clipped to `max_x` with a trailing ellipsis instead of a hard cut.
+pub fn fit_line(
+    text_engine: &mut TextEngine,
+    text: &str,
+    x: i32,
+    max_x: i32,
+    logical_px: f32,
+    scale: f32,
+    role: FontRole,
+) -> String {
+    text_engine.elide_right(&single_line(text), max_x - x, logical_px, scale, role)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_fit(
+    surf: &mut ShmSurface,
+    text_engine: &mut TextEngine,
+    x: i32,
+    baseline: i32,
+    max_x: i32,
+    text: &str,
+    logical_px: f32,
+    scale: f32,
+    role: FontRole,
+    color: Rgb,
+) {
+    let fitted = fit_line(text_engine, text, x, max_x, logical_px, scale, role);
+    if !fitted.is_empty() {
+        surf.draw_text(text_engine, x, baseline, max_x, &fitted, logical_px, scale, role, color);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -423,7 +533,7 @@ fn draw_pill_button(
                     FontRole::UiBold,
                 )
             } else if hovered {
-                (pal.danger_bg, Some(pal.danger_border), tok.danger, FontRole::UiRegular)
+                (pal.danger_bg, Some(pal.danger_border), pal.danger_text, FontRole::UiRegular)
             } else {
                 (tok.card2, Some(tok.border), tok.danger, FontRole::UiRegular)
             }
@@ -531,7 +641,8 @@ fn draw_badge_pill(
         cx += dot_sz + dot_gap;
     }
     let baseline = y + (h + m.ascent_phys - m.descent_phys) / 2;
-    surf.draw_text(
+    draw_text_fit(
+        surf,
         text_engine,
         cx,
         baseline,
@@ -565,11 +676,11 @@ fn draw_battery_pill(
         format!("{pct}%")
     };
     let (bg, border, fg) = if bat.charging || pct > 30 {
-        (pal.success_bg, pal.success_border, pal.tok.success)
+        (pal.success_bg, pal.success_border, pal.success_text)
     } else if pct >= 15 {
-        (pal.warning_bg, pal.warning_border, pal.tok.warning)
+        (pal.warning_bg, pal.warning_border, pal.warning_text)
     } else {
-        (pal.danger_bg, pal.danger_border, pal.tok.danger)
+        (pal.danger_bg, pal.danger_border, pal.danger_text)
     };
 
     let pad_x = px(9.0, scale);
@@ -946,7 +1057,7 @@ pub fn render_main(
             format!("{online_count} online"),
             pal.success_bg,
             pal.success_border,
-            tok.success,
+            pal.success_text,
             Some(tok.success),
         )
     } else {
@@ -1216,7 +1327,8 @@ pub fn render_main(
                 let tx = tile_x + tile_sz + px(10.0, scale);
                 let tx_max = row_rect.x + row_rect.w - px(10.0, scale);
                 let text_top = row_rect.y + (row_h - (line1_h + lines_gap + line2_h)) / 2;
-                surf.draw_text(
+                draw_text_fit(
+                    surf,
                     text_engine,
                     tx,
                     text_top + line1_m.ascent_phys,
@@ -1235,7 +1347,8 @@ pub fn render_main(
                 } else {
                     tok.muted
                 };
-                surf.draw_text(
+                draw_text_fit(
+                    surf,
                     text_engine,
                     tx,
                     text_top + line1_h + lines_gap + line2_m.ascent_phys,
@@ -1406,7 +1519,7 @@ pub fn render_main(
                 11.5,
                 scale,
                 FontRole::UiRegular,
-                tok.warning,
+                pal.warning_text,
             );
             ty += lh;
         }
@@ -1508,7 +1621,7 @@ pub fn render_main(
                 11.5,
                 scale,
                 FontRole::UiBold,
-                tok.danger,
+                pal.danger_text,
             );
         }
     }
@@ -1916,7 +2029,8 @@ fn render_device_page(
 
         let hx = tile_x + tile_sz + px(14.0, scale);
         let hy = ry + card_pad_y;
-        surf.draw_text(
+        draw_text_fit(
+            surf,
             text_engine,
             hx,
             hy + h1_m.ascent_phys,
@@ -1932,7 +2046,7 @@ fn render_device_page(
                 "Pairing...",
                 pal.warning_bg,
                 pal.warning_border,
-                tok.warning,
+                pal.warning_text,
                 Some(tok.warning),
             ),
             "requested-by-peer" => (
@@ -2255,7 +2369,8 @@ fn render_device_page(
 
     // Hero title + Connected emerald pill + Battery pill (+ optional IP pill)
     let hx = tile_x + tile_sz + px(14.0, scale);
-    surf.draw_text(
+    draw_text_fit(
+        surf,
         text_engine,
         hx,
         hy + h1_m.ascent_phys,
@@ -2281,7 +2396,7 @@ fn render_device_page(
             "Connected",
             pal.success_bg,
             pal.success_border,
-            tok.success,
+            pal.success_text,
             Some(tok.success),
         )
     } else {
@@ -2488,7 +2603,7 @@ fn render_device_page(
 
         let row_h = px(32.0, scale);
         let max_rows = ((bottom_limit - footer_reserve - ry - px(16.0, scale)) / row_h)
-            .clamp(1, dev_transfers.len() as i32) as usize;
+            .clamp(1, (dev_transfers.len() as i32).max(1)) as usize;
         let visible_tr = &dev_transfers[..max_rows];
         let tr_card_h = px(12.0, scale) + visible_tr.len() as i32 * row_h;
         draw_card(surf, rx, ry, rw, tr_card_h, scale, tok);
@@ -2618,13 +2733,20 @@ fn render_device_page(
             rw
         };
         ry = notif_top - nscroll;
+        // Cards cut by the viewport edges are drawn whole, then the pixels outside the
+        // viewport are put back, so a half-scrolled card shows its visible part instead of
+        // leaving an empty band (the old code skipped every card not fully inside).
+        let band_x = rx;
+        let band_w = rw + sb_w + px(6.0, scale);
+        let above = PixelBand::save(surf, band_x, notif_top - nh_card, band_w, nh_card);
+        let below = PixelBand::save(surf, band_x, notif_bot, band_w, nh_card);
         for note in &dev_notes {
-            if ry < notif_top - px(2.0, scale) {
+            if !row_intersects(ry, nh_card, notif_top, notif_bot) {
+                if ry >= notif_bot {
+                    break;
+                }
                 ry += nh_card + card_gap;
                 continue;
-            }
-            if ry + nh_card > notif_bot {
-                break;
             }
             draw_card(surf, rx, ry, rw, nh_card, scale, tok);
 
@@ -2686,7 +2808,8 @@ fn render_device_page(
             );
             if !note.title.is_empty() && text_left + app_w + px(8.0, scale) < text_right {
                 let tm = text_engine.layout_line(&note.title, 12.0, scale, FontRole::UiBold);
-                surf.draw_text(
+                draw_text_fit(
+                    surf,
                     text_engine,
                     text_left + app_w + px(8.0, scale),
                     app_pill_y + (app_pill_h + tm.ascent_phys - tm.descent_phys) / 2,
@@ -2701,7 +2824,8 @@ fn render_device_page(
 
             // Line 2: notification / SMS message snippet
             if !note.text.is_empty() {
-                surf.draw_text(
+                draw_text_fit(
+                    surf,
                     text_engine,
                     text_left,
                     ry + px(33.0, scale) + sm.ascent_phys,
@@ -2739,13 +2863,15 @@ fn render_device_page(
                 st.pressed == Some(&dis_id),
                 PillStyle::Secondary,
             );
-            hits.targets.push(HitTarget {
-                id: dis_id,
-                rect: dis_rect,
-                enabled: !ro,
-                is_link: false,
-                is_input: false,
-            });
+            if let Some(vis) = clip_rect_v(dis_rect, notif_top, notif_bot) {
+                hits.targets.push(HitTarget {
+                    id: dis_id,
+                    rect: vis,
+                    enabled: !ro,
+                    is_link: false,
+                    is_input: false,
+                });
+            }
 
             if note.reply_id.is_some() {
                 nbx -= rep_w + px(6.0, scale);
@@ -2770,16 +2896,20 @@ fn render_device_page(
                     st.pressed == Some(&rep_id),
                     PillStyle::Primary,
                 );
-                hits.targets.push(HitTarget {
-                    id: rep_id,
-                    rect: rep_rect,
-                    enabled: !ro && up,
-                    is_link: false,
-                    is_input: false,
-                });
+                if let Some(vis) = clip_rect_v(rep_rect, notif_top, notif_bot) {
+                    hits.targets.push(HitTarget {
+                        id: rep_id,
+                        rect: vis,
+                        enabled: !ro && up,
+                        is_link: false,
+                        is_input: false,
+                    });
+                }
             }
-            ry += nh_card + px(8.0, scale);
+            ry += nh_card + card_gap;
         }
+        above.restore(surf);
+        below.restore(surf);
         if let Some(sb) = hits.notif_sb {
             let dragging = st.sb_drag == Some(ScrollTarget::Notifs);
             let hovered = st.sb_hover == Some(ScrollTarget::Notifs);
@@ -3205,7 +3335,7 @@ fn render_offline_page(
         "Background service stopped",
         pal.warning_bg,
         pal.warning_border,
-        tok.warning,
+        pal.warning_text,
         Some(tok.warning),
     );
     cy += badge_h + px(10.0, scale);
@@ -3363,7 +3493,8 @@ pub fn render_reply(
         );
         hx += aw + px(8.0, scale);
     }
-    surf.draw_text(
+    draw_text_fit(
+        surf,
         text_engine,
         hx,
         hy + h2_m.ascent_phys,
@@ -3569,4 +3700,149 @@ pub fn render_reply(
 /// Ensure we never leak `model::VERSION` unused warnings.
 pub fn _touch_model() {
     let _ = model::VERSION;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn engine() -> Option<TextEngine> {
+        TextEngine::new(None)
+    }
+
+    #[test]
+    fn single_line_joins_newlines_with_spaces() {
+        // Regression: "Рядок1\nРядок2" rendered as "Рядок1Рядок2" in the notification card.
+        assert_eq!(single_line("Рядок1\nРядок2  з\tпереносом "), "Рядок1 Рядок2 з переносом");
+        assert_eq!(single_line(""), "");
+    }
+
+    #[test]
+    fn row_and_rect_clipping() {
+        assert!(row_intersects(90, 20, 100, 200)); // cut at the top
+        assert!(row_intersects(190, 20, 100, 200)); // cut at the bottom
+        assert!(!row_intersects(80, 20, 100, 200));
+        assert!(!row_intersects(200, 20, 100, 200));
+        let r = Rect { x: 5, y: 90, w: 40, h: 20 };
+        assert_eq!(clip_rect_v(r, 100, 200), Some(Rect { x: 5, y: 100, w: 40, h: 10 }));
+        assert_eq!(clip_rect_v(r, 110, 200), None);
+        let inside = Rect { x: 5, y: 120, w: 40, h: 20 };
+        assert_eq!(clip_rect_v(inside, 100, 200), Some(inside));
+    }
+
+    #[test]
+    fn pixel_band_round_trip() {
+        let mut surf = ShmSurface::new_offscreen(40, 30);
+        surf.fill_rect(0, 0, 40, 30, (10, 20, 30));
+        let band = PixelBand::save(&surf, 5, -5, 20, 15); // clamped at the top edge
+        surf.fill_rect(0, 0, 40, 30, (200, 200, 200));
+        band.restore(&mut surf);
+        let px = surf.pixels();
+        let at = |x: usize, y: usize| &px[(y * 40 + x) * 4..(y * 40 + x) * 4 + 3];
+        assert_eq!(at(6, 2), &[30, 20, 10]); // restored (BGR)
+        assert_eq!(at(30, 2), &[200, 200, 200]); // outside the band
+        assert_eq!(at(6, 20), &[200, 200, 200]);
+    }
+
+    #[test]
+    fn fit_line_elides_instead_of_hard_cut() {
+        let Some(mut te) = engine() else { return };
+        let long = "Дуже довга назва телефона користувача Олександра для перевірки";
+        let out = fit_line(&mut te, long, 0, 300, 12.0, 2.0, FontRole::UiBold);
+        assert!(out.ends_with('…'), "got {out:?}");
+        assert!(te.layout_line(&out, 12.0, 2.0, FontRole::UiBold).width_phys <= 300);
+        let short = fit_line(&mut te, "Pixel\nTest", 0, 2000, 12.0, 2.0, FontRole::UiBold);
+        assert_eq!(short, "Pixel Test");
+    }
+
+    #[test]
+    fn wrap_lines_splits_long_token_after_words() {
+        let Some(mut te) = engine() else { return };
+        let fp = "6c:7b:5e:69:06:a5:60:42:d2:00:41:24:fa:0e:8e:cb:4e:ed:3d:cf:bc:16:2f:80:0b:43";
+        let text = format!("This PC's key: {fp}");
+        let limit = 400;
+        let lines = wrap_lines(&mut te, &text, 11.0, 2.0, FontRole::UiRegular, limit);
+        assert!(lines.len() >= 3, "{lines:?}");
+        for l in &lines {
+            let w = te.layout_line(l, 11.0, 2.0, FontRole::UiRegular).width_phys;
+            assert!(w <= limit, "line {l:?} is {w}px > {limit}px");
+        }
+        assert_eq!(lines.concat().replace(' ', ""), text.replace(' ', ""));
+    }
+
+    fn snapshot_with_notes(n: usize) -> StatusSnapshot {
+        let notes: Vec<_> = (0..n)
+            .map(|i| {
+                json!({"app": "Chat", "device": "pixel-001", "id": format!("n-{i}"),
+                       "reply_id": format!("r-{i}"), "text": format!("Повідомлення {i}"),
+                       "timestamp": 1, "title": format!("Олена {i}")})
+            })
+            .collect();
+        StatusSnapshot::from_json(&json!({
+            "running": true, "id": "pc", "name": "demo-pc", "fingerprint": "aa:bb",
+            "devices": [{"id": "pixel-001", "name": "Pixel Test", "paired": true,
+                         "reachable": true, "state": "paired", "type": "phone",
+                         "battery": {"charge": 50, "charging": false},
+                         "incoming": ["kdeconnect.ping", "kdeconnect.notification",
+                                      "kdeconnect.notification.reply"]}],
+            "notifications": notes,
+        }))
+    }
+
+    fn render_device(status: &StatusSnapshot, notif_scroll: i32) -> Option<(ShmSurface, HitMap, Palette)> {
+        let mut te = engine()?;
+        let mut icons = IconLoader::new();
+        let pal = Palette::from_mode(false, "#3898ff");
+        let mut surf = ShmSurface::new_offscreen(1800, 1200);
+        let empty = TextFieldState::new(64);
+        let st = MainUiState {
+            status,
+            page: Page::Device,
+            selected_device: Some("pixel-001"),
+            hover: None,
+            pressed: None,
+            focus: FocusField::None,
+            addr_field: &empty,
+            name_field: &empty,
+            read_only_reason: None,
+            error_text: None,
+            device_scroll: 0,
+            notif_scroll,
+            sb_hover: None,
+            sb_drag: None,
+            xdnd_hover: false,
+            caret_visible: false,
+        };
+        let hits = render_main(&mut surf, &mut te, &mut icons, &pal, 2.0, &st);
+        Some((surf, hits, pal))
+    }
+
+    /// Regression: with the list scrolled half a card, the card cut by the top edge was
+    /// skipped entirely, leaving an empty band under the "Notifications" heading.
+    #[test]
+    fn scrolled_notification_list_has_no_blank_band() {
+        let status = snapshot_with_notes(14);
+        let Some((_, hits0, _)) = render_device(&status, 0) else { return };
+        let list = hits0.notif_list_rect.expect("notification list");
+        let half_card = px(30.0, 2.0);
+        let Some((surf, hits, pal)) = render_device(&status, half_card) else { return };
+        let canvas = pal.tok.canvas;
+        let px_at = |x: i32, y: i32| {
+            let o = ((y * surf.width() as i32 + x) * 4) as usize;
+            let p = surf.pixels();
+            (p[o + 2], p[o + 1], p[o])
+        };
+        let x = list.x + list.w / 3;
+        let top_band_has_card = (list.y..list.y + px(20.0, 2.0)).any(|y| px_at(x, y) != canvas);
+        assert!(top_band_has_card, "blank band at the top of the scrolled list");
+        // Nothing of a cut card may be drawn above the list (over the heading).
+        assert_eq!(px_at(x, list.y - 2), canvas);
+        // Every clickable notification button stays inside the visible list.
+        for t in &hits.targets {
+            if matches!(t.id, WidgetId::NotifReply(_) | WidgetId::NotifDismiss(_)) {
+                assert!(t.rect.y >= list.y && t.rect.y + t.rect.h <= list.y + list.h, "{t:?}");
+            }
+        }
+    }
 }

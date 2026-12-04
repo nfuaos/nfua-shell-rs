@@ -151,7 +151,13 @@ pub fn send_unix_nonblock(sock_path: &str, payload: &[u8]) -> bool {
         }
         let ok = rc == 0;
         if ok {
-            let _ = libc::write(fd, payload.as_ptr().cast::<libc::c_void>(), payload.len());
+            // MSG_NOSIGNAL: a listener that closes early must never SIGPIPE the daemon.
+            let _ = libc::send(
+                fd,
+                payload.as_ptr().cast::<libc::c_void>(),
+                payload.len(),
+                libc::MSG_NOSIGNAL,
+            );
             libc::shutdown(fd, libc::SHUT_WR);
         }
         libc::close(fd);
@@ -169,6 +175,32 @@ mod tests {
     fn test_default_snap_socket_format() {
         let s = default_snap_socket(":470.0");
         assert!(s.ends_with("/nfua-alttab:470.sock"), "got {s}");
+    }
+
+    #[test]
+    fn test_send_unix_nonblock_missing_and_bogus_paths() {
+        assert!(!send_unix_nonblock("/nonexistent-nfua-eg/x.sock", b"x\n"));
+        assert!(!send_unix_nonblock("", b"x\n"));
+        // Path longer than sun_path whose parent does not exist: clean false, no fd leak/panic.
+        let long = format!("/nonexistent-nfua-eg/{}/x.sock", "d".repeat(200));
+        assert!(!send_unix_nonblock(&long, b"x\n"));
+    }
+
+    #[test]
+    fn test_seen_area_ring_wraps_without_panic() {
+        let mut s = SnapAssist {
+            enabled: true,
+            sock_path: String::new(),
+            seen: [(0, None); 128],
+            seen_next: 0,
+            candidate: None,
+            check_ms: 0.0,
+        };
+        for w in 1..=300u32 {
+            assert_eq!(s.seen_area(w, Some(TileArea::Left), true), None);
+        }
+        assert_eq!(s.seen_area(300, None, false), Some(TileArea::Left));
+        assert!(!s.send_line("snap 1 left 0 0 1 1\n", 0));
     }
 
     #[test]

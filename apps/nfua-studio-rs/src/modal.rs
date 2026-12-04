@@ -17,26 +17,9 @@ use x11rb::rust_connection::RustConnection;
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_KP_ENTER: u32 = 0xff8d;
 
-/// X11 keysym to the character it types (Latin-1, Unicode keysyms, Ukrainian / Cyrillic block).
-fn keysym_to_char(sym: u32) -> Option<char> {
-    const CYRILLIC: &str = "юабцдефгхийклмнопярстужвьызшэщчъЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ";
-    match sym {
-        0x20..=0x7e | 0xa0..=0xff => char::from_u32(sym),
-        0x0100_0100..=0x0110_ffff => char::from_u32(sym - 0x0100_0000),
-        0x06c0..=0x06ff => CYRILLIC.chars().nth((sym - 0x06c0) as usize),
-        0x06a3 => Some('ё'),
-        0x06a4 => Some('є'),
-        0x06a6 => Some('і'),
-        0x06a7 => Some('ї'),
-        0x06ad => Some('ґ'),
-        0x06b3 => Some('Ё'),
-        0x06b4 => Some('Є'),
-        0x06b6 => Some('І'),
-        0x06b7 => Some('Ї'),
-        0x06bd => Some('Ґ'),
-        _ => None,
-    }
-}
+// X11 keysym -> typed character comes from the shared table (Latin-1, Unicode keysyms and the
+// Ukrainian letters of the legacy Cyrillic block) instead of a private copy.
+use nfua_common_rs::xkb::keysym_to_char;
 
 /// Pick the keysym of the active XKB group (bits 13-14 of the key state) out of one keycode's
 /// column list; keys without symbols in that group fall back to the first group.
@@ -44,7 +27,9 @@ fn char_from_columns(syms: &[u32], state: u16) -> Option<char> {
     let shift = state & 1 != 0;
     let caps = state & 2 != 0;
     let col = |i: usize| syms.get(i).copied().unwrap_or(0);
-    let group = usize::from((state >> 13) & 3) * 2;
+    // Only layout groups 1-2 have a fixed place in the core keymap (columns 0-1 / 2-3);
+    // columns 4+ are extra levels of group 1, not further groups.
+    let group = if nfua_common_rs::xkb::active_group(state) == 1 { 2 } else { 0 };
     let base = if col(group) != 0 || col(group + 1) != 0 { group } else { 0 };
     let sym = if shift && col(base + 1) != 0 { col(base + 1) } else { col(base) };
     let ch = keysym_to_char(sym)?;
@@ -61,7 +46,67 @@ pub fn typed_char(conn: &RustConnection, keycode: u8, state: KeyButMask) -> Opti
         return None;
     }
     let rep = conn.get_keyboard_mapping(keycode, 1).ok()?.reply().ok()?;
-    char_from_columns(&rep.keysyms, u16::from(state))
+    let mut st = u16::from(state);
+    // A plain core-protocol client is not told the active layout group in the event state
+    // (bits 13-14 stay 0), so a second layout (us,ua) would still type Latin letters: ask XKB.
+    if needs_group_query(&rep.keysyms, st) {
+        if let Some(g) = query_xkb_group(conn) {
+            st = with_group(st, g);
+        }
+    }
+    char_from_columns(&rep.keysyms, st)
+}
+
+/// True when the event carries no layout group but the key has symbols in a second group.
+fn needs_group_query(syms: &[u32], state: u16) -> bool {
+    (state >> 13) & 3 == 0 && syms.get(2).copied().unwrap_or(0) != 0
+}
+
+/// `state` with the XKB layout group placed in bits 13-14.
+fn with_group(state: u16, group: u8) -> u16 {
+    (state & !(3 << 13)) | (u16::from(group & 3) << 13)
+}
+
+/// Raw 32-byte XKB reply (only a few bytes are read).
+struct RawReply([u8; 32]);
+
+impl x11rb::x11_utils::TryParse for RawReply {
+    fn try_parse(value: &[u8]) -> Result<(Self, &[u8]), x11rb::errors::ParseError> {
+        if value.len() < 32 {
+            return Err(x11rb::errors::ParseError::InsufficientData);
+        }
+        let mut b = [0u8; 32];
+        b.copy_from_slice(&value[..32]);
+        Ok((Self(b), &value[32..]))
+    }
+}
+
+/// Send an 8-byte XKB request (major, minor, length 2, two u16 fields in client byte order).
+fn xkb_request(conn: &RustConnection, op: u8, minor: u8, a: u16, b: u16) -> Option<[u8; 32]> {
+    use x11rb::connection::RequestConnection;
+    let len = 2u16.to_ne_bytes();
+    let (a, b) = (a.to_ne_bytes(), b.to_ne_bytes());
+    let req = [op, minor, len[0], len[1], a[0], a[1], b[0], b[1]];
+    let cookie = conn
+        .send_request_with_reply::<RawReply>(&[std::io::IoSlice::new(&req)], Vec::new())
+        .ok()?;
+    cookie.reply().ok().map(|r| r.0)
+}
+
+/// Active layout group from XKB `GetState` (reply byte 12), after a one-time `UseExtension`.
+fn query_xkb_group(conn: &RustConnection) -> Option<u8> {
+    use std::sync::OnceLock;
+    use x11rb::connection::RequestConnection;
+    static OPCODE: OnceLock<Option<u8>> = OnceLock::new();
+    let op = (*OPCODE.get_or_init(|| {
+        let op = conn.extension_information("XKEYBOARD").ok()??.major_opcode;
+        // UseExtension 1.0; reply byte 1 = supported.
+        let rep = xkb_request(conn, op, 0, 1, 0)?;
+        (rep[1] != 0).then_some(op)
+    }))?;
+    // GetState on the core keyboard (XkbUseCoreKbd = 0x100).
+    let rep = xkb_request(conn, op, 4, 0x0100, 0)?;
+    Some(rep[12] & 3)
 }
 
 /// Open a native HiDPI modal text-entry dialog. Returns `Some(text)` on OK/Enter, `None` on Cancel/Esc.
@@ -385,6 +430,37 @@ mod tests {
         // Return / Tab never type text
         assert_eq!(char_from_columns(&[0xff0d, 0, 0, 0], 0), None);
         assert_eq!(keysym_to_char(0x06c1), Some('а'));
-        assert_eq!(keysym_to_char(0x06ff), Some('Ъ'));
+        // Shared Ukrainian-only table: legacy keysyms of letters outside the Ukrainian
+        // alphabet type nothing.
+        assert_eq!(keysym_to_char(0x06ff), None);
+        assert_eq!(keysym_to_char(0x06a3), None);
+        assert_eq!(char_from_columns(&[0x73, 0x53, 0x06d9, 0x06f9], with_group(0, 1)), None);
+    }
+
+    /// Regression: core KeyPress events never carry the XKB group, so with `us,ua` and the
+    /// Ukrainian layout active every key still typed Latin. The group is now asked from XKB
+    /// and folded into the state before the column lookup.
+    #[test]
+    fn missing_event_group_is_filled_from_xkb() {
+        let key_g = [0x67, 0x47, 0x06d0, 0x06f0]; // g / G / п / П
+        assert!(needs_group_query(&key_g, 0));
+        assert!(needs_group_query(&key_g, 1)); // Shift held
+        assert!(!needs_group_query(&key_g, 1 << 13)); // event already carries the group
+        assert!(!needs_group_query(&[0x35, 0x25, 0, 0], 0)); // no second layout on this key
+        assert_eq!(char_from_columns(&key_g, with_group(0, 1)), Some('п'));
+        assert_eq!(char_from_columns(&key_g, with_group(1, 1)), Some('П'));
+        assert_eq!(char_from_columns(&key_g, with_group(0, 0)), Some('g'));
+        // Ukrainian-only letters: ї / є / ґ
+        assert_eq!(char_from_columns(&[0x5d, 0x7d, 0x06a7, 0x06b7], with_group(0, 1)), Some('ї'));
+        assert_eq!(char_from_columns(&[0x27, 0x22, 0x06a4, 0x06b4], with_group(1, 1)), Some('Є'));
+        assert_eq!(char_from_columns(&[0x60, 0x7e, 0x06ad, 0x06bd], with_group(0, 1)), Some('ґ'));
+    }
+
+    #[test]
+    fn extra_group1_levels_are_not_read_as_another_layout() {
+        // Columns 4/5 hold extra levels of group 1, never a third layout.
+        let key = [0x61, 0x41, 0x06c6, 0x06e6, 0x00e6, 0x00c6];
+        assert_eq!(char_from_columns(&key, with_group(0, 2)), Some('a'));
+        assert_eq!(with_group(0xffff, 1) >> 13 & 3, 1);
     }
 }

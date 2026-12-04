@@ -1,10 +1,10 @@
 //! Settings stores behind the Registry Editor tree.
 //!
-//! - `XfconfStore`:    `HKEY_CURRENT_USER\Software\Xfce` (live D-Bus `org.xfce.Xfconf`)
-//! - `XfconfDefaults`: `HKEY_LOCAL_MACHINE\SOFTWARE\Xfce` (XDG XML defaults, read-only)
+//! - `NfuaConfigStore` (see `nfua_config`): `HKEY_CURRENT_USER\Software\NFUA` (`~/.config/nfua` JSON)
+//!   and `HKEY_LOCAL_MACHINE\SOFTWARE\NFUA` (`/usr/share/nfua`, `/etc/nfua`, read-only)
 //! - `DconfStore`:     `HKEY_CURRENT_USER\Software\dconf` (`~/.config/dconf/user` GVDB + `ca.desrt.dconf.Writer`)
 //! - `DconfSystem`:    `HKEY_LOCAL_MACHINE\SOFTWARE\dconf` (`/etc/dconf/db/*`, read-only)
-//! - `AppsStore`:      `HKEY_CURRENT_USER\Software\NFUA` (shell apps via `--status` / `--set`)
+//! - `AppsStore`:      `HKEY_CURRENT_USER\Software\NFUA\Apps` (live app options via `--status` / `--set`)
 
 use crate::gvdb;
 use crate::values::{encode_dconf_changeset, GVal, Val};
@@ -17,10 +17,6 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
-
-const XF_NAME: &str = "org.xfce.Xfconf";
-const XF_PATH: &str = "/org/xfce/Xfconf";
-const XF_IFACE: &str = "org.xfce.Xfconf";
 
 const DC_NAME: &str = "ca.desrt.dconf";
 const DC_PATH: &str = "/ca/desrt/dconf/Writer/user";
@@ -49,20 +45,6 @@ pub fn config_home() -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".config"))
-}
-
-pub fn config_dirs() -> Vec<PathBuf> {
-    let raw = env::var("XDG_CONFIG_DIRS").unwrap_or_else(|_| "/etc/xdg".into());
-    let dirs: Vec<PathBuf> = raw
-        .split(':')
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect();
-    if dirs.is_empty() {
-        vec![PathBuf::from("/etc/xdg")]
-    } else {
-        dirs
-    }
 }
 
 /// In-memory key/value tree built from flat store paths.
@@ -130,24 +112,6 @@ pub fn check_generic_name(name: &str) -> Option<String> {
     None
 }
 
-pub fn check_xfconf_name(name: &str) -> Option<String> {
-    let ok = !name.is_empty()
-        && name.chars().all(|ch| {
-            ch.is_ascii_alphanumeric()
-                || matches!(
-                    ch,
-                    '_' | '-' | ':' | '.' | ',' | '[' | ']' | '{' | '}' | '<' | '>'
-                )
-        });
-    if !ok {
-        return Some(
-            "xfconf names can only use the letters A-Z and a-z, the digits 0-9 and _ - : . , [ ] { } < > (no spaces)."
-                .into(),
-        );
-    }
-    None
-}
-
 pub fn dconf_writer_ok() -> bool {
     if Path::new("/usr/libexec/dconf-service").exists() {
         return true;
@@ -164,590 +128,6 @@ fn which_in_path(cmd: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-// ====================================================================== XfconfStore
-
-/// Reading starts the settings daemon when it does not run. The window must not do that by itself
-/// (no other part of an NFUA session needs it), so there the store stays asleep until the user opens it.
-pub struct XfconfStore {
-    pub error: Option<String>,
-    tree: Option<TreeNode>,
-    may_start: bool,
-    asleep: bool,
-    running: fn() -> bool,
-}
-
-/// Whether somebody owns the daemon's name. Asking does not start it.
-fn xfconfd_running() -> bool {
-    let Ok(bus) = session_bus() else {
-        return false;
-    };
-    bus.call_method(
-        Some("org.freedesktop.DBus"),
-        "/org/freedesktop/DBus",
-        Some("org.freedesktop.DBus"),
-        "NameHasOwner",
-        &(XF_NAME,),
-    )
-    .ok()
-    .and_then(|r| r.body().deserialize::<bool>().ok())
-    .unwrap_or(false)
-}
-
-impl XfconfStore {
-    pub fn new() -> Self {
-        Self {
-            error: None,
-            tree: None,
-            may_start: true,
-            asleep: false,
-            running: xfconfd_running,
-        }
-    }
-
-    pub fn refresh(&mut self) {
-        self.tree = None;
-        self.error = None;
-        self.asleep = false;
-    }
-
-    /// Do not start the daemon until [`Self::allow_start`].
-    pub fn wait_for_user(&mut self) {
-        self.may_start = false;
-    }
-
-    /// The user asked for these settings. `true` when they were left out until now.
-    pub fn allow_start(&mut self) -> bool {
-        self.may_start = true;
-        let woke = self.asleep;
-        if woke {
-            self.refresh();
-        }
-        woke
-    }
-
-    /// Whether the tree shows an expander: without the daemon nobody knows, so there is one.
-    pub fn may_have_keys(&mut self) -> bool {
-        (self.tree.is_none() || self.asleep) && !(self.running)() || !self.keys(&[]).is_empty()
-    }
-
-    #[cfg(test)]
-    pub fn set_running(&mut self, running: fn() -> bool) {
-        self.running = running;
-    }
-
-    fn ensure_loaded(&mut self) -> &TreeNode {
-        if self.tree.is_none() {
-            self.tree = Some(self.load());
-        }
-        self.tree.as_ref().unwrap()
-    }
-
-    fn load(&mut self) -> TreeNode {
-        let mut t = TreeNode::default();
-        if !self.may_start && !(self.running)() {
-            self.asleep = true;
-            self.error = Some("The Xfce settings service is not running; open this key to start it".into());
-            return t;
-        }
-        let bus = match session_bus() {
-            Ok(b) => b,
-            Err(e) => {
-                self.error = Some(e.0);
-                return t;
-            }
-        };
-        let chans: Vec<String> = match bus.call_method(
-            Some(XF_NAME),
-            XF_PATH,
-            Some(XF_IFACE),
-            "ListChannels",
-            &(),
-        ) {
-            Ok(rep) => match rep.body().deserialize::<Vec<String>>() {
-                Ok(c) => c,
-                Err(e) => {
-                    self.error = Some(format!("xfconf: {e}"));
-                    return t;
-                }
-            },
-            Err(e) => {
-                let msg = e.to_string();
-                self.error = Some(if msg.contains("ServiceUnknown") || msg.contains("was not provided") {
-                    "The Xfce settings service (xfconfd) does not answer.".into()
-                } else {
-                    format!("xfconf: {msg}")
-                });
-                return t;
-            }
-        };
-        for ch in chans {
-            t.node_mut(&[ch.clone()]);
-            let rep = match bus.call_method(
-                Some(XF_NAME),
-                XF_PATH,
-                Some(XF_IFACE),
-                "GetAllProperties",
-                &(ch.as_str(), "/"),
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    self.error = Some(format!("xfconf: {e}"));
-                    continue;
-                }
-            };
-            let props: HashMap<String, zbus::zvariant::OwnedValue> =
-                match rep.body().deserialize() {
-                    Ok(m) => m,
-                    Err(e) => {
-                        self.error = Some(format!("xfconf: {e}"));
-                        continue;
-                    }
-                };
-            for (prop_path, ov) in props {
-                let mut parts = vec![ch.clone()];
-                parts.extend(split_prop(&prop_path));
-                if parts.len() > 1 {
-                    let zv: zbus::zvariant::Value<'_> = ov.into();
-                    if let Ok(gval) = GVal::from_zvariant(&zv) {
-                        t.put(&parts, Val::of_gval(gval));
-                    }
-                }
-            }
-        }
-        t
-    }
-
-    pub fn keys(&mut self, sub: &[String]) -> Vec<String> {
-        self.ensure_loaded().sorted_keys(sub)
-    }
-
-    pub fn values(&mut self, sub: &[String]) -> BTreeMap<String, Val> {
-        self.ensure_loaded().values_at(sub)
-    }
-
-    pub fn has_key(&mut self, sub: &[String]) -> bool {
-        self.ensure_loaded().node(sub).is_some()
-    }
-
-    #[allow(dead_code)]
-    pub fn get(&mut self, sub: &[String], name: &str) -> Option<Val> {
-        self.values(sub).remove(name)
-    }
-
-    fn prop(sub: &[String], name: &str) -> Result<(String, String), StoreError> {
-        if sub.is_empty() {
-            return Err(StoreError(
-                "Values cannot be stored directly under Xfce: open a channel key first.".into(),
-            ));
-        }
-        let ch = sub[0].clone();
-        let mut segs: Vec<&str> = sub[1..].iter().map(String::as_str).collect();
-        segs.push(name);
-        Ok((ch, format!("/{}", segs.join("/"))))
-    }
-
-    pub fn set(&mut self, sub: &[String], name: &str, val: &Val) -> Result<(), StoreError> {
-        let gval = match val {
-            Val::Json(_) => return Err(StoreError("xfconf cannot store a JSON value.".into())),
-            Val::GVariant(g) => g,
-        };
-        if let Some(why) = check_xfconf_name(name) {
-            return Err(StoreError(why));
-        }
-        let (ch, prop) = Self::prop(sub, name)?;
-        // xfconf keeps arrays as `av` (array of variants).
-        let to_send = match gval {
-            GVal::Array { elem_sig, items } if elem_sig != "v" => GVal::Array {
-                elem_sig: "v".into(),
-                items: items
-                    .iter()
-                    .map(|it| GVal::Variant(Box::new(it.clone())))
-                    .collect(),
-            },
-            other => other.clone(),
-        };
-        let ov = to_send
-            .to_owned_zvariant()
-            .map_err(|e| StoreError(format!("xfconf: {e}")))?;
-        let bus = session_bus()?;
-        bus.call_method(
-            Some(XF_NAME),
-            XF_PATH,
-            Some(XF_IFACE),
-            "SetProperty",
-            &(ch.as_str(), prop.as_str(), ov),
-        )
-        .map_err(|e| StoreError(format!("xfconf: {e}")))?;
-        self.tree = None;
-        Ok(())
-    }
-
-    pub fn delete(&mut self, sub: &[String], name: &str) -> Result<(), StoreError> {
-        let (ch, prop) = Self::prop(sub, name)?;
-        let bus = session_bus()?;
-        if let Err(e) = bus.call_method(
-            Some(XF_NAME),
-            XF_PATH,
-            Some(XF_IFACE),
-            "ResetProperty",
-            &(ch.as_str(), prop.as_str(), false),
-        ) {
-            let msg = e.to_string();
-            if !msg.contains("PropertyNotFound") {
-                return Err(StoreError(format!("xfconf: {msg}")));
-            }
-        }
-        self.tree = None;
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn read_one(&self, sub: &[String], name: &str) -> Option<Val> {
-        let (ch, prop) = Self::prop(sub, name).ok()?;
-        let bus = session_bus().ok()?;
-        let rep = bus
-            .call_method(
-                Some(XF_NAME),
-                XF_PATH,
-                Some(XF_IFACE),
-                "GetProperty",
-                &(ch.as_str(), prop.as_str()),
-            )
-            .ok()?;
-        let ov: zbus::zvariant::OwnedValue = rep.body().deserialize().ok()?;
-        let zv: zbus::zvariant::Value<'_> = ov.into();
-        GVal::from_zvariant(&zv).ok().map(Val::of_gval)
-    }
-}
-
-// ====================================================================== XfconfDefaults (XML, HKLM)
-
-pub struct XfconfDefaults {
-    pub error: Option<String>,
-    pub why_readonly: String,
-    tree: Option<TreeNode>,
-}
-
-impl XfconfDefaults {
-    pub fn new() -> Self {
-        let dirs: Vec<String> = config_dirs()
-            .into_iter()
-            .map(|d| {
-                d.join("xfce4/xfconf/xfce-perchannel-xml")
-                    .display()
-                    .to_string()
-            })
-            .collect();
-        let why_readonly = format!(
-            "HKEY_LOCAL_MACHINE holds the system-wide defaults from {}: they belong to the installed packages and would need root, which the Registry Editor never uses.",
-            dirs.join(", ")
-        );
-        Self {
-            error: None,
-            why_readonly,
-            tree: None,
-        }
-    }
-
-    pub fn refresh(&mut self) {
-        self.tree = None;
-        self.error = None;
-    }
-
-    fn ensure_loaded(&mut self) -> &TreeNode {
-        if self.tree.is_none() {
-            self.tree = Some(self.load());
-        }
-        self.tree.as_ref().unwrap()
-    }
-
-    fn load(&self) -> TreeNode {
-        let mut t = TreeNode::default();
-        for dir in config_dirs().into_iter().rev() {
-            let folder = dir.join("xfce4").join("xfconf").join("xfce-perchannel-xml");
-            let Ok(rd) = fs::read_dir(&folder) else {
-                continue;
-            };
-            let mut names: Vec<String> = rd
-                .flatten()
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| n.ends_with(".xml"))
-                .collect();
-            names.sort();
-            for fn_name in names {
-                let ch = fn_name.trim_end_matches(".xml").to_string();
-                t.node_mut(&[ch.clone()]);
-                for (parts, val) in parse_xfconf_xml(&folder.join(&fn_name)) {
-                    let mut full = vec![ch.clone()];
-                    full.extend(parts);
-                    t.put(&full, val);
-                }
-            }
-        }
-        t
-    }
-
-    pub fn keys(&mut self, sub: &[String]) -> Vec<String> {
-        self.ensure_loaded().sorted_keys(sub)
-    }
-
-    pub fn values(&mut self, sub: &[String]) -> BTreeMap<String, Val> {
-        self.ensure_loaded().values_at(sub)
-    }
-
-    pub fn has_key(&mut self, sub: &[String]) -> bool {
-        self.ensure_loaded().node(sub).is_some()
-    }
-
-    #[allow(dead_code)]
-    pub fn get(&mut self, sub: &[String], name: &str) -> Option<Val> {
-        self.values(sub).remove(name)
-    }
-}
-
-fn xml_unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(idx) = rest.find('&') {
-        out.push_str(&rest[..idx]);
-        rest = &rest[idx + 1..];
-        if let Some(semi) = rest.find(';') {
-            let ent = &rest[..semi];
-            match ent {
-                "amp" => out.push('&'),
-                "lt" => out.push('<'),
-                "gt" => out.push('>'),
-                "quot" => out.push('"'),
-                "apos" => out.push('\''),
-                num if num.starts_with("#x") || num.starts_with("#X") => {
-                    if let Some(c) = u32::from_str_radix(&num[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                    {
-                        out.push(c);
-                    }
-                }
-                num if num.starts_with('#') => {
-                    if let Some(c) = num[1..].parse::<u32>().ok().and_then(char::from_u32) {
-                        out.push(c);
-                    }
-                }
-                other => {
-                    out.push('&');
-                    out.push_str(other);
-                    out.push(';');
-                }
-            }
-            rest = &rest[semi + 1..];
-        } else {
-            out.push('&');
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn parse_xml_attrs(tag_body: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let bytes = tag_body.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let kstart = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
-            i += 1;
-        }
-        if i == kstart {
-            i += 1;
-            continue;
-        }
-        let key = &tag_body[kstart..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            continue;
-        }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let q = bytes[i];
-        if q == b'"' || q == b'\'' {
-            i += 1;
-            let vstart = i;
-            while i < bytes.len() && bytes[i] != q {
-                i += 1;
-            }
-            let val = xml_unescape(&tag_body[vstart..i]);
-            map.insert(key.to_string(), val);
-            if i < bytes.len() {
-                i += 1;
-            }
-        }
-    }
-    map
-}
-
-fn xml_scalar(typ: &str, val: &str) -> Option<GVal> {
-    match typ {
-        "string" => Some(GVal::Str(val.to_string())),
-        "bool" => Some(GVal::Bool(val.trim().eq_ignore_ascii_case("true"))),
-        "double" => val.trim().parse::<f64>().ok().map(GVal::Double),
-        "int" => val.trim().parse::<i32>().ok().map(GVal::Int32),
-        "uint" => val.trim().parse::<u32>().ok().map(GVal::Uint32),
-        "int64" => val.trim().parse::<i64>().ok().map(GVal::Int64),
-        "uint64" => val.trim().parse::<u64>().ok().map(GVal::Uint64),
-        "int16" => val.trim().parse::<i16>().ok().map(GVal::Int16),
-        "uint16" => val.trim().parse::<u16>().ok().map(GVal::Uint16),
-        "uchar" | "char" => val.trim().parse::<u8>().ok().map(GVal::Byte),
-        _ => None,
-    }
-}
-
-/// Parse one xfconf XML channel file into `[(path_parts, Val)]`.
-pub fn parse_xfconf_xml(path: &Path) -> Vec<(Vec<String>, Val)> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut stack: Vec<(String, Option<Vec<GVal>>)> = Vec::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        let Some(lt) = raw[i..].find('<') else {
-            break;
-        };
-        i += lt + 1;
-        if i >= bytes.len() {
-            break;
-        }
-        // Skip comments and processing instructions / declarations
-        if raw[i..].starts_with("!--") {
-            if let Some(end) = raw[i + 3..].find("-->") {
-                i += 3 + end + 3;
-                continue;
-            }
-            break;
-        }
-        if bytes[i] == b'?' || bytes[i] == b'!' {
-            if let Some(gt) = raw[i..].find('>') {
-                i += gt + 1;
-                continue;
-            }
-            break;
-        }
-        // Find closing '>' respecting quotes
-        let tag_start = i;
-        let mut quote: Option<u8> = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if b == q {
-                    quote = None;
-                }
-            } else if b == b'"' || b == b'\'' {
-                quote = Some(b);
-            } else if b == b'>' {
-                break;
-            }
-            i += 1;
-        }
-        let tag = raw[tag_start..i].trim();
-        if i < bytes.len() {
-            i += 1;
-        }
-        if tag.is_empty() {
-            continue;
-        }
-        if let Some(close_name) = tag.strip_prefix('/') {
-            if close_name.trim() == "property" {
-                if let Some((_name, arr_opt)) = stack.pop() {
-                    if let Some(items) = arr_opt {
-                        let mut parts: Vec<String> =
-                            stack.iter().map(|(n, _)| n.clone()).collect();
-                        parts.push(_name);
-                        let wrapped = items
-                            .into_iter()
-                            .map(|x| GVal::Variant(Box::new(x)))
-                            .collect();
-                        out.push((
-                            parts,
-                            Val::of_gval(GVal::Array {
-                                elem_sig: "v".into(),
-                                items: wrapped,
-                            }),
-                        ));
-                    }
-                }
-            }
-            continue;
-        }
-        let self_closing = tag.ends_with('/');
-        let body = tag.trim_end_matches('/').trim();
-        let (tag_name, attr_str) = match body.find(|c: char| c.is_ascii_whitespace()) {
-            Some(sp) => (&body[..sp], &body[sp..]),
-            None => (body, ""),
-        };
-        if tag_name == "property" {
-            let attrs = parse_xml_attrs(attr_str);
-            let Some(name) = attrs.get("name").filter(|n| !n.is_empty()) else {
-                if !self_closing {
-                    stack.push((String::new(), None));
-                }
-                continue;
-            };
-            let typ = attrs.get("type").map(String::as_str).unwrap_or("");
-            let val_s = attrs.get("value").map(String::as_str).unwrap_or("");
-            let mut here: Vec<String> = stack
-                .iter()
-                .filter(|(n, _)| !n.is_empty())
-                .map(|(n, _)| n.clone())
-                .collect();
-            here.push(name.clone());
-
-            if typ == "array" {
-                if self_closing {
-                    out.push((
-                        here,
-                        Val::of_gval(GVal::Array {
-                            elem_sig: "v".into(),
-                            items: Vec::new(),
-                        }),
-                    ));
-                } else {
-                    stack.push((name.clone(), Some(Vec::new())));
-                }
-            } else {
-                if typ != "empty" && !typ.is_empty() {
-                    if let Some(gv) = xml_scalar(typ, val_s) {
-                        out.push((here, Val::of_gval(gv)));
-                    }
-                }
-                if !self_closing {
-                    stack.push((name.clone(), None));
-                }
-            }
-        } else if tag_name == "value" {
-            if let Some((_, Some(ref mut arr))) = stack.last_mut() {
-                let attrs = parse_xml_attrs(attr_str);
-                let typ = attrs.get("type").map(String::as_str).unwrap_or("");
-                let val_s = attrs.get("value").map(String::as_str).unwrap_or("");
-                if let Some(gv) = xml_scalar(typ, val_s) {
-                    arr.push(gv);
-                }
-            }
-        }
-    }
-    out
 }
 
 // ====================================================================== DconfStore
@@ -784,9 +164,10 @@ impl DconfStore {
 
     fn ensure_loaded(&mut self) -> &TreeNode {
         if self.tree.is_none() {
-            self.tree = Some(self.load());
+            let t = self.load();
+            self.tree = Some(t);
         }
-        self.tree.as_ref().unwrap()
+        self.tree.get_or_insert_with(TreeNode::default)
     }
 
     fn load(&mut self) -> TreeNode {
@@ -917,9 +298,10 @@ impl DconfSystem {
 
     fn ensure_loaded(&mut self) -> &TreeNode {
         if self.tree.is_none() {
-            self.tree = Some(self.load());
+            let t = self.load();
+            self.tree = Some(t);
         }
-        self.tree.as_ref().unwrap()
+        self.tree.get_or_insert_with(TreeNode::default)
     }
 
     fn load(&self) -> TreeNode {
@@ -1049,6 +431,10 @@ fn find_apps_toml() -> Option<(PathBuf, PathBuf, bool)> {
                 .unwrap_or_else(|| PathBuf::from(&p).parent().unwrap_or(Path::new(".")).to_path_buf());
             return Some((PathBuf::from(p), base, true));
         }
+    }
+    // Unit tests never discover (and run `--status` of) the installed shell apps.
+    if cfg!(test) {
+        return None;
     }
     let candidates = [
         env::var("NFUA_SHELL_DIR")
@@ -1309,11 +695,18 @@ impl AppsStore {
         self.error = None;
     }
 
+    /// Tests: the options the apps would report (no app runs).
+    #[cfg(test)]
+    pub fn set_fake(&mut self, tree: TreeNode) {
+        self.tree = Some(tree);
+    }
+
     fn ensure_loaded(&mut self) -> &TreeNode {
         if self.tree.is_none() {
-            self.tree = Some(self.load());
+            let t = self.load();
+            self.tree = Some(t);
         }
-        self.tree.as_ref().unwrap()
+        self.tree.get_or_insert_with(TreeNode::default)
     }
 
     fn load(&mut self) -> TreeNode {
@@ -1459,45 +852,6 @@ impl AppsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_xfconf_xml_parser() {
-        let dir = std::env::temp_dir().join(format!("nfua-regedit-xml-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let p = dir.join("test.xml");
-        fs::write(
-            &p,
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<channel name="test" version="1.0">
-  <property name="general" type="empty">
-    <property name="theme" type="string" value="NFUA &amp; Classic"/>
-    <property name="count" type="int" value="-5"/>
-    <property name="flag" type="bool" value="true"/>
-    <property name="list" type="array">
-      <value type="string" value="one"/>
-      <value type="string" value="two"/>
-    </property>
-  </property>
-</channel>"#,
-        )
-        .unwrap();
-        let rows = parse_xfconf_xml(&p);
-        assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0].0, vec!["general", "theme"]);
-        assert_eq!(rows[0].1.data_text(), "NFUA & Classic");
-        assert_eq!(rows[1].1.data_text(), "0xfffffffb (-5)");
-        assert_eq!(rows[2].1.data_text(), "0x00000001 (1)");
-        assert_eq!(rows[3].1.data_text(), "one two");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_xfconf_name_validation() {
-        assert!(check_xfconf_name("New_Value_1").is_none());
-        assert!(check_xfconf_name("<Super>r").is_none());
-        assert!(check_xfconf_name("has space").is_some());
-        assert!(check_xfconf_name("").is_some());
-    }
 
     #[test]
     fn test_parse_apps_toml_and_set_text() {

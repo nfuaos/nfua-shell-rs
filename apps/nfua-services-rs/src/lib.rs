@@ -28,6 +28,7 @@ mod props_dialog;
 mod protect;
 mod sysbus;
 mod ui;
+mod wake;
 
 use std::env;
 use std::os::fd::AsRawFd;
@@ -44,6 +45,7 @@ use nfua_common_rs::config::{self, ConfigStore};
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::paths;
 use nfua_common_rs::protected;
@@ -79,7 +81,7 @@ use crate::props_dialog::{
 use crate::protect::{change_gate, Scope};
 use crate::sysbus::Manager;
 use crate::ui::{
-    render_main_window, visible_services, FocusPane, FrameLayout, HitTarget, ScopeFilter,
+    render_main_window, visible_selection, visible_services, FocusPane, FrameLayout, HitTarget, ScopeFilter,
     StatusFilter, UiState, ViewMode, ROW_H_LOGICAL,
 };
 
@@ -90,7 +92,7 @@ const XK_KP_ENTER: u32 = 0xff8d;
 const XK_F1: u32 = 0xffbe;
 const XK_F5: u32 = 0xffc2;
 
-const HELP_TEXT: &str = r#"Services for this desktop (the Run box alias services.msc opens it).
+const HELP_TEXT: &str = r#"Services for this desktop (the Run box command `services` opens it).
 
     nfua-services                   open Services, or bring the open window to the front
     nfua-services --select SERVICE  open it on a service (unit name, with or without .service,
@@ -112,7 +114,15 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+    wake::signal_wake();
 }
+
+/// True once SIGTERM / SIGINT asked the app to quit (modal dialogs close at once too).
+pub(crate) fn stop_requested() -> bool {
+    STOP.load(Ordering::Relaxed)
+}
+
+type BgTx = wake::WakingSender<BgEvent>;
 
 fn build_key_table() -> KeyTable {
     let mut keys = KeyTable::new();
@@ -409,7 +419,7 @@ enum BgEvent {
     },
 }
 
-fn spawn_bus_watcher(mgr: Arc<Manager>, tx: mpsc::Sender<BgEvent>) {
+fn spawn_bus_watcher(mgr: Arc<Manager>, tx: BgTx) {
     if env::var("NFUA_SERVICES_NO_WATCH")
         .ok()
         .is_some_and(|v| !v.is_empty())
@@ -421,9 +431,17 @@ fn spawn_bus_watcher(mgr: Arc<Manager>, tx: mpsc::Sender<BgEvent>) {
             return;
         };
         let _ = mgr.subscribe();
-        let rule = zbus::MatchRule::builder()
+        // Only systemd's own signals. A bare "type=signal" rule received every broadcast on
+        // the bus (NetworkManager, UPower, … PropertiesChanged) and rescanned all services
+        // about 4×/s on an idle desktop.
+        let Ok(rule) = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
-            .build();
+            .sender(sysbus::DEST)
+            .and_then(|b| b.path_namespace(sysbus::PATH))
+            .map(|b| b.build())
+        else {
+            return;
+        };
         let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &conn, None) else {
             return;
         };
@@ -432,20 +450,17 @@ fn spawn_bus_watcher(mgr: Arc<Manager>, tx: mpsc::Sender<BgEvent>) {
                 break;
             }
             let Ok(m) = msg else { break };
-            let member = m
-                .header()
-                .member()
-                .map(|n| n.as_str().to_string())
-                .unwrap_or_default();
-            if matches!(
-                member.as_str(),
-                "UnitNew"
-                    | "UnitRemoved"
-                    | "UnitFilesChanged"
-                    | "Reloading"
-                    | "JobRemoved"
-                    | "PropertiesChanged"
-            ) && tx.send(BgEvent::BusSignal(mgr.scope)).is_err()
+            let hdr = m.header();
+            let member = hdr.member().map(|n| n.as_str()).unwrap_or_default();
+            let path = hdr.path().map(|p| p.as_str()).unwrap_or_default();
+            let unit_arg = match member {
+                "UnitNew" | "UnitRemoved" | "JobRemoved" => {
+                    signal_unit_name(&m, member).unwrap_or_default()
+                }
+                _ => String::new(),
+            };
+            if bus_signal_wants_rescan(member, path, &unit_arg)
+                && tx.send(BgEvent::BusSignal(mgr.scope)).is_err()
             {
                 break;
             }
@@ -453,15 +468,48 @@ fn spawn_bus_watcher(mgr: Arc<Manager>, tx: mpsc::Sender<BgEvent>) {
     });
 }
 
+/// Unit name carried by `UnitNew` / `UnitRemoved` (`so`) or `JobRemoved` (`uoss`).
+fn signal_unit_name(m: &zbus::Message, member: &str) -> Option<String> {
+    let body = m.body();
+    match member {
+        "UnitNew" | "UnitRemoved" => body
+            .deserialize::<(String, zbus::zvariant::OwnedObjectPath)>()
+            .ok()
+            .map(|t| t.0),
+        "JobRemoved" => body
+            .deserialize::<(u32, zbus::zvariant::OwnedObjectPath, String, String)>()
+            .ok()
+            .map(|t| t.2),
+        _ => None,
+    }
+}
+
+/// Does a systemd signal change what the Services list shows? Only `.service` units count:
+/// timers, scopes, mounts and devices change often on a busy desktop and are never listed.
+/// An unknown / undecodable unit name counts (a needless rescan beats a stale list).
+fn bus_signal_wants_rescan(member: &str, path: &str, unit: &str) -> bool {
+    match member {
+        "UnitFilesChanged" | "Reloading" => true,
+        "UnitNew" | "UnitRemoved" | "JobRemoved" => unit.is_empty() || unit.ends_with(".service"),
+        // Unit object paths escape '.' as `_2e`: …/unit/cups_2eservice
+        "PropertiesChanged" => path.ends_with("_2eservice"),
+        _ => false,
+    }
+}
+
 fn spawn_journal_fetch(
     unit_id: String,
     scope: Scope,
     unit_name: String,
     is_fake: bool,
-    tx: mpsc::Sender<BgEvent>,
+    tx: BgTx,
 ) {
     thread::spawn(move || {
-        let (dry_run, lines) = read_journal_tail(scope, &unit_name, 8, is_fake);
+        // Always answer (even if the read panics), or the one-at-a-time gate would stay shut.
+        let (dry_run, lines) = std::panic::catch_unwind(|| {
+            read_journal_tail(scope, &unit_name, 8, is_fake)
+        })
+        .unwrap_or((false, Vec::new()));
         let _ = tx.send(BgEvent::JournalLoaded {
             unit_id,
             dry_run,
@@ -563,12 +611,44 @@ struct AppCtx {
     theme_override: Option<String>,
     ui: UiState,
     layout: FrameLayout,
+    /// At most one `journalctl` runs at a time; a newer request waits here (latest wins), so
+    /// holding Down over 300 rows never forks 300 processes at once.
+    journal_gate: JournalGate,
+}
+
+/// One journal tail request: (unit id, scope, unit name, stand-in manager).
+type JournalReq = (String, Scope, String, bool);
+
+#[derive(Debug, Default)]
+struct JournalGate {
+    in_flight: bool,
+    pending: Option<JournalReq>,
+}
+
+impl JournalGate {
+    /// Returns the request to start now, or `None` if it was queued behind a running one.
+    fn request(&mut self, req: JournalReq) -> Option<JournalReq> {
+        if self.in_flight {
+            self.pending = Some(req);
+            None
+        } else {
+            self.in_flight = true;
+            Some(req)
+        }
+    }
+
+    /// A fetch finished: returns the queued request to start next, if any.
+    fn finished(&mut self) -> Option<JournalReq> {
+        self.in_flight = false;
+        let next = self.pending.take()?;
+        self.in_flight = true;
+        Some(next)
+    }
 }
 
 impl AppCtx {
     fn current_service(&self) -> Option<&Service> {
-        let id = self.ui.selected_id.as_deref()?;
-        self.scan_res.by_id(id)
+        visible_selection(&self.scan_res.services, &self.ui)
     }
 
     fn theme_setting(&self) -> String {
@@ -643,6 +723,10 @@ impl AppCtx {
             _ => {}
         }
         self.ui.selected_id = Some(matched.id());
+        if visible_selection(&self.scan_res.services, &self.ui).is_none() {
+            // The live search hides the requested service: clear it so the selection shows.
+            self.ui.search_query.clear();
+        }
         Some(matched.id())
     }
 
@@ -666,7 +750,7 @@ impl AppCtx {
         }
     }
 
-    fn request_journal_for_selected(&mut self, tx: &mpsc::Sender<BgEvent>, force: bool) {
+    fn request_journal_for_selected(&mut self, tx: &BgTx, force: bool) {
         let Some(sv) = self.current_service().cloned() else {
             self.ui.journal.unit_id.clear();
             self.ui.journal.lines.clear();
@@ -686,7 +770,9 @@ impl AppCtx {
         self.ui.journal.dry_run = false;
         self.ui.journal.lines.clear();
         self.ui.journal.scroll = 0;
-        spawn_journal_fetch(id, sv.scope, sv.name, is_fake, tx.clone());
+        if let Some((id, scope, name, fake)) = self.journal_gate.request((id, sv.scope, sv.name, is_fake)) {
+            spawn_journal_fetch(id, scope, name, fake, tx.clone());
+        }
     }
 
     fn apply_setting(&mut self, key: &str, val: Value) -> Result<(), String> {
@@ -717,7 +803,7 @@ impl AppCtx {
     }
 }
 
-fn spawn_async_scan(sys: Arc<Manager>, usr: Arc<Manager>, tx: mpsc::Sender<BgEvent>) {
+fn spawn_async_scan(sys: Arc<Manager>, usr: Arc<Manager>, tx: BgTx) {
     thread::spawn(move || {
         let with_pkgs = sys.is_fake() || usr.is_fake();
         let sc = scan(&sys, &usr, with_pkgs);
@@ -725,7 +811,7 @@ fn spawn_async_scan(sys: Arc<Manager>, usr: Arc<Manager>, tx: mpsc::Sender<BgEve
     });
 }
 
-fn spawn_pkg_enrichment(services: Vec<Service>, tx: mpsc::Sender<BgEvent>) {
+fn spawn_pkg_enrichment(services: Vec<Service>, tx: BgTx) {
     thread::spawn(move || {
         let mut copy = services;
         fill_packages(&mut copy);
@@ -744,7 +830,8 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 
 fn __nfua_orig_main() {
     shm_surface::configure_glibc_allocator();
-    // SAFETY: registering standard POSIX signal handlers writing only to AtomicBool.
+    wake::init_signal_fd();
+    // SAFETY: standard POSIX signal handlers doing only an atomic store and one eventfd write.
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
@@ -831,7 +918,11 @@ fn __nfua_orig_main() {
         model::scan_fast(&sys_mgr, &usr_mgr)
     };
 
-    let (bg_tx, bg_rx): (mpsc::Sender<BgEvent>, Receiver<BgEvent>) = mpsc::channel();
+    // Background threads queue messages and bump `loop_wake`, so the idle loop can sleep in
+    // poll() with no timeout (0 wakeups while idle).
+    let loop_wake = wake::Wake::new();
+    let (raw_bg_tx, bg_rx): (mpsc::Sender<BgEvent>, Receiver<BgEvent>) = mpsc::channel();
+    let bg_tx: BgTx = wake::WakingSender::new(raw_bg_tx, loop_wake.clone());
     if !fast_pkgs {
         spawn_async_scan(Arc::clone(&sys_mgr), Arc::clone(&usr_mgr), bg_tx.clone());
     }
@@ -849,6 +940,7 @@ fn __nfua_orig_main() {
         theme_override: opts.theme_override.clone(),
         ui: UiState::new(init_view, init_inspector, opts.embed.is_some()),
         layout: FrameLayout::default(),
+        journal_gate: JournalGate::default(),
     };
 
     if let Some(ref sel_q) = opts.select {
@@ -891,8 +983,10 @@ fn __nfua_orig_main() {
                 .and_then(|c| c.reply().ok())
                 .map(|g| (g.width.max(100) as u32, g.height.max(100) as u32))
                 .unwrap_or((default_w, default_h));
-            let w_id = conn.generate_id().expect("xid");
-            let gc_id = conn.generate_id().expect("gc");
+            let (Ok(w_id), Ok(gc_id)) = (conn.generate_id(), conn.generate_id()) else {
+                eprintln!("{APP_NAME}: cannot embed: the X server gave no window ids");
+                std::process::exit(1);
+            };
             let aux = CreateWindowAux::new()
                 .background_pixmap(BackPixmap::NONE)
                 .bit_gravity(Gravity::NORTH_WEST)
@@ -914,7 +1008,7 @@ fn __nfua_orig_main() {
                 std::process::exit(1);
             }
             let _ = conn.create_gc(gc_id, w_id, &CreateGCAux::new());
-            let mut wire = match EmbedWire::start(es) {
+            let mut wire = match EmbedWire::start(es, loop_wake.clone()) {
                 Ok(w) => w,
                 Err(e) => {
                     eprintln!("{APP_NAME}: cannot start embed wire: {e}");
@@ -964,7 +1058,10 @@ fn __nfua_orig_main() {
 
     // Initialize shared toolkit helpers
     let smoothing = theme::font_smoothing();
-    let mut text = TextEngine::new(None).expect("FreeType text engine unavailable");
+    let Some(mut text) = TextEngine::new(None) else {
+        eprintln!("{APP_NAME}: cannot start the text engine (FreeType or the UI font is missing)");
+        std::process::exit(1);
+    };
     text.set_mode(TextMode::from(smoothing));
     let mut icons = IconCache::new();
     let mut menu_icons = IconLoader::new();
@@ -987,6 +1084,24 @@ fn __nfua_orig_main() {
         &ctx.scan_res.services,
         init_err.as_deref(),
     );
+    // `--select NAME`: the layout is known now, so scroll the chosen row into view (it used
+    // to stay off-screen when it sorted below the first page).
+    if opts.select.is_some() {
+        let before = ctx.ui.scroll_y;
+        ctx.ensure_selection_visible(scale);
+        if ctx.ui.scroll_y != before {
+            ctx.layout = render_main_window(
+                &mut surf,
+                &mut text,
+                &mut icons,
+                &pal,
+                scale,
+                &mut ctx.ui,
+                &ctx.scan_res.services,
+                init_err.as_deref(),
+            );
+        }
+    }
     let _ = surf.present(&conn, win, gc, depth);
     let _ = conn.map_window(win);
     if opts.embed.is_none() {
@@ -998,6 +1113,11 @@ fn __nfua_orig_main() {
     let mut last_click_row: Option<(usize, Instant)> = None;
     let mut pending_debounce: Option<Instant> = None;
     let mut last_theme_check = Instant::now();
+    // Live theme / font-smoothing reload through inotify (zero idle wakeups); without
+    // inotify the old once-a-second check is the fallback.
+    let mut file_watcher = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+    let mut theme_dirty = false;
+    let mut x_lost = false;
     let mut last_smoothing = smoothing;
     let mut last_palette_key = (pal.light, pal.accent);
 
@@ -1795,6 +1915,9 @@ fn __nfua_orig_main() {
                     dry_run,
                     lines,
                 } => {
+                    if let Some((id, scope, name, fake)) = ctx.journal_gate.finished() {
+                        spawn_journal_fetch(id, scope, name, fake, bg_tx.clone());
+                    }
                     if ctx.ui.journal.unit_id == unit_id {
                         ctx.ui.journal.loading = false;
                         ctx.ui.journal.dry_run = dry_run;
@@ -1820,8 +1943,13 @@ fn __nfua_orig_main() {
             }
         }
 
-        // 4. Periodic theme / font-smoothing reload check (every 1s)
-        if last_theme_check.elapsed() >= Duration::from_secs(1) {
+        // 4. Theme / font-smoothing reload (inotify-driven; every 1 s only without inotify)
+        let theme_due = if file_watcher.is_some() {
+            std::mem::take(&mut theme_dirty)
+        } else {
+            last_theme_check.elapsed() >= Duration::from_secs(1)
+        };
+        if theme_due {
             last_theme_check = Instant::now();
             let sm = theme::font_smoothing();
             if sm != last_smoothing {
@@ -1839,7 +1967,7 @@ fn __nfua_orig_main() {
         }
 
         // 5. Drain X11 events
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = next_x_event(&conn, &mut x_lost) {
             match ev {
                 Event::Expose(e) if e.window == win => {
                     if e.count == 0 {
@@ -2139,6 +2267,8 @@ fn __nfua_orig_main() {
                                 ctx.ui.sort_col = ci;
                                 ctx.ui.sort_asc = true;
                             }
+                            // Keep the selected row in view after the re-sort.
+                            ctx.ensure_selection_visible(scale);
                             need_paint = true;
                         }
                         HitTarget::TableRow(idx) => {
@@ -2441,10 +2571,48 @@ fn __nfua_orig_main() {
             repaint_now(&mut ctx, &mut surf, &mut text, &mut icons, win_w, win_h);
         }
 
-        // Block cleanly on X11 fd (and IPC fds if present) with 25ms timeout
-        let mut pfds = Vec::with_capacity(4);
+        if x_lost {
+            break 'main;
+        }
+
+        // Sleep until X11 / IPC / inotify / a background thread / a signal needs us, or the
+        // next time-based job is due. Idle = poll(-1) = 0 wakeups.
+        let deadline = [
+            ctx.ui.copied_tag.map(|(_, at)| at + Duration::from_millis(1400)),
+            pending_debounce,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let timeout_ms = wake::loop_poll_ms(
+            wake::LoopNeeds {
+                deadline,
+                no_wake: !loop_wake.is_live(),
+                no_watch: file_watcher.is_none(),
+                ipc_clients: ipc_server
+                    .as_ref()
+                    .is_some_and(|srv| !srv.client_fds().is_empty()),
+            },
+            Instant::now(),
+        );
+        let mut pfds = Vec::with_capacity(8);
         pfds.push(libc::pollfd {
             fd: conn.stream().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        pfds.push(libc::pollfd {
+            fd: loop_wake.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        pfds.push(libc::pollfd {
+            fd: wake::signal_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        pfds.push(libc::pollfd {
+            fd: file_watcher.as_ref().map_or(-1, |w| w.as_raw_fd()),
             events: libc::POLLIN,
             revents: 0,
         });
@@ -2463,13 +2631,29 @@ fn __nfua_orig_main() {
             }
         }
         // SAFETY: `pfds` is a valid contiguous slice of `pollfd`.
-        unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 25);
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if rc > 0 {
+            if wake::x_fd_dead(pfds[0].revents) {
+                // X server gone: without this, poll() would return at once forever (100% CPU).
+                x_lost = true;
+                break 'main;
+            }
+            if pfds[1].revents != 0 {
+                loop_wake.drain();
+            }
+            if pfds[3].revents != 0 {
+                if let Some(w) = file_watcher.as_mut() {
+                    if !w.drain_changes().is_empty() {
+                        theme_dirty = true;
+                    }
+                }
+            }
         }
     }
 
-    // Save outer window geometry on clean shutdown (only when not embedded)
-    if opts.embed.is_none() {
+    // Save outer window geometry on clean shutdown (only when not embedded; without X every
+    // query would fail, so skip it when the connection is gone)
+    if opts.embed.is_none() && !x_lost {
         if let Some(ref store) = geom_store {
             if let Some((ox, oy, ow, oh)) = window_geom::query_outer_geometry(&conn, root, win) {
                 let maxed = window_geom::is_maximized(&conn, win);
@@ -2486,6 +2670,17 @@ fn __nfua_orig_main() {
     let _ = conn.flush();
     shm_surface::trim_heap();
     let _ = ThemeTarget::Apps;
+}
+
+/// Next queued X event; on a connection error set `lost` and stop draining.
+pub(crate) fn next_x_event(conn: &RustConnection, lost: &mut bool) -> Option<Event> {
+    match conn.poll_for_event() {
+        Ok(ev) => ev,
+        Err(_) => {
+            *lost = true;
+            None
+        }
+    }
 }
 
 /// Normalize a path returned by a save dialog (trim, expand `~/`, default to `.txt` if extensionless).
@@ -2593,6 +2788,58 @@ fn pick_export_save_path(home: &std::path::Path, light: bool) -> Option<PathBuf>
     }
 
     None
+}
+
+#[cfg(test)]
+mod bus_signal_tests {
+    use super::*;
+
+    #[test]
+    fn only_service_unit_changes_trigger_a_rescan() {
+        assert!(bus_signal_wants_rescan("UnitFilesChanged", "/org/freedesktop/systemd1", ""));
+        assert!(bus_signal_wants_rescan("Reloading", "/org/freedesktop/systemd1", ""));
+        assert!(bus_signal_wants_rescan("JobRemoved", "/org/freedesktop/systemd1", "cups.service"));
+        assert!(!bus_signal_wants_rescan("JobRemoved", "/org/freedesktop/systemd1", "fstrim.timer"));
+        assert!(!bus_signal_wants_rescan("UnitNew", "/org/freedesktop/systemd1", "session-3.scope"));
+        assert!(bus_signal_wants_rescan("UnitRemoved", "/org/freedesktop/systemd1", ""));
+        assert!(bus_signal_wants_rescan(
+            "PropertiesChanged",
+            "/org/freedesktop/systemd1/unit/cups_2eservice",
+            ""
+        ));
+        assert!(!bus_signal_wants_rescan(
+            "PropertiesChanged",
+            "/org/freedesktop/systemd1/unit/dev_2dsda_2edevice",
+            ""
+        ));
+        assert!(!bus_signal_wants_rescan("StartupFinished", "/org/freedesktop/systemd1", ""));
+        assert!(!bus_signal_wants_rescan("", "", ""));
+    }
+}
+
+#[cfg(test)]
+mod journal_gate_tests {
+    use super::*;
+
+    fn req(n: &str) -> JournalReq {
+        (n.to_string(), Scope::System, n.to_string(), true)
+    }
+
+    #[test]
+    fn only_one_fetch_runs_and_the_latest_queued_request_wins() {
+        let mut g = JournalGate::default();
+        assert_eq!(g.request(req("a")).map(|r| r.0), Some("a".into()));
+        // Key repeat while "a" runs: nothing new starts, only the last one is kept.
+        assert!(g.request(req("b")).is_none());
+        assert!(g.request(req("c")).is_none());
+        assert!(g.request(req("d")).is_none());
+        assert_eq!(g.finished().map(|r| r.0), Some("d".into()));
+        assert!(g.request(req("e")).is_none());
+        assert_eq!(g.finished().map(|r| r.0), Some("e".into()));
+        assert!(g.finished().is_none());
+        assert!(!g.in_flight);
+        assert_eq!(g.request(req("f")).map(|r| r.0), Some("f".into()));
+    }
 }
 
 #[cfg(test)]

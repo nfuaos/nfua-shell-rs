@@ -335,6 +335,26 @@ impl NoteDoc {
         out
     }
 
+    /// The selection as sanitized HTML (bold / italic / underline / strike / bullets kept), so a
+    /// Ctrl+C / Ctrl+X inside a note pastes back with its formatting. `None` without a selection.
+    pub fn selected_html(&self) -> Option<String> {
+        let (a, b) = self.selection_range()?;
+        let (pa, ca) = self.flat_to_pos(a);
+        let (pb, cb) = self.flat_to_pos(b);
+        let mut part = NoteDoc::new();
+        part.paras = (pa..=pb)
+            .map(|pi| {
+                let s = if pi == pa { ca } else { 0 };
+                let e = if pi == pb { cb } else { self.paras[pi].chars.len() };
+                Paragraph {
+                    bullet: self.paras[pi].bullet,
+                    chars: self.paras[pi].chars[s..e].to_vec(),
+                }
+            })
+            .collect();
+        Some(part.to_html()).filter(|h| !h.is_empty())
+    }
+
     pub fn sync_typing_fmt_from_caret(&mut self) {
         let (pi, col) = self.flat_to_pos(self.caret);
         let p = &self.paras[pi];
@@ -1009,13 +1029,22 @@ fn apply_style_attr(tag_inner: &str, fmt: &mut CharFmt) {
     }
 }
 
+/// Longest entity looked for, `&` and `;` included (`&#x10ffff;` = 10 bytes).
+const MAX_ENTITY_LEN: usize = 12;
+
 fn decode_html_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     let bytes = s.as_bytes();
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            if let Some(semi) = s[i..].find(';') {
+            // Entities are short: only look a few bytes ahead, so a pasted text full of bare
+            // `&` stays linear instead of rescanning the rest of the string at every one.
+            let semi = bytes[i..]
+                .iter()
+                .take(MAX_ENTITY_LEN)
+                .position(|&b| b == b';');
+            if let Some(semi) = semi {
                 let ent = &s[i + 1..i + semi];
                 let repl = match ent {
                     "amp" => Some('&'),
@@ -1024,12 +1053,17 @@ fn decode_html_entities(s: &str) -> String {
                     "quot" => Some('"'),
                     "apos" | "#39" => Some('\''),
                     "nbsp" => Some(' '),
-                    _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                        u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
-                    }
-                    _ if ent.starts_with('#') => {
-                        ent[1..].parse::<u32>().ok().and_then(char::from_u32)
-                    }
+                    // Numeric references: control characters (`&#0;`, `&#7;` …) would corrupt
+                    // the note, so they decode to nothing and the reference stays literal.
+                    _ if ent.starts_with("#x") || ent.starts_with("#X") => u32::from_str_radix(&ent[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .filter(|c| !c.is_control()),
+                    _ if ent.starts_with('#') => ent[1..]
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(char::from_u32)
+                        .filter(|c| !c.is_control()),
                     _ => None,
                 };
                 if let Some(ch) = repl {

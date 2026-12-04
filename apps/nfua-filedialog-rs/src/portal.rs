@@ -12,7 +12,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli;
-use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
+use nfua_common_rs::ipc::{InstanceLock, LineServer};
 use nfua_common_rs::shm_surface;
 use nfua_common_rs::text::TextEngine;
 use nfua_common_rs::theme::{self, ThemeMode};
@@ -20,11 +20,12 @@ use serde_json::json;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
 use crate::fdcore::{
-    bus_name, key_table, path_to_uri, sanitize_name, strip_mnemonic, DialogMode, DialogRequest,
+    self, bus_name, key_table, path_to_uri, sanitize_name, strip_mnemonic, DialogMode, DialogRequest,
     DialogResult, DialogSettings, FileFilter, PortalChoice, APP_NAME, OBJECT_PATH, PORTAL_VERSION,
 };
 use crate::fs_data::AssetIcons;
 use crate::ui::{run_chooser_ui, run_chooser_ui_with_cache, RunOptions};
+use crate::wake::{self, Wake};
 
 // ---------------------------------------------------------------------------
 // Zero-Dependency Oneshot Future for Concurrent Dialog Threads
@@ -39,7 +40,7 @@ struct OneshotSender<T>(Arc<Mutex<OneshotState<T>>>);
 
 impl<T> OneshotSender<T> {
     fn send(self, val: T) {
-        let mut guard = self.0.lock().unwrap();
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.value = Some(val);
         if let Some(w) = guard.waker.take() {
             w.wake();
@@ -53,7 +54,7 @@ impl<T> Future for OneshotReceiver<T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut guard = self.0.lock().unwrap();
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = guard.value.take() {
             Poll::Ready(v)
         } else {
@@ -81,6 +82,7 @@ struct ActiveDialogInfo {
     title: String,
     app_id: String,
     cancel: Arc<AtomicBool>,
+    wake: Wake,
 }
 
 struct UiJob {
@@ -113,6 +115,7 @@ impl DaemonShared {
         if let Ok(g) = self.active_dialogs.lock() {
             for d in g.values() {
                 d.cancel.store(true, Ordering::SeqCst);
+                d.wake.notify();
             }
         }
     }
@@ -155,12 +158,14 @@ impl DaemonShared {
 
 struct PortalRequest {
     cancel: Arc<AtomicBool>,
+    wake: Wake,
 }
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
 impl PortalRequest {
     fn close(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        self.wake.notify();
     }
 }
 
@@ -182,6 +187,7 @@ impl PortalFileChooser {
         let req = decode_portal_request(kind, title, app_id, parent_window, &options);
         let handle_str = handle.as_str().to_string();
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_wake = Wake::new();
 
         self.shared.active_count.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut g) = self.shared.active_dialogs.lock() {
@@ -192,6 +198,7 @@ impl PortalFileChooser {
                     title: req.title.clone(),
                     app_id: req.app_id.clone(),
                     cancel: cancel_flag.clone(),
+                    wake: cancel_wake.clone(),
                 },
             );
         }
@@ -201,6 +208,7 @@ impl PortalFileChooser {
                 handle.clone(),
                 PortalRequest {
                     cancel: cancel_flag.clone(),
+                    wake: cancel_wake.clone(),
                 },
             )
             .await;
@@ -229,6 +237,7 @@ impl PortalFileChooser {
                 test_sock: None,
                 cancel_flag: Some(cancel_flag.clone()),
                 stop_flag: Some(self.shared.stop.clone()),
+                cancel_wake: Some(cancel_wake.clone()),
             };
             let dispatched_to_warm = if self
                 .shared
@@ -653,17 +662,39 @@ fn encode_portal_results(
 // Daemon Entry Point
 // ---------------------------------------------------------------------------
 
+/// How a failed portal bus connection should end the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusStartup {
+    /// Another process already owns the portal name on this same bus: exit 0.
+    AlreadyOwned,
+    /// Anything else (no bus, auth failure, ...): exit 1 so activation reports it.
+    Failed,
+}
+
+/// Classify a connection/name-request error (exit 0 only for "name taken on this bus").
+pub fn startup_bus_outcome(err: &zbus::Error) -> BusStartup {
+    if matches!(err, zbus::Error::NameTaken) {
+        BusStartup::AlreadyOwned
+    } else {
+        BusStartup::Failed
+    }
+}
+
+/// How long the daemon may block in `poll()`: until the idle deadline, but at most a minute
+/// (1 s while a paste job is still finishing, so its end does not push the idle exit back).
+fn daemon_poll_timeout_ms(remaining: Option<Duration>, jobs_running: bool) -> i32 {
+    const CAP_MS: u128 = 60_000;
+    if jobs_running {
+        return 1000;
+    }
+    match remaining {
+        Some(r) => r.as_millis().clamp(10, CAP_MS) as i32,
+        None => CAP_MS as i32,
+    }
+}
+
 pub fn run_portal_daemon(stop: Arc<AtomicBool>) -> i32 {
     shm_surface::configure_glibc_allocator();
-
-    let _lock = match InstanceLock::acquire_app(APP_NAME) {
-        Ok(Some(l)) => l,
-        Ok(None) => return 0,
-        Err(e) => {
-            eprintln!("{APP_NAME}: lock error: {e}");
-            return 1;
-        }
-    };
 
     let bname = bus_name();
     let settings = DialogSettings::open();
@@ -712,25 +743,57 @@ pub fn run_portal_daemon(stop: Arc<AtomicBool>) -> i32 {
     let iface = PortalFileChooser {
         shared: shared.clone(),
     };
+    // Claim the portal bus name FIRST (zbus always requests it with DoNotQueue): the bus itself
+    // arbitrates single-instance per session bus. Only another owner on THIS bus makes us step
+    // aside; a lock held by an instance on some other (e.g. private test) bus never does.
     let _dbus_conn = match zbus::blocking::connection::Builder::session()
         .and_then(|b| b.name(bname.as_str()))
+        // zbus defaults to AllowReplacement|ReplaceExisting: a 2nd instance would STEAL the name.
+        .map(|b| b.allow_name_replacements(false).replace_existing_names(false))
         .and_then(|b| b.serve_at(OBJECT_PATH, iface))
         .and_then(|b| b.build())
     {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("{APP_NAME}: bus error ({bname}): {e}");
-            return 1;
-        }
+        Err(e) => match startup_bus_outcome(&e) {
+            BusStartup::AlreadyOwned => {
+                eprintln!("{APP_NAME}: {bname} already owned on this bus; exiting");
+                return 0;
+            }
+            BusStartup::Failed => {
+                eprintln!("{APP_NAME}: bus error ({bname}): {e}");
+                return 1;
+            }
+        },
     };
 
-    let sock_path = ipc::socket_path(APP_NAME, false);
-    let mut line_server = LineServer::bind(&sock_path).ok().flatten();
+    // Bus-scoped lifetime lock + control socket (a private test bus gets its own scope).
+    let lock_path = fdcore::scoped_lock_path();
+    let _lock = match InstanceLock::acquire_at(&lock_path, Duration::from_millis(60)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{APP_NAME}: lock error ({}): {e}", lock_path.display());
+            None
+        }
+    };
+    let sock_path = fdcore::scoped_socket_path();
+    let mut line_server = if _lock.is_some() {
+        LineServer::bind(&sock_path).ok().flatten()
+    } else {
+        // We own the bus name, so keep serving the portal; only the CLI socket is skipped.
+        eprintln!("{APP_NAME}: control lock busy ({}); serving D-Bus without --status socket", lock_path.display());
+        None
+    };
     let keys = key_table();
 
     shm_surface::trim_heap();
 
-    while !stop.load(Ordering::SeqCst) {
+    loop {
+        if wake::stop_requested() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
         if let Some(ref mut srv) = line_server {
             srv.poll_once(|line, _pid| {
                 let st_clone = shared.clone();
@@ -792,18 +855,48 @@ pub fn run_portal_daemon(stop: Arc<AtomicBool>) -> i32 {
             });
         }
 
-        // 30-minute idle auto-exit (paused while any dialog is open or a paste is still running)
-        if shared.active_count.load(Ordering::SeqCst) == 0 && crate::file_jobs::running() == 0 {
-            if let Some(limit) = shared.idle_timeout() {
-                if let Ok(last) = shared.last_activity.lock() {
-                    if last.elapsed() >= limit {
-                        break;
-                    }
-                }
-            }
+        if stop.load(Ordering::SeqCst) {
+            break;
         }
 
-        std::thread::sleep(Duration::from_millis(40));
+        // 30-minute idle auto-exit (paused while any dialog is open or a paste is still running)
+        let busy =
+            shared.active_count.load(Ordering::SeqCst) > 0 || crate::file_jobs::running() > 0;
+        let limit = shared.idle_timeout();
+        let remaining = if busy {
+            // Wake once per idle period, so the exit after the last dialog closes is on time.
+            limit
+        } else {
+            match limit {
+                Some(limit) => {
+                    let elapsed = shared
+                        .last_activity
+                        .lock()
+                        .map(|t| t.elapsed())
+                        .unwrap_or_default();
+                    if elapsed >= limit {
+                        break;
+                    }
+                    Some(limit - elapsed)
+                }
+                None => None,
+            }
+        };
+
+        // Block on the control socket and the signal eventfd; the idle deadline (re-checked at
+        // least once a minute, so a dialog that just closed or an edited setting is noticed)
+        // is the only timer. Was a 40 ms sleep loop that re-read the settings file every tick.
+        let mut fds = vec![wake::signal_fd()];
+        if let Some(ref srv) = line_server {
+            fds.push(srv.listener_fd());
+            fds.extend(srv.client_fds());
+        }
+        let timeout = if wake::signal_fd() < 0 {
+            wake::FALLBACK_POLL_MS
+        } else {
+            daemon_poll_timeout_ms(remaining, crate::file_jobs::running() > 0)
+        };
+        wake::poll_in(&fds, timeout);
     }
 
     shared.cancel_all();
@@ -959,6 +1052,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_startup_exits_zero_only_when_name_owned_on_same_bus() {
+        assert_eq!(startup_bus_outcome(&zbus::Error::NameTaken), BusStartup::AlreadyOwned);
+        assert_eq!(
+            startup_bus_outcome(&zbus::Error::Address("no bus".into())),
+            BusStartup::Failed
+        );
+        assert_eq!(startup_bus_outcome(&zbus::Error::InvalidReply), BusStartup::Failed);
+    }
+
+    #[test]
+    fn test_portal_name_request_never_steals_or_allows_replacement() {
+        // zbus 5 defaults to AllowReplacement|ReplaceExisting|DoNotQueue (7): a 2nd `--serve`
+        // would steal the portal name instead of getting NameTaken -> exit 0.
+        let src = include_str!("portal.rs");
+        let daemon = &src[src.find("pub fn run_portal_daemon").unwrap()..];
+        let claim = &daemon[daemon.find("Builder::session()").unwrap()..];
+        let claim = &claim[..claim.find(".build()").unwrap()];
+        assert!(claim.contains(".allow_name_replacements(false)"));
+        assert!(claim.contains(".replace_existing_names(false)"));
+    }
+
+    #[test]
     fn test_decode_portal_request_filters_and_bytes_folder() {
         let mut opts: HashMap<String, Value<'_>> = HashMap::new();
         opts.insert("multiple".into(), Value::Bool(true));
@@ -1031,5 +1146,18 @@ mod tests {
         assert_eq!(rec[0].name, "needle_report.txt");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn idle_daemon_blocks_until_the_deadline_capped_at_a_minute() {
+        // Idle: sleep exactly until the deadline (never a 0 ms busy loop) …
+        assert_eq!(daemon_poll_timeout_ms(Some(Duration::from_secs(5)), false), 5000);
+        assert_eq!(daemon_poll_timeout_ms(Some(Duration::ZERO), false), 10);
+        // … but wake at least once a minute to re-read idle_minutes
+        assert_eq!(daemon_poll_timeout_ms(Some(Duration::from_secs(1800)), false), 60_000);
+        assert_eq!(daemon_poll_timeout_ms(None, false), 60_000);
+        // A finishing paste job is re-checked every second
+        assert_eq!(daemon_poll_timeout_ms(None, true), 1000);
+        assert_eq!(daemon_poll_timeout_ms(Some(Duration::from_secs(3)), true), 1000);
     }
 }

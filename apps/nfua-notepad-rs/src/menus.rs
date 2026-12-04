@@ -63,7 +63,7 @@ fn build_edit_menu(doc: &Document, has_clipboard: bool) -> Vec<MenuItem> {
             .with_shortcut("Del")
             .with_enabled(sel),
         MenuItem::Separator,
-        MenuItem::action("edit_search_google", "Search with Google...")
+        MenuItem::action("edit_search_google", "Search the web...")
             .with_shortcut("Ctrl+E")
             .with_enabled(sel),
         MenuItem::action("edit_find", "Find...").with_shortcut("Ctrl+F"),
@@ -180,7 +180,7 @@ pub fn build_editor_context_menu(doc: &Document, has_clipboard: bool) -> Vec<Men
         MenuItem::Separator,
         MenuItem::action("edit_select_all", "Select All").with_shortcut("Ctrl+A"),
         MenuItem::Separator,
-        MenuItem::action("edit_search_google", "Search with Google...")
+        MenuItem::action("edit_search_google", "Search the web...")
             .with_shortcut("Ctrl+E")
             .with_enabled(sel),
     ]

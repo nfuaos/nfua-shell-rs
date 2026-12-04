@@ -185,7 +185,8 @@ impl CalcSettings {
                     if let Some(arr) = v.as_array() {
                         if arr.len() == 2 {
                             if let (Some(w), Some(h)) = (arr[0].as_i64(), arr[1].as_i64()) {
-                                if w > 0 && h > 0 {
+                                // Same bound as `geometry`: a huge value must not wrap in `as i32`.
+                                if (1..=100_000).contains(&w) && (1..=100_000).contains(&h) {
                                     st.sizes.insert(m.clone(), (w as i32, h as i32));
                                 }
                             }

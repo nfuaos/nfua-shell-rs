@@ -639,6 +639,7 @@ impl ProgramIcons {
             let base = if !icon_name.is_empty() {
                 self.loader
                     .load(icon_name, size)
+                    .filter(|p| has_visible_pixels(p))
                     .cloned()
                     .unwrap_or_else(|| self.plain(size, system))
             } else {
@@ -667,5 +668,29 @@ impl ProgramIcons {
                 }
             })
             .clone()
+    }
+}
+
+/// True when an icon has at least one visible pixel. Some themes resolve a name to a file that
+/// decodes fully transparent (e.g. `mini.xterm`): such a row used to show no icon at all.
+pub fn has_visible_pixels(p: &IconPixmap) -> bool {
+    p.w > 0 && p.h > 0 && p.rgba.chunks_exact(4).any(|px| px[3] > 8)
+}
+
+#[cfg(test)]
+mod qa_icon_tests {
+    use super::*;
+
+    #[test]
+    fn fully_transparent_icon_falls_back_to_generic_program_icon() {
+        let clear = IconPixmap { w: 4, h: 4, rgba: vec![0; 64] };
+        assert!(!has_visible_pixels(&clear));
+        let mut dot = clear.clone();
+        dot.rgba[3] = 255;
+        assert!(has_visible_pixels(&dot));
+        // The composed row icon for a name that cannot load is never blank.
+        let mut mgr = ProgramIcons::new();
+        let pix = mgr.program_icon("/nonexistent/qa-blank-icon.png", 32, false, false, false).clone();
+        assert!(has_visible_pixels(&pix));
     }
 }

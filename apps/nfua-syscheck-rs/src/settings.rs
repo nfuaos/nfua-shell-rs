@@ -75,6 +75,30 @@ pub fn history_path() -> PathBuf {
         .join("history.json")
 }
 
+/// Largest ignore / history file the app will parse. Both are tiny when written by the app
+/// (history keeps 200 rows); anything bigger is corrupt or planted and is treated as empty.
+const MAX_STATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read a small UTF-8 state file, refusing oversized files, non-regular files (FIFOs, devices:
+/// a FIFO would block the UI forever) and invalid UTF-8.
+fn read_small_text(p: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let meta = fs::metadata(p).ok()?;
+    if !meta.is_file() || meta.len() > MAX_STATE_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    fs::File::open(p)
+        .ok()?
+        .take(MAX_STATE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_STATE_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 pub fn load() -> Map<String, Value> {
     let raw = config::read(&settings_path());
     key_table().effective(&raw)
@@ -96,7 +120,7 @@ pub fn save(changes: &Map<String, Value>) -> Result<Map<String, Value>, String> 
 
 pub fn load_ignore() -> Vec<String> {
     let p = ignore_path();
-    let Ok(text) = fs::read_to_string(&p) else {
+    let Some(text) = read_small_text(&p) else {
         return Vec::new();
     };
     let Ok(val) = serde_json::from_str::<Value>(&text) else {
@@ -167,7 +191,7 @@ pub fn remove_ignore(app_key: &str) -> Result<Vec<String>, String> {
 
 pub fn load_history(limit: usize) -> Vec<Value> {
     let p = history_path();
-    let Ok(text) = fs::read_to_string(&p) else {
+    let Some(text) = read_small_text(&p) else {
         return Vec::new();
     };
     let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) else {
@@ -226,4 +250,40 @@ pub fn append_history(mut entry: Map<String, Value>) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_files_reject_oversized_fifo_and_invalid_utf8() {
+        let dir = std::env::temp_dir().join(format!("nfua-sc-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ok = dir.join("ok.json");
+        fs::write(&ok, "{\"apps\": [\"a\"]}").unwrap();
+        assert!(read_small_text(&ok).is_some());
+
+        let big = dir.join("big.json");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(MAX_STATE_FILE_BYTES + 1).unwrap();
+        assert!(read_small_text(&big).is_none());
+
+        let bad = dir.join("bad.json");
+        fs::write(&bad, [0xffu8, 0xfe, b'[', b']']).unwrap();
+        assert!(read_small_text(&bad).is_none());
+
+        // A FIFO would block a plain read forever.
+        let fifo = dir.join("fifo.json");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(read_small_text(&fifo).is_none());
+
+        assert!(read_small_text(&dir.join("absent.json")).is_none());
+        assert!(read_small_text(&dir).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

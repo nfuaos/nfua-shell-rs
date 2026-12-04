@@ -1003,3 +1003,156 @@ fn test_classic_menu_sits_above_the_start_button_over_fullscreen() {
         }
     }
 }
+
+fn xtest_button_down(conn: &RustConnection, x: i16, y: i16, btn: u8) {
+    conn.xtest_fake_input(6, 0, 0, x11rb::NONE, x, y, 0).unwrap();
+    conn.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    conn.xtest_fake_input(4, btn, 0, x11rb::NONE, x, y, 0).unwrap();
+    conn.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(25));
+}
+
+fn xtest_button_up(conn: &RustConnection, x: i16, y: i16, btn: u8) {
+    conn.xtest_fake_input(6, 0, 0, x11rb::NONE, x, y, 0).unwrap();
+    conn.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    conn.xtest_fake_input(5, btn, 0, x11rb::NONE, x, y, 0).unwrap();
+    conn.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(45));
+}
+
+#[test]
+fn test_startmenu_mouse_up_launch_and_classic_pin_drag_reorder() {
+    let sm_bin = env!("CARGO_BIN_EXE_nfua-startmenu-rs");
+    let mut env = TestEnv::start("pin-drag");
+
+    // Seed config with 3 pinned apps in Classic layout
+    let sm_cfg_dir = env.tmp.join("home/.config/nfua/startmenu");
+    fs::create_dir_all(&sm_cfg_dir).unwrap();
+    let sm_cfg_path = sm_cfg_dir.join("config.json");
+    fs::write(
+        &sm_cfg_path,
+        r#"{"layout":"classic","pinned":["nfua-explorer.desktop","nfua-games.desktop","nfua-calc.desktop"]}"#,
+    )
+    .unwrap();
+
+    let daemon = env
+        .base_cmd(sm_bin)
+        .arg("--daemon")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn nfua-startmenu-rs --daemon");
+    env.children.push(daemon);
+
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl {
+        if env.sock().exists() && ask_sock(&env.sock(), "PING") == "PONG" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(ask_sock(&env.sock(), "PING"), "PONG");
+
+    assert_eq!(ask_sock(&env.sock(), "SHOW"), "OK");
+    std::thread::sleep(Duration::from_millis(80));
+    let st = env.status(sm_bin);
+    assert_eq!(st["open"], true);
+    assert_eq!(st["layout"], "classic");
+    assert_eq!(
+        st["pinned"],
+        serde_json::json!(["nfua-explorer.desktop", "nfua-games.desktop", "nfua-calc.desktop"])
+    );
+    let rect = st["rect"].as_array().unwrap();
+    let rx = rect[0].as_i64().unwrap() as i16;
+    let ry = rect[1].as_i64().unwrap() as i16;
+    // At 200% scale: list_y = 10, row_height = 32 -> 64 physical px per row.
+    // Row 0 center: y = 10 + 32 = 42; Row 1 center: 106; Row 2 center: 170; below Row 2: 200.
+    let row0_y = ry + 42;
+    let row1_y = ry + 106;
+    let below_row2_y = ry + 196;
+    let list_cx = rx + 160;
+
+    let (conn, screen_num) = RustConnection::connect(Some(&env.display)).unwrap();
+    let root = conn.setup().roots[screen_num].root;
+
+    // 1. ButtonPress alone on Pinned row 0 MUST NOT launch or close Start Menu!
+    xtest_button_down(&conn, list_cx, row0_y, 1);
+    std::thread::sleep(Duration::from_millis(50));
+    let st_down = env.status(sm_bin);
+    assert_eq!(st_down["open"], true, "mouse-down must NOT launch or close Start Menu");
+    assert_eq!(st_down["last_action"], "", "mouse-down must NOT trigger launch action");
+
+    // Drag sideways onto right pane (out of valid pinned drop zone) and release -> cancels cleanly!
+    xtest_move(&conn, rx + 650, row0_y);
+    std::thread::sleep(Duration::from_millis(30));
+    xtest_button_up(&conn, rx + 650, row0_y, 1);
+    let st_cancel = env.status(sm_bin);
+    assert_eq!(st_cancel["open"], true, "out-of-pane drag release must keep menu open");
+    assert_eq!(st_cancel["last_action"], "");
+    assert_eq!(
+        st_cancel["pinned"],
+        serde_json::json!(["nfua-explorer.desktop", "nfua-games.desktop", "nfua-calc.desktop"])
+    );
+
+    // 2. Press on Pinned row 0 (nfua-explorer), drag below row 2 (nfua-calc), release -> reorders & persists!
+    xtest_button_down(&conn, list_cx, row0_y, 1);
+    for step_y in [row0_y + 24, row1_y, below_row2_y] {
+        xtest_move(&conn, list_cx, step_y);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    xtest_button_up(&conn, list_cx, below_row2_y, 1);
+
+    let st_reordered = env.status(sm_bin);
+    assert_eq!(st_reordered["open"], true, "drag reorder must keep Start Menu open");
+    assert_eq!(
+        st_reordered["pinned"],
+        serde_json::json!(["nfua-games.desktop", "nfua-calc.desktop", "nfua-explorer.desktop"]),
+        "drag reorder must move row 0 to bottom of pinned list"
+    );
+    assert_eq!(st_reordered["last_action"], "reorder_pin:nfua-explorer.desktop");
+
+    // Verify immediate persistence on disk AND across HIDE + SHOW!
+    let disk_cfg: Value = serde_json::from_str(&fs::read_to_string(&sm_cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        disk_cfg["pinned"],
+        serde_json::json!(["nfua-games.desktop", "nfua-calc.desktop", "nfua-explorer.desktop"]),
+        "reordered pinned list must persist to config.json immediately"
+    );
+    assert_eq!(ask_sock(&env.sock(), "HIDE"), "OK");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(ask_sock(&env.sock(), "SHOW"), "OK");
+    std::thread::sleep(Duration::from_millis(70));
+    let st_reopened = env.status(sm_bin);
+    assert_eq!(
+        st_reopened["pinned"],
+        serde_json::json!(["nfua-games.desktop", "nfua-calc.desktop", "nfua-explorer.desktop"])
+    );
+
+    // 3. Drag row 0 (nfua-games) + press Escape mid-drag + release -> cancels drag, keeps order, stays open!
+    let esc_kc = keycode_for_sym(&conn, 0xff1b);
+    xtest_button_down(&conn, list_cx, row0_y, 1);
+    xtest_move(&conn, list_cx, below_row2_y);
+    std::thread::sleep(Duration::from_millis(25));
+    xtest_key(&conn, esc_kc);
+    std::thread::sleep(Duration::from_millis(25));
+    xtest_button_up(&conn, list_cx, below_row2_y, 1);
+    let st_esc = env.status(sm_bin);
+    assert_eq!(st_esc["open"], true, "Escape during drag must only cancel drag, not close menu");
+    assert_eq!(
+        st_esc["pinned"],
+        serde_json::json!(["nfua-games.desktop", "nfua-calc.desktop", "nfua-explorer.desktop"]),
+        "Escape during drag must preserve original pinned order"
+    );
+
+    // 4. Plain click (press + release on same row without drag) on row 0 launches nfua-games.desktop!
+    xtest_click(&conn, list_cx, row0_y, 1);
+    std::thread::sleep(Duration::from_millis(60));
+    let st_launched = env.status(sm_bin);
+    assert_eq!(st_launched["open"], false, "mouse-up click on pinned app must launch and close menu");
+    assert_eq!(st_launched["last_action"], "launch:nfua-games.desktop");
+
+    assert_no_leaked_grabs(&conn, root, "after mouse-up launch and pin drag reorder");
+    assert_eq!(ask_sock(&env.sock(), "QUIT"), "OK");
+}

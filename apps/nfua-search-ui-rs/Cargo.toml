@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Drop-in Rust Win+S Search UI flyout daemon backed by nfua-searchd-rs"
+description = "Drop-in Rust Super+S Search UI flyout daemon backed by nfua-searchd-rs"
 
 [dependencies]
 nfua-common-rs = { path = "../../crates/nfua-common-rs" }

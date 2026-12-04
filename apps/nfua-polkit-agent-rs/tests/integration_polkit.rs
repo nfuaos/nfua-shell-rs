@@ -355,6 +355,10 @@ fn test_live_x11_xtest_preview_interactive_controls() {
         assert_eq!(st_sel["dropdown_open"], false);
         assert_eq!(st_sel["selected_identity"], 1);
         assert_eq!(st_sel["selected_username"], "root");
+        assert_eq!(
+            st_sel["pass_len"], 0,
+            "Switching account must drop the password typed for the previous account"
+        );
     }
 
     // 6. Real Caps Lock toggle via X11 xtest (0xffe5 = XK_Caps_Lock) + take screenshot
@@ -400,6 +404,82 @@ fn test_live_x11_xtest_preview_interactive_controls() {
         thread::sleep(Duration::from_millis(20));
     };
     assert!(status.success(), "Preview dialog exited cleanly on Escape");
+}
+
+#[test]
+fn test_live_layout_list_reloads_after_keymap_change() {
+    // Regression: the layout list was read only when the dialog opened, so after a keymap
+    // change to `us,ua` while it was open the layout pill stayed on EN and could not switch.
+    if Command::new("setxkbmap").arg("-version").output().is_err() {
+        eprintln!("setxkbmap not installed: skipping");
+        return;
+    }
+    let _guard = DISPLAY_LOCK.lock().unwrap();
+    let (_d, disp, _xvfb) = start_xvfb();
+    let tmp = std::env::temp_dir().join(format!("nfua-polkit-kbdreload-{}", std::process::id()));
+    let _dir = DirGuard(tmp.clone());
+    let (home, cfg, rt) = setup_fake_home(&tmp, "dark");
+    let set_layout = |layout: &str| {
+        let ok = Command::new("setxkbmap")
+            .args(["-display", &disp, "-layout", layout])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "setxkbmap {layout} failed");
+    };
+    set_layout("us");
+
+    let sock = rt.join("kbd.sock");
+    let bin = env!("CARGO_BIN_EXE_nfua-polkit-agent-rs");
+    let _proc = ProcGuard(Some(
+        Command::new(bin)
+            .args(["--preview", "--test-sock", sock.to_str().unwrap()])
+            .env("DISPLAY", &disp)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_RUNTIME_DIR", &rt)
+            .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn preview"),
+    ));
+    let st0 = ask_state(&sock);
+    assert_eq!(st0["kbd_label"], "EN");
+
+    let (conn, screen_num) = RustConnection::connect(Some(&disp)).expect("connect Xvfb");
+    let root = conn.setup().roots[screen_num].root;
+    let t0 = Instant::now();
+    let (_, wx, wy, _, _) = loop {
+        if let Some(g) = find_client_window(&conn, root) {
+            break g;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(3), "preview window not mapped");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let kcx = wx + st0["rects"]["kbd_pill"]["cx"].as_i64().unwrap() as i16;
+    let kcy = wy + st0["rects"]["kbd_pill"]["cy"].as_i64().unwrap() as i16;
+
+    // Single layout: the pill has nothing to cycle to.
+    xtest_click(&conn, kcx, kcy);
+    assert_eq!(ask_state(&sock)["kbd_label"], "EN");
+
+    // Add a second layout while the dialog is open, then the pill must switch to it.
+    set_layout("us,ua");
+    thread::sleep(Duration::from_millis(250));
+    let dl = Instant::now() + Duration::from_secs(3);
+    loop {
+        xtest_click(&conn, kcx, kcy);
+        if ask_state(&sock)["kbd_label"] == "UA" {
+            break;
+        }
+        assert!(Instant::now() < dl, "layout pill never switched to UA after keymap change");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(matches!(
+        ipc::ask(&sock, "QUIT", Duration::from_secs(2)),
+        AskResult::Reply(ref r) if r == "OK"
+    ));
 }
 
 #[test]

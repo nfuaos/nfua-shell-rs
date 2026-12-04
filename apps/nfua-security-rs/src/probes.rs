@@ -14,6 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_TIMEOUT_SECS: f64 = 15.0;
@@ -187,20 +188,8 @@ impl Probe {
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let out_handle = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = stdout_pipe {
-                let _ = p.read_to_end(&mut buf);
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        });
-        let err_handle = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = stderr_pipe {
-                let _ = p.read_to_end(&mut buf);
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        });
+        let out_rx = spawn_pipe_reader(stdout_pipe);
+        let err_rx = spawn_pipe_reader(stderr_pipe);
 
         let deadline = Instant::now() + Duration::from_secs_f64(limit.max(0.05));
         let status = loop {
@@ -228,8 +217,11 @@ impl Probe {
             }
         };
 
-        let out = out_handle.join().unwrap_or_default();
-        let err = err_handle.join().unwrap_or_default();
+        // A helper may leave a daemonised grandchild (own session, so outside the killed
+        // process group) holding stdout/stderr open: never wait for EOF forever.
+        let read_end = Instant::now() + PIPE_GRACE;
+        let out = collect_pipe(&out_rx, read_end);
+        let err = collect_pipe(&err_rx, read_end);
 
         match status {
             Some(st) => ProbeResult {
@@ -340,10 +332,143 @@ impl Probe {
     }
 }
 
+/// How long output collection may outlast the child (exited or killed at its deadline).
+const PIPE_GRACE: Duration = Duration::from_millis(500);
+/// Upper bound on captured output per stream (a runaway helper cannot exhaust memory).
+const MAX_PIPE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Reads one child pipe on its own thread into a shared buffer (so partial output stays
+/// available even if EOF never comes) and signals on the channel at EOF.
+struct PipeReader {
+    buf: Arc<Mutex<Vec<u8>>>,
+    eof: mpsc::Receiver<()>,
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> PipeReader {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let (tx, eof) = mpsc::channel();
+    let sink = Arc::clone(&buf);
+    std::thread::spawn(move || {
+        if let Some(p) = pipe {
+            let mut p = p.take(MAX_PIPE_BYTES);
+            let mut chunk = [0u8; 8192];
+            loop {
+                match p.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut b) = sink.lock() {
+                            b.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = tx.send(());
+    });
+    PipeReader { buf, eof }
+}
+
+fn collect_pipe(r: &PipeReader, until: Instant) -> String {
+    let wait = until.saturating_duration_since(Instant::now());
+    let _ = r.eof.recv_timeout(wait);
+    let bytes = r.buf.lock().map(|b| b.clone()).unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn format_timeout(t: f64) -> String {
     if (t - t.round()).abs() < 1e-6 {
         format!("{}", t.round() as i64)
     } else {
         format!("{t:.1}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe() -> Probe {
+        let mut env = HashMap::new();
+        env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        Probe::from_env(env)
+    }
+
+    fn argv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Wave-2 regression: a helper that leaves a daemonised grandchild holding stdout
+    /// open used to block the probe (and the whole check worker) until that grandchild
+    /// exited, far past the probe timeout.
+    #[test]
+    fn test_run_does_not_wait_for_daemonised_grandchild() {
+        let p = probe();
+        let started = Instant::now();
+        let r = p.run(
+            &argv(&["sh", "-c", "setsid sleep 4 & echo hello"]),
+            Some(10.0),
+        );
+        assert!(r.ok(), "{r:?}");
+        assert_eq!(r.out.trim(), "hello");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_run_timeout_and_missing_and_empty() {
+        let p = probe();
+        let started = Instant::now();
+        let r = p.run(&argv(&["sleep", "5"]), Some(0.2));
+        assert!(r.rc.is_none());
+        assert!(r.why.contains("did not answer"), "{}", r.why);
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let r = p.run(&argv(&["nfua-no-such-helper-xyz"]), None);
+        assert!(r.rc.is_none() && r.why.contains("not installed"));
+        let r = p.run(&[], None);
+        assert!(r.rc.is_none() && r.why == "not installed");
+    }
+
+    #[test]
+    fn test_json_tolerates_garbage_and_trailing_text() {
+        let mk = |out: &str| ProbeResult {
+            rc: Some(0),
+            out: out.to_string(),
+            err: String::new(),
+            why: String::new(),
+        };
+        assert!(mk("").json().is_none());
+        assert!(mk("   \n").json().is_none());
+        assert!(mk("{\"a\":").json().is_none());
+        assert!(mk("not json").json().is_none());
+        assert_eq!(mk(" {\"a\":1} trailing").json().unwrap()["a"], 1);
+    }
+
+    #[test]
+    fn test_sysroot_rejects_nothing_but_stays_rooted() {
+        let mut env = HashMap::new();
+        env.insert("NFUA_SYSROOT".to_string(), "/tmp/fake-root".to_string());
+        let p = Probe::from_env(env);
+        assert_eq!(p.path("/proc/cmdline"), PathBuf::from("/tmp/fake-root/proc/cmdline"));
+        assert!(p.read("/definitely/missing").is_none());
+        assert!(p.entries("/definitely/missing").is_empty());
+        assert!(p.mtime("/definitely/missing").is_none());
+    }
+
+    #[test]
+    fn test_timeout_cap_parsing_ignores_bad_values() {
+        for bad in ["", "abc", "-1", "0", "NaN", "inf"] {
+            let mut env = HashMap::new();
+            env.insert("NFUA_SECURITY_TIMEOUT".to_string(), bad.to_string());
+            assert!(Probe::from_env(env).cap.is_none(), "{bad:?}");
+        }
+        let mut env = HashMap::new();
+        env.insert("NFUA_SECURITY_TIMEOUT".to_string(), " 2.5 ".to_string());
+        assert_eq!(Probe::from_env(env).cap, Some(2.5));
     }
 }

@@ -3,7 +3,10 @@
 
 /// 100 % zoom means 96 DPI at desktop scale 1.0.
 pub const BASE_DPI: f32 = 96.0;
+/// Smallest zoom reachable with the zoom buttons and keys.
 pub const MIN_ZOOM: f32 = 0.25;
+/// Smallest zoom of Fit Width / Fit Page, so a page still fits a small window.
+pub const MIN_FIT_ZOOM: f32 = 0.05;
 pub const MAX_ZOOM: f32 = 4.0;
 /// Largest page raster ever requested (a portrait A4/Letter page at 400 % on a 200 % desktop fits).
 pub const MAX_RASTER_PX: f32 = 60_000_000.0;
@@ -236,7 +239,7 @@ pub fn rotate_cw(pix: Pixmap, quarters: u8) -> Pixmap {
 
 pub fn clamp_zoom(zoom: f32) -> f32 {
     if zoom.is_finite() {
-        zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+        zoom.clamp(MIN_FIT_ZOOM, MAX_ZOOM)
     } else {
         1.0
     }
@@ -270,14 +273,15 @@ pub fn raster_dpi(page_pt: (f32, f32), dpi: f32) -> f32 {
     }
 }
 
-/// Next zoom step above (`dir > 0`) or below the current zoom.
+/// Next zoom step above (`dir > 0`) or below the current zoom. Below the smallest step (a
+/// page fitted into a tiny window) zooming out keeps the current zoom instead of growing.
 pub fn step_zoom(zoom: f32, dir: i32) -> f32 {
     let found = if dir > 0 {
         ZOOM_STEPS.iter().copied().find(|&z| z > zoom + 0.005)
     } else {
         ZOOM_STEPS.iter().rev().copied().find(|&z| z < zoom - 0.005)
     };
-    found.unwrap_or(if dir > 0 { MAX_ZOOM } else { MIN_ZOOM })
+    found.unwrap_or(if dir > 0 { MAX_ZOOM } else { zoom.min(MIN_ZOOM) })
 }
 
 // ---------------------------------------------------------------------------
@@ -296,18 +300,151 @@ pub fn fold_text(s: &str) -> String {
     out
 }
 
-/// 1-based page number of every occurrence of `query`, for pages already run through
-/// [`fold_text`].
-pub fn search_folded(pages: &[String], query: &str) -> Vec<u32> {
+/// Rectangle in points on the displayed page (page rotation applied, user rotation not):
+/// `[x0, y0, x1, y1]` from the top left corner.
+pub type PtRect = [f32; 4];
+
+/// The words of one page, folded and joined by single spaces, with the box of every word.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PageWords {
+    pub text: String,
+    /// Byte range of the word inside `text`, and its box.
+    pub words: Vec<(usize, usize, PtRect)>,
+}
+
+impl PageWords {
+    fn push(&mut self, word: &str, rect: PtRect) {
+        let folded = fold_text(word);
+        if folded.is_empty() {
+            return;
+        }
+        if !self.text.is_empty() {
+            self.text.push(' ');
+        }
+        let start = self.text.len();
+        self.text.push_str(&folded);
+        self.words.push((start, self.text.len(), rect));
+    }
+}
+
+/// One occurrence of the search text: its page and the boxes of the words it covers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Match {
+    pub page: u32,
+    pub rects: Vec<PtRect>,
+}
+
+fn unescape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let Some(semi) = rest.bytes().take(12).position(|b| b == b';') else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn attr(tag: &str, name: &str) -> Option<f32> {
+    let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+    let len = tag[at..].find('"')?;
+    tag[at..at + len].parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+/// Parse `pdftotext -bbox` output: one entry per `<page>`, words in reading order.
+pub fn parse_bbox_pages(out: &str) -> Vec<PageWords> {
+    let mut pages = Vec::new();
+    let mut rest = out;
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt..];
+        if rest.starts_with("<page ") || rest.starts_with("<page>") {
+            pages.push(PageWords::default());
+        } else if rest.starts_with("<word ") {
+            let Some(gt) = rest.find('>') else { break };
+            let tag = &rest[..gt];
+            let Some(end) = rest[gt..].find("</word>") else { break };
+            let word = unescape_html(&rest[gt + 1..gt + end]);
+            let rect = [attr(tag, "xMin"), attr(tag, "yMin"), attr(tag, "xMax"), attr(tag, "yMax")];
+            if let (Some(page), [Some(x0), Some(y0), Some(x1), Some(y1)]) = (pages.last_mut(), rect) {
+                page.push(&word, [x0, y0, x1, y1]);
+            }
+            rest = &rest[gt + end..];
+        }
+        rest = &rest[1..];
+    }
+    pages
+}
+
+/// Every occurrence of `query` (case-insensitive, any whitespace matches any whitespace).
+pub fn search_words(pages: &[PageWords], query: &str) -> Vec<Match> {
     let needle = fold_text(query);
     if needle.is_empty() {
         return Vec::new();
     }
     let mut hits = Vec::new();
     for (i, page) in pages.iter().enumerate() {
-        hits.extend(page.match_indices(&needle).map(|_| i as u32 + 1));
+        for (start, _) in page.text.match_indices(&needle) {
+            let end = start + needle.len();
+            let rects = page
+                .words
+                .iter()
+                .filter(|(s, e, _)| *s < end && *e > start)
+                .map(|(_, _, r)| *r)
+                .collect();
+            hits.push(Match {
+                page: i as u32 + 1,
+                rects,
+            });
+        }
     }
     hits
+}
+
+/// Map a box in points on a `page_pt`-sized page into `0.0..=1.0` page fractions after the
+/// user's clockwise rotation by `quarters` * 90 degrees.
+pub fn rotate_unit_rect(rect: PtRect, page_pt: (f32, f32), quarters: u8) -> [f32; 4] {
+    let (w, h) = (page_pt.0.max(1.0), page_pt.1.max(1.0));
+    // Boxes come from an untrusted tool dump: keep them ordered and on the page, so screen
+    // coordinates derived from them can never overflow.
+    let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let (ax, bx) = (unit(rect[0] / w), unit(rect[2] / w));
+    let (ay, by) = (unit(rect[1] / h), unit(rect[3] / h));
+    let [x0, y0, x1, y1] = [ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)];
+    match quarters % 4 {
+        0 => [x0, y0, x1, y1],
+        1 => [1.0 - y1, x0, 1.0 - y0, x1],
+        2 => [1.0 - x1, 1.0 - y1, 1.0 - x0, 1.0 - y0],
+        _ => [y0, 1.0 - x1, y1, 1.0 - x0],
+    }
 }
 
 // ---------------------------------------------------------------------------

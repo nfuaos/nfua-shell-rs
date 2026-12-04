@@ -18,7 +18,11 @@ use std::time::Duration;
 
 use zbus::blocking::connection::Builder as BusBuilder;
 use zbus::blocking::Connection as BusConn;
+use zbus::blocking::fdo::DBusProxy;
+use zbus::blocking::MessageIterator;
 use zbus::interface;
+use zbus::message::Type as MessageType;
+use zbus::MatchRule;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Str, Value as ZValue};
 
@@ -368,7 +372,7 @@ fn query_watcher_owner(conn: &BusConn) -> Option<String> {
             "/org/freedesktop/DBus",
             Some("org.freedesktop.DBus"),
             "GetNameOwner",
-            &("org.kde.StatusNotifierWatcher",),
+            &(WATCHER_NAME,),
         )
         .ok()?;
     let owner: String = rep.body().deserialize().ok()?;
@@ -377,6 +381,67 @@ fn query_watcher_owner(conn: &BusConn) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+const WATCHER_NAME: &str = "org.kde.StatusNotifierWatcher";
+
+fn lock_ignoring_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    }
+}
+
+fn stop_flag(stop: &(Mutex<bool>, Condvar)) -> bool {
+    *lock_ignoring_poison(&stop.0)
+}
+
+/// Match rule for `NameOwnerChanged` of the `StatusNotifierWatcher` name only.
+fn watcher_owner_rule() -> Option<MatchRule<'static>> {
+    Some(
+        MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .sender("org.freedesktop.DBus")
+            .ok()?
+            .interface("org.freedesktop.DBus")
+            .ok()?
+            .member("NameOwnerChanged")
+            .ok()?
+            .add_arg(WATCHER_NAME)
+            .ok()?
+            .build(),
+    )
+}
+
+/// Ask the bus to route watcher owner changes to us and open an iterator over every incoming
+/// message (it also sees `Drop`'s wake-up ping). `None` when the bus refuses the rule.
+fn watcher_owner_signals(conn: &BusConn) -> Option<(MatchRule<'static>, MessageIterator)> {
+    let rule = watcher_owner_rule()?;
+    let iter = MessageIterator::from(conn);
+    DBusProxy::new(conn).ok()?.add_match_rule(rule.clone()).ok()?;
+    Some((rule, iter))
+}
+
+/// (Re-)register with the current watcher when its owner differs from the last registration.
+fn sync_registration(
+    conn: &BusConn,
+    service_name: &str,
+    registered_owner: &mut Option<String>,
+    shown: &AtomicBool,
+) {
+    match query_watcher_owner(conn) {
+        Some(owner) => {
+            if registered_owner.as_deref() != Some(owner.as_str()) {
+                if register_with_watcher(conn, service_name) {
+                    *registered_owner = Some(owner);
+                    shown.store(true, Ordering::SeqCst);
+                } else {
+                    *registered_owner = None;
+                }
+            }
+        }
+        None => *registered_owner = None,
     }
 }
 
@@ -394,6 +459,8 @@ fn register_with_watcher(conn: &BusConn, service_name: &str) -> bool {
 pub struct StickyTray {
     rx: mpsc::Receiver<TrayAction>,
     stop: Arc<(Mutex<bool>, Condvar)>,
+    /// The worker's bus connection while it waits for signals (used by `Drop` to wake it).
+    conn_slot: Arc<Mutex<Option<BusConn>>>,
     shown: Arc<AtomicBool>,
     wake_rx: RawFd,
     wake_tx: RawFd,
@@ -415,6 +482,8 @@ impl StickyTray {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_t = Arc::clone(&stop);
+        let conn_slot: Arc<Mutex<Option<BusConn>>> = Arc::new(Mutex::new(None));
+        let conn_slot_t = Arc::clone(&conn_slot);
         let shown = Arc::new(AtomicBool::new(false));
         let shown_t = Arc::clone(&shown);
 
@@ -434,6 +503,7 @@ impl StickyTray {
                 let Ok(builder) = builder.name(service_name.as_str()) else {
                     return;
                 };
+                let builder = builder.allow_name_replacements(false).replace_existing_names(false);
                 let Ok(builder) = builder.serve_at("/StatusNotifierItem", sni) else {
                     return;
                 };
@@ -447,37 +517,42 @@ impl StickyTray {
                 shown_t.store(true, Ordering::SeqCst);
 
                 let mut registered_owner: Option<String> = None;
-                loop {
-                    match query_watcher_owner(&conn) {
-                        Some(owner) => {
-                            if registered_owner.as_deref() != Some(owner.as_str()) {
-                                if register_with_watcher(&conn, &service_name) {
-                                    registered_owner = Some(owner);
-                                    shown_t.store(true, Ordering::SeqCst);
-                                } else {
-                                    registered_owner = None;
-                                }
+                if let Some((rule, iter)) = watcher_owner_signals(&conn) {
+                    // Event-driven (zero idle wakeups): register now, then again only when the
+                    // `StatusNotifierWatcher` changes owner (taskbar restart). `Drop` wakes the
+                    // iterator with a `Peer.Ping` to ourselves once it set the stop flag.
+                    *lock_ignoring_poison(&conn_slot_t) = Some(conn.clone());
+                    if !stop_flag(&stop_t) {
+                        sync_registration(&conn, &service_name, &mut registered_owner, &shown_t);
+                        for msg in iter {
+                            if stop_flag(&stop_t) {
+                                break;
+                            }
+                            let Ok(msg) = msg else {
+                                continue;
+                            };
+                            if rule.matches(&msg).unwrap_or(false) {
+                                sync_registration(&conn, &service_name, &mut registered_owner, &shown_t);
                             }
                         }
-                        None => {
-                            registered_owner = None;
+                    }
+                    lock_ignoring_poison(&conn_slot_t).take();
+                } else {
+                    // Fallback when the bus refuses the match rule: re-check once a second.
+                    loop {
+                        sync_registration(&conn, &service_name, &mut registered_owner, &shown_t);
+                        let (lock, cv) = &*stop_t;
+                        let guard = lock_ignoring_poison(lock);
+                        if *guard {
+                            break;
                         }
-                    }
-
-                    let (lock, cv) = &*stop_t;
-                    let guard = match lock.lock() {
-                        Ok(g) => g,
-                        Err(e) => e.into_inner(),
-                    };
-                    if *guard {
-                        break;
-                    }
-                    let (guard, _) = match cv.wait_timeout(guard, Duration::from_secs(1)) {
-                        Ok(res) => res,
-                        Err(e) => e.into_inner(),
-                    };
-                    if *guard {
-                        break;
+                        let (guard, _) = match cv.wait_timeout(guard, Duration::from_secs(1)) {
+                            Ok(res) => res,
+                            Err(e) => e.into_inner(),
+                        };
+                        if *guard {
+                            break;
+                        }
                     }
                 }
                 shown_t.store(false, Ordering::SeqCst);
@@ -495,6 +570,7 @@ impl StickyTray {
         Some(Self {
             rx,
             stop,
+            conn_slot,
             shown,
             wake_rx,
             wake_tx,
@@ -537,6 +613,21 @@ impl Drop for StickyTray {
             *stopped = true;
             cv.notify_all();
         }
+        // Wake a worker blocked on the signal iterator: any incoming message does, so ping
+        // ourselves. Without a stored connection the worker is still starting (it checks the
+        // stop flag right after storing one) or uses the condvar fallback.
+        let conn = lock_ignoring_poison(&self.conn_slot).take();
+        if let Some(conn) = conn {
+            if let Some(me) = conn.unique_name().map(|n| n.to_string()) {
+                let _ = conn.call_method(
+                    Some(me.as_str()),
+                    "/StatusNotifierItem",
+                    Some("org.freedesktop.DBus.Peer"),
+                    "Ping",
+                    &(),
+                );
+            }
+        }
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
@@ -576,5 +667,28 @@ mod tests {
         assert_eq!(root_id, 0);
         assert!(root_props.contains_key("children-display"));
         assert_eq!(children.len(), 5);
+    }
+
+    #[test]
+    fn w2_watcher_rule_matches_only_watcher_owner_changes() {
+        use zbus::message::Message;
+        let rule = watcher_owner_rule().expect("rule");
+        let noc = |name: &str| {
+            Message::signal("/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged")
+                .expect("builder")
+                .sender("org.freedesktop.DBus")
+                .expect("sender")
+                .build(&(name, "", ":1.42"))
+                .expect("msg")
+        };
+        assert!(rule.matches(&noc(WATCHER_NAME)).unwrap_or(false));
+        assert!(!rule.matches(&noc("org.example.Other")).unwrap_or(true));
+        let ping = Message::method_call("/StatusNotifierItem", "Ping")
+            .expect("builder")
+            .interface("org.freedesktop.DBus.Peer")
+            .expect("iface")
+            .build(&())
+            .expect("msg");
+        assert!(!rule.matches(&ping).unwrap_or(true), "the stop ping only wakes the loop");
     }
 }

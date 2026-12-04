@@ -82,7 +82,7 @@ impl Memory {
         if rect.w < 1 || rect.h < 1 || self.get(key) == Some(rect) {
             return;
         }
-        self.clock += 1;
+        self.clock = self.clock.saturating_add(1);
         self.entries.insert(key.to_string(), Entry { rect, used: self.clock });
         self.trim();
         self.save_at.get_or_insert(now + SAVE_DELAY);
@@ -132,7 +132,9 @@ fn parse(v: &Value) -> Option<Entry> {
     let rect = Rect::new(int("x")?, int("y")?, int("w")?, int("h")?);
     let sane = |n: i32, lo: i32| (lo..=MAX_DIM).contains(&n);
     let ok = sane(rect.x, -MAX_DIM) && sane(rect.y, -MAX_DIM) && sane(rect.w, 1) && sane(rect.h, 1);
-    ok.then(|| Entry { rect, used: v.get("used").and_then(Value::as_u64).unwrap_or(0) })
+    // A hand-edited or corrupt counter must leave room for the clock to keep counting.
+    let used = v.get("used").and_then(Value::as_u64).unwrap_or(0).min(u64::from(u32::MAX));
+    ok.then_some(Entry { rect, used })
 }
 
 /// Make a remembered geometry fit `area`: the whole frame ends up inside, shrunk when it must be.
@@ -232,5 +234,38 @@ mod tests {
         ] {
             assert!(inside(fit(r, E, wa)), "{r:?}");
         }
+    }
+
+    #[test]
+    fn a_huge_use_counter_in_the_file_cannot_overflow_the_clock() {
+        let dir = scratch("clock");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("m.json");
+        let text = r#"{"windows":{"a":{"x":1,"y":2,"w":30,"h":40,"used":18446744073709551615}}}"#;
+        std::fs::write(&file, text).unwrap();
+        let mut m = Memory::load(file);
+        assert_eq!(m.get("a"), Some(Rect::new(1, 2, 30, 40)));
+        m.remember("b", Rect::new(5, 5, 50, 50), Instant::now());
+        m.remember("c", Rect::new(6, 6, 60, 60), Instant::now());
+        assert_eq!(m.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_and_wrong_typed_files_load_empty() {
+        let dir = scratch("junk");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, text) in ["", "{", "[]", "null", r#"{"windows":[]}"#, r#"{"windows":{"a":"x"}}"#]
+            .iter()
+            .enumerate()
+        {
+            let file = dir.join(format!("{i}.json"));
+            std::fs::write(&file, text).unwrap();
+            assert!(Memory::load(file).is_empty(), "{text:?}");
+        }
+        std::fs::write(dir.join("bin.json"), [0xff, 0xfe, 0x00, 0x7b]).unwrap();
+        assert!(Memory::load(dir.join("bin.json")).is_empty());
+        assert!(Memory::load(dir.join("missing").join("m.json")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

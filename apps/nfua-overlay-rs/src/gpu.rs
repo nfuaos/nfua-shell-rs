@@ -29,7 +29,7 @@ pub struct GpuStats {
 
 impl GpuStats {
     /// Exact compact header format matching `panel.py::_compact_gpu_text`:
-    /// `GeForce RTX 4070 Ti · 52 °C · 24 % · 115 W`
+    /// `Example GPU 1000 · 52 °C · 24 % · 115 W`
     pub fn compact_text(&self) -> String {
         let name = if self.name.is_empty() {
             "GPU"

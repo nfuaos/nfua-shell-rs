@@ -156,20 +156,36 @@ pub fn load_history() -> Vec<String> {
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
         return Vec::new();
     };
+    history_from_value(&val)
+}
+
+/// Longest history entry kept (bytes); anything larger is junk, not a typed command.
+pub const HISTORY_ENTRY_MAX: usize = 8 * 1024;
+/// Most history entries ever read back (the `history_size` setting is capped at 100).
+pub const HISTORY_READ_MAX: usize = 100;
+
+/// History items from a parsed `history.json`: strings only, no blanks / newlines / duplicates,
+/// no oversized entries, at most [`HISTORY_READ_MAX`] items.
+pub fn history_from_value(val: &Value) -> Vec<String> {
     let arr = match val {
-        Value::Object(ref map) => map.get("items").and_then(Value::as_array),
-        Value::Array(ref arr) => Some(arr),
+        Value::Object(map) => map.get("items").and_then(Value::as_array),
+        Value::Array(arr) => Some(arr),
         _ => None,
     };
     let Some(items) = arr else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        if let Some(s) = item.as_str() {
-            if !s.trim().is_empty() && !s.contains('\n') && !out.iter().any(|x| x == s) {
-                out.push(s.to_string());
-            }
+    let mut out: Vec<String> = Vec::new();
+    for s in items.iter().filter_map(Value::as_str) {
+        if out.len() >= HISTORY_READ_MAX {
+            break;
+        }
+        if !s.trim().is_empty()
+            && s.len() <= HISTORY_ENTRY_MAX
+            && !s.contains('\n')
+            && !out.iter().any(|x| x == s)
+        {
+            out.push(s.to_string());
         }
     }
     out
@@ -237,23 +253,32 @@ pub fn load_frame_extents(scale: f32) -> FrameExtents {
     let top = map
         .get("top")
         .and_then(Value::as_i64)
-        .map(|v| v as i32)
+        .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
         .unwrap_or(def.top);
     let bottom = map
         .get("bottom")
         .and_then(Value::as_i64)
-        .map(|v| v as i32)
+        .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
         .unwrap_or(def.bottom);
     let side = map
         .get("side")
         .and_then(Value::as_i64)
-        .map(|v| v as i32)
+        .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
         .unwrap_or(def.left);
+    sane_frame_extents(top, bottom, side)
+}
+
+/// Largest frame edge accepted from the cache (px); a corrupt value must not overflow the
+/// `i32` placement math or push the box off screen.
+pub const FRAME_EDGE_MAX: i32 = 512;
+
+pub fn sane_frame_extents(top: i32, bottom: i32, side: i32) -> FrameExtents {
+    let c = |v: i32| v.clamp(0, FRAME_EDGE_MAX);
     FrameExtents {
-        left: side.max(0),
-        right: side.max(0),
-        top: top.max(0),
-        bottom: bottom.max(0),
+        left: c(side),
+        right: c(side),
+        top: c(top),
+        bottom: c(bottom),
     }
 }
 
@@ -273,8 +298,10 @@ pub struct SavedPosition {
 
 pub fn load_saved_position() -> Option<SavedPosition> {
     let map = config::read(&position_cache_file());
-    let x = map.get("x").and_then(Value::as_i64)? as i32;
-    let y = map.get("y").and_then(Value::as_i64)? as i32;
+    // Out-of-range values saturate (then get clamped into the work area) instead of wrapping.
+    let to_i32 = |v: i64| v.clamp(i64::from(i32::MIN / 2), i64::from(i32::MAX / 2)) as i32;
+    let x = to_i32(map.get("x").and_then(Value::as_i64)?);
+    let y = to_i32(map.get("y").and_then(Value::as_i64)?);
     Some(SavedPosition { x, y })
 }
 
@@ -425,5 +452,35 @@ mod tests {
             clamp_position(SavedPosition { x: 200, y: 300 }, wa, 400, 180),
             (200, 300)
         );
+    }
+
+    #[test]
+    fn history_from_value_survives_junk() {
+        // Wrong types, blanks, newlines, duplicates, non-strings.
+        let v = json!({"items": ["ls", "", "  ", "a\nb", "ls", 5, null, {"x": 1}, "top"]});
+        assert_eq!(history_from_value(&v), vec!["ls".to_string(), "top".to_string()]);
+        // Bare array is tolerated, other shapes give nothing.
+        assert_eq!(history_from_value(&json!(["x"])), vec!["x".to_string()]);
+        assert!(history_from_value(&json!("items")).is_empty());
+        assert!(history_from_value(&json!({"items": "ls"})).is_empty());
+        assert!(history_from_value(&json!(null)).is_empty());
+        // Oversized entries and oversized lists are cut.
+        let huge = "x".repeat(HISTORY_ENTRY_MAX + 1);
+        assert!(history_from_value(&json!([huge])).is_empty());
+        let many: Vec<String> = (0..10_000).map(|i| format!("c{i}")).collect();
+        assert_eq!(history_from_value(&json!(many)).len(), HISTORY_READ_MAX);
+    }
+
+    #[test]
+    fn corrupt_frame_extents_cannot_overflow_placement() {
+        let e = sane_frame_extents(i32::MAX, i32::MIN, 2_000_000_000);
+        assert_eq!(e, FrameExtents { left: FRAME_EDGE_MAX, right: FRAME_EDGE_MAX, top: FRAME_EDGE_MAX, bottom: 0 });
+        // The placement math in `run_dialog` adds these to the window size: must not overflow.
+        let frame_h = 4000i32.checked_add(e.top).and_then(|v| v.checked_add(e.bottom));
+        assert!(frame_h.is_some());
+        let wa = Rect { x: 0, y: 0, width: 3840, height: 2104 };
+        let frame_w = 900 + e.left + e.right;
+        let (x, y) = clamp_position(SavedPosition { x: i32::MAX / 2, y: i32::MIN / 2 }, wa, frame_w, frame_h.unwrap());
+        assert!((0..=3840).contains(&x) && y == 0);
     }
 }

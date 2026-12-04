@@ -609,6 +609,53 @@ fn spawn_logind_listener(coord: Arc<LockCoordinator>) -> Option<Connection> {
     Some(b_ret)
 }
 
+/// Upper bound for one daemon sleep while an idle lock is armed (safety net for missed
+/// changes that do not touch a watched file).
+const IDLE_SLEEP_CAP_MS: u64 = 300_000;
+/// How long before the idle deadline the daemon switches back to fine polling, so the
+/// fullscreen / gamepad inhibitor is sampled inside its own 60 s activity window.
+const IDLE_FINE_WINDOW_MS: u64 = 60_000;
+
+/// Daemon poll timeout in ms (`-1` = sleep until an fd event).
+///
+/// With an idle lock armed and the X idle time known, sleep until shortly before the
+/// deadline (`threshold - idle - 60 s`, at least `base_ms`, at most 5 min) instead of
+/// waking every `base_ms`. A config change still wakes the loop through inotify. Without
+/// an explicit `idle_minutes` the Power Options plan can change over D-Bus without a file
+/// change, so the sleep is capped at 60 s there (the old cadence).
+pub fn daemon_poll_timeout_ms(
+    idle_mins: i64,
+    pinned_idle: bool,
+    x_idle_ms: Option<u64>,
+    idle_unit_ms: u64,
+    base_ms: libc::c_int,
+    need_sleep_retry: bool,
+) -> libc::c_int {
+    let base = u64::try_from(base_ms.max(1)).unwrap_or(1);
+    let mut t: Option<u64> = None;
+    if let Some(idle) = x_idle_ms {
+        if idle_mins > 0 {
+            let threshold = u64::try_from(idle_mins)
+                .unwrap_or(0)
+                .saturating_mul(idle_unit_ms);
+            let wait = threshold
+                .saturating_sub(idle)
+                .saturating_sub(IDLE_FINE_WINDOW_MS);
+            let cap = if pinned_idle { IDLE_SLEEP_CAP_MS } else { 60_000 };
+            t = Some(wait.clamp(base, cap.max(base)));
+        } else if !pinned_idle {
+            t = Some(60_000);
+        }
+    }
+    if need_sleep_retry {
+        t = Some(t.map_or(base, |v| v.min(base)));
+    }
+    match t {
+        Some(v) => libc::c_int::try_from(v).unwrap_or(libc::c_int::MAX),
+        None => -1,
+    }
+}
+
 pub fn run_daemon() -> i32 {
     if settings::is_live_session() {
         eprintln!("{APP}: the live session is never locked (--daemon does nothing here)");
@@ -642,6 +689,7 @@ pub fn run_daemon() -> i32 {
 
     let _session_dbus = ConnBuilder::session()
         .and_then(|b| b.name(DBUS_NAME))
+        .map(|b| b.allow_name_replacements(false).replace_existing_names(false))
         .and_then(|b| {
             b.serve_at(
                 DBUS_PATH,
@@ -679,6 +727,11 @@ pub fn run_daemon() -> i32 {
     let idle_unit_ms: u64 = if test_idle_secs { 1_000 } else { 60_000 };
     let poll_timeout_ms: libc::c_int = if test_idle_secs { 1_000 } else { 15_000 };
 
+    // Computed once per wakeup (it may ask logind / power over D-Bus) and reused for
+    // the next poll timeout.
+    let mut pinned_idle = settings::idle_minutes_is_explicit(&cfg_path);
+    let mut idle_mins = settings::effective_idle_minutes_on_bus(&cfg_path, logind_bus.as_ref());
+
     let mut quit = false;
     while !quit && !sig_pipe.terminated() {
         let mut pfds = vec![
@@ -710,8 +763,6 @@ pub fn run_daemon() -> i32 {
             idx
         });
 
-        let pinned_idle = settings::idle_minutes_is_explicit(&cfg_path);
-        let idle_mins = settings::effective_idle_minutes_on_bus(&cfg_path, logind_bus.as_ref());
         let need_sleep_retry = logind_bus.is_some()
             && !coord.sleeping.load(Ordering::SeqCst)
             && coord
@@ -719,13 +770,14 @@ pub fn run_daemon() -> i32 {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_none();
-        let timeout = if (idle_mins > 0 && xss.is_some()) || need_sleep_retry {
-            poll_timeout_ms
-        } else if !pinned_idle && xss.is_some() {
-            60_000
-        } else {
-            -1
-        };
+        let timeout = daemon_poll_timeout_ms(
+            idle_mins,
+            pinned_idle,
+            xss.as_ref().map(XssIdleProbe::idle_ms),
+            idle_unit_ms,
+            poll_timeout_ms,
+            need_sleep_retry,
+        );
 
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
         if rc < 0 {
@@ -795,10 +847,11 @@ pub fn run_daemon() -> i32 {
             }
         }
 
+        pinned_idle = settings::idle_minutes_is_explicit(&cfg_path);
+        idle_mins = settings::effective_idle_minutes_on_bus(&cfg_path, logind_bus.as_ref());
         if let Some(ref probe) = xss {
-            let fresh_pinned = settings::idle_minutes_is_explicit(&cfg_path);
-            let fresh_idle_mins =
-                settings::effective_idle_minutes_on_bus(&cfg_path, logind_bus.as_ref());
+            let fresh_pinned = pinned_idle;
+            let fresh_idle_mins = idle_mins;
             if fresh_idle_mins > 0 && !coord.lock_verified() {
                 let inhibit = idle_inhibitor.check(Instant::now());
                 coord.idle_inhibited.store(inhibit.any(), Ordering::Relaxed);

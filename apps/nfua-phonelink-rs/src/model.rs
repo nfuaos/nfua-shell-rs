@@ -101,6 +101,21 @@ pub fn ui_socket_path() -> PathBuf {
     ipc::socket_path("nfua-phonelink-ui", false)
 }
 
+/// Environment keys that carry the notification into the `--reply` window (kept off argv).
+pub const REPLY_ENV_APP: &str = "NFUA_PHONELINK_REPLY_APP";
+pub const REPLY_ENV_TITLE: &str = "NFUA_PHONELINK_REPLY_TITLE";
+pub const REPLY_ENV_TEXT: &str = "NFUA_PHONELINK_REPLY_TEXT";
+
+/// Read and remove one reply env value (so it is not passed on to anything the window starts).
+pub fn take_reply_env(key: &str) -> Option<String> {
+    let v = env::var(key).ok();
+    if v.is_some() {
+        // Called once at startup of the `--reply` process, before any other thread exists.
+        env::remove_var(key);
+    }
+    v
+}
+
 pub fn in_test_harness() -> bool {
     for k in [
         "NFUA_HIDDEN_DISPLAY",

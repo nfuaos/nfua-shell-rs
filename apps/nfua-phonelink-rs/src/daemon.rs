@@ -17,7 +17,7 @@
 //!     and `kdeconnect.clipboard`.
 //! - Keeps offline/loopback plain-JSON test hooks intact for deterministic unit tests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -54,6 +54,8 @@ const PAYLOAD_MIN_PORT: u16 = 1739;
 const PAYLOAD_MAX_PORT: u16 = 1764;
 const MAX_IDENTITY_BYTES: usize = 64 * 1024;
 const MAX_LINE_BYTES: usize = 512 * 1024;
+/// Upper bound for idle `poll()` / socket timeouts that only exist to notice `STOP`.
+const LINK_IDLE_POLL_MS: libc::c_int = 1000;
 const PAYLOAD_CHUNK: usize = 64 * 1024;
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -977,11 +979,10 @@ fn run_payload_download(
     dest_dir: PathBuf,
     tag: String,
 ) {
-    let target = format!("{peer_addr}:{port}");
     let stream = match TcpStream::connect_timeout(
-        &match target.parse::<SocketAddr>() {
-            Ok(sa) => sa,
-            Err(_) => {
+        &match peer_socket_addr(&peer_addr, port) {
+            Some(sa) => sa,
+            None => {
                 lock_state(&state).update_transfer(&tag, 0, Some(false), Some("bad peer addr".into()));
                 return;
             }
@@ -1117,13 +1118,41 @@ fn send_udp_identity(
     sent
 }
 
+/// Peers we are dialing right now (from UDP discovery). One LAN host spamming identity
+/// broadcasts (same or random device ids) must not spawn an unbounded number of dial threads.
+static DIALING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+const MAX_PENDING_DIALS: usize = 8;
+
+fn dial_begin(peer_id: &str) -> bool {
+    let mut g = DIALING.lock().unwrap_or_else(|p| p.into_inner());
+    let set = g.get_or_insert_with(HashSet::new);
+    if set.len() >= MAX_PENDING_DIALS || set.contains(peer_id) {
+        return false;
+    }
+    set.insert(peer_id.to_string());
+    true
+}
+
+fn dial_end(peer_id: &str) {
+    let mut g = DIALING.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(set) = g.as_mut() {
+        set.remove(peer_id);
+    }
+}
+
+/// `ip:port` that also works for IPv6 peers (`format!("{ip}:{port}")` does not parse for them).
+fn peer_socket_addr(addr: &str, port: u16) -> Option<SocketAddr> {
+    let ip = addr.trim().trim_start_matches('[').trim_end_matches(']');
+    ip.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, port))
+}
+
 fn spawn_udp_discovery_listener(state: Arc<Mutex<DaemonState>>, udp_port: u16, allow_lo: bool) {
     let bind_ip: [u8; 4] = if allow_lo { [127, 0, 0, 1] } else { [0, 0, 0, 0] };
     let Ok(sock) = UdpSocket::bind(SocketAddr::from((bind_ip, udp_port))) else {
         return;
     };
     let _ = sock.set_broadcast(true);
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(LINK_IDLE_POLL_MS as u64)));
     std::thread::spawn(move || {
         let mut buf = vec![0u8; MAX_IDENTITY_BYTES + 1];
         while !STOP.load(Ordering::Relaxed) {
@@ -1163,7 +1192,7 @@ fn spawn_udp_discovery_listener(state: Arc<Mutex<DaemonState>>, udp_port: u16, a
                 .get("tcpPort")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as u16;
-            if peer_id.is_empty()
+            if !model::valid_device_id(&peer_id)
                 || proto < 7
                 || !(TCP_MIN_PORT..=TCP_MAX_PORT).contains(&tcp_port)
             {
@@ -1173,10 +1202,11 @@ fn spawn_udp_discovery_listener(state: Arc<Mutex<DaemonState>>, udp_port: u16, a
                 let g = lock_state(&state);
                 peer_id != g.store.device_id && !g.links.contains_key(&peer_id)
             };
-            if should_dial {
+            if should_dial && dial_begin(&peer_id) {
                 let st_c = Arc::clone(&state);
                 std::thread::spawn(move || {
                     let _ = connect_to_peer(st_c, &addr_str, tcp_port, Some(&peer_id), proto);
+                    dial_end(&peer_id);
                 });
             }
         }
@@ -1255,9 +1285,7 @@ pub fn connect_to_peer(
         (b, plain, secure, g.store.device_id.clone())
     };
 
-    let sa: SocketAddr = format!("{addr}:{port}")
-        .parse()
-        .map_err(|_| format!("invalid address {addr}:{port}"))?;
+    let sa = peer_socket_addr(addr, port).ok_or_else(|| format!("invalid address {addr}:{port}"))?;
     let mut stream =
         TcpStream::connect_timeout(&sa, Duration::from_secs(5)).map_err(|e| e.to_string())?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -1317,7 +1345,7 @@ pub fn handle_inbound_tcp(state: Arc<Mutex<DaemonState>>, mut stream: TcpStream,
         let body = v.get("body")?.as_object()?;
         let id = body.get("deviceId")?.as_str()?.trim().to_string();
         let proto = body.get("protocolVersion")?.as_i64()?;
-        if id.is_empty() || proto < 7 {
+        if !model::valid_device_id(&id) || proto < 7 {
             return None;
         }
         Some((id, proto))
@@ -1327,8 +1355,11 @@ pub fn handle_inbound_tcp(state: Arc<Mutex<DaemonState>>, mut stream: TcpStream,
         let (bundle, my_ident_tls, my_id) = {
             let g = lock_state(&state);
             let Some(b) = g.cert_bundle.clone() else {
-                let resp = handle_tcp_packet(&state, trimmed);
-                let _ = writeln!(stream, "{resp}");
+                drop(g);
+                if plain_packets_allowed(&peer_addr) {
+                    let resp = handle_tcp_packet(&state, trimmed);
+                    let _ = writeln!(stream, "{resp}");
+                }
                 return;
             };
             if peer_id == g.store.device_id {
@@ -1367,9 +1398,34 @@ pub fn handle_inbound_tcp(state: Arc<Mutex<DaemonState>>, mut stream: TcpStream,
         return;
     }
 
-    // Single-shot plain-JSON test/control packet path (preserves 100% offline test compatibility)
+    // Single-shot plain-JSON test/control packet path (offline test harness only). Outside
+    // the harness the listener is on the LAN, and these packets pair a device instantly,
+    // set the clipboard and post notifications without any key check, so they are dropped.
+    if !plain_packets_allowed(&peer_addr) {
+        return;
+    }
     let resp = handle_tcp_packet(&state, trimmed);
     let _ = writeln!(stream, "{resp}");
+}
+
+/// Plain (unencrypted, unauthenticated) JSON packets on the TCP listener are a test-only
+/// channel: accepted only inside the test harness and only from the loopback address.
+/// Real phones always speak the identity + TLS protocol.
+fn plain_packets_allowed(peer_ip: &str) -> bool {
+    model::in_test_harness() && plain_peer_is_loopback(peer_ip)
+}
+
+fn plain_peer_is_loopback(peer_ip: &str) -> bool {
+    peer_ip
+        .trim()
+        .parse::<IpAddr>()
+        .map(|ip| match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|m| m.is_loopback())
+            }
+        })
+        .unwrap_or(false)
 }
 
 fn finish_tls_link(
@@ -1395,7 +1451,7 @@ fn finish_tls_link(
         .unwrap_or("")
         .trim()
         .to_string();
-    if peer_id.is_empty() || peer_id == my_id {
+    if !model::valid_device_id(&peer_id) || peer_id == my_id {
         return Err("invalid or self deviceId".into());
     }
     if let Some(exp) = expected_id {
@@ -1534,7 +1590,9 @@ fn finish_tls_link(
                 revents: 0,
             },
         ];
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 500) };
+        // Outbound packets wake us through the self-pipe and inbound ones through the socket, so
+        // the timeout only bounds how fast the link notices STOP (idle-CPU: 1 wakeup / s).
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, LINK_IDLE_POLL_MS) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -2591,8 +2649,10 @@ pub fn run_daemon() -> i32 {
                             let _ = bus.request_name(BUS_NAME);
                             let _ = bus.request_name(LEGACY_BUS_NAME);
                             lock_state(&st).dbus_ready = true;
+                            // zbus serves requests on its own executor; this thread only keeps
+                            // `bus` alive, so a slow STOP check is enough (idle-CPU).
                             while !STOP.load(Ordering::Relaxed) {
-                                std::thread::sleep(Duration::from_millis(120));
+                                std::thread::sleep(Duration::from_millis(1000));
                             }
                         }
                     }
@@ -2646,7 +2706,9 @@ pub fn run_daemon() -> i32 {
         ];
         let nfds = if tfd >= 0 { 2 } else { 1 };
         unsafe {
-            libc::poll(pfds.as_mut_ptr(), nfds, 250);
+            // IPC + TCP accepts are fd-driven; the timeout only bounds the STOP check when a
+            // signal lands on another thread (idle-CPU: 1 wakeup / s instead of 4).
+            libc::poll(pfds.as_mut_ptr(), nfds, LINK_IDLE_POLL_MS);
         }
     }
     STOP.store(true, Ordering::SeqCst);
@@ -2656,6 +2718,109 @@ pub fn run_daemon() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_socket_addr_handles_ipv4_and_ipv6() {
+        assert_eq!(
+            peer_socket_addr("192.0.2.7", 1716),
+            Some("192.0.2.7:1716".parse().unwrap())
+        );
+        // `format!("{ip}:{port}")` + parse rejected every IPv6 peer.
+        assert_eq!(
+            peer_socket_addr("fe80::1", 1739),
+            Some(SocketAddr::new("fe80::1".parse().unwrap(), 1739))
+        );
+        assert_eq!(
+            peer_socket_addr("[::1]", 1740),
+            Some(SocketAddr::new("::1".parse().unwrap(), 1740))
+        );
+        for bad in ["", "phone.local", "1.2.3.4:99", "../../x", "1.2.3"] {
+            assert_eq!(peer_socket_addr(bad, 1716), None, "{bad:?}");
+        }
+    }
+
+    /// A LAN host spamming discovery broadcasts must not get unbounded dial threads.
+    #[test]
+    fn discovery_dials_are_deduplicated_and_capped() {
+        let ids: Vec<String> = (0..MAX_PENDING_DIALS + 3)
+            .map(|i| format!("dialtest{i:024}"))
+            .collect();
+        assert!(dial_begin(&ids[0]));
+        assert!(!dial_begin(&ids[0]), "same peer dialed twice");
+        dial_end(&ids[0]);
+        // Other tests do not dial, so the whole budget is ours here.
+        let started = ids.iter().filter(|id| dial_begin(id)).count();
+        assert_eq!(started, MAX_PENDING_DIALS);
+        for id in &ids {
+            dial_end(id);
+        }
+        assert!(dial_begin(&ids[1]));
+        dial_end(&ids[1]);
+    }
+
+    /// Real (non-test-harness) identities must carry a protocol-valid device id: a peer id
+    /// such as `abc.def…` used to share a pinned-certificate file name with `abcdef…`.
+    #[test]
+    fn hostile_peer_ids_are_not_valid_device_ids() {
+        assert!(model::valid_device_id(&model::new_device_id()));
+        for bad in [
+            "",
+            "short",
+            "../../../../etc/passwd-aaaaaaaaaaaaaaaaaaa",
+            "abc.defabcdefabcdefabcdefabcdefabcdef",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ааааааааааааааааааааааааааааааааааа",
+        ] {
+            assert!(!model::valid_device_id(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn plain_packet_peer_must_be_loopback() {
+        assert!(plain_peer_is_loopback("127.0.0.1"));
+        assert!(plain_peer_is_loopback("::1"));
+        assert!(plain_peer_is_loopback("::ffff:127.0.0.1"));
+        assert!(!plain_peer_is_loopback("192.168.1.50"));
+        assert!(!plain_peer_is_loopback("10.0.0.7"));
+        assert!(!plain_peer_is_loopback("fe80::1"));
+        assert!(!plain_peer_is_loopback("not an ip"));
+    }
+
+    /// Regression: any LAN host could send `{"type":"pair",...}` as a plain JSON line to the
+    /// TCP listener and get a device paired instantly (no key, no user confirmation), or
+    /// overwrite the synced clipboard. Plain packets from a LAN peer must be ignored.
+    #[test]
+    fn plain_json_from_lan_peer_is_ignored() {
+        let dir = env::temp_dir().join(format!(
+            "nfua-phonelink-unit-lanplain-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let st = Arc::new(Mutex::new(DaemonState::new_in(dir.clone(), 1716)));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for pkt in [
+            r#"{"type":"pair","id":"evil-1","name":"Evil"}"#,
+            r#"{"type":"clipboard","text":"attacker text"}"#,
+        ] {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            writeln!(c, "{pkt}").unwrap();
+            let (srv, _) = listener.accept().unwrap();
+            // Pretend the connection came from another host on the LAN.
+            handle_inbound_tcp(Arc::clone(&st), srv, "192.168.1.50".into());
+            let mut reply = String::new();
+            let _ = c.set_read_timeout(Some(Duration::from_millis(300)));
+            let _ = std::io::Read::read_to_string(&mut c, &mut reply);
+            assert!(reply.is_empty(), "LAN peer got a reply: {reply}");
+        }
+        let g = lock_state(&st);
+        assert!(!g.devices.contains_key("evil-1"), "LAN peer paired a device");
+        assert!(g.store.paired_devices.is_empty());
+        assert_ne!(g.last_clipboard, "attacker text");
+        assert_eq!(g.clipboard_synced, 0);
+        drop(g);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_packet_handler_clipboard_notify_battery_and_pairing() {

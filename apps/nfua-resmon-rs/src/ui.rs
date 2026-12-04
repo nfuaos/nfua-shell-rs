@@ -2259,6 +2259,27 @@ impl ResMonApp {
         }
     }
 
+    /// Re-read where the pointer is after a modal popup (menu bar, Views, context
+    /// menu, About) closed. The popup grabbed the pointer, so the main window got no
+    /// MotionNotify while it was open and would otherwise keep painting the hover
+    /// highlight of the item that opened it (e.g. "File" or "Views") until the mouse
+    /// moved again. `pos` is the pointer in window coordinates, `None` when it is on
+    /// another screen; anything outside the window clears the hover.
+    pub fn resync_hover(&mut self, pos: Option<(i32, i32)>) -> bool {
+        if self.drag != DragMode::None {
+            return false;
+        }
+        let next = match pos {
+            Some((x, y)) if x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32 => (x, y),
+            _ => (-1, -1),
+        };
+        if next == self.hover_pos {
+            return false;
+        }
+        self.hover_pos = next;
+        true
+    }
+
     pub fn on_button_release(&mut self) -> bool {
         if self.drag != DragMode::None {
             match self.drag {
@@ -2540,7 +2561,7 @@ impl ResMonApp {
 
         loop {
             let items = match active {
-                0 => vec![MenuItem::action("exit", "Exit")],
+                0 => vec![MenuItem::action("exit", "Exit").with_shortcut("Ctrl+Q")],
                 1 => vec![
                     MenuItem::action("stop", "Stop Monitoring").with_enabled(self.monitoring),
                     MenuItem::action("start", "Start Monitoring").with_enabled(!self.monitoring),
@@ -2936,6 +2957,8 @@ impl ResMonApp {
                     ("F1", "About Resource Monitor"),
                     ("Menu / Shift+F10", "Open process context menu"),
                     ("Ctrl+Tab", "Switch to next tab"),
+                    ("Space", "Tick / untick the selected process"),
+                    ("Ctrl+Q", "Exit"),
                 ],
                 footer: "NFUA OS",
             },
@@ -3204,5 +3227,37 @@ mod tests {
             assert_eq!(mem_rows.len(), 1);
             assert_eq!(mem_rows[0].pid, Some(my_pid));
         }
+    }
+
+    #[test]
+    fn test_resync_hover_after_modal_popup() {
+        let mut app = ResMonApp::new(
+            2.0,
+            2160,
+            1320,
+            GraphSize::Medium,
+            ThemeSetting::Follow,
+            ThemeMode::Dark,
+            "#0078d7".into(),
+        );
+        // Click on "File": the last motion the window saw was on the menu bar item.
+        app.on_motion(36, 20);
+        assert_eq!(app.hover_pos, (36, 20));
+        // The menu closed with the pointer far below: the stale hover must go.
+        assert!(app.resync_hover(Some((705, 400))));
+        assert_eq!(app.hover_pos, (705, 400));
+        // Unchanged position: nothing to repaint.
+        assert!(!app.resync_hover(Some((705, 400))));
+        // Pointer outside the window or on another screen clears the hover.
+        assert!(app.resync_hover(Some((5000, 10))));
+        assert_eq!(app.hover_pos, (-1, -1));
+        app.on_motion(10, 10);
+        assert!(app.resync_hover(None));
+        assert_eq!(app.hover_pos, (-1, -1));
+        // During a drag the drag owns the pointer position.
+        app.on_motion(10, 10);
+        app.drag = DragMode::HSplit;
+        assert!(!app.resync_hover(Some((900, 900))));
+        assert_eq!(app.hover_pos, (10, 10));
     }
 }

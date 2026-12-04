@@ -18,6 +18,7 @@ use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget};
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_common_rs::xkb;
 use std::path::Path;
 use std::process::Stdio;
 use x11rb::connection::Connection;
@@ -27,6 +28,8 @@ use x11rb::rust_connection::RustConnection;
 
 pub const CLASS: &str = "nfua-voice-panel";
 pub const TITLE: &str = "Voice Commands";
+/// Longest spoken name / target the panel fields accept.
+const MAX_FIELD_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy)]
 struct Palette {
@@ -849,7 +852,10 @@ pub fn run_panel(tab: &str) -> i32 {
     surf.ensure_size(&conn, ww, wh);
     let mut state = PanelState::new(tab);
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
-    let pkeys = PhysicalKeys::from_connection(&conn);
+    let mut pkeys = PhysicalKeys::from_connection(&conn);
+    // Layout-aware text input (Ukrainian names, AltGr), re-read when the keymap changes.
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
+    let mut tkeys = xkb::CoreKeymap::from_connection(&conn);
 
     // Paint initial frame BEFORE mapping (zero flash!)
     paint_panel(&mut surf, &mut text_eng, &mut state, pal, scale);
@@ -1047,14 +1053,29 @@ pub fn run_panel(tab: &str) -> i32 {
                             }
                             dirty = true;
                         }
-                    } else {
-                        let shifted = pkeys.shifted_keysym(kp.detail, shift);
-                        if (0x20..=0x7e).contains(&shifted) {
-                            target.push(shifted as u8 as char);
-                            dirty = true;
+                    } else if !ctrl {
+                        let typed = tkeys.text_char(kp.detail, kp.state.bits()).or_else(|| {
+                            let shifted = pkeys.shifted_keysym(kp.detail, shift);
+                            (0x20..=0x7e).contains(&shifted).then_some(shifted as u8 as char)
+                        });
+                        if let Some(c) = typed.filter(|c| !c.is_control()) {
+                            if target.chars().count() < MAX_FIELD_CHARS {
+                                target.push(c);
+                                dirty = true;
+                            }
                         }
                     }
                 }
+            }
+            Event::MappingNotify(_) => {
+                pkeys = PhysicalKeys::from_connection(&conn);
+                tkeys = xkb::CoreKeymap::from_connection(&conn);
+            }
+            Event::Unknown(ref raw)
+                if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
+            {
+                pkeys = PhysicalKeys::from_connection(&conn);
+                tkeys = xkb::CoreKeymap::from_connection(&conn);
             }
             _ => {}
         }

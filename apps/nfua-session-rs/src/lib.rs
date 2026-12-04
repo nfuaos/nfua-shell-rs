@@ -132,9 +132,13 @@ impl Watch {
 
     fn changes(&mut self) -> Vec<PathBuf> {
         let hits = self.inner.drain_changes();
-        if Self::inodes(&self.files) != self.folders {
-            if let Ok(fresh) = Self::new(self.files.clone()) {
-                *self = fresh;
+        let now = Self::inodes(&self.files);
+        if now != self.folders {
+            match Self::new(self.files.clone()) {
+                Ok(fresh) => *self = fresh,
+                // Out of watches: the new folders count as seen anyway, or every later wake-up
+                // (each raw key press, too) would read all files again.
+                Err(_) => self.folders = now,
             }
             return self.files.clone();
         }
@@ -454,10 +458,18 @@ impl Daemon {
         m
     }
 
-    /// Answer one IPC line.
-    fn command(&mut self, line: &str) -> Option<String> {
+    /// Answer one IPC line from the process `peer` (0 when unknown).
+    fn command(&mut self, line: &str, peer: u32) -> Option<String> {
         let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
         let verb = verb.trim_start_matches("--").to_ascii_uppercase();
+        // The command line refuses this as well, but a raw socket client would get past it.
+        if matches!(verb.as_str(), "LOGOUT" | "QUIT" | "REBOOT" | "POWEROFF")
+            && !paths::in_test()
+            && peer_in_automation(peer)
+        {
+            log(&format!("{verb} from pid {peer} refused: automation session"));
+            return Some("ERR refused: an automation session may not end the session".into());
+        }
         let done = |r: Result<String, String>| match r {
             Ok(t) => format!("OK {t}"),
             Err(e) => format!("ERR {e}"),
@@ -532,7 +544,7 @@ impl Daemon {
                 self.sup.on_exit(pid, exit, now);
             }
             if let Some(s) = &mut server {
-                s.poll_once(|line, _| self.command(line));
+                s.poll_once(|line, peer| self.command(line, peer));
             }
             let changed = watch.changes();
             self.files_changed(&changed);
@@ -587,6 +599,51 @@ impl Daemon {
         // SAFETY: a valid array of pollfd; EINTR simply ends the wait.
         unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
     }
+}
+
+// ------------------------------------------------------------------------------ IPC peers
+
+/// Environment variables that mark an automation session. `nfua_common_rs::paths` keeps the same
+/// list privately and only for its own process.
+fn env_is_automation(blob: &[u8]) -> bool {
+    const PREFIXES: &[&[u8]] = &[b"CLAUDE", b"ANTIGRAVITY_", b"AGY_"];
+    blob.split(|&b| b == 0).any(|pair| {
+        let Some(eq) = pair.iter().position(|&b| b == b'=') else { return false };
+        let (key, value) = (&pair[..eq], &pair[eq + 1..]);
+        !value.is_empty()
+            && (PREFIXES.iter().any(|p| key.starts_with(p)) || (key == b"NFUA_AUTOMATION" && value != b"0"))
+    })
+}
+
+/// Parent pid from a `/proc/<pid>/stat` line (the name in brackets may hold anything).
+fn parent_from_stat(stat: &str) -> Option<u32> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Whether the IPC peer `pid` or one of its ancestors runs in an automation session. The walk ends at
+/// this daemon (programs it started), at the service manager or at pid 1.
+fn peer_in_automation(pid: u32) -> bool {
+    peer_in_automation_in(Path::new("/proc"), pid, std::process::id())
+}
+
+fn peer_in_automation_in(proc_root: &Path, mut pid: u32, me: u32) -> bool {
+    for _ in 0..64 {
+        if pid <= 1 || pid == me {
+            return false;
+        }
+        let dir = proc_root.join(pid.to_string());
+        if std::fs::read_to_string(dir.join("comm")).is_ok_and(|c| c.trim() == "systemd") {
+            return false;
+        }
+        if std::fs::read(dir.join("environ")).is_ok_and(|env| env_is_automation(&env)) {
+            return true;
+        }
+        match std::fs::read_to_string(dir.join("stat")).ok().as_deref().and_then(parent_from_stat) {
+            Some(parent) => pid = parent,
+            None => return false,
+        }
+    }
+    false
 }
 
 // ------------------------------------------------------------------------------ start-up
@@ -884,6 +941,44 @@ mod tests {
         assert_eq!(w.changes(), [a.join("x.json")]);
         std::fs::write(b.join("other.json"), "{}").unwrap();
         assert!(w.changes().is_empty());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn automation_peers_are_found_up_the_parent_chain() {
+        assert!(env_is_automation(b"A=1\0CLAUDECODE=1\0"));
+        assert!(env_is_automation(b"NFUA_AUTOMATION=yes"));
+        for no in [&b""[..], b"CLAUDE_X=\0", b"NFUA_AUTOMATION=0", b"PATH=/CLAUDE\0junk\0=CLAUDE", b"\xff\xfe"] {
+            assert!(!env_is_automation(no), "{no:?}");
+        }
+        assert_eq!(parent_from_stat("42 (a) b) S 7 42 42 0"), Some(7));
+        assert_eq!(parent_from_stat("42 (truncated"), None);
+        assert_eq!(parent_from_stat(""), None);
+
+        let base = env::temp_dir().join(format!("nfua-session-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let proc = |pid: u32, comm: &str, ppid: u32, env: &[u8]| {
+            let d = base.join(pid.to_string());
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("comm"), format!("{comm}\n")).unwrap();
+            std::fs::write(d.join("stat"), format!("{pid} ({comm}) S {ppid} 1 1 0")).unwrap();
+            std::fs::write(d.join("environ"), env).unwrap();
+        };
+        proc(10, "agent", 5, b"CLAUDECODE=1\0");
+        proc(11, "sh", 10, b"PATH=/bin\0");
+        proc(12, "nfua-sessiond", 11, b"PATH=/bin\0");
+        proc(20, "nfua-sessiond", 1, b"PATH=/bin\0");
+        proc(21, "nfua-startmenu", 20, b"PATH=/bin\0");
+        proc(30, "systemd", 10, b"PATH=/bin\0");
+        proc(31, "app", 30, b"PATH=/bin\0");
+        proc(40, "loop", 40, b"PATH=/bin\0");
+        proc(50, "orphan", 999, b"");
+        assert!(peer_in_automation_in(&base, 12, 20), "a grandparent is an agent");
+        assert!(!peer_in_automation_in(&base, 21, 20), "started by this daemon");
+        assert!(!peer_in_automation_in(&base, 31, 20), "the walk ends at the service manager");
+        assert!(!peer_in_automation_in(&base, 40, 20), "a loop ends");
+        assert!(!peer_in_automation_in(&base, 50, 20), "a vanished parent ends the walk");
+        assert!(!peer_in_automation_in(&base, 0, 20), "unknown peer");
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

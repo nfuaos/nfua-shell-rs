@@ -30,11 +30,12 @@ use nfua_common_rs::shm_surface::{
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 use nfua_common_rs::theme::{self, FontSmoothing, ThemeTarget};
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
+use nfua_common_rs::x11::KeyboardGrabGuard;
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ConfigureWindowAux, ConnectionExt, EventMask, StackMode,
+    ConfigureWindowAux, ConnectionExt, EventMask, InputFocus, StackMode,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -357,12 +358,20 @@ impl SettingsWinState {
 
     fn finish_rebind(&mut self, combo: &str) {
         if let Some(action) = self.rebinding_action.take() {
+            let title = settings::hotkey_title(&action);
+            if let Some(other) = settings::hotkey_conflict(&self.cfg, &action, combo) {
+                self.status_msg = format!(
+                    "{combo} is already used by {}: not changed",
+                    settings::hotkey_title(other)
+                );
+                return;
+            }
             let mut m = Map::new();
             m.insert(format!("key_{action}"), json!(combo));
             self.apply_patch(
                 m,
                 &format!(
-                    "Bound {action} -> {}",
+                    "{title}: {}",
                     if combo.is_empty() { "Unbound" } else { combo }
                 ),
             );
@@ -1102,7 +1111,7 @@ pub fn render_settings_window(
                     cx + s(16.0),
                     cy + s(10.0) + a_body,
                     cx + cw - s(170.0),
-                    action,
+                    settings::hotkey_title(action),
                     13.0,
                     scale,
                     FontRole::UiBold,
@@ -1436,10 +1445,14 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
         let w = surf.width() as i32;
         let h = surf.height() as i32;
         surf.clear(tok.canvas);
-        // Render actual Corner HUD into top portion
-        corner::render_corner_hud(surf, text, cfg, &pal, gpu_now.as_ref(), sys, hud_st, scale);
-        // Bottom interactive corner switcher strip
+        // Render the actual Corner HUD into the top portion only, so the corner strip
+        // below never covers its frametime graph.
         let by = h - bar_h;
+        let hud_h = preview_hud_area(h, bar_h, s(6.0));
+        corner::render_corner_hud_area(
+            surf, text, cfg, &pal, gpu_now.as_ref(), sys, hud_st, scale, hud_h,
+        );
+        // Bottom interactive corner switcher strip
         surf.fill_rect(0, by, w, bar_h, tok.sidebar);
         surf.fill_rect(0, by, w, s(1.0).max(1), tok.border);
         let mut bx = s(6.0);
@@ -1472,13 +1485,16 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
     let _ = conn.map_window(win);
     let _ = surf.present(&conn, win, gc, depth);
     let _ = conn.flush();
+    // An override-redirect window never gets focus from the window manager: grab the keyboard
+    // (focus as fallback) so Esc closes the preview wherever the pointer is.
+    let kb_grab = grab_preview_keyboard(&conn, win);
 
     let xfd = conn.stream().as_raw_fd();
     let mut last_tick = Instant::now();
 
     'pv: loop {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = crate::next_x_event(&conn) {
             match ev {
                 Event::Expose(_) => {
                     let _ = surf.present(&conn, win, gc, depth);
@@ -1539,6 +1555,9 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
             let _ = surf.present(&conn, win, gc, depth);
             let _ = conn.flush();
         }
+        if crate::stop_requested() {
+            break 'pv;
+        }
         let mut pfd = libc::pollfd {
             fd: xfd,
             events: libc::POLLIN,
@@ -1549,12 +1568,39 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
         }
     }
 
+    if let Some(g) = kb_grab {
+        g.release();
+    }
     let _ = conn.unmap_window(win);
     surf.release(&conn);
     let _ = conn.free_gc(gc);
     let _ = conn.destroy_window(win);
     let _ = conn.flush();
     0
+}
+
+/// Height of the HUD card in the Live Preview: everything above the corner strip and its gap.
+fn preview_hud_area(win_h: i32, bar_h: i32, gap: i32) -> i32 {
+    (win_h - bar_h - gap).max(1)
+}
+
+/// Keyboard grab for the Live Preview popup (retried while a hotkey / click grab is still
+/// held); falls back to plain input focus when the grab is refused.
+fn grab_preview_keyboard(
+    conn: &RustConnection,
+    win: u32,
+) -> Option<KeyboardGrabGuard<'_, RustConnection>> {
+    for attempt in 0..10 {
+        if let Ok(Some(g)) = KeyboardGrabGuard::acquire(conn, win, true) {
+            return Some(g);
+        }
+        if attempt < 9 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
+    let _ = conn.flush();
+    None
 }
 
 /// Open the full 6-page C6 — Titanium Neon Overlay Settings window.
@@ -1669,7 +1715,7 @@ pub fn open_settings_window(initial_page: Option<&str>, dry_run: bool) -> i32 {
 
     'evloop: loop {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = crate::next_x_event(&conn) {
             match ev {
                 Event::Expose(_) => {
                     let _ = surf.present(&conn, win.window, win.gc, win.depth);
@@ -1805,6 +1851,9 @@ pub fn open_settings_window(initial_page: Option<&str>, dry_run: bool) -> i32 {
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
         }
+        if crate::stop_requested() {
+            break 'evloop;
+        }
         let mut pfd = libc::pollfd {
             fd: xfd,
             events: libc::POLLIN,
@@ -1854,5 +1903,75 @@ mod tests {
         }
         assert_eq!(SettingsPage::from_name(Some("hud")), SettingsPage::Hud);
         assert_eq!(SettingsPage::from_name(Some("privacy")), SettingsPage::Privacy);
+    }
+
+    #[test]
+    fn test_rebind_refuses_a_combo_already_in_use() {
+        let mut st = SettingsWinState::new(SettingsPage::Hotkeys, true);
+        st.cfg = OverlaySettings::from_path(std::path::Path::new("/nonexistent/settings.json"));
+        st.rebinding_action = Some("open_last".into());
+        st.finish_rebind("alt+z");
+        assert_eq!(st.rebinding_action, None);
+        assert!(
+            st.status_msg.contains("already used by Overlay panel"),
+            "{}",
+            st.status_msg
+        );
+        // A free combo goes on to the (read-only here) settings write.
+        st.rebinding_action = Some("open_last".into());
+        st.finish_rebind("Ctrl+Shift+Q");
+        assert!(st.status_msg.starts_with("Read-only"), "{}", st.status_msg);
+    }
+
+    #[test]
+    fn test_hotkey_rows_show_titles_not_config_names() {
+        for &a in HOTKEY_ACTIONS {
+            let t = settings::hotkey_title(a);
+            assert!(!t.is_empty(), "{a} has no title");
+            assert!(!t.contains('_'), "{a} title {t:?} looks like a config key");
+        }
+    }
+
+    #[test]
+    fn test_live_preview_hud_area_leaves_room_for_corner_strip() {
+        // Window = HUD card + gap + strip (see compute_geom): the card must end above the strip.
+        let (hud_h, bar_h, gap) = (876, 72, 12);
+        let win_h = hud_h + bar_h + gap;
+        let area = preview_hud_area(win_h, bar_h, gap);
+        assert_eq!(area, hud_h);
+        assert!(area <= win_h - bar_h);
+        assert_eq!(corner::hud_card_height(win_h, area), hud_h);
+        assert_eq!(corner::hud_card_height(100, 500), 100);
+    }
+
+    #[test]
+    fn test_live_preview_graph_not_covered_by_corner_strip() {
+        let scale = 2.0;
+        let cfg = OverlaySettings::from_path(std::path::Path::new("/nonexistent/settings.json"));
+        let (hw, hh) = corner::measure_corner_hud(&cfg, scale);
+        let bar_h = 72;
+        let gap = 12;
+        let w = hw.max(520);
+        let h = hh + bar_h as u32 + gap as u32;
+        let mut surf = ShmSurface::new_offscreen(w, h);
+        let mut eng = TextEngine::new(None).expect("text engine");
+        let tok = ModernTokens::from_mode_accent(false, "#3898ff");
+        let pal = Palette::from_tokens(tok);
+        let st = CornerHudState::new(60.0);
+        let area = preview_hud_area(h as i32, bar_h, gap);
+        corner::render_corner_hud_area(
+            &mut surf, &mut eng, &cfg, &pal, None, &SysSampler::new(), &st, scale, area,
+        );
+        // Every row from the card's bottom edge down to the surface end is plain canvas:
+        // nothing of the HUD (graph well, line, border) is drawn where the strip goes.
+        let px = surf.pixels();
+        let stride = w as usize * 4;
+        let canvas = &px[(h as usize - 1) * stride..(h as usize - 1) * stride + 4].to_vec();
+        for y in (area as usize + 1)..h as usize {
+            for x in (8..w as usize - 8).step_by(16) {
+                let o = y * stride + x * 4;
+                assert_eq!(&px[o..o + 4], &canvas[..], "HUD pixel at ({x},{y}) under the strip");
+            }
+        }
     }
 }

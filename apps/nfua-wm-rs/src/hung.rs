@@ -102,6 +102,15 @@ pub fn display_title(raw: &str) -> String {
     }
 }
 
+/// Longest title handed to the helper; a client controls it and argv has a size limit.
+pub const MAX_TITLE_CHARS: usize = 256;
+
+/// Title as passed on the helper's command line: no NUL or control characters, at most
+/// [`MAX_TITLE_CHARS`] characters, so an oversized or odd client title can never stop the dialog.
+pub fn argv_title(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).take(MAX_TITLE_CHARS).collect()
+}
+
 /// Pure termination decision so guards can be verified without sending real signals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KillDecision {
@@ -305,6 +314,7 @@ impl HungDialogs {
         if self.active.contains_key(&win) {
             return false;
         }
+        let title = argv_title(title);
         let mut cmd = self_command();
         cmd.args([
             "--hung-dialog",
@@ -313,7 +323,7 @@ impl HungDialogs {
             "--pid",
             &pid.to_string(),
             "--title",
-            title,
+            &title,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -415,6 +425,19 @@ mod tests {
         assert_eq!(display_title("Text Pad (Not Responding)"), "Text Pad");
         assert_eq!(display_title("Text Pad (not responding)  "), "Text Pad");
         assert_eq!(display_title("(Not Responding)"), "This application");
+    }
+
+    #[test]
+    fn argv_titles_are_bounded_and_clean() {
+        assert_eq!(argv_title("Text Pad"), "Text Pad");
+        assert_eq!(argv_title("a\0b\nc\u{7f}"), "abc");
+        assert_eq!(argv_title("Вікно"), "Вікно");
+        let huge = "ї".repeat(1_000_000);
+        let t = argv_title(&huge);
+        assert_eq!(t.chars().count(), MAX_TITLE_CHARS);
+        // A value that starts like an option is still a plain value for the parser.
+        let parsed = HungDialogArgs::parse(&vec_s(&["--window", "7", "--title", &argv_title("--pid")])).unwrap();
+        assert_eq!((parsed.title.as_str(), parsed.pid), ("--pid", 0));
     }
 
     #[test]

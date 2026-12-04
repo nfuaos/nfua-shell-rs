@@ -62,7 +62,9 @@ pub struct ToastLook {
 
 pub fn parse_hex(hex: &str, fallback: Rgb) -> Rgb {
     let h = hex.trim().trim_start_matches('#');
-    if h.len() == 6 {
+    // `is_ascii` guards the byte slicing below: a 6-byte string with a multibyte
+    // character (e.g. a corrupt `theme.json` accent) must fall back, never panic.
+    if h.len() == 6 && h.is_ascii() {
         let r = u8::from_str_radix(&h[0..2], 16).unwrap_or(fallback.0);
         let g = u8::from_str_radix(&h[2..4], 16).unwrap_or(fallback.1);
         let b = u8::from_str_radix(&h[4..6], 16).unwrap_or(fallback.2);
@@ -257,7 +259,12 @@ pub fn taskbar_geom_path() -> PathBuf {
 
 pub fn read_taskbar_geom() -> Option<TaskbarGeom> {
     let raw = fs::read_to_string(taskbar_geom_path()).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    parse_taskbar_geom(&raw)
+}
+
+/// Parse the taskbar geometry contract; `None` for anything malformed.
+pub fn parse_taskbar_geom(raw: &str) -> Option<TaskbarGeom> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
     if v.get("version").and_then(|x| x.as_i64()) != Some(1) {
         return None;
     }
@@ -269,10 +276,17 @@ pub fn read_taskbar_geom() -> Option<TaskbarGeom> {
     if wa.len() != 4 {
         return None;
     }
-    let x = wa[0].as_i64()? as i32;
-    let y = wa[1].as_i64()? as i32;
-    let w = wa[2].as_i64()? as i32;
-    let h = wa[3].as_i64()? as i32;
+    // Bound to the X11 coordinate range so later `x + w - pw` math can never overflow.
+    let coord = |i: usize| {
+        wa[i]
+            .as_i64()
+            .filter(|n| (-32_768..=65_535).contains(n))
+            .map(|n| n as i32)
+    };
+    let x = coord(0)?;
+    let y = coord(1)?;
+    let w = coord(2)?;
+    let h = coord(3)?;
     if w <= 0 || h <= 0 {
         return None;
     }
@@ -375,4 +389,44 @@ pub fn toast_spots_phys(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_never_panics_on_multibyte_or_malformed_input() {
+        let fb = (1, 2, 3);
+        assert_eq!(parse_hex("#0078d7", fb), (0x00, 0x78, 0xd7));
+        assert_eq!(parse_hex("  ff8000 ", fb), (0xff, 0x80, 0x00));
+        // 6 bytes but contains a 2-byte char straddling the slice boundary.
+        assert_eq!(parse_hex("aébcd", fb), fb);
+        assert_eq!(parse_hex("#ґґґ", fb), fb);
+        assert_eq!(parse_hex("", fb), fb);
+        assert_eq!(parse_hex("#12345", fb), fb);
+        // Non-hex ASCII keeps the fallback per channel.
+        assert_eq!(parse_hex("zz8000", fb), (1, 0x80, 0x00));
+    }
+
+    #[test]
+    fn taskbar_geom_rejects_corrupt_or_out_of_range_input() {
+        let ok = parse_taskbar_geom(r#"{"version":1,"edge":"bottom","workarea":[0,0,3840,2080]}"#).unwrap();
+        assert_eq!(ok.workarea, (0, 0, 3840, 2080));
+        for bad in [
+            "",
+            "{",
+            "[]",
+            r#"{"version":2,"edge":"bottom","workarea":[0,0,10,10]}"#,
+            r#"{"version":1,"edge":"middle","workarea":[0,0,10,10]}"#,
+            r#"{"version":1,"edge":"top","workarea":[0,0,10]}"#,
+            r#"{"version":1,"edge":"top","workarea":[0,0,0,10]}"#,
+            r#"{"version":1,"edge":"top","workarea":[0,0,"a",10]}"#,
+            r#"{"version":1,"edge":"top","workarea":[0,0,2147483647,10]}"#,
+            r#"{"version":1,"edge":"top","workarea":[0,0,4294967396,10]}"#,
+            r#"{"version":1,"edge":"top","workarea":[-9999999,0,100,10]}"#,
+        ] {
+            assert!(parse_taskbar_geom(bad).is_none(), "accepted {bad:?}");
+        }
+    }
 }

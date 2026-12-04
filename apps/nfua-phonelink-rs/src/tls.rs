@@ -232,6 +232,13 @@ pub struct CertBundle {
 /// Ensure persistent self-signed X.509 EC P-256 certificate + key exist for `device_id`.
 pub fn ensure_identity_cert(dir: &Path, device_id: &str) -> Result<CertBundle, String> {
     fs::create_dir_all(dir).map_err(|e| format!("create cert dir failed: {e}"))?;
+    // The private key is written by `openssl` with the process umask before we chmod it, so
+    // the folder itself must keep other local users out (it holds key.pem + pinned certs).
+    if let Ok(md) = fs::symlink_metadata(dir) {
+        if md.is_dir() && md.permissions().mode() & 0o077 != 0 {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
     let cert_path = dir.join("cert.pem");
     let key_path = dir.join("key.pem");
 
@@ -570,6 +577,11 @@ mod tests {
         assert!(!bundle_a.cert_der.is_empty());
         assert!(!bundle_a.spki_der.is_empty());
         assert_eq!(bundle_a.fingerprint.len(), 95); // 32 hex pairs + 31 colons
+        // The folder holding key.pem must be private (openssl writes the key with the umask).
+        let dir_mode = fs::metadata(&dir_a).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "cert dir mode {dir_mode:o}");
+        let key_mode = fs::metadata(&bundle_a.key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(key_mode, 0o600, "key mode {key_mode:o}");
 
         // Mutual TLS loopback test
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

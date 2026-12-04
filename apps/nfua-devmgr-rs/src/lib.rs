@@ -1,4 +1,4 @@
-//! `nfua-devmgr-rs` — Native Rust Device Manager (`devmgmt.msc`) for NFUA OS.
+//! `nfua-devmgr-rs` — Native Rust Device Manager for NFUA OS.
 //!
 //! 1:1 visual & behavioral drop-in replacement for `nfua-devmgr` at 100%-200% HiDPI:
 //! - Blazing-fast pure-Rust `/sys` + `/proc` + `/run/udev/data` + `pci.ids`/`usb.ids` scanner (< 25 ms)
@@ -20,16 +20,18 @@ mod ui;
 
 use std::env;
 use std::io::{self, BufRead, BufReader};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ConfigureWindowAux, ConnectionExt, EventMask, InputFocus, PropMode, Window,
+    ConfigureWindowAux, ConnectionExt, EventMask, InputFocus, Mapping, PropMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -41,6 +43,7 @@ use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark, MenuOutcome};
 use nfua_common_rs::dialogs::{self, AboutInfo};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
@@ -50,6 +53,7 @@ use nfua_common_rs::shm_surface::{
 use nfua_common_rs::text::{TextEngine, TextMode};
 use nfua_common_rs::theme::{ThemeCache, ThemeTarget};
 use nfua_common_rs::wheel::WheelCoalescer;
+use nfua_common_rs::xkb::{self, CoreKeymap};
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 
@@ -73,10 +77,54 @@ const XK_PAGE_DOWN: u32 = 0xff56;
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_PLUS: u32 = 0x002b;
-const XK_EQUAL: u32 = 0x003d;
 const XK_MINUS: u32 = 0x002d;
 const XK_ASTERISK: u32 = 0x002a;
 const XK_F: u32 = 0x0066;
+const XK_KP_MULTIPLY: u32 = 0xffaa;
+const XK_KP_ADD: u32 = 0xffab;
+const XK_KP_SUBTRACT: u32 = 0xffad;
+/// Longest filter text kept (typed or set over IPC).
+const FILTER_MAX_CHARS: usize = 256;
+
+/// Character the filter bar types for a layout-aware keysym: the shared decoder (ASCII,
+/// Latin-1, Unicode keysyms, Ukrainian letters) plus the keypad symbols and digits.
+fn filter_char(ks: u32) -> Option<char> {
+    match ks {
+        0xff80 => Some(' '),
+        XK_KP_MULTIPLY => Some('*'),
+        XK_KP_ADD => Some('+'),
+        0xffac => Some(','),
+        XK_KP_SUBTRACT => Some('-'),
+        0xffae => Some('.'),
+        0xffaf => Some('/'),
+        0xffb0..=0xffb9 => char::from_digit(ks - 0xffb0, 10),
+        _ => xkb::keysym_to_char(ks),
+    }
+}
+
+/// Clamp filter text to [`FILTER_MAX_CHARS`] characters (never splits a UTF-8 char).
+fn clamp_filter(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(FILTER_MAX_CHARS).collect()
+}
+
+/// Tree expand / collapse keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeKey {
+    Expand,
+    Collapse,
+    ExpandAll,
+}
+
+/// Map a key press to a tree action. `sym` is the unshifted keysym, `shifted_sym` the one
+/// with the current Shift state, so Shift+8 (`*`), Shift+= (`+`) and the numpad keys all work.
+fn tree_key(sym: u32, shifted_sym: u32) -> Option<TreeKey> {
+    match (sym, shifted_sym) {
+        (XK_RIGHT | XK_PLUS | XK_KP_ADD, _) | (_, XK_PLUS) => Some(TreeKey::Expand),
+        (XK_LEFT | XK_MINUS | XK_KP_SUBTRACT, _) => Some(TreeKey::Collapse),
+        (XK_ASTERISK | XK_KP_MULTIPLY, _) | (_, XK_ASTERISK) => Some(TreeKey::ExpandAll),
+        _ => None,
+    }
+}
 
 fn key_table() -> KeyTable {
     let mut keys = KeyTable::new();
@@ -328,7 +376,124 @@ fn run_list(hidden: bool, as_json: bool) -> i32 {
     0
 }
 
-fn spawn_udev_monitor(src: &Source) -> Option<(Child, mpsc::Receiver<()>)> {
+// ---------------------------------------------------------------------------
+// Main-loop wake pipe + SIGTERM / SIGINT handling
+// ---------------------------------------------------------------------------
+
+/// Write end of the main loop's wake pipe (-1 = none), for the signal handler.
+static SIG_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+/// Set by SIGTERM / SIGINT: the main loop saves its state and exits.
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Seconds a nested modal loop (Properties, confirm, menus) gets before the pending
+/// SIGTERM / SIGINT ends the process the default way.
+const STOP_GRACE_SECS: u32 = 3;
+
+extern "C" fn on_stop_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+    let fd = SIG_WAKE_FD.load(Ordering::SeqCst);
+    // SAFETY: write(2) and alarm(2) are async-signal-safe; the fd is a non-blocking pipe end.
+    unsafe {
+        if fd >= 0 {
+            let _ = libc::write(fd, b"s".as_ptr().cast(), 1);
+        }
+        // A modal sub-loop blocks in wait_for_event and never sees the flag: SIGALRM's
+        // default action ends the process after the grace period. A clean exit of the
+        // main loop finishes long before that.
+        libc::alarm(STOP_GRACE_SECS);
+    }
+}
+
+/// Self-pipe that wakes the main `poll(2)`: written by the udev reader thread and by
+/// the SIGTERM / SIGINT handler.
+struct WakePipe {
+    rx: OwnedFd,
+    tx: Arc<OwnedFd>,
+}
+
+impl WakePipe {
+    fn new() -> Option<Self> {
+        let mut fds = [-1 as RawFd; 2];
+        // SAFETY: `fds` is a valid 2-element array; pipe2 fills it or returns -1.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            return None;
+        }
+        // SAFETY: both fds were just created and are owned by nobody else.
+        let (rx, tx) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        Some(Self { rx, tx: Arc::new(tx) })
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 256];
+        loop {
+            // SAFETY: `rx` is an open non-blocking fd; `buf` is valid writable memory.
+            let n = unsafe { libc::read(self.rx.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+fn wake(tx: &OwnedFd) {
+    // SAFETY: `tx` is an open non-blocking pipe end; a full pipe (EAGAIN) already wakes.
+    unsafe {
+        let _ = libc::write(tx.as_raw_fd(), b"u".as_ptr().cast(), 1);
+    }
+}
+
+/// Installs the SIGTERM / SIGINT handler that requests a clean exit; restores the
+/// default handlers and forgets the wake fd when dropped.
+struct StopSignalGuard;
+
+impl StopSignalGuard {
+    fn install(wake_tx: Option<RawFd>) -> Self {
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
+        SIG_WAKE_FD.store(wake_tx.unwrap_or(-1), Ordering::SeqCst);
+        // SAFETY: plain sigaction with an async-signal-safe handler.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_stop_signal as *const () as usize;
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        }
+        StopSignalGuard
+    }
+}
+
+impl Drop for StopSignalGuard {
+    fn drop(&mut self) {
+        SIG_WAKE_FD.store(-1, Ordering::SeqCst);
+        // SAFETY: restoring default dispositions; cancelling a pending grace alarm.
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::alarm(0);
+        }
+    }
+}
+
+/// Fallback period for the theme / fonts stat check when inotify is unavailable.
+const THEME_POLL_FALLBACK_MS: u64 = 350;
+/// Upper bound for a deadline wait, so clock jumps never stall a pending timer for long.
+const MAX_DEADLINE_WAIT_MS: u128 = 5_000;
+
+/// `poll(2)` timeout for the main loop: -1 (sleep until an fd is ready) when nothing is
+/// time-based, otherwise the time to the nearest deadline (rounded up, capped at 5 s).
+fn loop_poll_ms(now: Instant, deadlines: &[Option<Instant>]) -> i32 {
+    let Some(next) = deadlines.iter().flatten().min() else {
+        return -1;
+    };
+    let left = next.saturating_duration_since(now);
+    let ms = left.as_micros().div_ceil(1000);
+    ms.min(MAX_DEADLINE_WAIT_MS) as i32
+}
+
+fn spawn_udev_monitor(
+    src: &Source,
+    wake_tx: Option<Arc<OwnedFd>>,
+) -> Option<(Child, mpsc::Receiver<()>)> {
     if src.fake {
         return None;
     }
@@ -338,35 +503,55 @@ fn spawn_udev_monitor(src: &Source) -> Option<(Child, mpsc::Receiver<()>)> {
             return None;
         }
     }
-    let mut child = Command::new("udevadm")
-        .args(["monitor", "--udev"])
+    let mut cmd = Command::new("udevadm");
+    cmd.args(["monitor", "--udev"])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
+        .stderr(Stdio::null());
+    // SAFETY: prctl is async-signal-safe; the monitor dies with us even on a hard kill.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, 0, 0, 0);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3
-                && matches!(parts[2], "add" | "remove" | "bind" | "unbind" | "change" | "move")
-            {
-                if parts[2] == "change"
-                    && !(line.contains("(drm)")
-                        || line.contains("(power_supply)")
-                        || line.contains("(block)"))
-                {
-                    continue;
-                }
-                if tx.send(()).is_err() {
-                    break;
-                }
+            if !is_relevant_udev_line(&line) {
+                continue;
+            }
+            if tx.send(()).is_err() {
+                break;
+            }
+            if let Some(ref w) = wake_tx {
+                wake(w);
             }
         }
     });
     Some((child, rx))
+}
+
+/// Whether one `udevadm monitor --udev` line should trigger a rescan.
+fn is_relevant_udev_line(line: &str) -> bool {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    match parts[2] {
+        "add" | "remove" | "bind" | "unbind" | "move" => true,
+        "change" => {
+            line.contains("(drm)") || line.contains("(power_supply)") || line.contains("(block)")
+        }
+        _ => false,
+    }
 }
 
 fn attach_xembed(conn: &RustConnection, win: Window, slot: Window) -> Result<(u32, u32), String> {
@@ -528,6 +713,9 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
     let mut clip = ClipboardManager::new(&conn).map_err(|e| format!("clipboard: {e}"))?;
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let pkeys = PhysicalKeys::from_connection(&conn);
+    // Layout-aware filter typing (Ukrainian group, AltGr, Caps Lock) via the shared decoder.
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
+    let mut keymap = CoreKeymap::from_connection(&conn);
 
     // Hardware scan (< 25 ms pure Rust!)
     let mut scan = Scan::run(Source::from_env());
@@ -601,6 +789,10 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
     surf.present(&conn, zw.window, zw.gc, zw.depth)?;
     if cli.embed_into.is_none() {
         let _ = conn.set_input_focus(InputFocus::PARENT, zw.window, x11rb::CURRENT_TIME);
+    } else {
+        let _ = conn.flush();
+        // Computer Management handshake: upgrade from plain XEmbed to the embed protocol.
+        nfua_common_rs::cli::announce_embed(zw.window, APP, Default::default());
     }
     let _ = conn.flush();
     let painted = true;
@@ -612,8 +804,18 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
         None
     };
 
+    // Wake pipe (udev thread + SIGTERM / SIGINT) and inotify on theme.json / fonts.json:
+    // an idle window sleeps in poll(2) with no timed wakeups at all.
+    let wake_pipe = WakePipe::new();
+    let _stop_guard = StopSignalGuard::install(wake_pipe.as_ref().map(|w| w.tx.as_raw_fd()));
+    let mut theme_watch = FileWatcher::new(&[
+        nfua_common_rs::theme::theme_file(),
+        nfua_common_rs::theme::fonts_file(),
+    ])
+    .ok();
+
     // Start hot-plug monitor
-    let mut monitor = spawn_udev_monitor(&scan.src);
+    let mut monitor = spawn_udev_monitor(&scan.src, wake_pipe.as_ref().map(|w| Arc::clone(&w.tx)));
     let mut pending_rescan_at: Option<Instant> = None;
     let mut status_clear_at: Option<Instant> = None;
     let mut pending_open_device: Option<String> = cli.device.clone();
@@ -621,7 +823,9 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
     let mut last_click_row: Option<usize> = None;
     let mut last_click_at = Instant::now() - Duration::from_secs(10);
     let mut running = true;
-    let mut next_theme_check = Instant::now() + Duration::from_millis(350);
+    let mut next_theme_check: Option<Instant> = theme_watch
+        .is_none()
+        .then(|| Instant::now() + Duration::from_millis(THEME_POLL_FALLBACK_MS));
 
     let xfd = conn.stream().as_raw_fd();
 
@@ -670,10 +874,23 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
         }
     }
 
+    let mut stashed_ev: Option<Event> = None;
     while running {
         // 1. Drain X11 events
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        let mut resync_hover_after = false;
+        loop {
+            let ev = match stashed_ev.take() {
+                Some(ev) => ev,
+                None => match conn.poll_for_event() {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => break,
+                    Err(_) => {
+                        running = false;
+                        break;
+                    }
+                },
+            };
             match ev {
                 Event::SelectionRequest(req) => {
                     clip.handle_selection_request(&conn, &req);
@@ -751,33 +968,7 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                             CursorKind::Arrow
                         },
                     );
-                    let hm = ui
-                        .hits
-                        .menubar_rects
-                        .iter()
-                        .enumerate()
-                        .find(|(_, &(rx, ry, rw, rh))| {
-                            x >= rx && x < rx + rw && y >= ry && y < ry + rh
-                        })
-                        .map(|(i, _)| i);
-                    let ht = ui
-                        .hits
-                        .tool_buttons
-                        .iter()
-                        .enumerate()
-                        .find(|(_, b)| b.enabled && b.rect.contains(x, y))
-                        .map(|(i, _)| i);
-                    let hr = ui.row_at(x, y);
-                    let hs = ui.hits.scroll_thumb.w > 0 && ui.hits.scroll_thumb.contains(x, y);
-                    if hm != ui.hover_menu
-                        || ht != ui.hover_tool
-                        || hr != ui.hover_row
-                        || hs != ui.hover_scroll
-                    {
-                        ui.hover_menu = hm;
-                        ui.hover_tool = ht;
-                        ui.hover_row = hr;
-                        ui.hover_scroll = hs;
+                    if ui.update_hover(Some((x, y))) {
                         dirty = true;
                     }
                 }
@@ -791,6 +982,10 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                 Event::ButtonPress(bp) if bp.event == zw.window => {
                     let x = bp.event_x as i32;
                     let y = bp.event_y as i32;
+                    // Menus, context menus and dialogs opened from this click grab the
+                    // pointer, so the window never sees the motion that happens meanwhile:
+                    // re-read the pointer once the handler returns.
+                    resync_hover_after = true;
                     if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
                         if ui.view == ViewMode::Drivers {
                             let step = ((48.0 * scale).round() as i32).max(24);
@@ -1030,16 +1225,25 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                     }
                 }
                 Event::KeyPress(kp) if kp.event == zw.window => {
+                    // Keys can open dialogs or shift the rows (filter bar, view switch).
+                    resync_hover_after = true;
                     let sym = pkeys.group0_keysym(kp.detail);
                     let mods = u16::from(kp.state);
                     let shift = (mods & 0x1) != 0;
                     let ctrl = (mods & 0x4) != 0;
                     let alt = (mods & 0x8) != 0;
                     let shifted_sym = pkeys.shifted_keysym(kp.detail, shift);
-                    let ascii_ch = if (0x20..=0x7e).contains(&shifted_sym) {
-                        Some(shifted_sym as u8 as char)
+                    let typed_ch = if keymap.is_empty() {
+                        filter_char(shifted_sym)
                     } else {
-                        None
+                        let ks = keymap.lookup(kp.detail, mods);
+                        // NumLock (Mod2): keypad navigation keysyms type their digit.
+                        let numlock = (mods & 0x10) != 0;
+                        if numlock && (0xff95..=0xff9f).contains(&ks) {
+                            filter_char(pkeys.shifted_keysym(kp.detail, true))
+                        } else {
+                            filter_char(ks)
+                        }
                     };
 
                     if ctrl && sym == XK_F {
@@ -1105,11 +1309,13 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                             ui.rebuild_rows(&scan, true);
                             dirty = true;
                         }
-                    } else if ui.filter_open && !alt && !ctrl && ascii_ch.is_some() {
-                        if let Some(ch) = ascii_ch {
-                            ui.filter_text.push(ch);
-                            ui.rebuild_rows(&scan, false);
-                            dirty = true;
+                    } else if ui.filter_open && !alt && !ctrl && typed_ch.is_some() {
+                        if let Some(ch) = typed_ch {
+                            if ui.filter_text.chars().count() < FILTER_MAX_CHARS {
+                                ui.filter_text.push(ch);
+                                ui.rebuild_rows(&scan, false);
+                                dirty = true;
+                            }
                         }
                     } else if sym == XK_DOWN {
                         if ui.selected + 1 < ui.rows.len() {
@@ -1141,7 +1347,7 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                         ui.selected = ui.rows.len() - 1;
                         ui.ensure_selected_visible();
                         dirty = true;
-                    } else if sym == XK_RIGHT || sym == XK_PLUS || (shift && sym == XK_EQUAL) {
+                    } else if tree_key(sym, shifted_sym) == Some(TreeKey::Expand) {
                         if let Some(row) = ui.selected_row().cloned() {
                             if row.has_children && !row.expanded {
                                 ui.expand_at(&scan, ui.selected, true);
@@ -1152,7 +1358,7 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                                 dirty = true;
                             }
                         }
-                    } else if sym == XK_LEFT || sym == XK_MINUS {
+                    } else if tree_key(sym, shifted_sym) == Some(TreeKey::Collapse) {
                         if let Some(row) = ui.selected_row().cloned() {
                             if row.has_children && row.expanded {
                                 ui.expand_at(&scan, ui.selected, false);
@@ -1169,7 +1375,7 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                                 }
                             }
                         }
-                    } else if sym == XK_ASTERISK {
+                    } else if tree_key(sym, shifted_sym) == Some(TreeKey::ExpandAll) {
                         ui.expand_recursive(&scan, ui.selected);
                         dirty = true;
                     } else if sym == XK_RETURN || sym == XK_KP_ENTER {
@@ -1271,6 +1477,14 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                         }
                         dirty = true;
                     }
+                }
+                Event::MappingNotify(m) if m.request != Mapping::POINTER => {
+                    keymap = CoreKeymap::from_connection(&conn);
+                }
+                Event::Unknown(ref raw)
+                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
+                {
+                    keymap = CoreKeymap::from_connection(&conn);
                 }
                 _ => {}
             }
@@ -1394,7 +1608,7 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                     return Some(format!("ERR no device matches {d:?}"));
                 }
                 if let Some(q) = line.strip_prefix("FILTER\t") {
-                    ui.filter_text = q.to_string();
+                    ui.filter_text = clamp_filter(q);
                     ui.filter_open = !q.is_empty();
                     ui.rebuild_rows(&scan, false);
                     dirty = true;
@@ -1459,31 +1673,70 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
             }
         }
 
-        // 5. Live theme.json / fonts.json reload
-        if Instant::now() >= next_theme_check {
-            next_theme_check = Instant::now() + Duration::from_millis(350);
-            if theme_cache.refresh() {
-                let s = theme_cache.snapshot();
-                pal = Palette::for_mode(s.mode(ThemeTarget::Apps), &s.accent);
-                text.set_mode(TextMode::from(s.font_smoothing));
-                dirty = true;
+        // 5. Live theme.json / fonts.json reload (inotify; stat polling only as a fallback)
+        let mut theme_due = theme_watch
+            .as_mut()
+            .is_some_and(|w| !w.drain_changes().is_empty());
+        if let Some(when) = next_theme_check {
+            if Instant::now() >= when {
+                next_theme_check = Some(Instant::now() + Duration::from_millis(THEME_POLL_FALLBACK_MS));
+                theme_due = true;
             }
+        }
+        if theme_due && theme_cache.refresh() {
+            let s = theme_cache.snapshot();
+            pal = Palette::for_mode(s.mode(ThemeTarget::Apps), &s.accent);
+            text.set_mode(TextMode::from(s.font_smoothing));
+            dirty = true;
         }
 
         if dirty {
             repaint_now!();
         }
+        if resync_hover_after && running {
+            // Hit rects are fresh after the repaint above.
+            let pointer = conn
+                .query_pointer(zw.window)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .filter(|r| r.same_screen)
+                .map(|r| (r.win_x as i32, r.win_y as i32))
+                .filter(|&(x, y)| {
+                    x >= 0 && y >= 0 && x < surf.width() as i32 && y < surf.height() as i32
+                });
+            if ui.update_hover(pointer) {
+                repaint_now!();
+            }
+        }
 
+        if STOP_REQUESTED.load(Ordering::SeqCst) {
+            running = false;
+        }
         if !running {
             break;
         }
 
-        // 6. Block cleanly on X11 + IPC listener fds
+        // 6. Block cleanly on X11 + IPC + wake pipe + inotify fds
+        let _ = conn.flush();
         let mut pfds = vec![libc::pollfd {
             fd: xfd,
             events: libc::POLLIN,
             revents: 0,
         }];
+        if let Some(ref w) = wake_pipe {
+            pfds.push(libc::pollfd {
+                fd: w.rx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if let Some(ref w) = theme_watch {
+            pfds.push(libc::pollfd {
+                fd: w.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         if let Some(ref srv) = server {
             pfds.push(libc::pollfd {
                 fd: srv.listener_fd(),
@@ -1498,8 +1751,25 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                 });
             }
         }
-        unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 50);
+        // x11rb may already hold events it read off the socket while waiting for a reply:
+        // never sleep on those. A broken connection ends the loop (no spin on POLLHUP).
+        match conn.poll_for_event() {
+            Ok(Some(ev)) => stashed_ev = Some(ev),
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        if stashed_ev.is_none() {
+            let timeout = loop_poll_ms(
+                Instant::now(),
+                &[pending_rescan_at, status_clear_at, next_theme_check],
+            );
+            // SAFETY: `pfds` is a valid array of initialised pollfd structs.
+            unsafe {
+                libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
+            }
+        }
+        if let Some(ref w) = wake_pipe {
+            w.drain();
         }
     }
 
@@ -1870,6 +2140,10 @@ fn dispatch_action(
                 },
                 &mut rep,
             );
+            // The shared About box focuses itself with revert-to PointerRoot, so when it
+            // closes, keyboard focus would follow the pointer away from Device Manager.
+            let _ = conn.set_input_focus(InputFocus::PARENT, win, x11rb::CURRENT_TIME);
+            let _ = conn.flush();
         }
         _ => {}
     }
@@ -2844,5 +3118,342 @@ Remove: nvidia-driver-580:amd64 (580.1-0ubuntu1)
         // Execution must be gated in test/agent context
         assert!(drivers::execute_driver_plan(&p_rb).is_err());
         assert!(drivers::execute_firmware_plan(&fplan).is_err());
+    }
+
+    // ---------------------------------------------------------------------
+    // Manual-QA regressions (2026-12-03 sweep at 200% on a hidden display)
+    // ---------------------------------------------------------------------
+
+    fn qa_drivers_state(vrr_note: &str) -> drivers::DriversState {
+        let dev_txt = "\
+== /sys/devices/pci0000:00/0000:01:00.0 ==
+modalias : pci:v000010DEd00002782sv000010DEsd00002782bc03sc00i00
+vendor   : NVIDIA Corporation
+model    : AD104 [GeForce RTX 4070 Ti]
+driver   : nvidia-driver-595-open - distro non-free
+driver   : nvidia-driver-580 - distro non-free
+";
+        let mut devs = drivers::parse_ubuntu_drivers_devices(dev_txt);
+        devs[0].display = true;
+        drivers::DriversState {
+            tools: std::collections::BTreeMap::new(),
+            devices: devs,
+            installed: Vec::new(),
+            errors: Vec::new(),
+            vrr: drivers::VrrState { off: true, file: None, note: vrr_note.into() },
+            dkms: drivers::DkmsState { present: false, modules: Vec::new(), note: "None.".into() },
+            vaapi: drivers::VaapiState {
+                package: drivers::VAAPI_PKG.into(),
+                installed: false,
+                available: false,
+                candidate: None,
+            },
+            history: Vec::new(),
+        }
+    }
+
+    fn qa_render_drivers(
+        scroll: i32,
+        st: drivers::DriversState,
+        w: u32,
+    ) -> Option<(ShmSurface, AppUi)> {
+        let mut text = TextEngine::new(None)?;
+        let root = make_mock_machine("qa-drv");
+        let scan = Scan::run(Source::new(root.clone()));
+        let mut ui = AppUi::new(ViewMode::Drivers, false);
+        ui.rebuild_rows(&scan, false);
+        ui.drivers_state = Some(st);
+        ui.drivers_scroll = scroll;
+        let mut icons = IconCache::new();
+        let pal = Palette::for_mode(nfua_common_rs::theme::ThemeMode::Dark, "#0078D7");
+        let mut surf = ShmSurface::new_offscreen(w, 960);
+        ui.render(&mut surf, &mut text, &mut icons, &pal, 2.0, &scan, Some(false), None);
+        let _ = fs::remove_dir_all(&root);
+        Some((surf, ui))
+    }
+
+    #[test]
+    fn qa_drivers_view_scroll_never_paints_over_menubar_toolbar_or_status_bar() {
+        let Some((top, ui0)) = qa_render_drivers(0, qa_drivers_state("Off."), 1280) else {
+            eprintln!("no fonts available: skipped");
+            return;
+        };
+        let (scrolled, ui1) = qa_render_drivers(40, qa_drivers_state("Off."), 1280).unwrap();
+        let band_top = ui0.hits.tree_rect.y as usize;
+        let band_bot = (ui0.hits.tree_rect.y + ui0.hits.tree_rect.h) as usize;
+        assert!(band_top > 0 && band_bot < 960);
+        let stride = 1280 * 4;
+        // Chrome above and below the scrolling page is pixel-identical at any scroll offset.
+        assert_eq!(top.pixels()[..band_top * stride], scrolled.pixels()[..band_top * stride]);
+        assert_eq!(
+            top.pixels()[band_bot * stride..960 * stride],
+            scrolled.pixels()[band_bot * stride..960 * stride]
+        );
+        // ...while the page itself really moved.
+        assert_ne!(
+            top.pixels()[band_top * stride..band_bot * stride],
+            scrolled.pixels()[band_top * stride..band_bot * stride]
+        );
+        // No clickable area may stick out of the visible page.
+        for (_, r) in &ui1.drivers_hits {
+            assert!(r.y >= band_top as i32 && r.y + r.h <= band_bot as i32, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn qa_drivers_view_wraps_long_info_values() {
+        let long = "Off from the first frame (X settings file 20-no-vrr.conf); it applies to every driver, so a driver change keeps it off. ".repeat(2);
+        let Some((_, short_ui)) = qa_render_drivers(0, qa_drivers_state("Off."), 1280) else {
+            return;
+        };
+        let (_, long_ui) = qa_render_drivers(0, qa_drivers_state(&long), 1280).unwrap();
+        let first_choice_y = |ui: &AppUi| {
+            ui.drivers_hits
+                .iter()
+                .find(|(a, _)| matches!(a, DriversHitAction::SelectChoice(..)))
+                .map(|(_, r)| r.y)
+                .expect("choice row")
+        };
+        // The long note takes extra lines, pushing the choices down instead of running off the box.
+        assert!(first_choice_y(&long_ui) >= first_choice_y(&short_ui) + 2 * 36);
+    }
+
+    #[test]
+    fn qa_band_helpers_keep_chrome_and_clip_hits() {
+        let mut surf = ShmSurface::new_offscreen(4, 10);
+        surf.fill_rect(0, 0, 4, 10, (10, 20, 30));
+        let saved = ui::save_rows_outside(&surf, 3, 7);
+        surf.fill_rect(0, 0, 4, 10, (200, 200, 200));
+        ui::restore_rows_outside(&mut surf, &saved, 3, 7);
+        let px = |s: &ShmSurface, y: usize| s.pixels()[y * 16..y * 16 + 3].to_vec();
+        assert_eq!(px(&surf, 0), vec![30, 20, 10]);
+        assert_eq!(px(&surf, 9), vec![30, 20, 10]);
+        assert_eq!(px(&surf, 5), vec![200, 200, 200]);
+
+        let mut hits = vec![
+            ("above", ui::Rect::new(0, 0, 10, 5)),
+            ("straddle", ui::Rect::new(0, 8, 10, 10)),
+            ("inside", ui::Rect::new(0, 12, 10, 4)),
+            ("below", ui::Rect::new(0, 30, 10, 5)),
+        ];
+        ui::clip_hits_to_band(&mut hits, 10, 20);
+        let names: Vec<_> = hits.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, vec!["straddle", "inside"]);
+        assert_eq!((hits[0].1.y, hits[0].1.h), (10, 8));
+    }
+
+    #[test]
+    fn qa_filter_count_ignores_context_ancestors() {
+        let root = make_mock_machine("qa-filter");
+        let scan = Scan::run(Source::new(root.clone()));
+        let q = "RTL8111";
+        let expected = scan
+            .visible(false)
+            .into_iter()
+            .filter(|d| d.name.to_ascii_lowercase().contains(&q.to_ascii_lowercase()))
+            .count();
+        assert!(expected >= 1);
+        for view in [ViewMode::Type, ViewMode::Connection] {
+            let mut ui = AppUi::new(view, false);
+            ui.filter_open = true;
+            ui.filter_text = q.into();
+            ui.rebuild_rows(&scan, false);
+            assert_eq!(ui.filter_match_count, expected, "{view:?}");
+            if view == ViewMode::Connection {
+                // Parents are shown for context but are not matches.
+                let dev_rows = ui.rows.iter().filter(|r| r.dev_id.is_some()).count();
+                assert!(dev_rows > ui.filter_match_count);
+            }
+        }
+        let mut ui = AppUi::new(ViewMode::Type, false);
+        ui.rebuild_rows(&scan, false);
+        assert_eq!(ui.filter_match_count, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qa_hover_clears_when_pointer_is_gone() {
+        let root = make_mock_machine("qa-hover");
+        let scan = Scan::run(Source::new(root.clone()));
+        let mut ui = AppUi::new(ViewMode::Type, false);
+        ui.rebuild_rows(&scan, false);
+        // Stale state left behind by a menubar dropdown / context menu grab.
+        ui.hover_menu = Some(2);
+        ui.hover_row = Some(1);
+        assert!(ui.update_hover(None));
+        assert_eq!((ui.hover_menu, ui.hover_row, ui.hover_tool), (None, None, None));
+        assert!(!ui.update_hover(None));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qa_tree_keys_cover_numpad_and_shifted_symbols() {
+        const XK_8: u32 = 0x0038;
+        assert_eq!(tree_key(XK_RIGHT, XK_RIGHT), Some(TreeKey::Expand));
+        assert_eq!(tree_key(XK_KP_ADD, XK_KP_ADD), Some(TreeKey::Expand));
+        assert_eq!(tree_key(0x003d, XK_PLUS), Some(TreeKey::Expand)); // Shift+=
+        assert_eq!(tree_key(XK_LEFT, XK_LEFT), Some(TreeKey::Collapse));
+        assert_eq!(tree_key(XK_MINUS, XK_MINUS), Some(TreeKey::Collapse));
+        assert_eq!(tree_key(XK_KP_SUBTRACT, XK_KP_SUBTRACT), Some(TreeKey::Collapse));
+        assert_eq!(tree_key(XK_KP_MULTIPLY, XK_KP_MULTIPLY), Some(TreeKey::ExpandAll));
+        assert_eq!(tree_key(XK_8, XK_ASTERISK), Some(TreeKey::ExpandAll)); // Shift+8
+        assert_eq!(tree_key(XK_8, XK_8), None);
+        assert_eq!(tree_key(XK_DOWN, XK_DOWN), None);
+    }
+
+    #[test]
+    fn qa_driver_choices_have_a_stable_order() {
+        let a = "\
+== /sys/devices/pci0000:00/0000:01:00.0 ==
+model    : GPU
+driver   : nvidia-driver-580-server - distro non-free
+driver   : xserver-xorg-video-nouveau - distro free builtin
+driver   : nvidia-driver-595 - distro non-free
+driver   : nvidia-driver-620-open - distro non-free recommended
+driver   : nvidia-driver-595-open - distro non-free
+driver   : nvidia-driver-595-server-open - distro non-free
+";
+        // Same choices, different (hash) order from the tool.
+        let mut lines: Vec<&str> = a.lines().collect();
+        lines[2..].reverse();
+        let b = lines.join("\n");
+        let order = |t: &str| -> Vec<String> {
+            drivers::parse_ubuntu_drivers_devices(t)[0]
+                .choices
+                .iter()
+                .map(|c| c.package.clone())
+                .collect()
+        };
+        let oa = order(a);
+        assert_eq!(oa, order(&b));
+        assert_eq!(
+            oa,
+            vec![
+                "nvidia-driver-620-open",
+                "nvidia-driver-595-open",
+                "nvidia-driver-595",
+                "nvidia-driver-595-server-open",
+                "nvidia-driver-580-server",
+                "xserver-xorg-video-nouveau",
+            ]
+        );
+    }
+
+    #[test]
+    fn idle_loop_sleeps_without_deadlines() {
+        let now = Instant::now();
+        // Nothing time-based: block in poll(2) until an fd is ready (zero idle wakeups).
+        assert_eq!(loop_poll_ms(now, &[]), -1);
+        assert_eq!(loop_poll_ms(now, &[None, None, None]), -1);
+        // Nearest deadline wins, rounded up so the timer never fires early.
+        let d = loop_poll_ms(
+            now,
+            &[Some(now + Duration::from_millis(400)), None, Some(now + Duration::from_micros(2_500))],
+        );
+        assert_eq!(d, 3);
+        // Overdue deadlines poll without sleeping; far ones are capped at 5 s.
+        assert_eq!(loop_poll_ms(now, &[Some(now - Duration::from_secs(1))]), 0);
+        assert_eq!(loop_poll_ms(now, &[Some(now + Duration::from_secs(3600))]), 5_000);
+    }
+
+    #[test]
+    fn udev_monitor_lines_filtered() {
+        let pci = "UDEV  [1234.5678] add      /devices/pci0000:00/0000:00:14.0/usb1/1-3 (usb)";
+        assert!(is_relevant_udev_line(pci));
+        assert!(is_relevant_udev_line("UDEV [1.0] unbind /devices/x (pci)"));
+        assert!(is_relevant_udev_line("UDEV [1.0] change /devices/card0 (drm)"));
+        assert!(is_relevant_udev_line("UDEV [1.0] change /devices/BAT0 (power_supply)"));
+        // Noisy change events of other subsystems and junk lines do not rescan.
+        assert!(!is_relevant_udev_line("UDEV [1.0] change /devices/input5 (input)"));
+        assert!(!is_relevant_udev_line("monitor will print the received events for:"));
+        assert!(!is_relevant_udev_line(""));
+        assert!(!is_relevant_udev_line("   "));
+        assert!(!is_relevant_udev_line("UDEV [1.0]"));
+        assert!(!is_relevant_udev_line("UDEV [1.0] \u{fffd}\u{fffd} /x (block)"));
+        let huge = format!("UDEV [1.0] add /{} (usb)", "a".repeat(100_000));
+        assert!(is_relevant_udev_line(&huge));
+    }
+
+    #[test]
+    fn wake_pipe_wakes_and_drains() {
+        let w = WakePipe::new().expect("pipe2");
+        let readable = |w: &WakePipe| {
+            let mut pfd = libc::pollfd { fd: w.rx.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: valid single pollfd.
+            unsafe { libc::poll(&mut pfd, 1, 0) == 1 }
+        };
+        assert!(!readable(&w));
+        // A flood never blocks the writer (non-blocking pipe) and one drain empties it.
+        for _ in 0..200_000 {
+            wake(&w.tx);
+        }
+        assert!(readable(&w));
+        w.drain();
+        assert!(!readable(&w));
+    }
+
+    #[test]
+    fn stop_signal_requests_clean_exit() {
+        let w = WakePipe::new().expect("pipe2");
+        {
+            let _guard = StopSignalGuard::install(Some(w.tx.as_raw_fd()));
+            assert!(!STOP_REQUESTED.load(Ordering::SeqCst));
+            // SAFETY: our handler is installed; it only sets a flag, writes the pipe and arms
+            // the grace alarm, which the guard's drop cancels.
+            unsafe {
+                libc::raise(libc::SIGTERM);
+            }
+            assert!(STOP_REQUESTED.load(Ordering::SeqCst));
+            let mut b = [0u8; 4];
+            // SAFETY: rx is an open non-blocking fd.
+            let n = unsafe { libc::read(w.rx.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
+            assert_eq!(n, 1);
+        }
+        assert_eq!(SIG_WAKE_FD.load(Ordering::SeqCst), -1);
+        // SAFETY: querying the current alarm; 0 = the guard cancelled the grace alarm.
+        assert_eq!(unsafe { libc::alarm(0) }, 0);
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn filter_types_layout_and_keypad_chars() {
+        assert_eq!(filter_char(0x61), Some('a'));
+        assert_eq!(filter_char(0x41), Some('A'));
+        // Ukrainian letters (legacy Cyrillic keysyms and Unicode keysyms).
+        assert_eq!(filter_char(0x06c1), Some('а'));
+        assert_eq!(filter_char(0x06a7), Some('ї'));
+        assert_eq!(filter_char(0x0100_0491), Some('ґ'));
+        // Keypad symbols / digits type instead of driving the tree.
+        assert_eq!(filter_char(XK_KP_MULTIPLY), Some('*'));
+        assert_eq!(filter_char(XK_KP_SUBTRACT), Some('-'));
+        assert_eq!(filter_char(XK_KP_ADD), Some('+'));
+        assert_eq!(filter_char(0xffb0), Some('0'));
+        assert_eq!(filter_char(0xffb9), Some('9'));
+        // Navigation / function keys and control code points type nothing.
+        for ks in [XK_DOWN, XK_UP, XK_F5, XK_BACKSPACE, XK_ESCAPE, 0xff95, 0, 0x0100_0007, u32::MAX] {
+            assert_eq!(filter_char(ks), None, "keysym {ks:#x}");
+        }
+    }
+
+    #[test]
+    fn filter_text_is_bounded_and_clean() {
+        assert_eq!(clamp_filter("nvme"), "nvme");
+        assert_eq!(clamp_filter("мережа"), "мережа");
+        assert_eq!(clamp_filter("a\tb\nc\u{7}"), "abc");
+        let long = "ї".repeat(10_000);
+        let c = clamp_filter(&long);
+        assert_eq!(c.chars().count(), FILTER_MAX_CHARS);
+        assert!(c.chars().all(|ch| ch == 'ї'));
+        assert_eq!(clamp_filter(""), "");
+    }
+
+    #[test]
+    fn hid_id_suffix_is_char_safe() {
+        assert_eq!(hw::suffix_n("00000003", 4), "0003");
+        assert_eq!(hw::suffix_n("3", 4), "3");
+        assert_eq!(hw::suffix_n("", 4), "");
+        // Hostile uevent values with multi-byte chars must not split a UTF-8 sequence.
+        assert_eq!(hw::suffix_n("ab\u{fffd}ї\u{1F600}x", 4), "\u{fffd}ї\u{1F600}x");
+        assert_eq!(hw::suffix_n("їїїїї", 4), "їїїї");
     }
 }

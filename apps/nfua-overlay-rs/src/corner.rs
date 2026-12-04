@@ -390,6 +390,8 @@ pub struct CornerHudState {
     pub low1_fps: i32,
     pub low01_fps: i32,
     pub tick: u32,
+    /// Refresh rate the frame history was seeded for; a different rate in `step` re-seeds it.
+    pub base_hz: f32,
 }
 
 impl CornerHudState {
@@ -407,12 +409,19 @@ impl CornerHudState {
             low1_fps: (monitor_hz * 0.90).round() as i32,
             low01_fps: (monitor_hz * 0.84).round() as i32,
             tick: 0,
+            base_hz: monitor_hz,
         };
         st.recalc();
         st
     }
 
     pub fn step(&mut self, monitor_hz: f32) {
+        // A history seeded for another refresh rate (the 160 Hz default before the real screen
+        // was known, or a mode switch) would mix two frame-time levels: wrong AVG / 1 % lows and
+        // a step in the graph. Start over at the new rate instead.
+        if (monitor_hz - self.base_hz).abs() > 0.5 {
+            *self = Self::new(monitor_hz);
+        }
         self.tick = self.tick.wrapping_add(1);
         let base_ft = 1000.0 / monitor_hz.max(60.0);
         let t = self.tick as f32;
@@ -483,6 +492,13 @@ struct HudRow {
     vals: Vec<(String, String)>,
 }
 
+/// Shown instead of a number when a sensor gives no reading (never a made-up value).
+const NO_READING: &str = "\u{2013}";
+
+fn num_or_dash<T: ToString>(v: Option<T>) -> String {
+    v.map_or_else(|| NO_READING.to_string(), |n| n.to_string())
+}
+
 fn build_hud_rows(
     m: &HudModel,
     on: &[&str],
@@ -502,19 +518,15 @@ fn build_hud_rows(
     }
     if has("gpu_load") {
         let mut v = Vec::new();
-        let load = gpu.and_then(|g| g.load).unwrap_or(24);
-        v.push((load.to_string(), "%".into()));
+        v.push((num_or_dash(gpu.and_then(|g| g.load)), "%".into()));
         if has("gpu_temp") {
-            let t = gpu.and_then(|g| g.temp).unwrap_or(52);
-            v.push((t.to_string(), "\u{00b0}C".into()));
+            v.push((num_or_dash(gpu.and_then(|g| g.temp)), "\u{00b0}C".into()));
         }
         if has("gpu_clock") {
-            let c = gpu.and_then(|g| g.clock_mhz).unwrap_or(2745);
-            v.push((c.to_string(), "MHz".into()));
+            v.push((num_or_dash(gpu.and_then(|g| g.clock_mhz)), "MHz".into()));
         }
         if has("gpu_power") {
-            let p = gpu.and_then(|g| g.power).unwrap_or(115);
-            v.push((p.to_string(), "W".into()));
+            v.push((num_or_dash(gpu.and_then(|g| g.power)), "W".into()));
         }
         rows.push(HudRow {
             label: "GPU".into(),
@@ -525,8 +537,7 @@ fn build_hud_rows(
     if has("cpu_load") {
         let mut v = vec![(sys.cpu_load_pct.to_string(), "%".into())];
         if has("cpu_temp") {
-            let t = sys.cpu_temp_c.unwrap_or(56);
-            v.push((t.to_string(), "\u{00b0}C".into()));
+            v.push((num_or_dash(sys.cpu_temp_c), "\u{00b0}C".into()));
         }
         rows.push(HudRow {
             label: "CPU".into(),
@@ -537,12 +548,11 @@ fn build_hud_rows(
     if has("vram") {
         let used_gib = gpu
             .and_then(|g| g.vram_used_mib)
-            .map(|m| m / 1024.0)
-            .unwrap_or(3.8);
+            .map_or_else(|| NO_READING.to_string(), |m| format!("{:.1}", m / 1024.0));
         rows.push(HudRow {
             label: "VRAM".into(),
             kind: "vram",
-            vals: vec![(format!("{used_gib:.1}"), "GiB".into())],
+            vals: vec![(used_gib, "GiB".into())],
         });
     }
     if has("ram") {
@@ -656,6 +666,29 @@ pub fn render_corner_hud(
     hud_st: &CornerHudState,
     scale: f32,
 ) {
+    let area_h = surf.height() as i32;
+    render_corner_hud_area(surf, text, cfg, _pal, gpu, sys, hud_st, scale, area_h);
+}
+
+/// Card height used by the HUD inside a surface that is `area_h` tall: the top `area_h` pixels,
+/// so a host (the Live Preview) can draw its own controls below without covering the graph.
+pub fn hud_card_height(surf_h: i32, area_h: i32) -> i32 {
+    area_h.clamp(1, surf_h.max(1))
+}
+
+/// Same as `render_corner_hud`, but the HUD card only fills the top `area_h` pixels.
+#[allow(clippy::too_many_arguments)]
+pub fn render_corner_hud_area(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    cfg: &OverlaySettings,
+    _pal: &Palette,
+    gpu: Option<&GpuStats>,
+    sys: &SysSampler,
+    hud_st: &CornerHudState,
+    scale: f32,
+    area_h: i32,
+) {
     let m = HudModel::from_settings(cfg);
     let caps = hud::probe_caps();
     let on = hud::shown_items(&m, &caps);
@@ -664,7 +697,7 @@ pub fn render_corner_hud(
     let s = |v: f32| (v * scale).round() as i32;
     let sf = |v: f32| v * scale;
     let w = surf.width() as i32;
-    let h = surf.height() as i32;
+    let h = hud_card_height(surf.height() as i32, area_h);
     let bw = s(1.0).max(1);
 
     // Always render the in-game Performance HUD in C6 Titanium Neon dark armor for max contrast.
@@ -1056,5 +1089,57 @@ impl StatusPillSpec {
             "x11_shaped": shaped,
             "geometry": geom,
         })
+    }
+}
+
+#[cfg(test)]
+mod hud_state_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn test_hud_state_rebases_when_refresh_rate_differs_from_seed() {
+        // The daemon seeds the history at 160 Hz before it knows the screen; a 60 Hz screen
+        // used to mix 6 ms and 17 ms frames (AVG 134 / 1 % 58 / a step in the graph).
+        let mut st = CornerHudState::new(160.0);
+        st.step(60.0);
+        assert_eq!(st.base_hz, 60.0);
+        let min = st.frames_ms.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(min > 15.0, "frame history still holds 160 Hz frames: min {min}");
+        assert!((55..=65).contains(&st.avg_fps), "avg {}", st.avg_fps);
+        assert!(st.low1_fps <= st.avg_fps && st.low1_fps >= 50, "1 % {}", st.low1_fps);
+        // Same rate keeps the running history.
+        let tick = st.tick;
+        st.step(60.2);
+        assert_eq!(st.tick, tick + 1);
+    }
+
+    #[test]
+    fn test_hud_rows_never_invent_sensor_values() {
+        let cfg = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        let m = HudModel::from_settings(&cfg);
+        let on = ["gpu_load", "gpu_temp", "gpu_clock", "gpu_power", "vram", "cpu_load", "cpu_temp"];
+        let mut sys = SysSampler::new();
+        sys.cpu_temp_c = None;
+        let rows = build_hud_rows(&m, &on, None, &sys, &CornerHudState::new(60.0));
+        let gpu = rows.iter().find(|r| r.label == "GPU").expect("gpu row");
+        assert!(gpu.vals.iter().all(|(v, _)| v == NO_READING), "{:?}", gpu.vals);
+        let vram = rows.iter().find(|r| r.label == "VRAM").expect("vram row");
+        assert_eq!(vram.vals[0].0, NO_READING);
+        let cpu = rows.iter().find(|r| r.label == "CPU").expect("cpu row");
+        assert_eq!(cpu.vals[1].0, NO_READING);
+
+        let g = GpuStats {
+            load: Some(37),
+            temp: Some(61),
+            vram_used_mib: Some(2048.0),
+            ..Default::default()
+        };
+        let rows = build_hud_rows(&m, &on, Some(&g), &sys, &CornerHudState::new(60.0));
+        let gpu = rows.iter().find(|r| r.label == "GPU").expect("gpu row");
+        assert_eq!(gpu.vals[0].0, "37");
+        assert_eq!(gpu.vals[1].0, "61");
+        let vram = rows.iter().find(|r| r.label == "VRAM").expect("vram row");
+        assert_eq!(vram.vals[0].0, "2.0");
     }
 }

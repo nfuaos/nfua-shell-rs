@@ -104,6 +104,21 @@ fn gsettings_set(schema: &str, key: &str, val: &str) -> Result<(), String> {
     }
 }
 
+/// A string as a GVariant text literal for `gsettings set`: `'...'` with `\\` and `'`
+/// escaped, so a value can never break out of its quotes.
+fn gv_str(v: &str) -> String {
+    let mut out = String::with_capacity(v.len() + 2);
+    out.push('\'');
+    for c in v.chars() {
+        if c == '\\' || c == '\'' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
 fn strip_gsettings_str(s: &str) -> String {
     let t = s.trim();
     if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
@@ -481,7 +496,7 @@ pub fn write(cfg: &ProxyConfig) -> Result<PathBuf, String> {
 
     // Apply gsettings
     if !use_memory_gsettings() {
-        let _ = gsettings_set("org.gnome.system.proxy", "mode", &format!("'{}'", cfg.mode));
+        let _ = gsettings_set("org.gnome.system.proxy", "mode", &gv_str(&cfg.mode));
         let script_val = if cfg.mode == "auto" {
             cfg.script.trim()
         } else {
@@ -490,11 +505,11 @@ pub fn write(cfg: &ProxyConfig) -> Result<PathBuf, String> {
         let _ = gsettings_set(
             "org.gnome.system.proxy",
             "autoconfig-url",
-            &format!("'{script_val}'"),
+            &gv_str(script_val),
         );
         let ign = ignore_list(cfg)
             .into_iter()
-            .map(|x| format!("'{x}'"))
+            .map(|x| gv_str(&x))
             .collect::<Vec<_>>()
             .join(", ");
         let _ = gsettings_set("org.gnome.system.proxy", "ignore-hosts", &format!("[{ign}]"));
@@ -506,7 +521,7 @@ pub fn write(cfg: &ProxyConfig) -> Result<PathBuf, String> {
         let port = if cfg.mode == "manual" { cfg.port } else { 0 };
         for sub in ["http", "https", "ftp"] {
             let s = format!("org.gnome.system.proxy.{sub}");
-            let _ = gsettings_set(&s, "host", &format!("'{host}'"));
+            let _ = gsettings_set(&s, "host", &gv_str(host));
             let _ = gsettings_set(&s, "port", &port.to_string());
         }
         let _ = gsettings_set(
@@ -585,6 +600,48 @@ pub fn undo(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_gv_str_never_breaks_out_of_quotes() {
+        assert_eq!(gv_str("manual"), "'manual'");
+        assert_eq!(gv_str(""), "''");
+        assert_eq!(gv_str("http://x/a'b"), r"'http://x/a\'b'");
+        assert_eq!(gv_str(r"c:\p"), r"'c:\\p'");
+        // A crafted script URL stays one string literal.
+        let v = gv_str("http://x/'] + ['y");
+        assert!(v.starts_with('\'') && v.ends_with('\''));
+        assert_eq!(v.matches("\\'").count(), 2);
+    }
+
+    #[test]
+    fn test_proxy_check_rejects_malformed_input() {
+        let manual = |host: &str| ProxyConfig {
+            mode: "manual".into(),
+            host: host.into(),
+            port: 8080,
+            ..Default::default()
+        };
+        assert!(!check(&manual("bad host"), Some("8080")).is_empty());
+        assert!(!check(&manual("x'y"), Some("8080")).is_empty());
+        assert!(!check(&manual(&"a".repeat(300)), Some("8080")).is_empty());
+        assert!(!check(&manual("proxy.example"), Some("0")).is_empty());
+        assert!(!check(&manual("proxy.example"), Some("99999")).is_empty());
+        assert!(!check(&manual("proxy.example"), Some("")).is_empty());
+        let bogus = ProxyConfig {
+            mode: "../../etc".into(),
+            ..Default::default()
+        };
+        assert_eq!(check(&bogus, None).len(), 1);
+        let auto = ProxyConfig {
+            mode: "auto".into(),
+            script: "javascript:alert(1)".into(),
+            ..Default::default()
+        };
+        assert!(!check(&auto, None).is_empty());
+        let mut bp = manual("proxy.example");
+        bp.bypass = vec!["ok.example".into(), "x;rm -rf".into()];
+        assert_eq!(check(&bp, Some("8080")).len(), 1);
+    }
 
     #[test]
     fn test_proxy_check_and_env_text() {

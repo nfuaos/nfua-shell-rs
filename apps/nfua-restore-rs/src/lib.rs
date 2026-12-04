@@ -6,6 +6,7 @@ mod data;
 mod dbus_client;
 mod icons;
 mod names;
+mod typing;
 mod ui;
 mod widgets;
 

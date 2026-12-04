@@ -23,19 +23,21 @@ mod x11_util;
 use std::env;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli;
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::shm_surface::{self, detect_scale_strict, PhysicalKeys};
 use nfua_common_rs::text::{TextEngine, TextMode};
 use nfua_common_rs::theme::{self, FontSmoothing, ThemeTarget};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{Mapping, Window};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
@@ -47,9 +49,68 @@ use crate::tray::{StickyTray, TrayAction};
 use crate::x11_util::{ClipboardData, HiDpiCursors, X11Atoms};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Write end of the SIGTERM / SIGINT self-pipe (`-1` until created). The handler writes one byte
+/// so a `poll(2)` that sleeps without a timeout still wakes up and exits; the pipe is never
+/// drained because any signal ends the app.
+static SIG_WAKE_TX: AtomicI32 = AtomicI32::new(-1);
+static SIG_WAKE_RX: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_sig(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+    let fd = SIG_WAKE_TX.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let b = 1u8;
+        // SAFETY: write(2) is async-signal-safe; a full non-blocking pipe just drops the byte.
+        unsafe {
+            libc::write(fd, (&b as *const u8).cast(), 1);
+        }
+    }
+}
+
+/// True once SIGTERM / SIGINT asked the app to quit (popups cancel themselves on it).
+pub(crate) fn stop_requested() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+
+/// Block until the X connection `xfd` has data or a quit signal arrived. Used by the blocking
+/// popup loops, which have no timers of their own, so an open menu costs no idle wakeups.
+///
+/// An event x11rb already buffered (read while waiting for a reply) never makes the socket
+/// readable again, so it is returned straight away instead of sleeping on it. `Err(())` means
+/// the X connection is gone: the caller must stop instead of spinning on a hung-up socket.
+pub(crate) fn wait_x_or_signal(conn: &RustConnection, xfd: i32) -> Result<Option<Event>, ()> {
+    match conn.poll_for_event() {
+        Ok(Some(ev)) => return Ok(Some(ev)),
+        Ok(None) => {}
+        Err(_) => return Err(()),
+    }
+    let mut pfds = [
+        libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: SIG_WAKE_RX.load(Ordering::SeqCst), events: libc::POLLIN, revents: 0 },
+    ];
+    let n = if pfds[1].fd >= 0 { 2 } else { 1 };
+    // SAFETY: `pfds` is a valid array of `n` pollfd structs.
+    unsafe {
+        libc::poll(pfds.as_mut_ptr(), n, -1);
+    }
+    if x_fd_hung_up(pfds[0].revents) {
+        return Err(());
+    }
+    Ok(None)
+}
+
+/// True when `poll(2)` reports the X socket as closed or broken.
+fn x_fd_hung_up(revents: libc::c_short) -> bool {
+    revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
+fn install_signal_wake_pipe() {
+    let mut fds = [-1i32; 2];
+    // SAFETY: `fds` is a valid 2-element array.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0 {
+        SIG_WAKE_RX.store(fds[0], Ordering::SeqCst);
+        SIG_WAKE_TX.store(fds[1], Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +178,7 @@ struct AppState {
     scale: f32,
     atoms: X11Atoms,
     pkeys: PhysicalKeys,
+    tkeys: x11_util::TextKeys,
     text: TextEngine,
     icons: IconLoader,
     cursors: HiDpiCursors,
@@ -145,6 +207,12 @@ impl AppState {
             Some("dark") => false,
             _ => self.settings.effective_light(),
         }
+    }
+
+    /// Re-read the keyboard layout after a keymap change (layout added / removed, `setxkbmap`).
+    fn reload_keymaps(&mut self) {
+        self.pkeys = PhysicalKeys::from_connection(&self.conn);
+        self.tkeys = x11_util::TextKeys::from_connection(&self.conn);
     }
 
     fn refresh_theme_and_fonts(&mut self) -> bool {
@@ -659,6 +727,7 @@ impl AppState {
 
 fn run_gui(opts: LaunchOpts) -> i32 {
     shm_surface::configure_glibc_allocator();
+    install_signal_wake_pipe();
     unsafe {
         libc::signal(
             libc::SIGTERM,
@@ -717,7 +786,9 @@ fn run_gui(opts: LaunchOpts) -> i32 {
             return 1;
         }
     };
+    let xkb_event = nfua_common_rs::xkb::enable_xkb_text_input(&conn);
     let pkeys = PhysicalKeys::from_connection(&conn);
+    let tkeys = x11_util::TextKeys::from_connection(&conn);
     let mut text = match TextEngine::new(None) {
         Some(t) => t,
         None => {
@@ -748,6 +819,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
         scale,
         atoms,
         pkeys,
+        tkeys,
         text,
         icons,
         cursors,
@@ -819,7 +891,13 @@ fn run_gui(opts: LaunchOpts) -> i32 {
     }
 
     let xfd = state.conn.stream().as_raw_fd();
+    let settings_file = store::settings_path();
+    let mut theme_watch =
+        FileWatcher::new(&[theme::theme_file(), theme::fonts_file(), settings_file.clone()]).ok();
 
+    // An event x11rb buffered while rendering (reply requests read the socket) never makes the
+    // fd readable again: it is fetched before sleeping and handled first in the next round.
+    let mut pending_ev: Option<Event> = None;
     while !state.quitting && !STOP.load(Ordering::SeqCst) {
         // 0. Drain System Tray actions (New Note / Notes List / Show All / Quit / ContextMenu)
         let tray_actions = state
@@ -901,11 +979,12 @@ fn run_gui(opts: LaunchOpts) -> i32 {
         }
 
         // 2. Drain all X11 events (coalescing motion events per window for zero-flicker 160 Hz!)
-        let mut dirty_notes: Vec<usize> = Vec::new();
+        // Window ids, not indices: an action can close a note and shift the indices.
+        let mut dirty_notes: Vec<Window> = Vec::new();
         let mut dirty_list = false;
         let mut last_motion: Option<(u32, i32, i32, i32, i32)> = None;
 
-        while let Ok(Some(ev)) = state.conn.poll_for_event() {
+        while let Some(ev) = pending_ev.take().or_else(|| state.conn.poll_for_event().ok().flatten()) {
             if let Event::MotionNotify(mn) = ev {
                 last_motion = Some((
                     mn.event,
@@ -919,7 +998,9 @@ fn run_gui(opts: LaunchOpts) -> i32 {
             // Flush any pending coalesced motion before handling discrete events
             if let Some((mw, mx, my, rx, ry)) = last_motion.take() {
                 if let Some(idx) = state.notes.iter().position(|n| n.win == mw) {
-                    if state.notes[idx].update_hover_and_cursor(
+                    if state.notes[idx].maybe_start_wm_drag(&state.conn, state.root, &state.atoms, rx, ry) {
+                        dirty_notes.push(state.notes[idx].win);
+                    } else if state.notes[idx].update_hover_and_cursor(
                         &state.conn,
                         &mut state.cursors,
                         mx,
@@ -927,7 +1008,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                         rx,
                         ry,
                     ) {
-                        dirty_notes.push(idx);
+                        dirty_notes.push(state.notes[idx].win);
                     }
                 } else if let Some(ref mut lw) = state.list_win {
                     if lw.win == mw && lw.on_motion(&state.conn, &mut state.cursors, mx, my) {
@@ -942,7 +1023,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                 }
                 Event::Expose(ex) => {
                     if let Some(idx) = state.notes.iter().position(|n| n.win == ex.window) {
-                        dirty_notes.push(idx);
+                        dirty_notes.push(state.notes[idx].win);
                     } else if state.list_win.as_ref().is_some_and(|l| l.win == ex.window) {
                         dirty_list = true;
                     }
@@ -957,7 +1038,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                         )
                         .unwrap_or([cn.x as i32, cn.y as i32, cn.width as i32, cn.height as i32]);
                         if state.notes[idx].on_configure(&state.conn, og[0], og[1], og[2], og[3]) {
-                            dirty_notes.push(idx);
+                            dirty_notes.push(state.notes[idx].win);
                         }
                     } else if let Some(ref mut lw) = state.list_win {
                         if lw.win == cn.window {
@@ -979,7 +1060,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                         state.notes[idx].focused = true;
                         state.notes[idx].caret_visible = true;
                         state.notes[idx].last_blink = Instant::now();
-                        dirty_notes.push(idx);
+                        dirty_notes.push(state.notes[idx].win);
                     }
                 }
                 Event::FocusOut(fo) => {
@@ -996,13 +1077,13 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                                 state.refresh_list_if_open();
                             }
                         }
-                        dirty_notes.push(idx);
+                        dirty_notes.push(state.notes[idx].win);
                     }
                 }
                 Event::LeaveNotify(ln) => {
                     if let Some(idx) = state.notes.iter().position(|n| n.win == ln.event) {
                         if state.notes[idx].on_leave() {
-                            dirty_notes.push(idx);
+                            dirty_notes.push(state.notes[idx].win);
                         }
                     } else if let Some(ref mut lw) = state.list_win {
                         if lw.win == ln.event && lw.on_leave() {
@@ -1026,7 +1107,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                 Event::ButtonRelease(br) => {
                     if let Some(idx) = state.notes.iter().position(|n| n.win == br.event) {
                         state.notes[idx].on_button_release();
-                        dirty_notes.push(idx);
+                        dirty_notes.push(state.notes[idx].win);
                     } else if let Some(ref mut lw) = state.list_win {
                         if lw.win == br.event && lw.on_button_release() {
                             dirty_list = true;
@@ -1054,9 +1135,16 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                             bp.state,
                         );
                         if need {
-                            dirty_notes.push(idx);
+                            dirty_notes.push(state.notes[idx].win);
                         }
                         handle_note_action(&mut state, idx, act);
+                        // Popups (menus, colour picker, confirm dialogs) eat this note's Leave
+                        // events: re-read the pointer so no button stays painted as hovered.
+                        if let Some(i) = state.notes.iter().position(|n| n.win == bp.event) {
+                            if state.notes[i].resync_hover(&state.conn, &mut state.cursors) {
+                                dirty_notes.push(state.notes[i].win);
+                            }
+                        }
                     } else if let Some(mut lw) = state.list_win.take() {
                         if lw.win == bp.event {
                             let (need, act) = lw.on_button_press(
@@ -1089,18 +1177,19 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                             &state.conn,
                             &state.atoms,
                             &state.pkeys,
+                            &state.tkeys,
                             &mut state.clip,
                             kp.detail,
                             kp.state,
                         );
                         if need {
-                            dirty_notes.push(idx);
+                            dirty_notes.push(state.notes[idx].win);
                         }
                         handle_note_action(&mut state, idx, act);
                     } else if let Some(mut lw) = state.list_win.take() {
                         if lw.win == kp.event {
                             let (need, act) =
-                                lw.on_key_press(&state.conn, &state.pkeys, kp.detail, kp.state);
+                                lw.on_key_press(&state.pkeys, &state.tkeys, kp.detail, kp.state);
                             state.list_win = Some(lw);
                             if need {
                                 dirty_list = true;
@@ -1111,6 +1200,14 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                         }
                     }
                 }
+                Event::MappingNotify(m) if m.request != Mapping::POINTER => {
+                    state.reload_keymaps();
+                }
+                Event::Unknown(ref raw)
+                    if xkb_event.is_some_and(|code| nfua_common_rs::xkb::is_xkb_keymap_change(raw, code)) =>
+                {
+                    state.reload_keymaps();
+                }
                 _ => {}
             }
         }
@@ -1118,7 +1215,9 @@ fn run_gui(opts: LaunchOpts) -> i32 {
         // Flush trailing coalesced motion event
         if let Some((mw, mx, my, rx, ry)) = last_motion.take() {
             if let Some(idx) = state.notes.iter().position(|n| n.win == mw) {
-                if state.notes[idx].update_hover_and_cursor(
+                if state.notes[idx].maybe_start_wm_drag(&state.conn, state.root, &state.atoms, rx, ry) {
+                    dirty_notes.push(state.notes[idx].win);
+                } else if state.notes[idx].update_hover_and_cursor(
                     &state.conn,
                     &mut state.cursors,
                     mx,
@@ -1126,7 +1225,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                     rx,
                     ry,
                 ) {
-                    dirty_notes.push(idx);
+                    dirty_notes.push(state.notes[idx].win);
                 }
             } else if let Some(ref mut lw) = state.list_win {
                 if lw.win == mw && lw.on_motion(&state.conn, &mut state.cursors, mx, my) {
@@ -1145,7 +1244,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                 state.bypass_gate,
             );
             if need {
-                dirty_notes.push(idx);
+                dirty_notes.push(state.notes[idx].win);
             }
             if saved {
                 any_saved = true;
@@ -1160,8 +1259,19 @@ fn run_gui(opts: LaunchOpts) -> i32 {
             }
         }
 
-        // 4. Periodic live theme/font check (~750 ms)
-        if state.last_theme_check.elapsed() >= Duration::from_millis(750) {
+        // 4. Live theme / font / settings check: inotify-driven (zero idle wakeups); a timed
+        //    re-read only when inotify is unavailable.
+        let theme_due = match theme_watch.as_mut() {
+            Some(w) => {
+                let changed = w.drain_changes();
+                if changed.iter().any(|p| *p == settings_file) {
+                    state.settings = StickySettings::load();
+                }
+                !changed.is_empty()
+            }
+            None => state.last_theme_check.elapsed() >= Duration::from_millis(THEME_POLL_MS),
+        };
+        if theme_due {
             state.last_theme_check = Instant::now();
             if state.refresh_theme_and_fonts() {
                 state.repaint_all();
@@ -1174,8 +1284,8 @@ fn run_gui(opts: LaunchOpts) -> i32 {
         dirty_notes.sort_unstable();
         dirty_notes.dedup();
         let mut flushed = false;
-        for idx in dirty_notes {
-            if let Some(nw) = state.notes.get_mut(idx) {
+        for win in dirty_notes {
+            if let Some(nw) = state.notes.iter_mut().find(|n| n.win == win) {
                 nw.render(&mut state.text, state.light, state.accent, state.settings.font_size);
                 nw.present(&state.conn, state.depth);
                 flushed = true;
@@ -1203,6 +1313,14 @@ fn run_gui(opts: LaunchOpts) -> i32 {
             events: libc::POLLIN,
             revents: 0,
         });
+        let sig_rx = SIG_WAKE_RX.load(Ordering::SeqCst);
+        if sig_rx >= 0 {
+            pfds.push(libc::pollfd {
+                fd: sig_rx,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         if let Some(ref tr) = state.tray {
             pfds.push(libc::pollfd {
                 fd: tr.wake_fd(),
@@ -1224,15 +1342,41 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                 });
             }
         }
-        let has_active_timers = state.notes.iter().any(|n| {
-            n.text_save_at.is_some()
-                || n.place_save_at.is_some()
-                || n.hint_until.is_some()
-                || n.focused
-        }) || state.list_win.as_ref().is_some_and(|l| l.search_focused);
-        let timeout_ms = if has_active_timers { 40 } else { 250 };
+        if let Some(ref w) = theme_watch {
+            pfds.push(libc::pollfd {
+                fd: w.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let theme_poll_at = theme_watch
+            .is_none()
+            .then(|| state.last_theme_check + Duration::from_millis(THEME_POLL_MS));
+        let deadline = state
+            .notes
+            .iter()
+            .filter_map(NoteWindow::next_deadline)
+            .chain(state.list_win.as_ref().and_then(NotesListWindow::next_deadline))
+            .chain(theme_poll_at)
+            .min();
+        match state.conn.poll_for_event() {
+            Ok(Some(ev)) => {
+                pending_ev = Some(ev);
+                continue;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("{APP}: X11 connection lost: {e}");
+                break;
+            }
+        }
+        let timeout_ms = poll_timeout_ms(deadline, Instant::now());
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+        }
+        if x_fd_hung_up(pfds[0].revents) {
+            eprintln!("{APP}: X11 connection closed");
+            break;
         }
     }
 
@@ -1240,6 +1384,33 @@ fn run_gui(opts: LaunchOpts) -> i32 {
     state.cursors.release(&state.conn);
     let _ = state.conn.flush();
     0
+}
+
+/// The reason text of a refused `QUIT` reply (`ERR …`), if the running instance refused it.
+fn quit_refusal(reply: &AskResult) -> Option<&str> {
+    match reply {
+        AskResult::Reply(r) if r.starts_with("ERR") => {
+            Some(r.trim_start_matches("ERR").trim()).filter(|w| !w.is_empty()).or(Some("refused"))
+        }
+        _ => None,
+    }
+}
+
+/// Fallback theme re-read period when inotify is unavailable.
+const THEME_POLL_MS: u64 = 750;
+
+/// `poll(2)` timeout for the next timer deadline: `-1` (sleep until an fd is ready) when nothing
+/// is pending, `0` when a deadline already passed, otherwise the remaining milliseconds rounded
+/// up so the loop never wakes a hair early and spins.
+fn poll_timeout_ms(deadline: Option<Instant>, now: Instant) -> i32 {
+    match deadline {
+        None => -1,
+        Some(d) => {
+            let left = d.saturating_duration_since(now);
+            let ms = left.as_micros().div_ceil(1000);
+            i32::try_from(ms).unwrap_or(i32::MAX)
+        }
+    }
 }
 
 fn handle_note_action(state: &mut AppState, idx: usize, act: NoteAction) {
@@ -1478,8 +1649,18 @@ fn __nfua_orig_main() {
         let pid = ipc::lock_pid(APP);
         let reply = ipc::ask(&sock, "QUIT", Duration::from_secs(3));
         let was_running = matches!(reply, AskResult::Reply(_)) || pid.is_some();
+        // A refused request ("ERR …", e.g. the peer gate) is final: report why at once instead
+        // of waiting 8 s for an exit that will never come.
+        let refusal = quit_refusal(&reply);
+        if let Some(why) = refusal {
+            eprintln!("{APP}: {why}");
+        }
         let mut gone = !matches!(reply, AskResult::Reply(_));
-        let end = Instant::now() + Duration::from_secs(8);
+        let end = if refusal.is_some() {
+            Instant::now()
+        } else {
+            Instant::now() + Duration::from_secs(8)
+        };
         while !gone && Instant::now() < end {
             if ipc::lock_pid(APP).is_none() {
                 gone = true;
@@ -1724,5 +1905,209 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- 2026-12-03 manual QA regressions ---
+
+    #[test]
+    fn qa_selection_copy_keeps_formatting_and_pastes_back_rich() {
+        let mut doc = NoteDoc::new();
+        doc.toggle_format("underline");
+        doc.insert_plain_text("Hello");
+        doc.toggle_format("underline");
+        doc.insert_plain_text(" world\nПривіт");
+        // Select "Hello world\nПри" (flat 0..15).
+        doc.anchor = 0;
+        doc.caret = 15;
+        let html = doc.selected_html().expect("selection gives HTML");
+        assert!(html.contains("underline"), "{html}");
+        assert!(html.contains("Hello") && html.contains("При") && !html.contains("Привіт"));
+        assert_eq!(doc.selected_text(), "Hello world\nПри");
+
+        let mut dst = NoteDoc::new();
+        dst.insert_sanitized_html(&html);
+        assert_eq!(dst.to_plain_text(), "Hello world\nПри");
+        assert!(dst.paras[0].chars[0].fmt.underline, "underline survives the paste");
+        assert!(!dst.paras[0].chars[6].fmt.underline);
+
+        doc.anchor = doc.caret;
+        assert!(doc.selected_html().is_none(), "no selection -> no HTML");
+    }
+
+    #[test]
+    fn qa_selection_html_keeps_bullets() {
+        let mut doc = NoteDoc::from_plain("one\ntwo");
+        doc.anchor = 0;
+        doc.caret = 7;
+        doc.toggle_format("bullets");
+        let html = doc.selected_html().unwrap();
+        assert!(html.contains("<li>"), "{html}");
+    }
+
+    #[test]
+    fn qa_header_press_waits_for_drag_threshold_before_wm_move() {
+        use crate::note_win::{drag_threshold_passed, WM_DRAG_THRESHOLD};
+        let t = WM_DRAG_THRESHOLD * 2; // 200 %
+        // A click / touchpad tap (no travel) never hands the pointer to the WM.
+        assert!(!drag_threshold_passed((100, 100), (100, 100), t));
+        assert!(!drag_threshold_passed((100, 100), (100 + t, 100 - t), t));
+        assert!(drag_threshold_passed((100, 100), (100 + t + 1, 100), t));
+        assert!(drag_threshold_passed((100, 100), (100, 100 - t - 1), t));
+    }
+
+    #[test]
+    fn qa_pointer_inside_window_bounds() {
+        use crate::note_win::pointer_inside;
+        assert!(pointer_inside(true, 0, 0, 600, 560));
+        assert!(pointer_inside(true, 599, 559, 600, 560));
+        assert!(!pointer_inside(true, 600, 10, 600, 560));
+        assert!(!pointer_inside(true, -1, 10, 600, 560));
+        assert!(!pointer_inside(false, 10, 10, 600, 560));
+    }
+
+    #[test]
+    fn qa_confirm_and_about_dialogs_are_fixed_size() {
+        let fixed = crate::x11_util::size_hints_words(10, 20, 864, 360, 864, 360, Some((864, 360)));
+        assert_eq!(fixed[0] & 32, 32, "PMaxSize set");
+        assert_eq!((fixed[5], fixed[6], fixed[7], fixed[8]), (864, 360, 864, 360));
+        let note = crate::x11_util::size_hints_words(10, 20, 600, 560, 320, 240, None);
+        assert_eq!(note[0], 1 | 4 | 16 | 512, "notes stay resizable");
+        assert_eq!((note[7], note[8]), (0, 0));
+    }
+
+    #[test]
+    fn qa_search_box_ctrl_a_selects_and_clears() {
+        use crate::list_win::{search_backspace, search_insert, search_select_all};
+        let mut q = String::from("хліб");
+        let mut sel = false;
+        assert!(search_select_all(&q, &mut sel) && sel);
+        assert!(search_backspace(&mut q, &mut sel));
+        assert!(q.is_empty() && !sel);
+
+        q.push_str("молоко");
+        search_select_all(&q, &mut sel);
+        search_insert(&mut q, &mut sel, 'H');
+        assert_eq!(q, "H");
+        assert!(!sel);
+        search_insert(&mut q, &mut sel, 'i');
+        assert_eq!(q, "Hi");
+        assert!(search_backspace(&mut q, &mut sel));
+        assert_eq!(q, "H", "plain BackSpace still deletes one character");
+
+        let mut empty = String::new();
+        assert!(!search_select_all(&empty, &mut sel) && !sel, "nothing to select");
+        assert!(!search_backspace(&mut empty, &mut sel));
+    }
+
+    // ---- Wave 2 diamond pass ------------------------------------------------------------
+
+    #[test]
+    fn w2_poll_timeout_sleeps_forever_when_idle_and_rounds_up() {
+        let now = Instant::now();
+        assert_eq!(poll_timeout_ms(None, now), -1, "idle: no wakeups at all");
+        assert_eq!(poll_timeout_ms(Some(now), now), 0);
+        assert_eq!(poll_timeout_ms(now.checked_sub(Duration::from_secs(1)), now), 0, "overdue");
+        assert_eq!(poll_timeout_ms(Some(now + Duration::from_micros(10_200)), now), 11);
+        assert_eq!(poll_timeout_ms(Some(now + Duration::from_micros(1)), now), 1, "never spins at 0");
+        assert_eq!(
+            poll_timeout_ms(Some(now + Duration::from_secs(u32::MAX as u64)), now),
+            i32::MAX,
+            "huge deadlines saturate"
+        );
+    }
+
+    #[test]
+    fn w2_text_keys_follow_group_altgr_caps_and_stay_ukrainian() {
+        use nfua_common_rs::xkb::{CoreKeymap, DEFAULT_LEVEL3_MASK};
+        use x11rb::protocol::xproto::KeyButMask;
+        // keycode 10: a A ф Ф | (no group-1 level 3) | AltGr level 3/4 of group 2: ґ Ґ
+        // keycode 11: Return (a control keysym), keycode 12: keysym 0x06d9, a legacy letter outside the Ukrainian alphabet.
+        let map = CoreKeymap::from_parts(
+            10,
+            6,
+            vec![
+                0x0061, 0x0041, 0x06c6, 0x06e6, 0x06ad, 0x06bd, //
+                0xff0d, 0, 0, 0, 0, 0, //
+                0x06d9, 0x06f9, 0, 0, 0, 0,
+            ],
+        );
+        let keys = x11_util::TextKeys::from_parts(map, DEFAULT_LEVEL3_MASK);
+        let g2 = KeyButMask::from(1u16 << 13);
+        assert_eq!(keys.char_for(10, KeyButMask::default()), Some('a'));
+        assert_eq!(keys.char_for(10, KeyButMask::SHIFT), Some('A'));
+        assert_eq!(keys.char_for(10, g2), Some('ф'));
+        assert_eq!(keys.char_for(10, g2 | KeyButMask::LOCK), Some('Ф'), "Caps Lock");
+        assert_eq!(keys.char_for(10, g2 | KeyButMask::MOD5), Some('ґ'), "AltGr");
+        assert_eq!(keys.char_for(10, g2 | KeyButMask::MOD5 | KeyButMask::SHIFT), Some('Ґ'));
+        assert_eq!(keys.char_for(11, KeyButMask::default()), None, "Return is not text");
+        assert_eq!(keys.char_for(12, KeyButMask::default()), None, "only letters of the Ukrainian alphabet");
+        assert_eq!(keys.char_for(9, KeyButMask::default()), None, "below min keycode");
+        assert_eq!(keys.char_for(200, KeyButMask::default()), None, "past the table");
+        let empty = x11_util::TextKeys::default();
+        assert_eq!(empty.char_for(10, KeyButMask::default()), None, "no keymap: no panic");
+    }
+
+    #[test]
+    fn w2_html_entities_reject_control_chars_and_stay_linear() {
+        let doc = NoteDoc::from_html_or_text("<p>a&#0;b&#x7;c&#65;&#x42;&amp;</p>", "");
+        assert_eq!(doc.to_plain_text(), "a&#0;b&#x7;cAB&");
+        // A huge run of bare `&` (no `;` anywhere) must decode quickly and unchanged.
+        let amps = "&".repeat(200_000);
+        let started = Instant::now();
+        let doc = NoteDoc::from_html_or_text(&format!("<p>{amps}</p>"), "");
+        assert_eq!(doc.to_plain_text().len(), amps.len());
+        assert!(started.elapsed() < Duration::from_secs(5), "quadratic entity scan");
+        // Multi-byte text around entities keeps char boundaries intact.
+        let doc = NoteDoc::from_html_or_text("<p>Привіт &lt;ґ&gt; &unknown; &</p>", "");
+        assert_eq!(doc.to_plain_text(), "Привіт <ґ> &unknown; &");
+        // Truncated / malformed markup never panics.
+        for bad in ["<", "<p", "<b><i><u>x", "</p></p></b>", "&#", "&#x;", "&#99999999999;", "<p>&"] {
+            let _ = NoteDoc::from_html_or_text(bad, "fallback");
+        }
+    }
+
+    #[test]
+    fn w2_hung_up_x_socket_stops_the_loops() {
+        assert!(!x_fd_hung_up(0));
+        assert!(!x_fd_hung_up(libc::POLLIN));
+        assert!(x_fd_hung_up(libc::POLLHUP));
+        assert!(x_fd_hung_up(libc::POLLIN | libc::POLLERR));
+        assert!(x_fd_hung_up(libc::POLLNVAL));
+    }
+
+    #[test]
+    fn w2_quit_refusal_reports_reason() {
+        assert_eq!(quit_refusal(&AskResult::Reply("OK".into())), None);
+        assert_eq!(quit_refusal(&AskResult::NoServer), None);
+        assert_eq!(quit_refusal(&AskResult::NoReply), None);
+        assert_eq!(
+            quit_refusal(&AskResult::Reply("ERR refused: agent session".into())),
+            Some("refused: agent session")
+        );
+        assert_eq!(quit_refusal(&AskResult::Reply("ERR".into())), Some("refused"));
+    }
+
+    #[test]
+    fn w2_note_files_are_private_and_leave_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("nfua-sticky-w2-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("0123456789abcdef.json");
+        store::atomic_write_json(&path, &json!({"id": "0123456789abcdef"})).expect("write");
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "note file must be owner-only");
+        let dmode = std::fs::metadata(&dir).expect("dir meta").permissions().mode() & 0o777;
+        assert_eq!(dmode, 0o700);
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["0123456789abcdef.json".to_string()], "no temp leftovers");
+        // A target that cannot be written (a directory in its place) fails cleanly.
+        let blocked = dir.join("blocked.json");
+        std::fs::create_dir_all(&blocked).expect("mkdir");
+        assert!(store::atomic_write_json(&blocked, &json!({})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

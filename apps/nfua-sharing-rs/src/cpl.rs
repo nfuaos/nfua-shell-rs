@@ -26,7 +26,6 @@ use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::{json, Map, Value};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Receiver;
@@ -114,7 +113,21 @@ fn share_access_badge(sh: &Share) -> (&'static str, bool) {
     }
 }
 
+/// The folder a picker printed: raw bytes (non-UTF-8 names survive), only the line ending
+/// stripped (a folder name may really end with a space), and it must be a directory.
+pub(crate) fn picked_dir(stdout: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let first = stdout.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let line = first.strip_suffix(b"\r").unwrap_or(first);
+    if line.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(std::ffi::OsStr::from_bytes(line));
+    (p.is_absolute() && p.is_dir()).then_some(p)
+}
+
 /// Open a native folder picker (`nfua-filedialog --folder` -> `zenity` -> `kdialog`).
+/// Blocks until the picker closes: call it on a worker thread, never on the X11 loop.
 fn pick_folder_to_share() -> Option<PathBuf> {
     let home = shares::home_path();
     let dir_str = home.to_string_lossy().into_owned();
@@ -132,8 +145,7 @@ fn pick_folder_to_share() -> Option<PathBuf> {
         .output()
     {
         if out.status.success() {
-            let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-            if p.is_dir() {
+            if let Some(p) = picked_dir(&out.stdout) {
                 return Some(p);
             }
         }
@@ -157,8 +169,7 @@ fn pick_folder_to_share() -> Option<PathBuf> {
         .output()
     {
         if out.status.success() {
-            let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-            if p.is_dir() {
+            if let Some(p) = picked_dir(&out.stdout) {
                 return Some(p);
             }
         }
@@ -177,8 +188,7 @@ fn pick_folder_to_share() -> Option<PathBuf> {
         .output()
     {
         if out.status.success() {
-            let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-            if p.is_dir() {
+            if let Some(p) = picked_dir(&out.stdout) {
                 return Some(p);
             }
         }
@@ -625,6 +635,8 @@ pub fn run_advanced_settings(
     let mut drag_sb_off = 0i32;
     let mut last_click: Option<(Instant, usize)> = None;
     let mut save_rx: Option<Receiver<SaveOutcome>> = None;
+    // The folder picker runs on a worker thread so this window keeps repainting meanwhile.
+    let mut pick_rx: Option<Receiver<Option<PathBuf>>> = None;
 
     let render = |surf: &mut ShmSurface,
                   ctx: &mut UiCtx,
@@ -1673,6 +1685,29 @@ pub fn run_advanced_settings(
             }
         }
 
+        // Folder picker finished: open Network access for the chosen folder.
+        let picked = match pick_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(res)) => {
+                pick_rx = None;
+                res
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                pick_rx = None;
+                None
+            }
+            _ => None,
+        };
+        if let Some(picked) = picked {
+            if st.gate.is_none() && !st.busy {
+                let mut repaint = || {
+                    let _ = surf.present(conn, win.window, win.gc, win.depth);
+                };
+                dialogs::run_network_access(conn, screen_num, ctx, &picked, Some(&mut repaint));
+                st.reload();
+                dirty = true;
+            }
+        }
+
         // Handle IPC Unix socket requests (STATUS, GET, SET, SETMANY, SHOW, PING, QUIT)
         if let Some(ref mut srv) = line_server {
             let status_snapshot = st.status_map(ctx);
@@ -1724,7 +1759,7 @@ pub fn run_advanced_settings(
         }
 
         // Drain X11 events
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = ctx.poll_event(conn) {
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -1992,19 +2027,12 @@ pub fn run_advanced_settings(
                             && !st.busy
                             && hit.add_share_btn.contains(mx, my)
                         {
-                            if let Some(picked) = pick_folder_to_share() {
-                                let mut repaint = || {
-                                    let _ = surf.present(conn, win.window, win.gc, win.depth);
-                                };
-                                dialogs::run_network_access(
-                                    conn,
-                                    screen_num,
-                                    ctx,
-                                    &picked,
-                                    Some(&mut repaint),
-                                );
-                                st.reload();
-                                dirty = true;
+                            if pick_rx.is_none() {
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(pick_folder_to_share());
+                                });
+                                pick_rx = Some(rx);
                             }
                         } else {
                             for row in &hit.share_rows {
@@ -2159,29 +2187,26 @@ pub fn run_advanced_settings(
             hit = render(&mut surf, ctx, &st, cur_w, cur_h, &mut scroll_y, hover_mx, hover_my);
         }
 
-        // Poll both X11 fd and LineServer fd cleanly
-        let mut pfds = vec![libc::pollfd {
-            fd: conn.stream().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }];
+        // Sleep until X11, the IPC socket, the theme watch or the next deadline wakes us:
+        // no fixed tick while idle.
+        let mut ipc_fds: Vec<std::os::fd::RawFd> = Vec::new();
+        let mut ipc_tick: Option<Instant> = None;
         if let Some(ref srv) = line_server {
-            pfds.push(libc::pollfd {
-                fd: srv.listener_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            for cfd in srv.client_fds() {
-                pfds.push(libc::pollfd {
-                    fd: cfd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
+            ipc_fds.push(srv.listener_fd());
+            let clients = srv.client_fds();
+            if !clients.is_empty() {
+                // A silent client is dropped after 5 s, which needs a tick to notice.
+                ipc_tick = Some(Instant::now() + Duration::from_secs(1));
             }
+            ipc_fds.extend(clients);
         }
-        unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 50);
-        }
+        let wait_ms = dialogs::idle_timeout_ms(
+            Instant::now(),
+            &[st.copy_host_until, st.copy_share_until.map(|(_, t)| t), ipc_tick],
+            save_rx.is_some() || pick_rx.is_some(),
+            ctx.theme_watched(),
+        );
+        dialogs::wait_x11_or_timeout(conn, ctx, true, &ipc_fds, wait_ms);
     }
 
     if let Some(ref st_geom) = store {

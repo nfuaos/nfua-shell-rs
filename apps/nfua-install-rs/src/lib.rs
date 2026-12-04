@@ -23,8 +23,9 @@ mod steam;
 mod ui;
 
 pub use autofix::{
-    cleanup_removed_desktop_shortcuts, configure_discord_skip_host_update,
-    configure_epic_gpu_rendering, has_hardware_gpu,
+    apply_epic_nvidia_override, cleanup_removed_desktop_shortcuts, configure_discord_skip_host_update,
+    configure_epic_gpu_rendering, epic_post_install, has_hardware_gpu, nvidia_driver_loaded,
+    remove_epic_nvidia_override,
 };
 
 use std::collections::HashSet;
@@ -403,6 +404,16 @@ fn run_packages_cli(argv: &[String]) -> i32 {
     match deb::call_helper_method("Run", &payload) {
         Ok(res) => {
             let ok = res.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(true);
+            if ok {
+                // Same Epic post-install step as the window's install button, and its undo.
+                let home = paths::home_dir();
+                if o.install.iter().any(|p| p == autofix::EPIC_PKG) {
+                    let _ = autofix::epic_post_install_live(&home);
+                }
+                if o.remove.iter().any(|p| p == autofix::EPIC_PKG) {
+                    let _ = autofix::remove_epic_nvidia_override(&home);
+                }
+            }
             if o.json {
                 println!("{}", json!({"phase": "done", "ok": ok, "result": res}));
             } else {
@@ -624,7 +635,8 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 fn __nfua_orig_main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    // Lossy: a non-UTF-8 argument (e.g. a file name) must not panic before the window opens.
+    let args: Vec<String> = env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
 
     match classify_cli_args(&args) {
         ParsedCliMode::Version => {
@@ -1399,11 +1411,7 @@ fn __nfua_orig_main() {
         let cat = CatalogStore::load(&inst);
         if let Some(key) = cat.resolve_entry(app_id) {
             if let Some(it) = cat.get(&key) {
-                let cmd = match it.via.as_str() {
-                    "flathub" => format!("flatpak install -y flathub {}", it.flatpak_id.as_deref().unwrap_or(&it.pkg_id)),
-                    "archive" => format!("apt-get install -y {}", it.pkg_id),
-                    _ => format!("nfua-install-fetch {}", it.prog_id.as_deref().unwrap_or(&it.key)),
-                };
+                let cmd = dry_run_plan_command(it);
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -1454,6 +1462,34 @@ fn __nfua_orig_main() {
         keys,
     };
     std::process::exit(ui::run_ui(opts));
+}
+
+/// The `plan_command` of `--dry-run`: what the install button would really do, in words or as a
+/// command that exists (`flatpak`, `apt-get`, `nfua-install --install-ge-proton`).
+pub(crate) fn dry_run_plan_command(it: &catalog::AppItem) -> String {
+    let id = it.prog_id.as_deref().unwrap_or(&it.key);
+    match it.via.as_str() {
+        "flathub" => format!(
+            "flatpak install --user -y flathub {}",
+            it.flatpak_id.as_deref().unwrap_or(&it.pkg_id)
+        ),
+        "geproton" => "nfua-install --install-ge-proton".to_string(),
+        "deb" => {
+            let url = it
+                .deb_route
+                .as_ref()
+                .map(|r| r.url.as_str())
+                .filter(|u| !u.is_empty())
+                .or(it.url.as_deref())
+                .unwrap_or("the maker's official HTTPS download");
+            format!("HTTPS .deb fetch from the maker + apt install {} ({url})", it.pkg_id)
+        }
+        _ if it.key == "pro:davinci-resolve" || it.via == "resolve" => {
+            format!("nfua-install --entry {id} (guided setup from the maker's archive)")
+        }
+        _ if !it.pkg_id.is_empty() => format!("apt-get install -y {}", it.pkg_id),
+        _ => format!("nfua-install --entry {id}"),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2947,6 +2983,25 @@ End-Date: 2026-11-29  14:00:35
         assert_eq!(st.search_text, "obs");
         assert!(st.search_active);
         assert!(st.search_keys.iter().any(|k| k == "obs-studio" || k == "prog:obs"));
+    }
+
+    #[test]
+    fn test_dry_run_epic_games_names_a_real_route_not_a_missing_tool() {
+        let inst = HashMap::new();
+        let cat = CatalogStore::load(&inst);
+        let key = cat.resolve_entry("epic-games").expect("epic-games in the catalog");
+        let it = cat.get(&key).unwrap();
+        let cmd = dry_run_plan_command(it);
+        assert!(!cmd.contains("nfua-install-fetch"), "{cmd}");
+        assert!(cmd.starts_with("HTTPS .deb fetch"), "{cmd}");
+        assert!(cmd.contains("epic-games-launcher") && cmd.contains("https://"), "{cmd}");
+        for id in ["discord", "chrome", "firefox", "steam", "ge-proton", "mpv"] {
+            if let Some(k) = cat.resolve_entry(id) {
+                let c = dry_run_plan_command(cat.get(&k).unwrap());
+                assert!(!c.contains("nfua-install-fetch"), "{id}: {c}");
+                assert!(!c.trim().is_empty(), "{id}");
+            }
+        }
     }
 
     #[test]

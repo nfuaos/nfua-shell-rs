@@ -173,8 +173,14 @@ fn along(i: (i32, i32), j: (i32, i32), new_i: i32, new_j: i32) -> i32 {
         let (new, old) = if off > 0 { (new_j, j.1) } else { (new_i, i.1) };
         (i64::from(off) * i64::from(new) / i64::from(old.max(1))) as i32
     };
-    // At least one shared pixel, or the pointer could not cross.
-    want.clamp(1 - new_i, new_j - 1)
+    // At least one shared pixel, or the pointer could not cross. A zero-sized output (no mode
+    // reported yet) has no pixel to share: keep the edges aligned instead of panicking on an
+    // inverted `clamp` range.
+    let (lo, hi) = (1 - new_i, new_j - 1);
+    if lo > hi {
+        return 0;
+    }
+    want.clamp(lo, hi)
 }
 
 /// Give every monitor the framebuffer part its scale needs and close the arrangement up again: touching
@@ -689,6 +695,17 @@ mod tests {
     use super::*;
     use crate::adv_display::DisplayModeEntry;
     use std::fs;
+
+    #[test]
+    fn along_never_panics_on_zero_sized_outputs() {
+        // `1 - new_i > new_j - 1` used to panic inside `clamp` for a mode-less (0 px) output.
+        assert_eq!(along((0, 0), (0, 1080), 0, 0), 0);
+        assert_eq!(along((100, 0), (0, 1080), 0, 1), 0);
+        assert!((-1079..=-1).contains(&along((500, 1080), (0, 1080), 1080, 0)));
+        // Normal sizes still keep at least one shared pixel.
+        let v = along((5000, 1080), (0, 1080), 1080, 1080);
+        assert!((1 - 1080..=1080 - 1).contains(&v));
+    }
 
     fn mon(output: &str, (w, h): (u32, u32), scale: f64, (x, y): (i32, i32)) -> Monitor {
         Monitor {

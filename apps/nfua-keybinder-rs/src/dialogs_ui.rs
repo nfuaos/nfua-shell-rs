@@ -46,7 +46,9 @@ pub struct EditInit {
     pub start_recording: bool,
 }
 
+/// Waits for X input (`timeout_ms < 0` = until an event arrives), flushing queued requests first.
 fn poll_x11_ms(conn: &RustConnection, timeout_ms: i32) -> bool {
+    let _ = conn.flush();
     let fd = conn.stream().as_raw_fd();
     let mut pfd = libc::pollfd {
         fd,
@@ -1219,7 +1221,12 @@ pub fn show_edit_dialog(
     let mut dirty = false;
 
     'dlg: loop {
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(_) => break 'dlg,
+            };
             match ev {
                 Event::Expose(e) => {
                     if e.window == parent {
@@ -1482,7 +1489,7 @@ pub fn show_edit_dialog(
             let _ = surf.present(conn, win.window, win.gc, depth);
             dirty = false;
         }
-        let _ = poll_x11_ms(conn, 20);
+        let _ = poll_x11_ms(conn, -1);
     }
 
     cursors.release(conn);
@@ -1582,7 +1589,12 @@ pub fn show_plan_dialog(
     let mut accepted = false;
     let mut dirty = false;
     'pl: loop {
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(_) => break 'pl,
+            };
             match ev {
                 Event::Expose(e) => {
                     if e.window == parent {
@@ -1650,7 +1662,7 @@ pub fn show_plan_dialog(
             let _ = surf.present(conn, win.window, win.gc, depth);
             dirty = false;
         }
-        let _ = poll_x11_ms(conn, 25);
+        let _ = poll_x11_ms(conn, -1);
     }
 
     surf.release(conn);
@@ -1719,7 +1731,12 @@ pub fn show_keep_dialog(
     let mut keep = false;
     let mut dirty = false;
     'kp: loop {
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(_) => break 'kp,
+            };
             match ev {
                 Event::Expose(e) => {
                     if e.window == parent {
@@ -1769,7 +1786,8 @@ pub fn show_keep_dialog(
             let _ = surf.present(conn, win.window, win.gc, depth);
             dirty = false;
         }
-        let _ = poll_x11_ms(conn, 50);
+        let to_tick = Duration::from_secs(1).saturating_sub(last_tick.elapsed());
+        let _ = poll_x11_ms(conn, to_tick.as_millis() as i32 + 1);
     }
 
     surf.release(conn);
@@ -1897,7 +1915,12 @@ pub fn show_overlay_dialog(
     let mut action = OverlayDialogAction::Closed;
     let mut dirty = false;
     'ov: loop {
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(_) => break 'ov,
+            };
             match ev {
                 Event::Expose(e) => {
                     if e.window == parent {
@@ -1975,7 +1998,7 @@ pub fn show_overlay_dialog(
             let _ = surf.present(conn, win.window, win.gc, depth);
             dirty = false;
         }
-        let _ = poll_x11_ms(conn, 25);
+        let _ = poll_x11_ms(conn, -1);
     }
 
     surf.release(conn);

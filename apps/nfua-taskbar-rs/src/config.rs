@@ -15,6 +15,7 @@ use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::config;
 use nfua_common_rs::ipc;
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::scrollbar::clamp_len;
 use serde_json::{Map, Value};
 
 use crate::glyphs::Rgb;
@@ -256,6 +257,15 @@ pub fn key_table() -> KeyTable {
     t.insert(
         "tasks.spring_ms",
         KeySpec::int(400, 0, 60000, "XDND drag-over hover delay before raising window (ms)"),
+    );
+    t.insert(
+        "tasks.drag_threshold",
+        KeySpec::int(
+            6,
+            1,
+            200,
+            "Pointer movement before a taskbar button drag begins (logical px)",
+        ),
     );
     t.insert(
         "tasks.wall",
@@ -632,6 +642,7 @@ pub struct TaskbarConfig {
     pub hover_hide_ms: u64,
     pub previews: bool,
     pub spring_ms: u64,
+    pub drag_threshold: i32,
     pub wall_enabled: bool,
     pub wall_grace_ms: u64,
     pub locked: bool,
@@ -787,8 +798,8 @@ impl TaskbarConfig {
         let running_style = get_str("tasks.running_style", "line");
         let running_button_plate = running_style == "button" || running_style == "classic";
 
-        let pinned: Vec<String> = read_nested(raw, "pinned")
-            .or_else(|| read_nested(raw, "tasks.pinned"))
+        let pinned: Vec<String> = read_nested(raw, "tasks.pinned")
+            .or_else(|| read_nested(raw, "pinned"))
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .unwrap_or_else(|| {
@@ -890,6 +901,7 @@ impl TaskbarConfig {
             hover_hide_ms: get_i32("tasks.hover_hide_ms", 110).clamp(40, 2000) as u64,
             previews: get_bool("tasks.previews", true),
             spring_ms: get_i32("tasks.spring_ms", 400).clamp(50, 5000) as u64,
+            drag_threshold: get_i32("tasks.drag_threshold", 6).clamp(1, 200),
             wall_enabled: get_bool("tasks.wall", true),
             wall_grace_ms,
             locked: get_bool("locked", true),
@@ -1289,8 +1301,7 @@ pub fn compute_horizontal_layout_ex(
     if rows == 1 {
         let eff_btn_w = if task_count > 0 && tasks_total_w > avail_tasks_w && avail_tasks_w > 0 {
             let low = p(cfg.task_icon_size + 4);
-            ((avail_tasks_w - ((task_count as i32) - 1) * gap) / (task_count as i32))
-                .clamp(low, btn_w)
+            clamp_len((avail_tasks_w - ((task_count as i32) - 1) * gap) / (task_count as i32), low, btn_w)
         } else {
             btn_w
         };

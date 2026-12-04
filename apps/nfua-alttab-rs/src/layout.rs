@@ -10,6 +10,8 @@ pub const FRAME: i32 = 2;
 pub const ICON: i32 = 16;
 pub const BIG_ICON: i32 = 48;
 pub const CLOSE_SIZE: i32 = 28;
+/// Space between a title's end and the hover close button.
+pub const TITLE_CLOSE_GAP: i32 = 4;
 pub const MIN_THUMB_H: i32 = 48;
 
 // Task View constants (`taskview.py`)
@@ -36,6 +38,8 @@ pub struct TilePalette {
     pub close_idle: (u8, u8, u8),
     pub close_hot: (u8, u8, u8),
     pub close_x: (u8, u8, u8),
+    /// × glyph on the hot (red) close box: white in both themes for contrast.
+    pub close_x_hot: (u8, u8, u8),
 }
 
 /// Exact `panel.py` classic dark Alt+Tab palette.
@@ -53,6 +57,7 @@ pub const ALT_TAB_DARK: TilePalette = TilePalette {
     close_idle: (77, 77, 77),
     close_hot: (0xe8, 0x11, 0x23),
     close_x: (255, 255, 255),
+    close_x_hot: (255, 255, 255),
 };
 
 /// Exact `taskview.py` `LOOKS["dark"]` palette.
@@ -70,6 +75,7 @@ pub const TASKVIEW_DARK: TilePalette = TilePalette {
     close_idle: (0x4d, 0x4d, 0x4d),
     close_hot: (0xe8, 0x11, 0x23),
     close_x: (0xff, 0xff, 0xff),
+    close_x_hot: (0xff, 0xff, 0xff),
 };
 
 /// Exact `taskview.py` `LOOKS["light"]` palette.
@@ -87,6 +93,7 @@ pub const TASKVIEW_LIGHT: TilePalette = TilePalette {
     close_idle: (0xbd, 0xbd, 0xbd),
     close_hot: (0xe8, 0x11, 0x23),
     close_x: (0x00, 0x00, 0x00),
+    close_x_hot: (0xff, 0xff, 0xff),
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +112,18 @@ pub struct TileRect {
 impl TileRect {
     /// Close button box `(x, y, w, h)` in logical pixels at the tile's top-right corner,
     /// matching `panel.py::Panel.close_rect` (`x + w - CLOSE - FRAME, y + FRAME, CLOSE, CLOSE`).
+    /// Right edge (exclusive, logical px) the title text may use. While the close button is
+    /// shown (hovered tile) the title stops `TITLE_CLOSE_GAP` before it, so its `…` stays
+    /// visible instead of running underneath the button.
+    pub fn title_right(&self, close_shown: bool) -> i32 {
+        let right = self.x + self.w - PAD;
+        if close_shown {
+            right.min(self.close_rect().0 - TITLE_CLOSE_GAP)
+        } else {
+            right
+        }
+    }
+
     pub fn close_rect(&self) -> (i32, i32, i32, i32) {
         (
             self.x + self.w - CLOSE_SIZE - FRAME,
@@ -496,6 +515,10 @@ mod tests {
         // Exact close_rect matches panel.py: x + w - 28 - 2, y + 2
         let t0 = &lay.tiles[0];
         assert_eq!(t0.close_rect(), (t0.x + t0.w - 30, t0.y + 2, 28, 28));
+        // QA regression: a hovered card's title must end before its close button.
+        assert_eq!(t0.title_right(false), t0.x + t0.w - PAD);
+        assert_eq!(t0.title_right(true), t0.close_rect().0 - TITLE_CLOSE_GAP);
+        assert!(t0.title_right(true) < t0.close_rect().0);
     }
 
     #[test]

@@ -37,9 +37,13 @@ use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_common_rs::scrollbar::clamp_len;
+use nfua_common_rs::xkb;
+use nfua_common_rs::inotify::FileWatcher;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -94,7 +98,46 @@ pub struct HitMap {
     pub turn_on_btn: Option<Rect>,
     pub print_toggle_on_btn: Option<Rect>,
     pub tiles: Vec<(String, Rect)>, // (tile_id, rect)
+    /// Every laid-out tile (also the ones scrolled out of view): (tile_id, top, bottom) in
+    /// window pixels at scroll 0, so keyboard selection can scroll a hidden tile into view.
+    pub tile_spans: Vec<(String, i32, i32)>,
     pub content_h: i32,
+}
+
+/// Which hoverable element sits under the pointer. Pointer motion repaints the whole
+/// (4K) window only when this changes, not on every motion event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HoverSig {
+    in_body: bool,
+    tile: Option<usize>,
+    cmd: Option<usize>,
+    group: Option<usize>,
+    flags: u8,
+}
+
+impl HitMap {
+    pub fn hover_sig(&self, x: i32, y: i32) -> HoverSig {
+        let hit = |r: Option<Rect>| r.is_some_and(|r| r.contains(x, y));
+        let flags = [
+            self.refresh_btn.contains(x, y),
+            self.search_box.contains(x, y),
+            hit(self.search_clear),
+            hit(self.turn_off_btn),
+            hit(self.turn_on_btn),
+            hit(self.print_toggle_on_btn),
+            hit(self.sb_thumb),
+        ]
+        .iter()
+        .enumerate()
+        .fold(0u8, |acc, (i, &on)| acc | (u8::from(on) << i));
+        HoverSig {
+            in_body: self.body_rect.contains(x, y),
+            tile: self.tiles.iter().position(|(_, r)| r.contains(x, y)),
+            cmd: self.cmd_btns.iter().position(|(_, r, _)| r.contains(x, y)),
+            group: self.group_headers.iter().position(|(_, r)| r.contains(x, y)),
+            flags,
+        }
+    }
 }
 
 impl Default for HitMap {
@@ -112,6 +155,7 @@ impl Default for HitMap {
             turn_on_btn: None,
             print_toggle_on_btn: None,
             tiles: Vec::new(),
+            tile_spans: Vec::new(),
             content_h: 0,
         }
     }
@@ -127,6 +171,8 @@ pub struct AppState {
     pub status_msg: String,
     pub loading: bool,
     pub refresh_queued: bool,
+    /// Background actions whose result has not come back yet (keeps the loop polling).
+    pub actions_inflight: usize,
     pub light: bool,
     pub accent: (u8, u8, u8),
     pub scale: f32,
@@ -159,6 +205,7 @@ impl AppState {
             status_msg: String::new(),
             loading: false,
             refresh_queued: false,
+            actions_inflight: 0,
             light,
             accent,
             scale,
@@ -179,14 +226,29 @@ impl AppState {
         let Some(ref p) = self.page else {
             return Vec::new();
         };
-        let f = self.filter.trim().to_ascii_lowercase();
+        let f = self.filter.trim().to_lowercase();
         p.tiles
             .iter()
             .filter(|t| {
                 f.is_empty()
-                    || t.name.to_ascii_lowercase().contains(&f)
-                    || t.category().to_ascii_lowercase().contains(&f)
-                    || t.manufacturer.to_ascii_lowercase().contains(&f)
+                    || matches_filter(&t.name, &f)
+                    || matches_filter(t.category(), &f)
+                    || matches_filter(&t.manufacturer, &f)
+            })
+            .collect()
+    }
+
+    /// Tile ids in the order the arrow keys walk them: section by section as drawn,
+    /// skipping folded groups (their tiles are not on screen and cannot be revealed).
+    pub fn nav_ids(&self) -> Vec<String> {
+        let vis = self.visible_tiles();
+        SECTIONS
+            .iter()
+            .filter(|(key, _)| !self.folded.contains(*key))
+            .flat_map(|(key, _)| {
+                vis.iter()
+                    .filter(move |t| t.section == *key)
+                    .map(|t| t.id.clone())
             })
             .collect()
     }
@@ -471,6 +533,11 @@ pub fn render_main_window(
                 let row = (idx as i32) / cols;
                 let tx = pad_x + col * cell_w;
                 let ty = cy + row * cell_h;
+                hits.tile_spans.push((
+                    t.id.clone(),
+                    ty + s(5) + st.scroll_y,
+                    ty + cell_h - s(5) + st.scroll_y,
+                ));
                 if ty + cell_h <= body_y || ty >= pane_y {
                     continue;
                 }
@@ -597,10 +664,11 @@ pub fn render_main_window(
         let track = Rect::new(wi - sb_w - s(2), body_y + s(4), sb_w, (body_h - s(8)).max(s(24)));
         let tr_rad = ModernTokens::radius_px(pal.tok.r_pill, track.w, track.h, sc);
         fill_rounded_rect(surf, track.x, track.y, track.w, track.h, tr_rad, pal.sb_track);
-        let thumb_h = ((track.h as f64 * body_h as f64) / total_h as f64)
-            .round()
-            .max(s(32) as f64)
-            .min(track.h as f64) as i32;
+        let thumb_h = clamp_len(
+            ((track.h as f64 * body_h as f64) / total_h.max(1) as f64).round() as i32,
+            s(32),
+            track.h,
+        );
         let travel = (track.h - thumb_h).max(1);
         let thumb_y = track.y + ((st.scroll_y as i64 * travel as i64) / max_scroll as i64) as i32;
         let thumb = Rect::new(track.x + s(3), thumb_y, (track.w - s(6)).max(4), thumb_h);
@@ -1098,27 +1166,123 @@ pub fn render_main_window(
     hits
 }
 
-fn keycode_to_char(conn: &RustConnection, keycode: u8, state: KeyButMask) -> Option<char> {
-    let setup = conn.setup();
-    let min_kc = setup.min_keycode;
-    let count = setup.max_keycode.saturating_sub(min_kc).saturating_add(1);
-    let reply = conn.get_keyboard_mapping(min_kc, count).ok()?.reply().ok()?;
-    let per = reply.keysyms_per_keycode as usize;
-    if per == 0 || keycode < min_kc {
+/// Scroll offset that brings the span `top..bottom` (window pixels at scroll 0) fully into
+/// the body `view_top..view_bottom`, moving as little as possible; `scroll` if it already is.
+fn scroll_to_reveal(scroll: i32, top: i32, bottom: i32, view_top: i32, view_bottom: i32) -> i32 {
+    if top - scroll < view_top {
+        (top - view_top).max(0)
+    } else if bottom - scroll > view_bottom {
+        let want = bottom - view_bottom;
+        // A tile taller than the view keeps its top edge visible.
+        want.min(top - view_top).max(0)
+    } else {
+        scroll
+    }
+}
+
+/// Character typed by `keycode` under a core `KeyPress` state, decoded by the shared
+/// layout-aware decoder (`nfua_common_rs::xkb`: active XKB group, Shift, Caps Lock, AltGr).
+/// Reads the key's own mapping row each time, so a layout change is picked up at once.
+pub(crate) fn keycode_to_char(conn: &RustConnection, keycode: u8, state: KeyButMask) -> Option<char> {
+    if keycode < conn.setup().min_keycode {
         return None;
     }
-    let base = (keycode - min_kc) as usize * per;
-    let shift = state.contains(KeyButMask::SHIFT);
-    let ks = if shift && per > 1 && reply.keysyms.get(base + 1).copied().unwrap_or(0) != 0 {
-        reply.keysyms[base + 1]
-    } else {
-        *reply.keysyms.get(base)?
-    };
-    if (0x20..=0x7e).contains(&ks) {
-        Some(ks as u8 as char)
-    } else {
-        None
+    let reply = conn.get_keyboard_mapping(keycode, 1).ok()?.reply().ok()?;
+    decode_key_char(&reply.keysyms, u16::from(state))
+}
+
+/// Character typed by a key whose core mapping row (group-1 lower/upper, group-2
+/// lower/upper, group-1 level 3/4, ...) is `syms`, with modifier `state`.
+pub(crate) fn decode_key_char(syms: &[u32], state: u16) -> Option<char> {
+    if syms.is_empty() {
+        return None;
     }
+    // One-row keymap: keycode 8 (the lowest legal keycode) owns every column of `syms`.
+    xkb::CoreKeymap::from_parts(8, syms.len(), syms.to_vec()).text_char(8, state)
+}
+
+// ---------------------------------------------------------------------------
+// Clean exit on SIGTERM / SIGINT / SIGHUP with a fully blocking idle loop
+// ---------------------------------------------------------------------------
+
+static SIG_QUIT: AtomicBool = AtomicBool::new(false);
+/// Read / write ends of the signal self-pipe (-1 until created).
+static SIG_PIPE_R: AtomicI32 = AtomicI32::new(-1);
+static SIG_PIPE_W: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_quit_signal(_sig: libc::c_int) {
+    SIG_QUIT.store(true, Ordering::SeqCst);
+    let fd = SIG_PIPE_W.load(Ordering::SeqCst);
+    if fd >= 0 {
+        // SAFETY: write(2) is async-signal-safe; the pipe is non-blocking.
+        unsafe {
+            libc::write(fd, b"q".as_ptr().cast(), 1);
+        }
+    }
+}
+
+/// Install the quit handlers once (self-pipe first, so a signal that lands while the loop
+/// sleeps in `poll(2)` wakes it at once).
+fn install_quit_signals() {
+    if SIG_PIPE_R.load(Ordering::SeqCst) < 0 {
+        let mut fds = [-1; 2];
+        // SAFETY: `fds` is a valid two-element array for pipe2(2).
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0 {
+            SIG_PIPE_R.store(fds[0], Ordering::SeqCst);
+            SIG_PIPE_W.store(fds[1], Ordering::SeqCst);
+        }
+    }
+    // SAFETY: plain handler that only touches atomics and calls write(2).
+    unsafe {
+        let handler = on_quit_signal as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGHUP, handler);
+    }
+}
+
+/// `true` once SIGTERM / SIGINT / SIGHUP asked the app to close.
+pub(crate) fn quit_requested() -> bool {
+    SIG_QUIT.load(Ordering::SeqCst)
+}
+
+/// Read end of the signal pipe, or -1 (`poll(2)` ignores negative descriptors).
+pub(crate) fn quit_fd() -> RawFd {
+    SIG_PIPE_R.load(Ordering::SeqCst)
+}
+
+/// Wait up to `timeout_ms` (-1 = forever) for X input, a quit signal or one of `extra` fds.
+/// Returns `false` when the X connection is gone (hang-up / error), so the caller must stop.
+pub(crate) fn wait_for_input(conn: &RustConnection, extra: &[RawFd], timeout_ms: i32) -> bool {
+    let mut fds: Vec<libc::pollfd> = Vec::with_capacity(2 + extra.len());
+    for fd in [conn.stream().as_raw_fd(), quit_fd()].into_iter().chain(extra.iter().copied()) {
+        fds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+    }
+    // SAFETY: `fds` is a live, correctly sized pollfd array.
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    !(rc > 0 && fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0)
+}
+
+/// `poll(2)` timeout of the main loop: short only while background work is in flight or the
+/// theme files have no inotify watch; otherwise sleep until X / IPC / a signal wakes it.
+fn main_loop_timeout(busy: bool, theme_quiet: bool, since_theme_check: Duration) -> i32 {
+    if busy {
+        BUSY_POLL_MS
+    } else if theme_quiet {
+        -1
+    } else {
+        let left = THEME_POLL.saturating_sub(since_theme_check).as_millis();
+        (left as i32).max(1)
+    }
+}
+
+const BUSY_POLL_MS: i32 = 25;
+const THEME_POLL: Duration = Duration::from_millis(400);
+
+/// Case-insensitive match that also folds Cyrillic (and any other script), unlike the
+/// ASCII-only folding the search box used before.
+fn matches_filter(hay: &str, needle_lower: &str) -> bool {
+    hay.to_lowercase().contains(needle_lower)
 }
 
 fn launch_detached(argv: &[String]) -> Result<(), String> {
@@ -1135,7 +1299,9 @@ fn launch_detached(argv: &[String]) -> Result<(), String> {
             cmd.env_remove(&k);
         }
     }
-    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+    // Reaped by a helper thread: a launched Device Manager / settings page never lingers
+    // as a zombie for the lifetime of this window.
+    paths::spawn_reaped(&mut cmd).map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn save_folded(folded: &HashSet<String>) {
@@ -1177,6 +1343,7 @@ fn visible_accent(light: bool, accent_hex: &str) -> (u8, u8, u8) {
 }
 
 pub fn run_window(opts: RunOptions) -> i32 {
+    install_quit_signals();
     let (conn, screen_num) = match RustConnection::connect(None) {
         Ok(c) => c,
         Err(e) => {
@@ -1186,6 +1353,8 @@ pub fn run_window(opts: RunOptions) -> i32 {
     };
 
     let scale = detect_scale_strict(Some(&conn), screen_num);
+    // XKB-aware client: the active layout group arrives in key-state bits 13-14.
+    let _ = xkb::enable_xkb_text_input(&conn);
     let snap = theme::current_theme();
     let light = opts
         .light_override
@@ -1270,10 +1439,10 @@ pub fn run_window(opts: RunOptions) -> i32 {
     };
 
     // Background worker channels for async page reads & mutations
-    let (read_tx, read_rx) = mpsc::channel::<Page>();
+    let (read_tx, read_rx) = mpsc::channel::<Option<Page>>();
     let (act_tx, act_rx) = mpsc::channel::<Result<String, String>>();
 
-    let trigger_refresh = |st: &mut AppState, tx: &mpsc::Sender<Page>| {
+    let trigger_refresh = |st: &mut AppState, tx: &mpsc::Sender<Option<Page>>| {
         if st.loading {
             st.refresh_queued = true;
             return;
@@ -1282,8 +1451,14 @@ pub fn run_window(opts: RunOptions) -> i32 {
         st.status_msg = "Reading the devices...".to_string();
         let tx_c = tx.clone();
         thread::spawn(move || {
-            let page = Page::read_live();
-            dbus_ops::mark_first_time(&page.found.printers);
+            // A panicking reader must still answer, or the page would stay "Reading..."
+            // forever and the main loop would keep its short busy timeout.
+            let page = std::panic::catch_unwind(|| {
+                let page = Page::read_live();
+                dbus_ops::mark_first_time(&page.found.printers);
+                page
+            })
+            .ok();
             let _ = tx_c.send(page);
         });
     };
@@ -1321,14 +1496,34 @@ pub fn run_window(opts: RunOptions) -> i32 {
     let mut theme_sig: Option<FileSig> = config::signature(&theme::theme_file());
     let mut fonts_sig: Option<FileSig> = config::signature(&theme::fonts_file());
     let mut last_sig_check = Instant::now();
+    // inotify on the theme / font files: no 400 ms polling while idle (polling stays the
+    // fallback when inotify is unavailable).
+    let mut theme_watch = if opts.light_override.is_none() {
+        FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok()
+    } else {
+        None
+    };
     let mut quit = false;
     let mut dirty = false;
 
-    while !quit {
+    while !quit && !quit_requested() {
         // 1. Check background page read completion
-        if let Ok(page) = read_rx.try_recv() {
+        if let Ok(read) = read_rx.try_recv() {
             st.loading = false;
             st.status_msg.clear();
+            let page = match read {
+                Some(page) => page,
+                None => {
+                    st.status_msg = "Reading the devices failed. Press F5 to try again.".to_string();
+                    // Keep showing the last good page (if any).
+                    if st.refresh_queued {
+                        st.refresh_queued = false;
+                        trigger_refresh(&mut st, &read_tx);
+                    }
+                    dirty = true;
+                    continue;
+                }
+            };
             let first_load = st.page.is_none();
             st.page = Some(page);
             if let Some(ref sid) = st.selected_id {
@@ -1351,6 +1546,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
 
         // 2. Check background action completion
         if let Ok(res) = act_rx.try_recv() {
+            st.actions_inflight = st.actions_inflight.saturating_sub(1);
             match res {
                 Ok(msg) => {
                     if !msg.is_empty() {
@@ -1443,7 +1639,11 @@ pub fn run_window(opts: RunOptions) -> i32 {
         }
 
         // 4. Live theme / font-smoothing reload
-        if opts.light_override.is_none() && last_sig_check.elapsed() >= Duration::from_millis(400) {
+        let theme_changed = match theme_watch.as_mut() {
+            Some(wt) => !wt.drain_changes().is_empty(),
+            None => opts.light_override.is_none() && last_sig_check.elapsed() >= THEME_POLL,
+        };
+        if theme_changed {
             last_sig_check = Instant::now();
             let ts = config::signature(&theme::theme_file());
             let fs = config::signature(&theme::fonts_file());
@@ -1461,12 +1661,27 @@ pub fn run_window(opts: RunOptions) -> i32 {
 
         // 5. Process X11 events
         let mut pending_cmd: Option<String> = None;
+        let mut reveal_selected = false;
         let mut latest_motion: Option<(i32, i32)> = None;
 
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(e) => {
+                    eprintln!("{APP}: X11 connection lost: {e}");
+                    quit = true;
+                    break;
+                }
+            };
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                }
+                Event::DestroyNotify(e) if e.window == win.window => {
+                    // Window destroyed from outside: nothing left to show, exit cleanly.
+                    quit = true;
+                    break;
                 }
                 Event::ConfigureNotify(e) if e.window == win.window => {
                     if e.width as u32 != w || e.height as u32 != h {
@@ -1525,6 +1740,10 @@ pub fn run_window(opts: RunOptions) -> i32 {
                     } else if e.detail == 3 && hits.body_rect.contains(px, py) {
                         let rx = e.root_x as i32;
                         let ry = e.root_y as i32;
+                        // The menu's modal loop blocks the motion queue: take the hover
+                        // spot from the click so no stale tile stays lit under the menu.
+                        st.hover_x = px;
+                        st.hover_y = py;
                         if let Some((tid, _)) = hits.tiles.iter().find(|(_, r)| r.contains(px, py))
                         {
                             let tid_c = tid.clone();
@@ -1700,7 +1919,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
                         || pkeys.is_keycode(e.detail, XK_DOWN)
                         || pkeys.is_keycode(e.detail, XK_UP)
                     {
-                        let ids: Vec<String> = st.visible_tiles().iter().map(|t| t.id.clone()).collect();
+                        let ids: Vec<String> = st.nav_ids();
                         if !ids.is_empty() {
                             let cur_i = st
                                 .selected_id
@@ -1712,6 +1931,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
                                 cur_i.map(|i| i.saturating_sub(1)).unwrap_or(0)
                             };
                             st.selected_id = Some(ids[next_i].clone());
+                            reveal_selected = true;
                             dirty = true;
                         }
                     } else if pkeys.is_keycode(e.detail, XK_RETURN) && st.selected_id.is_some() {
@@ -1731,8 +1951,10 @@ pub fn run_window(opts: RunOptions) -> i32 {
 
         // Apply coalesced pointer motion
         if let Some((mx, my)) = latest_motion {
+            let before = hits.hover_sig(st.hover_x, st.hover_y);
             st.hover_x = mx;
             st.hover_y = my;
+            let hover_changed = before != hits.hover_sig(mx, my);
             if let Some(drag_off) = st.sb_drag_offset {
                 if let (Some(track), Some(thumb)) = (hits.sb_track, hits.sb_thumb) {
                     let travel = (track.h - thumb.h).max(1);
@@ -1764,7 +1986,9 @@ pub fn run_window(opts: RunOptions) -> i32 {
                 CursorKind::Arrow
             };
             cursors.set(&conn, win.window, cursor);
-            dirty = true;
+            if hover_changed || st.sb_drag_offset.is_some() {
+                dirty = true;
+            }
         }
 
         // Execute any triggered command
@@ -1790,19 +2014,40 @@ pub fn run_window(opts: RunOptions) -> i32 {
 
         if dirty {
             hits = render_main_window(&mut surf, &mut text, &mut pics, &mut st, w, h);
+            if reveal_selected {
+                // Arrow keys may select a tile below / above the fold: scroll it into view.
+                let span = st.selected_id.as_deref().and_then(|sid| {
+                    hits.tile_spans.iter().find(|(id, _, _)| id == sid)
+                });
+                if let Some((_, top, bottom)) = span {
+                    let body = hits.body_rect;
+                    let want = scroll_to_reveal(st.scroll_y, *top, *bottom, body.y, body.y + body.h);
+                    if want != st.scroll_y {
+                        st.scroll_y = want;
+                        hits = render_main_window(&mut surf, &mut text, &mut pics, &mut st, w, h);
+                    }
+                }
+            }
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
             dirty = false;
         }
 
-        if !quit {
-            let mut pfd = libc::pollfd {
-                fd: conn.stream().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: valid single pollfd.
-            unsafe {
-                libc::poll(&mut pfd, 1, 25);
+        if !quit && !quit_requested() {
+            let mut extra: Vec<RawFd> = Vec::new();
+            if let Some(ref wt) = theme_watch {
+                extra.push(wt.as_raw_fd());
+            }
+            if let Some(ref srv) = ipc_server {
+                extra.push(srv.listener_fd());
+                extra.extend(srv.client_fds());
+            }
+            let busy = st.loading || st.actions_inflight > 0;
+            // A forced `--theme` never reloads, so it needs no theme polling either.
+            let theme_quiet = theme_watch.is_some() || opts.light_override.is_some();
+            let timeout = main_loop_timeout(busy, theme_quiet, last_sig_check.elapsed());
+            if !wait_for_input(&conn, &extra, timeout) {
+                eprintln!("{APP}: X11 connection closed");
+                quit = true;
             }
         }
     }
@@ -1915,9 +2160,9 @@ fn execute_command(
     pics: &mut Pictures,
     st: &mut AppState,
     cmd: &str,
-    read_tx: &mpsc::Sender<Page>,
+    read_tx: &mpsc::Sender<Option<Page>>,
     act_tx: &mpsc::Sender<Result<String, String>>,
-    trigger_refresh: &dyn Fn(&mut AppState, &mpsc::Sender<Page>),
+    trigger_refresh: &dyn Fn(&mut AppState, &mpsc::Sender<Option<Page>>),
 ) {
     let pal = st.palette();
     let cur = st.current_tile().cloned();
@@ -1947,9 +2192,12 @@ fn execute_command(
 
     let spawn_action = |st: &mut AppState, label: &str, pa: PerformAction| {
         st.status_msg = format!("{label}...");
+        st.actions_inflight += 1;
         let tx = act_tx.clone();
         thread::spawn(move || {
-            let _ = tx.send(actions::perform(pa));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| actions::perform(pa)))
+                .unwrap_or_else(|_| Err("The action stopped unexpectedly.".to_string()));
+            let _ = tx.send(res);
         });
     };
 
@@ -2174,7 +2422,7 @@ fn execute_command(
                     if let Some(argv) = actions::media_command(act, &m.uri) {
                         match launch_detached(&argv) {
                             Ok(()) => st.status_msg = format!("Opening {}...", t.name),
-                            Err(e) => st.status_msg = format!("{} could not be started: {e}", argv[0]),
+                            Err(e) => st.status_msg = format!("{} could not be started: {e}", argv.first().map_or("The viewer", String::as_str)),
                         }
                     }
                 }
@@ -2197,5 +2445,118 @@ mod contrast_tests {
                 assert!(theme::contrast_ratio_rgb(a, canvas) >= 3.5, "{acc} light={light}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod manual_qa_regressions {
+    use super::*;
+
+    // Keysyms of the physical "d" key on a `us,ua` keymap: [g1 lower, g1 upper, g2 lower, g2 upper].
+    const D_KEY: [u32; 4] = [0x64, 0x44, 0x06d7, 0x06f7];
+    const GROUP2: u16 = 1 << 13;
+    const SHIFT: u16 = 1;
+    const LOCK: u16 = 2;
+
+    #[test]
+    fn ukrainian_group_types_cyrillic_not_latin() {
+        assert_eq!(decode_key_char(&D_KEY, 0), Some('d'));
+        assert_eq!(decode_key_char(&D_KEY, GROUP2), Some('в'));
+        assert_eq!(decode_key_char(&D_KEY, GROUP2 | SHIFT), Some('В'));
+        assert_eq!(decode_key_char(&D_KEY, GROUP2 | LOCK), Some('В'));
+        assert_eq!(decode_key_char(&D_KEY, GROUP2 | LOCK | SHIFT), Some('в'));
+        assert_eq!(decode_key_char(&D_KEY, SHIFT), Some('D'));
+        // A key without a second-group column falls back to the first group.
+        assert_eq!(decode_key_char(&[0x31, 0x21], GROUP2), Some('1'));
+        // A layout-only (single group) Ukrainian keymap types Cyrillic too.
+        assert_eq!(decode_key_char(&[0x06c9, 0x06e9], 0), Some('и'));
+        // Non-printing keys type nothing.
+        assert_eq!(decode_key_char(&[0xff0d], 0), None);
+    }
+
+    #[test]
+    fn cyrillic_keysyms_cover_ukrainian_letters_only() {
+        // Decoding goes through the shared `nfua_common_rs::xkb` table.
+        for (sym, ch) in [
+            (0x06a4, 'є'), (0x06a6, 'і'), (0x06a7, 'ї'), (0x06ad, 'ґ'),
+            (0x06b4, 'Є'), (0x06b6, 'І'), (0x06b7, 'Ї'), (0x06bd, 'Ґ'),
+            (0x06b0, '№'), (0x06c0, 'ю'), (0x06c1, 'а'), (0x06e0, 'Ю'),
+            (0x06f6, 'Ж'), (0x0100_0491, 'ґ'),
+        ] {
+            assert_eq!(decode_key_char(&[sym], 0), Some(ch), "keysym {sym:#x}");
+        }
+        // Letters outside the Ukrainian alphabet are not typed.
+        for sym in [0x06a3, 0x06d9, 0x06dc, 0x06df, 0x06f9, 0x06fc, 0x06ff, 0x06a0, 0x0700] {
+            assert_eq!(decode_key_char(&[sym], 0), None, "keysym {sym:#x}");
+        }
+    }
+
+    #[test]
+    fn altgr_types_ukrainian_ghe_with_upturn() {
+        // The "u" key on `us,ua`: g1 u/U, g2 г/Г, g1 level 3/4 empty, g2 level 3/4 ґ/Ґ.
+        const U_KEY: [u32; 8] = [0x75, 0x55, 0x06c7, 0x06e7, 0, 0, 0x06ad, 0x06bd];
+        const MOD5: u16 = 1 << 7;
+        assert_eq!(decode_key_char(&U_KEY, GROUP2), Some('г'));
+        assert_eq!(decode_key_char(&U_KEY, GROUP2 | MOD5), Some('ґ'));
+        assert_eq!(decode_key_char(&U_KEY, GROUP2 | MOD5 | SHIFT), Some('Ґ'));
+        assert_eq!(decode_key_char(&U_KEY, 0), Some('u'));
+    }
+
+    #[test]
+    fn malformed_key_rows_never_panic() {
+        assert_eq!(decode_key_char(&[], 0), None);
+        assert_eq!(decode_key_char(&[], u16::MAX), None);
+        assert_eq!(decode_key_char(&[0], GROUP2 | SHIFT | LOCK), None);
+        // Group 4 on a one-group row falls back to group 1.
+        assert_eq!(decode_key_char(&[0x61, 0x41], 3 << 13), Some('a'));
+        // Control code points from Unicode keysyms are not typed.
+        assert_eq!(decode_key_char(&[0x0100_0007], 0), None);
+        assert_eq!(decode_key_char(&[0x0110_ffff + 1], 0), None);
+    }
+
+    #[test]
+    fn hover_repaints_only_when_the_hovered_element_changes() {
+        let mut h = HitMap::default();
+        h.body_rect = Rect::new(0, 100, 800, 400);
+        h.tiles = vec![("a".into(), Rect::new(10, 110, 100, 80)), ("b".into(), Rect::new(120, 110, 100, 80))];
+        h.refresh_btn = Rect::new(700, 10, 40, 40);
+        // Moving inside one tile: same signature, no repaint.
+        assert_eq!(h.hover_sig(20, 120), h.hover_sig(90, 180));
+        // Tile to tile, tile to empty body, body to toolbar button: repaint.
+        assert_ne!(h.hover_sig(20, 120), h.hover_sig(130, 120));
+        assert_ne!(h.hover_sig(20, 120), h.hover_sig(400, 300));
+        assert_ne!(h.hover_sig(400, 300), h.hover_sig(710, 20));
+        // Off-window (-1, -1) after LeaveNotify is a valid, empty signature.
+        assert_eq!(h.hover_sig(-1, -1), HoverSig::default());
+    }
+
+    #[test]
+    fn idle_loop_blocks_and_busy_loop_polls() {
+        let z = Duration::ZERO;
+        assert_eq!(main_loop_timeout(false, true, z), -1);
+        assert_eq!(main_loop_timeout(true, true, z), BUSY_POLL_MS);
+        assert_eq!(main_loop_timeout(true, false, z), BUSY_POLL_MS);
+        // inotify missing: poll the theme files every 400 ms, never with a 0 / negative wait.
+        assert_eq!(main_loop_timeout(false, false, z), 400);
+        assert_eq!(main_loop_timeout(false, false, Duration::from_millis(150)), 250);
+        assert_eq!(main_loop_timeout(false, false, Duration::from_secs(9)), 1);
+    }
+
+    #[test]
+    fn search_folds_cyrillic_case() {
+        assert!(matches_filter("Навушники Звук", &"навушники".to_lowercase()));
+        assert!(matches_filter("ПРИНТЕР У ЗАЛІ", &"Залі".to_lowercase()));
+        assert!(!matches_filter("Клавіатура", "миша"));
+    }
+
+    #[test]
+    fn reveal_scrolls_only_as_far_as_needed() {
+        // Body spans window y 100..500.
+        assert_eq!(scroll_to_reveal(0, 150, 300, 100, 500), 0); // already visible
+        assert_eq!(scroll_to_reveal(0, 450, 650, 100, 500), 150); // below: bottom edge lands at 500
+        assert_eq!(scroll_to_reveal(300, 150, 300, 100, 500), 50); // above: top edge lands at 100
+        assert_eq!(scroll_to_reveal(200, 50, 120, 100, 500), 0); // never negative
+        // Taller than the view: keep the top edge visible.
+        assert_eq!(scroll_to_reveal(0, 600, 1200, 100, 500), 500);
     }
 }

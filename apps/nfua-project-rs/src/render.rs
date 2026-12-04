@@ -1,4 +1,4 @@
-//! 1:1 pixel-perfect renderer for the `Win+P` Display Projection Switcher Flyout.
+//! 1:1 pixel-perfect renderer for the `Super+P` Display Projection Switcher Flyout.
 //!
 //! Matches `nfua-settings/projectflyout.py` + `nfua-settings/look.py` at 100%–200% HiDPI:
 //! - Right-edge 360 logical px full-height pane with 1px left popup border
@@ -442,7 +442,8 @@ pub fn render_flyout(
 
         // 2 logical px keyboard focus border (inset 1 logical px) when selected & enabled
         if is_selected && tiles_enabled {
-            let focus_col = if is_current { (255, 255, 255) } else { pal.text };
+            // On the accent fill use the accent's own ink so a light accent keeps a visible ring.
+            let focus_col = if is_current { pal.sel_text } else { pal.text };
             let inset = s(1.0).max(1);
             let thick = s(2.0).max(2);
             surf.stroke_rect(inset, ty + inset, pw - inset * 2, tile_h - inset * 2, thick, focus_col);
@@ -687,5 +688,54 @@ mod tests {
         assert_eq!(p_l.nav, (242, 242, 242));
         assert_eq!(p_l.popup_border, (198, 198, 198));
         assert_eq!(p_l.sel, (0, 103, 192));
+    }
+
+    fn snap_two() -> TopologySnapshot {
+        let text = "A connected primary 1920x1080+0+0 normal (normal)\n   1920x1080 60.00*+ 120.00\nB connected\n   1280x720 60.00+\n";
+        let outs = crate::topology::parse_xrandr_verbose(text);
+        crate::topology::build_snapshot(outs, &serde_json::Map::new()).0
+    }
+
+    #[test]
+    fn flyout_renders_on_tiny_and_huge_surfaces_in_both_themes() {
+        let mut eng = TextEngine::new(None).expect("text engine");
+        let snap = snap_two();
+        let empty = TopologySnapshot::default();
+        for (w, h) in [(1u32, 1u32), (3, 2000), (720, 4), (720, 2160)] {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                for sn in [&snap, &empty] {
+                    let th = ThemeSnapshot {
+                        apps_mode: mode,
+                        shell_mode: mode,
+                        accent: "#zzzzzz".into(),
+                        font_smoothing: theme::FontSmoothing::Off,
+                    };
+                    let mut surf = ShmSurface::new_offscreen(w, h);
+                    let rs = RenderState {
+                        snap: sn,
+                        selected: 3,
+                        hovered: HoverTarget::Rate(99),
+                        busy: false,
+                        message: "A very long error message that has to wrap over several lines of the narrow panel",
+                        message_is_err: true,
+                        theme: &th,
+                        scale: 2.0,
+                    };
+                    let hits = render_flyout(&mut surf, &mut eng, &rs);
+                    let _ = hits.hit_test(-5, i32::MAX, true, false);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn focus_ring_on_light_accent_uses_dark_ink() {
+        let th = ThemeSnapshot {
+            apps_mode: ThemeMode::Dark,
+            shell_mode: ThemeMode::Dark,
+            accent: "#ffd800".into(),
+            font_smoothing: theme::FontSmoothing::Off,
+        };
+        assert_eq!(Palette::from_theme(&th).sel_text, (0, 0, 0));
     }
 }

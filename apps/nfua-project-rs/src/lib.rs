@@ -1,4 +1,4 @@
-//! `nfua-project-rs`: Drop-in Rust `Win+P` Display Projection Switcher Flyout daemon.
+//! `nfua-project-rs`: Drop-in Rust `Super+P` Display Projection Switcher Flyout daemon.
 //!
 //! 1:1 visual & behavioral parity with `nfua-settings/projectflyout.py` at 100%–200% HiDPI:
 //! - Instant `< 10 ms` show from cached topology + async background refresh
@@ -9,6 +9,7 @@
 //! - Full CLI/IPC contract (`--show`, `--toggle`, `--status`, `--get`, `--set`, `--keys`, `--quit`, `--standalone`)
 
 mod guard_modal;
+mod keymap;
 mod render;
 mod topology;
 
@@ -16,7 +17,7 @@ use std::env;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,6 +47,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::CURRENT_TIME;
 
 use crate::guard_modal::{run_keep_or_revert_modal, GuardDecision};
+use crate::keymap::LayoutKeys;
 use crate::render::{render_flyout, HitRegions, HoverTarget, RenderState, PANEL_W};
 use crate::topology::{
     apply_choice, apply_rate, build_snapshot, choice_title, detect_backend, query_outputs,
@@ -56,12 +58,21 @@ const APP: &str = "nfua-settings-project";
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_ISO_LEFT_TAB: u32 = 0xfe20;
 const XK_LOWER_P: u32 = 0x0070;
-const XK_UPPER_P: u32 = 0x0050;
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Write end of the wake pipe, so a signal that lands between the `STOP` check and `poll(2)`
+/// still wakes the loop at once (self-pipe trick; `write(2)` is async-signal-safe).
+static SIG_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_sig(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+    let fd = SIG_WAKE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let b = [1u8; 1];
+        unsafe {
+            let _ = libc::write(fd, b.as_ptr().cast(), 1);
+        }
+    }
 }
 
 fn install_signals() {
@@ -160,6 +171,7 @@ impl WakePipe {
 
 impl Drop for WakePipe {
     fn drop(&mut self) {
+        let _ = SIG_WAKE_FD.compare_exchange(self.write_fd, -1, Ordering::SeqCst, Ordering::SeqCst);
         unsafe {
             libc::close(self.read_fd);
             libc::close(self.write_fd);
@@ -271,12 +283,34 @@ fn spawn_display_settings(test_mode: bool, dry_run: bool) {
     if test_mode || dry_run {
         return;
     }
-    let _ = Command::new("nfua-settings")
+    let child = Command::new("nfua-settings")
         .args(["--page", "display"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+    // Reap it off-thread: a resident daemon must never collect zombies.
+    if let Ok(mut c) = child {
+        let _ = thread::Builder::new()
+            .name("project-reap".into())
+            .spawn(move || {
+                let _ = c.wait();
+            });
+    }
+}
+
+/// `poll(2)` timeout for the main loop: block forever when idle, wake for the hotplug settle
+/// deadline, poll every 30 ms while a grab is pending and every second while an IPC client
+/// is still sending (so a silent client is dropped by `LineServer`'s idle timeout).
+fn loop_timeout_ms(hotplug_left: Option<Duration>, need_grab_retry: bool, clients_pending: bool) -> libc::c_int {
+    let mut t: Option<u128> = hotplug_left.map(|d| d.as_millis().clamp(1, 500));
+    if need_grab_retry {
+        t = Some(t.map_or(30, |v| v.min(30)));
+    }
+    if clients_pending {
+        t = Some(t.map_or(1000, |v| v.min(1000)));
+    }
+    t.map_or(-1, |v| v as libc::c_int)
 }
 
 struct LaunchOpts {
@@ -365,7 +399,8 @@ fn run_app(opts: LaunchOpts) -> i32 {
     let root = screen.root;
     let depth = screen.root_depth;
     let scale = detect_scale_strict(Some(&conn), screen_num);
-    let pkeys = PhysicalKeys::from_connection(&conn);
+    let mut pkeys = PhysicalKeys::from_connection(&conn);
+    let mut lkeys = LayoutKeys::from_connection(&conn);
 
     // Subscribe to RandR output hotplug events on root (zero-process hotplug monitoring!)
     let _ = randr::select_input(
@@ -420,6 +455,9 @@ fn run_app(opts: LaunchOpts) -> i32 {
     let mut panel_h_cur: i32 = 1;
 
     let wake = WakePipe::new();
+    if let Some(ref w) = wake {
+        SIG_WAKE_FD.store(w.write_fd, Ordering::SeqCst);
+    }
     let (bg_tx, bg_rx): (Sender<BgMsg>, Receiver<BgMsg>) = mpsc::channel();
     let mut refresh_in_flight = false;
     let mut known_outputs: Option<Vec<String>> = None;
@@ -702,7 +740,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
         let mut open_settings_req = false;
         let mut dismiss_req = false;
 
-        // Retry transient AlreadyGrabbed (e.g. double-click launch or Win+P key release)
+        // Retry transient AlreadyGrabbed (e.g. double-click launch or Super+P key release)
         if visible && opts.shot.is_none() {
             if kb_grab.is_none() {
                 kb_grab = KeyboardGrabGuard::acquire(&conn, win, true).ok().flatten();
@@ -730,6 +768,11 @@ fn run_app(opts: LaunchOpts) -> i32 {
         while let Ok(Some(ev)) = conn.poll_for_event() {
             match ev {
                 Event::Expose(_) if visible => need_repaint = true,
+                Event::MappingNotify(_) => {
+                    // Live `setxkbmap` / layout-order change: refresh both key tables.
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    lkeys = LayoutKeys::from_connection(&conn);
+                }
                 Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
                     if opts.resident {
                         // Settle 400 ms on hotplug bursts
@@ -753,7 +796,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
                     } else if ks == XK_DOWN
                         || ks == XK_RIGHT
                         || (ks == XK_TAB && !shift)
-                        || (super_mod && (ks == XK_LOWER_P || ks == XK_UPPER_P))
+                        || (super_mod && lkeys.is_letter(e.detail, XK_LOWER_P))
                     {
                         if !one_display {
                             selected = (selected + 1) % CHOICES.len();
@@ -905,8 +948,14 @@ fn run_app(opts: LaunchOpts) -> i32 {
         // Hotplug settle timer expired -> trigger background refresh
         if let Some(dl) = hotplug_deadline {
             if Instant::now() >= dl {
-                hotplug_deadline = None;
-                spawn_bg_refresh(false, &mut refresh_in_flight);
+                if refresh_in_flight {
+                    // A refresh started before this hotplug is still running: its result may
+                    // predate the change, so query again once it lands.
+                    hotplug_deadline = Some(Instant::now() + Duration::from_millis(200));
+                } else {
+                    hotplug_deadline = None;
+                    spawn_bg_refresh(false, &mut refresh_in_flight);
+                }
             }
         }
 
@@ -1002,12 +1051,15 @@ fn run_app(opts: LaunchOpts) -> i32 {
                             screen_num,
                             scale,
                             &pkeys,
+                            &lkeys,
                             &mut text_engine,
                             &mut cursors,
                             &th,
                             &summary,
                             &revert,
                             secs,
+                            &STOP,
+                            server.as_mut(),
                         );
                         match dec {
                             GuardDecision::Kept => true,
@@ -1084,12 +1136,15 @@ fn run_app(opts: LaunchOpts) -> i32 {
                             screen_num,
                             scale,
                             &pkeys,
+                            &lkeys,
                             &mut text_engine,
                             &mut cursors,
                             &th,
                             &summary,
                             &revert,
                             secs,
+                            &STOP,
+                            server.as_mut(),
                         );
                         match dec {
                             GuardDecision::Kept => true,
@@ -1387,7 +1442,8 @@ fn run_app(opts: LaunchOpts) -> i32 {
         }
 
         // 7. Sleep with 0% CPU until X11 / IPC / inotify / bg-thread / hotplug timer fires
-        let mut pfds = [
+        let client_fds = server.as_ref().map(|s| s.client_fds()).unwrap_or_default();
+        let mut pfds = vec![
             libc::pollfd {
                 fd: xfd,
                 events: libc::POLLIN,
@@ -1409,20 +1465,23 @@ fn run_app(opts: LaunchOpts) -> i32 {
                 revents: 0,
             },
         ];
+        // Clients accepted earlier whose line has not arrived yet: without these fds the
+        // loop would sleep forever and the sender would time out.
+        pfds.extend(client_fds.iter().map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }));
         let need_grab_retry =
             visible && opts.shot.is_none() && (kb_grab.is_none() || ptr_grab.is_none());
-        let timeout_ms: libc::c_int = match (hotplug_deadline, need_grab_retry) {
-            (Some(dl), true) => dl
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .clamp(1, 30) as libc::c_int,
-            (Some(dl), false) => dl
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .clamp(1, 500) as libc::c_int,
-            (None, true) => 30,
-            (None, false) => -1,
-        };
+        let timeout_ms = loop_timeout_ms(
+            hotplug_deadline.map(|dl| dl.saturating_duration_since(Instant::now())),
+            need_grab_retry,
+            !client_fds.is_empty(),
+        );
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
         }
@@ -1444,7 +1503,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
 
 fn print_help() {
     println!(
-        "nfua-project-rs — Win+P Display Projection Switcher Flyout\n\n\
+        "nfua-project-rs — Super+P Display Projection Switcher Flyout\n\n\
          Usage:\n\
          \x20 nfua-project-rs [--show]          Show flyout (or cycle next choice if open)\n\
          \x20 nfua-project-rs --toggle          Toggle flyout visibility\n\
@@ -1565,5 +1624,16 @@ mod tests {
         let eff = kt.effective(&Map::new());
         assert_eq!(eff.get("choice").and_then(|v| v.as_str()), Some("pc"));
         assert_eq!(eff.get("auto_show").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn idle_loop_blocks_forever_and_timers_stay_bounded() {
+        assert_eq!(loop_timeout_ms(None, false, false), -1);
+        assert_eq!(loop_timeout_ms(None, true, false), 30);
+        assert_eq!(loop_timeout_ms(None, false, true), 1000);
+        assert_eq!(loop_timeout_ms(Some(Duration::ZERO), false, false), 1);
+        assert_eq!(loop_timeout_ms(Some(Duration::from_secs(9)), false, false), 500);
+        assert_eq!(loop_timeout_ms(Some(Duration::from_secs(9)), true, true), 30);
+        assert_eq!(loop_timeout_ms(Some(Duration::from_millis(120)), false, true), 120);
     }
 }

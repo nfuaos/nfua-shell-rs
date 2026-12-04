@@ -14,6 +14,7 @@ mod accounts;
 mod autologin;
 mod changes;
 mod hashing;
+mod keymap;
 mod names;
 mod palette;
 mod pictures;

@@ -1964,7 +1964,7 @@ impl CplView {
         let sb_w = px(14, scale);
         let table_r = UiRect::new(x, y, w, table_h);
 
-        let q_low = self.apps_search.trim().to_ascii_lowercase();
+        let q_low = self.apps_search.trim().to_lowercase();
         let rows: Vec<AllowedAppRow> = allowed_apps(state)
             .into_iter()
             .filter(|a| {
@@ -1978,15 +1978,7 @@ impl CplView {
                 if !match_filter {
                     return false;
                 }
-                if !q_low.is_empty() {
-                    let hit_name = a.name.to_ascii_lowercase().contains(&q_low);
-                    let hit_ports = a.ports.to_ascii_lowercase().contains(&q_low);
-                    let hit_desc = a.description.to_ascii_lowercase().contains(&q_low);
-                    if !hit_name && !hit_ports && !hit_desc {
-                        return false;
-                    }
-                }
-                true
+                q_low.is_empty() || app_matches_query(a, &q_low)
             })
             .collect();
 
@@ -2107,13 +2099,7 @@ impl CplView {
             );
             let name_tx = col0_x + pad_cell + ic_sz + px(9, scale);
             let port_badge = if !a.ports.is_empty() {
-                let clean = a.ports.replace('|', ", ");
-                let short = if clean.len() > 22 {
-                    format!("{}\u{2026}", &clean[..21])
-                } else {
-                    clean
-                };
-                Some(short)
+                Some(short_port_badge(&a.ports))
             } else {
                 None
             };
@@ -2851,5 +2837,25 @@ fn capitalize_first(s: &str) -> String {
     match c.next() {
         None => String::new(),
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+    }
+}
+
+/// Allowed apps search: `q_low` is the already lower-cased query. Full Unicode lower-casing,
+/// so a Ukrainian query matches whatever case the user typed.
+pub(crate) fn app_matches_query(a: &AllowedAppRow, q_low: &str) -> bool {
+    a.name.to_lowercase().contains(q_low)
+        || a.ports.to_lowercase().contains(q_low)
+        || a.description.to_lowercase().contains(q_low)
+}
+
+/// Port chip text for the Allowed apps list: `|` separators shown as ", ", cut to 21 characters
+/// plus an ellipsis. Counts characters, not bytes, so a profile with non-ASCII text never panics.
+pub(crate) fn short_port_badge(ports: &str) -> String {
+    let clean = ports.replace('|', ", ");
+    if clean.chars().count() > 22 {
+        let head: String = clean.chars().take(21).collect();
+        format!("{head}\u{2026}")
+    } else {
+        clean
     }
 }

@@ -158,7 +158,9 @@ pub fn check(settings: &Map<String, Value>) -> Result<Map<String, Value>, Invali
                 out.insert(k.clone(), json!(b));
             }
             "keep_count" | "max_percent" | "floor_gb" | "rate_minutes" => {
-                let (lo, hi) = limit_for(k).unwrap();
+                let Some((lo, hi)) = limit_for(k) else {
+                    return Err(Invalid(format!("unknown setting '{k}'")));
+                };
                 let Some(n) = v.as_i64() else {
                     return Err(Invalid(format!(
                         "{k} must be a whole number from {lo} to {hi}"

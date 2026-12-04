@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use nfua_common_rs::paths;
 
 use crate::suggest::{pty_allows_suggestions, LocalSuggester};
-use crate::vt::TerminalGrid;
+use crate::vt::{cells_text, TerminalGrid};
 
 /// Caret-boundary prompt-line selection `[anchor, active)` on `row` (Easy Mode).
 /// Always kept synchronized with `PtyPane::sel_start` / `sel_end` for rendering and copy.
@@ -523,10 +523,7 @@ impl PtyPane {
             } else {
                 row.len()
             };
-            let line: String = row[start.min(row.len())..end]
-                .iter()
-                .map(|c| c.ch)
-                .collect();
+            let line = cells_text(&row[start.min(row.len())..end]);
             out.push_str(line.trim_end());
             if r < er {
                 out.push('\n');
@@ -578,10 +575,45 @@ impl Drop for PtyPane {
             if self.child_pid > 0 {
                 libc::kill(self.child_pid, libc::SIGHUP);
                 let mut st: libc::c_int = 0;
-                libc::waitpid(self.child_pid, &mut st, libc::WNOHANG);
+                // The shell usually needs a moment to exit after SIGHUP: if it is
+                // not gone yet, reap it later instead of leaving a zombie behind.
+                if libc::waitpid(self.child_pid, &mut st, libc::WNOHANG) == 0 {
+                    if let Ok(mut q) = PENDING_REAP.lock() {
+                        q.push((self.child_pid, std::time::Instant::now()));
+                    }
+                }
             }
         }
     }
+}
+
+/// Shells of closed panes that had not exited yet when the pane was dropped
+/// (pid + when the pane was closed).
+static PENDING_REAP: std::sync::Mutex<Vec<(libc::pid_t, std::time::Instant)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A closed pane's shell that ignores SIGHUP this long gets SIGKILL (own child, exact pid),
+/// so a stubborn shell can never keep the event loop waking up to reap it.
+const REAP_KILL_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Reap closed panes' shells that have exited since (call from the event loop; it
+/// retries while the result is non-zero). Returns how many are still pending.
+pub fn reap_closed_shells() -> usize {
+    let Ok(mut q) = PENDING_REAP.lock() else {
+        return 0;
+    };
+    q.retain(|&(pid, closed_at)| {
+        let mut st: libc::c_int = 0;
+        let r = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
+        // 0 = still running; -1 (ECHILD) = already reaped elsewhere.
+        if r == 0 && closed_at.elapsed() >= REAP_KILL_AFTER {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        r == 0
+    });
+    q.len()
 }
 
 fn default_shell() -> String {
@@ -647,5 +679,68 @@ mod tests {
         let mut expected2 = b"\x1b[D".repeat(6);
         expected2.extend_from_slice(&[0x7f; 5]);
         assert_eq!(PtyPane::build_delete_span_bytes(26, 15, 20), expected2);
+    }
+
+    #[test]
+    fn test_closed_pane_shell_is_reaped_not_left_as_zombie() {
+        let args = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            // Ignore SIGHUP for a moment so the shell is still running at drop time.
+            "trap '' HUP; sleep 0.3".to_string(),
+        ];
+        let pane = PtyPane::spawn(1, 40, 10, true, 1000, None, Some(&args)).expect("spawn pane");
+        let pid = pane.child_pid;
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        drop(pane);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            reap_closed_shells();
+            let pending = PENDING_REAP.lock().unwrap().iter().any(|&(p, _)| p == pid);
+            if !pending {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "shell {pid} never reaped");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // No zombie entry is left in the process table.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        assert!(!stat.contains(") Z "), "zombie left behind: {stat}");
+    }
+
+    /// A closed pane's shell that ignores SIGHUP forever is SIGKILLed after
+    /// `REAP_KILL_AFTER`, so it neither lingers nor keeps the loop waking up.
+    #[test]
+    fn test_closed_shell_ignoring_hup_is_killed_and_reaped() {
+        let args = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "trap '' HUP; exec sleep 30".to_string(),
+        ];
+        let pane = PtyPane::spawn(3, 40, 10, true, 1000, None, Some(&args)).expect("spawn pane");
+        let pid = pane.child_pid;
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        drop(pane);
+        let deadline = std::time::Instant::now() + REAP_KILL_AFTER + std::time::Duration::from_secs(5);
+        loop {
+            reap_closed_shells();
+            let pending = PENDING_REAP.lock().unwrap().iter().any(|&(p, _)| p == pid);
+            if !pending {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "stubborn shell {pid} never killed");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "pid {pid} still exists");
+    }
+
+    #[test]
+    fn test_selected_text_skips_wide_spacers() {
+        let args = vec!["/bin/sh".to_string(), "-c".to_string(), "sleep 2".to_string()];
+        let mut pane = PtyPane::spawn(2, 20, 4, true, 1000, None, Some(&args)).expect("spawn pane");
+        pane.grid.feed("a日本b".as_bytes());
+        pane.sel_start = Some((0, 0));
+        pane.sel_end = Some((0, 5));
+        assert_eq!(pane.selected_text(), "a日本b");
     }
 }

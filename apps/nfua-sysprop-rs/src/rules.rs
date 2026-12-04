@@ -299,6 +299,95 @@ pub fn check_system_value<'a>(name: &str, value: &'a str) -> Result<&'a str, Str
     Ok(value)
 }
 
+/// Text shown instead of a value that looks like a secret (list views and `--list --values`).
+pub const HIDDEN_VALUE: &str = "(hidden: looks like a secret)";
+
+/// True when `hay` contains `needle` as a whole `_`-separated word (`DB_PASS`, `SSH_KEYS`).
+fn has_word(hay: &str, needle: &str) -> bool {
+    hay.split('_').any(|w| w == needle)
+}
+
+/// Variable names whose values are credentials (same word list as System Information).
+/// Session paths that only share a word with them (`XAUTHORITY`, `SSH_AUTH_SOCK`,
+/// `XDG_SESSION_ID`) stay visible.
+pub fn is_secret_name(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    if up.is_empty()
+        || matches!(up.as_str(), "XAUTHORITY" | "SSH_AUTH_SOCK" | "XDG_SESSION_ID" | "PWD" | "OLDPWD")
+    {
+        return false;
+    }
+    const SUBS: &[&str] = &[
+        "TOKEN", "SECRET", "PASSW", "COOKIE", "CREDENTIAL", "AUTH", "PRIVATE", "SESSION_ID",
+        "SESSIONID", "API_KEY", "APIKEY", "SIGNATURE", "BEARER", "EMAIL", "PASSPHRASE", "PASSCODE",
+    ];
+    SUBS.iter().any(|s| up.contains(s))
+        || ["KEY", "KEYS", "PASS", "PAT", "PWD"].iter().any(|w| has_word(&up, w))
+}
+
+/// Values that are credentials whatever their name: well-known token prefixes and URLs
+/// carrying a password (`scheme://user:pass@host`).
+pub fn is_secret_value(value: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-",
+        "sk-", "AKIA", "AIza", "hf_", "npm_", "pypi-",
+    ];
+    let v = value.trim().trim_matches(|c| c == '"' || c == '\'');
+    let vb = v.as_bytes();
+    let is_xox = vb.len() >= 13
+        && vb.starts_with(b"xox")
+        && matches!(vb[3], b'a' | b'b' | b'p' | b'r' | b's')
+        && vb[4] == b'-';
+    if is_xox || PREFIXES.iter().any(|p| v.starts_with(p) && v.len() >= p.len() + 8) {
+        return true;
+    }
+    v.split(|c: char| c.is_whitespace() || c == ',' || c == ';').any(|part| {
+        part.find("://").is_some_and(|i| {
+            let rest = &part[i + 3..];
+            let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+            auth.rfind('@').is_some_and(|at| auth[..at].contains(':'))
+        })
+    })
+}
+
+/// Value as a list shows it: secrets are replaced by [`HIDDEN_VALUE`] (Edit still shows it).
+pub fn display_value(name: &str, value: &str) -> String {
+    if !value.is_empty() && (is_secret_name(name) || is_secret_value(value)) {
+        HIDDEN_VALUE.to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// Variables an automation / agent session adds to the environment it starts programs from
+/// (same prefixes as the read-only gate). They are not part of the desktop session and carry
+/// conversation ids and tokens, so the session list leaves them out.
+pub fn is_agent_session_var(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    up == "AI_AGENT"
+        || ["CLAUDE", "ANTHROPIC_", "ANTIGRAVITY_", "AGY_"]
+            .iter()
+            .any(|p| up.starts_with(p))
+}
+
+/// Rows of "Variables of this session": (name, value as shown, where it comes from), sorted
+/// by name, agent-session variables left out and secret-looking values hidden.
+pub fn session_source_rows(
+    session: &HashMap<String, String>,
+    sources: &BTreeMap<String, Vec<String>>,
+) -> Vec<(String, String, String)> {
+    let mut rows: Vec<(String, String, String)> = session
+        .iter()
+        .filter(|(k, _)| !is_agent_session_var(k))
+        .map(|(k, v)| {
+            let from = sources.get(k).map(|v| v.join("; ")).unwrap_or_default();
+            (k.clone(), display_value(k, v), from)
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.to_uppercase().cmp(&b.0.to_uppercase()));
+    rows
+}
+
 pub fn check_hostname(name: &str) -> Result<&str, String> {
     let valid_len = !name.is_empty() && name.len() <= 63;
     let valid_chars = name
@@ -1128,5 +1217,65 @@ menuentry 'UEFI Firmware Settings' $menuentry_id_option 'uefi-firmware' {
         assert!(b.starts_with(b"REGEDIT4\r\n\r\n"));
         assert!(b.windows(2).any(|w| w == b"\r\n"));
         assert!(b.is_ascii());
+    }
+
+    #[test]
+    fn secret_looking_values_are_hidden_in_lists() {
+        for n in ["REPO_TOKEN", "API_TOKEN", "DB_PASSWORD", "MYSQL_PWD", "SMTP_PASS", "AWS_SECRET_ACCESS_KEY",
+            "GIT_AUTHOR_EMAIL", "SSH_KEYS", "ci_pat", "ANTIGRAVITY_CSRF_TOKEN", "OPENAI_API_KEY"] {
+            assert!(is_secret_name(n), "{n}");
+        }
+        // Ordinary names (and session paths that merely share a word) stay visible.
+        for n in ["PATH", "EDITOR", "PWD", "OLDPWD", "XAUTHORITY", "SSH_AUTH_SOCK", "XDG_SESSION_ID",
+            "KEYBOARD_LAYOUT", "PASSAGE", "PATHEXT", "MY_VAR", "XCURSOR_THEME"] {
+            assert!(!is_secret_name(n), "{n}");
+        }
+        assert!(is_secret_value("ghp_abcdefgh12345678"));
+        assert!(is_secret_value("\"sk-0123456789abcdef\""));
+        assert!(is_secret_value("postgres://bob:pw123@db/x"));
+        assert!(is_secret_value("a b https://u:p@host:8080/x"));
+        assert!(!is_secret_value("https://debuginfod.ubuntu.com"));
+        assert!(!is_secret_value("ssh://git@host/repo"));
+        assert!(!is_secret_value("sk-short"));
+        assert!(!is_secret_value("/usr/local/bin:/usr/bin"));
+
+        assert_eq!(display_value("REPO_TOKEN", "x"), HIDDEN_VALUE);
+        assert_eq!(display_value("DB_URL", "mysql://root:hunter2@localhost/db"), HIDDEN_VALUE);
+        assert_eq!(display_value("EDITOR", "nano"), "nano");
+        assert_eq!(display_value("API_TOKEN", ""), "", "an empty value has nothing to hide");
+        assert_eq!(display_value("MY_VAR", "Привіт ґ"), "Привіт ґ");
+    }
+
+    #[test]
+    fn session_list_drops_agent_variables_and_hides_secrets() {
+        let session: HashMap<String, String> = [
+            ("DISPLAY", ":0"),
+            ("CLAUDECODE", "1"),
+            ("CLAUDE_SESSION", "x"),
+            ("ANTHROPIC_API_KEY", "sk-ant-0123456789"),
+            ("ANTIGRAVITY_CONVERSATION_ID", "8317c6bb-5b38-4782-95a8-619c316b3f50"),
+            ("AGY_REQUIRE_AUTH", "1"),
+            ("AI_AGENT", "agent"),
+            ("SECRET_SESSION_PASSWORD", "hunter2"),
+            ("DB_URL", "postgres://bob:pw@db/x"),
+            ("editor", "vi"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let mut sources = BTreeMap::new();
+        sources.insert("DISPLAY".to_string(), vec!["LightDM".to_string(), "at sign-in".to_string()]);
+        let rows = session_source_rows(&session, &sources);
+        let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(names, ["DB_URL", "DISPLAY", "editor", "SECRET_SESSION_PASSWORD"]);
+        assert_eq!(rows[0].1, HIDDEN_VALUE);
+        assert_eq!(rows[1], ("DISPLAY".into(), ":0".into(), "LightDM; at sign-in".into()));
+        assert_eq!(rows[2].1, "vi");
+        assert_eq!(rows[3].1, HIDDEN_VALUE);
+        assert!(rows.iter().all(|r| !r.1.contains("hunter2") && !r.1.contains("pw@")));
+        for n in ["CLAUDECODE", "claude_x", "ANTHROPIC_BASE_URL", "ANTIGRAVITY_AGENT", "AGY_X", "AI_AGENT"] {
+            assert!(is_agent_session_var(n), "{n}");
+        }
+        assert!(!is_agent_session_var("AGENT_SOCK") && !is_agent_session_var("DISPLAY"));
     }
 }

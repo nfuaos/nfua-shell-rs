@@ -29,6 +29,7 @@ use nfua_common_rs::shm_surface::{
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode};
 use nfua_common_rs::window_geom;
+use nfua_common_rs::xkb::{self, CoreKeymap};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -51,7 +52,7 @@ const DEFAULT_FEED_RGB: Rgb = (0x3a, 0x96, 0xdd);
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RRULE_STEPS: usize = 40_000;
 const REFRESH_MIN_INTERVAL_SECS: u64 = 600;
-const GOOGLE_SETTINGS_URL: &str = "https://calendar.google.com/calendar/u/0/r/settings";
+const WEB_CALENDAR_SETTINGS_URL: &str = "https://calendar.google.com/calendar/u/0/r/settings";
 
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_KP_ENTER: u32 = 0xff8d;
@@ -84,8 +85,12 @@ pub fn clean_url(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if url.len() >= 9 && url[..9].eq_ignore_ascii_case("webcal://") {
-        url = format!("https://{}", &url[9..]);
+    if let Some(rest) = url
+        .get(..9)
+        .filter(|p| p.eq_ignore_ascii_case("webcal://"))
+        .and_then(|_| url.get(9..))
+    {
+        url = format!("https://{rest}");
     } else if url.starts_with('/') {
         url = format!("file://{url}");
     }
@@ -1629,26 +1634,52 @@ impl CalendarStore {
     }
 }
 
+/// One-line curl config (`-K -`) carrying `url`, quoted per curl's config syntax.
+fn curl_config_for_url(url: &str) -> String {
+    let mut q = String::with_capacity(url.len() + 10);
+    for ch in url.chars() {
+        match ch {
+            '\\' => q.push_str("\\\\"),
+            '"' => q.push_str("\\\""),
+            '\n' | '\r' | '\t' => {}
+            c => q.push(c),
+        }
+    }
+    format!("url = \"{q}\"\n")
+}
+
 fn fetch_one_ics(url: &str) -> Result<Vec<u8>, String> {
     if let Some(local_path) = url.strip_prefix("file://") {
         return read_capped(Path::new(local_path)).map_err(|_| "Cannot read local calendar".into());
     }
-    let out = Command::new("curl")
+    // The secret iCal address is a bearer token: hand it to curl through a config on stdin,
+    // never in argv (any local user can read `/proc/<pid>/cmdline`).
+    let mut child = Command::new("curl")
         .args([
             "-fsSL",
             "--max-time",
             "15",
             "--max-filesize",
             "33554432",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
             "-A",
             "nfua-taskbar-calendar",
-            "--",
-            url,
+            "-K",
+            "-",
         ])
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
+        .map_err(|_| "curl unavailable".to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(curl_config_for_url(url).as_bytes());
+    }
+    let out = child
+        .wait_with_output()
         .map_err(|_| "curl unavailable".to_string())?;
     if !out.status.success() {
         return Err("Can't reach calendar server".to_string());
@@ -1728,7 +1759,7 @@ struct DlgHits {
     add_btn: [i32; 4],
     row_colors: Vec<[i32; 4]>,
     row_removes: Vec<[i32; 4]>,
-    gcal_btn: [i32; 4],
+    web_btn: [i32; 4],
     sync_btn: [i32; 4],
     cancel_btn: [i32; 4],
     save_btn: [i32; 4],
@@ -1750,8 +1781,15 @@ fn draw_dot_circle(surf: &mut ShmSurface, cx: i32, cy: i32, radius: i32, rgb: Rg
     }
 }
 
-/// Open the crisp native X11 "Calendars" modal dialog where the user can paste a Google Calendar
-/// Secret iCal URL, set a name & color, open Google Calendar settings in browser, remove feeds,
+/// Printable character typed into the Calendars dialog's Name field: layout-aware through
+/// `nfua_common_rs::xkb` (active XKB `group`, AltGr, Caps Lock), so Ukrainian names work.
+fn name_field_char(km: &CoreKeymap, level3: u16, keycode: u8, state: u16, group: usize) -> Option<char> {
+    let st = (state & !0x6000) | (((group & 0x3) as u16) << 13);
+    xkb::keysym_to_char(km.lookup_with_level3(keycode, st, level3))
+}
+
+/// Open the crisp native X11 "Calendars" modal dialog where the user can paste an online calendar's
+/// secret iCal URL, set a name & color, open the web calendar settings in a browser, remove feeds,
 /// or click Sync now.
 #[allow(clippy::too_many_arguments)]
 pub fn show_calendars_dialog(
@@ -1829,6 +1867,11 @@ pub fn show_calendars_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, cw, ch);
     let pkeys = PhysicalKeys::from_connection(conn);
+    // Layout-aware decoding for the free-text Name field (Ukrainian, AltGr, Caps Lock); the URL
+    // field stays on the Latin group-0 keysyms.
+    let keymap = CoreKeymap::from_connection(conn);
+    let level3 = xkb::level3_mask(conn, &keymap);
+    let xkb_state = crate::sysinfo::XkbHandle::open();
     let clipboard = ClipboardManager::new(conn).ok();
     let pal = dlg_palette(mode, accent);
 
@@ -1982,9 +2025,9 @@ pub fn show_calendars_dialog(
                             );
                             sel_all = false;
                             dirty = true;
-                        } else if rect_hit(hits.gcal_btn, mx, my) {
+                        } else if rect_hit(hits.web_btn, mx, my) {
                             let mut cmd = Command::new("xdg-open");
-                            cmd.arg(GOOGLE_SETTINGS_URL)
+                            cmd.arg(WEB_CALENDAR_SETTINGS_URL)
                                 .stdin(Stdio::null())
                                 .stdout(Stdio::null())
                                 .stderr(Stdio::null());
@@ -2113,23 +2156,30 @@ pub fn show_calendars_dialog(
                         sel_all = false;
                         dirty = true;
                     } else if !ctrl {
-                        let sym = pkeys.shifted_keysym(kp.detail, shift);
-                        if (0x20..=0x7e).contains(&sym) {
-                            if let Some(ch) = char::from_u32(sym) {
-                                let (buf, limit) = if focus_field == 0 {
-                                    (&mut name_buf, 64)
-                                } else {
-                                    (&mut url_buf, 1990)
-                                };
-                                if sel_all {
-                                    buf.clear();
-                                    sel_all = false;
-                                }
-                                if buf.len() < limit {
-                                    buf.push(ch);
-                                }
-                                dirty = true;
+                        let typed = if focus_field == 0 && !keymap.is_empty() {
+                            let group = xkb_state
+                                .as_ref()
+                                .map(|x| x.active_group())
+                                .unwrap_or_else(|| xkb::active_group(kp.state.bits()));
+                            name_field_char(&keymap, level3, kp.detail, kp.state.bits(), group)
+                        } else {
+                            let sym = pkeys.shifted_keysym(kp.detail, shift);
+                            (0x20..=0x7e).contains(&sym).then(|| char::from_u32(sym)).flatten()
+                        };
+                        if let Some(ch) = typed {
+                            let (buf, limit) = if focus_field == 0 {
+                                (&mut name_buf, 64)
+                            } else {
+                                (&mut url_buf, 1990)
+                            };
+                            if sel_all {
+                                buf.clear();
+                                sel_all = false;
                             }
+                            if buf.chars().count() < limit {
+                                buf.push(ch);
+                            }
+                            dirty = true;
                         }
                     }
                 }
@@ -2249,7 +2299,7 @@ fn compute_dlg_hover(hits: &DlgHits, mx: i32, my: i32) -> u16 {
         1
     } else if rect_hit(hits.add_btn, mx, my) {
         2
-    } else if rect_hit(hits.gcal_btn, mx, my) {
+    } else if rect_hit(hits.web_btn, mx, my) {
         3
     } else if rect_hit(hits.sync_btn, mx, my) {
         4
@@ -2301,7 +2351,7 @@ fn render_calendars_dialog(
         p(14.0),
         p(24.0),
         w - pad,
-        "Google Calendar / iCal Feeds",
+        "Online Calendar / iCal Feeds",
         14.0,
         scale,
         FontRole::UiBold,
@@ -2314,7 +2364,7 @@ fn render_calendars_dialog(
         p(42.0),
         p(16.0),
         w - pad,
-        "In Google Calendar settings, pick a calendar -> Integrate calendar ->",
+        "In your calendar's web settings, find its private iCal address:",
         10.5,
         scale,
         FontRole::UiRegular,
@@ -2327,7 +2377,7 @@ fn render_calendars_dialog(
         p(58.0),
         p(16.0),
         w - pad,
-        "copy \"Secret address in iCal format\" and paste below. Stored privately (0600).",
+        "copy the \"Secret address in iCal format\" and paste below. Stored privately (0600).",
         10.5,
         scale,
         FontRole::UiRegular,
@@ -2423,7 +2473,7 @@ fn render_calendars_dialog(
         engine,
         hits.url_box,
         &url_display,
-        "https://calendar.google.com/calendar/ical/.../basic.ics",
+        "https://example.com/calendar/ical/.../basic.ics",
         focus_field == 1,
         sel_all && focus_field == 1,
         scale,
@@ -2575,20 +2625,20 @@ fn render_calendars_dialog(
     surf.fill_rect(0, foot_y, w, bdr, pal.border);
     let by = foot_y + p(11.0);
     let bh = p(30.0);
-    let gcal_w = p(182.0);
+    let web_w = p(182.0);
     let sync_w = p(88.0);
     let cancel_w = p(74.0);
     let save_w = p(74.0);
-    hits.gcal_btn = [pad, by, gcal_w, bh];
-    hits.sync_btn = [pad + gcal_w + p(8.0), by, sync_w, bh];
+    hits.web_btn = [pad, by, web_w, bh];
+    hits.sync_btn = [pad + web_w + p(8.0), by, sync_w, bh];
     hits.save_btn = [w - pad - save_w, by, save_w, bh];
     hits.cancel_btn = [hits.save_btn[0] - cancel_w - p(8.0), by, cancel_w, bh];
 
     draw_dlg_button(
         surf,
         engine,
-        hits.gcal_btn,
-        "Google Calendar settings",
+        hits.web_btn,
+        "Web calendar settings",
         false,
         hover_id == 3,
         scale,
@@ -2764,6 +2814,73 @@ fn draw_dlg_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_curl_config_quotes_the_url() {
+        assert_eq!(
+            curl_config_for_url("https://h.example/a?b=1&c=\"x\"\\y"),
+            "url = \"https://h.example/a?b=1&c=\\\"x\\\"\\\\y\"\n"
+        );
+        assert_eq!(curl_config_for_url("http://a\nurl = \"b\""), "url = \"http://aurl = \\\"b\\\"\"\n");
+    }
+
+    #[test]
+    fn test_fetch_keeps_the_secret_url_out_of_argv_and_still_downloads() {
+        use std::net::TcpListener;
+        if Command::new("curl").arg("--version").stdout(Stdio::null()).status().is_err() {
+            return; // curl not installed: nothing to check
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = [0u8; 2048];
+            let n = sock.read(&mut req).unwrap_or(0);
+            let body = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+            let _ = write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            String::from_utf8_lossy(&req[..n]).into_owned()
+        });
+        let url = format!("http://127.0.0.1:{port}/private/s3cr3t-token/basic.ics");
+        let got = fetch_one_ics(&url).expect("loopback fetch");
+        assert!(String::from_utf8_lossy(&got).starts_with("BEGIN:VCALENDAR"));
+        let req = server.join().unwrap();
+        assert!(req.starts_with("GET /private/s3cr3t-token/basic.ics "), "{req}");
+    }
+
+    #[test]
+    fn test_clean_url_never_panics_on_multibyte_prefix() {
+        // Byte 9 falls inside a multibyte char: used to panic on `url[..9]`.
+        assert_eq!(clean_url("webcal:/\u{e9}x.example/a.ics"), None);
+        assert_eq!(clean_url("\u{0436}\u{0436}\u{0436}\u{0436}\u{0436}"), None);
+        assert_eq!(
+            clean_url("WEBCAL://cal.example.org/basic.ics").as_deref(),
+            Some("https://cal.example.org/basic.ics")
+        );
+        for raw in ["", "webcal://", "webcal:/", "\u{1f600}\u{1f600}\u{1f600}", "://", ":"] {
+            let _ = clean_url(raw);
+        }
+    }
+
+    #[test]
+    fn test_name_field_types_ukrainian_with_the_shared_xkb_decoder() {
+        // keycode 41 ('f'), us,ua: G1L1 G1L2 G2L1 G2L2 = f F U+0430 U+0410 (legacy Cyrillic keysyms).
+        let km = CoreKeymap::from_parts(41, 4, vec![0x66, 0x46, 0x06c1, 0x06e1]);
+        let l3 = xkb::DEFAULT_LEVEL3_MASK;
+        assert_eq!(name_field_char(&km, l3, 41, 0, 0), Some('f'));
+        assert_eq!(name_field_char(&km, l3, 41, 1, 0), Some('F'));
+        assert_eq!(name_field_char(&km, l3, 41, 0, 1), Some('\u{0430}'));
+        assert_eq!(name_field_char(&km, l3, 41, 1, 1), Some('\u{0410}'));
+        // Stale group bits in the event state are replaced by the live group.
+        assert_eq!(name_field_char(&km, l3, 41, 1 << 13, 0), Some('f'));
+        // Unknown keycodes and empty maps never panic.
+        assert_eq!(name_field_char(&km, l3, 8, 0, 0), None);
+        assert_eq!(name_field_char(&km, l3, 255, 0, 3), None);
+        assert_eq!(name_field_char(&CoreKeymap::default(), l3, 41, 0, 0), None);
+    }
 
     #[test]
     fn test_sha256_matches_standard_vectors() {

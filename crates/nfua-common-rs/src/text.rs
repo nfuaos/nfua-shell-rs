@@ -405,6 +405,116 @@ pub fn resolve_font_paths(
     (ui_reg, ui_bold, mono, fallbacks)
 }
 
+/// Ordered CJK fallback families (first installed one wins).
+pub const CJK_FALLBACK_FAMILIES: [&str; 8] = [
+    "Noto Sans CJK SC",
+    "Noto Sans CJK JP",
+    "Noto Sans CJK KR",
+    "Noto Serif CJK SC",
+    "Source Han Sans SC",
+    "WenQuanYi Zen Hei",
+    "WenQuanYi Micro Hei",
+    "Droid Sans Fallback",
+];
+
+/// Known CJK fallback font file names (used only when fontconfig is unavailable).
+pub const CJK_FALLBACK_FILES: [&str; 7] = [
+    "NotoSansCJK-Regular.ttc",
+    "NotoSansCJKsc-Regular.otf",
+    "NotoSerifCJK-Regular.ttc",
+    "wqy-zenhei.ttc",
+    "wqy-microhei.ttc",
+    "DroidSansFallbackFull.ttf",
+    "DroidSansFallback.ttf",
+];
+
+/// `true` for code points that need a CJK-capable font (Han, Kana, Hangul, CJK
+/// punctuation / full-width forms). Used to keep the CJK face lazy: it is only
+/// resolved + loaded the first time such a glyph misses every regular face.
+pub fn is_cjk_char(ch: char) -> bool {
+    matches!(ch as u32,
+        0x1100..=0x11FF       // Hangul Jamo
+        | 0x2E80..=0x2FDF     // CJK radicals, Kangxi
+        | 0x2FF0..=0x303F     // ideographic description, CJK symbols & punctuation
+        | 0x3040..=0x30FF     // Hiragana, Katakana
+        | 0x3100..=0x31FF     // Bopomofo, Hangul compat, Kanbun, Katakana ext
+        | 0x3200..=0x4DBF     // enclosed CJK, compat, Ext A
+        | 0x4E00..=0x9FFF     // CJK Unified Ideographs
+        | 0xA960..=0xA97F     // Hangul Jamo Ext A
+        | 0xAC00..=0xD7FF     // Hangul syllables + Jamo Ext B
+        | 0xF900..=0xFAFF     // CJK compat ideographs
+        | 0xFE30..=0xFE4F     // CJK compat forms
+        | 0xFF00..=0xFFEF     // half/full-width forms
+        | 0x20000..=0x3134F   // Ext B..G
+    )
+}
+
+/// Standard font directories (system + per-user, from env; no hardcoded user paths).
+fn font_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/usr/share/fonts"),
+        PathBuf::from("/usr/local/share/fonts"),
+    ];
+    if let Some(d) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(d).join("fonts"));
+    } else if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(h).join(".local/share/fonts"));
+    }
+    dirs
+}
+
+/// Depth-limited search for the first file whose name is in `names` (priority = `names` order).
+fn find_font_file_in(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+    fn walk(dir: &std::path::Path, depth: u32, names: &[&str], best: &mut Option<(usize, PathBuf)>) {
+        if depth > 4 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for ent in rd.flatten() {
+            let path = ent.path();
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_dir() {
+                walk(&path, depth + 1, names, best);
+            } else if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                if let Some(rank) = names.iter().position(|n| n.eq_ignore_ascii_case(fname)) {
+                    if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+                        *best = Some((rank, path));
+                    }
+                }
+            }
+        }
+    }
+    let mut best = None;
+    for d in dirs {
+        walk(d, 0, names, &mut best);
+        if matches!(best, Some((0, _))) {
+            break;
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Resolve an installed CJK-capable fallback font file (fontconfig exact family first,
+/// then a scan of the standard font directories). `None` when no CJK font is installed.
+pub fn resolve_cjk_font_path() -> Option<PathBuf> {
+    if let Some(fc) = FcLib::open() {
+        if let Some(cfg) = fc.open_config() {
+            let mut found = None;
+            for fam in CJK_FALLBACK_FAMILIES {
+                if let Some(p) = fc.match_exact_family(cfg, fam, "regular") {
+                    found = Some(p);
+                    break;
+                }
+            }
+            fc.close_config(cfg);
+            if found.is_some() {
+                return found;
+            }
+        }
+    }
+    find_font_file_in(&font_search_dirs(), &CJK_FALLBACK_FILES)
+}
+
 // ---------------------------------------------------------------------------
 // Thin FreeType `dlopen` engine + 512-entry LRU glyph cache
 // ---------------------------------------------------------------------------
@@ -488,6 +598,8 @@ pub struct TextEngine {
     ui_bold_idx: usize,
     mono_idx: usize,
     fallback_indices: Vec<usize>,
+    /// Lazy CJK face: `None` = not tried yet, `Some(None)` = none installed.
+    cjk_face: Option<Option<usize>>,
     mode: TextMode,
     cache: HashMap<CacheKey, RasterGlyph>,
     lru: VecDeque<CacheKey>,
@@ -541,6 +653,7 @@ impl TextEngine {
             ui_bold_idx,
             mono_idx,
             fallback_indices,
+            cjk_face: None,
             mode,
             cache: HashMap::with_capacity(GLYPH_CACHE_CAP),
             lru: VecDeque::with_capacity(GLYPH_CACHE_CAP),
@@ -618,7 +731,55 @@ impl TextEngine {
         }
     }
 
-    fn resolve_glyph(&self, role: FontRole, ch: char) -> (usize, u32) {
+    /// Load a font face from `path` (deduplicated by path).
+    fn load_face(&mut self, path: PathBuf) -> Option<usize> {
+        if let Some(pos) = self.faces.iter().position(|f| f.path == path) {
+            return Some(pos);
+        }
+        let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+        let mut ptr: *mut libc::c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.ft.new_face)(self.ft.library, c_path.as_ptr(), 0, &mut ptr) };
+        if rc != 0 || ptr.is_null() {
+            return None;
+        }
+        self.faces.push(LoadedFace {
+            ptr,
+            path,
+            last_phys_px: 0,
+        });
+        Some(self.faces.len() - 1)
+    }
+
+    /// Lazily resolve + load the CJK fallback face (zero cost until a CJK glyph misses).
+    fn cjk_face_idx(&mut self) -> Option<usize> {
+        if let Some(state) = self.cjk_face {
+            return state;
+        }
+        let idx = resolve_cjk_font_path().and_then(|p| self.load_face(p));
+        self.cjk_face = Some(idx);
+        idx
+    }
+
+    /// `true` once the lazy CJK face has been looked up (for diagnostics / tests).
+    pub fn cjk_fallback_loaded(&self) -> bool {
+        matches!(self.cjk_face, Some(Some(_)))
+    }
+
+    fn resolve_glyph(&mut self, role: FontRole, ch: char) -> (usize, u32) {
+        let (face, gid) = self.resolve_glyph_regular(role, ch);
+        if gid != 0 || !is_cjk_char(ch) {
+            return (face, gid);
+        }
+        if let Some(cjk) = self.cjk_face_idx() {
+            let cgid = unsafe { (self.ft.get_char_index)(self.faces[cjk].ptr, ch as libc::c_ulong) };
+            if cgid != 0 {
+                return (cjk, cgid);
+            }
+        }
+        (face, gid)
+    }
+
+    fn resolve_glyph_regular(&self, role: FontRole, ch: char) -> (usize, u32) {
         let primary = self.role_face_idx(role);
         let cp = ch as libc::c_ulong;
         let gid = unsafe { (self.ft.get_char_index)(self.faces[primary].ptr, cp) };
@@ -983,6 +1144,44 @@ mod tests {
             }
         }
         assert!(ink > 100, "Ukrainian Cyrillic string must draw visible ink");
+    }
+
+    #[test]
+    fn test_cjk_fallback_lazy_and_renders_without_tofu() {
+        assert!(is_cjk_char('日') && is_cjk_char('本') && is_cjk_char('か') && is_cjk_char('한'));
+        assert!(!is_cjk_char('A') && !is_cjk_char('ґ') && !is_cjk_char('Ї') && !is_cjk_char(' '));
+
+        let mut eng = TextEngine::new(None).expect("libfreetype + libfontconfig available");
+        eng.set_mode(TextMode::HardPixel);
+        // ASCII + Ukrainian Cyrillic never touch the CJK face.
+        let _ = eng.layout_line("Hello Привіт ґ", 12.0, 2.0, FontRole::UiRegular);
+        assert!(eng.cjk_face.is_none(), "CJK fallback must stay lazy for Latin/Cyrillic");
+
+        let Some(path) = resolve_cjk_font_path() else {
+            eprintln!("no CJK font installed; skipping glyph check");
+            return;
+        };
+        assert!(path.exists(), "resolved CJK font must exist: {}", path.display());
+        let layout = eng.layout_line("日本", 12.0, 2.0, FontRole::UiRegular);
+        assert!(eng.cjk_fallback_loaded());
+        for g in &layout.glyphs {
+            assert_ne!(g.glyph_id, 0, "CJK char '{}' fell back to tofu", g.ch);
+            let rg = eng.rasterize_cached(g.face_idx, g.glyph_id, layout.phys_px);
+            assert!(rg.alpha.iter().any(|&a| a > 0), "CJK char '{}' must draw ink", g.ch);
+        }
+    }
+
+    #[test]
+    fn test_find_font_file_in_prefers_name_order() {
+        let dir = std::env::temp_dir().join(format!("nfua-cjk-scan-{}", std::process::id()));
+        let sub = dir.join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join("DroidSansFallbackFull.ttf"), b"x").unwrap();
+        std::fs::write(sub.join("NotoSansCJK-Regular.ttc"), b"x").unwrap();
+        let got = find_font_file_in(std::slice::from_ref(&dir), &CJK_FALLBACK_FILES).unwrap();
+        assert_eq!(got.file_name().unwrap(), "NotoSansCJK-Regular.ttc");
+        assert!(find_font_file_in(&[dir.join("missing")], &CJK_FALLBACK_FILES).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

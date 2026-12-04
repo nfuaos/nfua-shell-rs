@@ -58,6 +58,8 @@ const EXIT_USAGE: i32 = 2;
 const EXIT_GUARD: i32 = 3;
 
 const XK_BACKSPACE: u32 = 0xff08;
+const XK_DELETE: u32 = 0xffff;
+const XK_KP_DELETE: u32 = 0xff9f;
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_CAPS_LOCK: u32 = 0xffe5;
 const XK_NUM_LOCK: u32 = 0xff7f;
@@ -72,6 +74,17 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_sig(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+}
+
+/// Overwrite a plain-text password copy with zeros before its memory is freed.
+fn zeroize_string(s: String) {
+    let mut bytes = s.into_bytes();
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid, aligned `&mut u8`; the volatile write keeps the wipe from
+        // being optimized away as a dead store.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 fn log_msg(msg: &str) {
@@ -287,16 +300,27 @@ impl<B: GreeterBackend> Controller<B> {
 
     fn wipe_secret(&mut self) {
         self.pw.wipe();
+        self.model.select_all = false;
         self.model.dots = 0;
-        self.model.revealed_text = None;
+        self.drop_revealed();
+    }
+
+    /// Hide the revealed password and zero its plain-text copy before freeing it.
+    fn drop_revealed(&mut self) {
+        if let Some(old) = self.model.revealed_text.take() {
+            zeroize_string(old);
+        }
     }
 
     fn sync_reveal(&mut self) {
         if self.model.revealed_text.is_some() {
             if self.pw.is_empty() || !self.model.secret {
-                self.model.revealed_text = None;
+                self.drop_revealed();
             } else {
-                self.model.revealed_text = Some(self.pw.as_str().to_string());
+                let fresh = self.pw.as_str().to_string();
+                if let Some(old) = self.model.revealed_text.replace(fresh) {
+                    zeroize_string(old);
+                }
             }
         }
     }
@@ -396,7 +420,7 @@ impl<B: GreeterBackend> Controller<B> {
             self.said_before = self.model.message.clone();
         }
         self.model.message.clear();
-        self.model.revealed_text = None;
+        self.drop_revealed();
 
         let res = if self.model.secret {
             self.backend.respond_secret(&mut self.pw)
@@ -420,6 +444,14 @@ impl<B: GreeterBackend> Controller<B> {
         if self.model.state != ViewState::Signin || ch.is_control() {
             return;
         }
+        if std::mem::take(&mut self.model.select_all) {
+            // Typing over a selection replaces it; a revealed password stays revealed.
+            let keep_reveal = self.model.revealed_text.is_some();
+            self.clear_input();
+            if keep_reveal && self.model.secret {
+                self.model.revealed_text = Some(String::new());
+            }
+        }
         if self.model.secret {
             self.pw.push_char(ch);
             self.model.dots = self.pw.len_chars();
@@ -430,6 +462,10 @@ impl<B: GreeterBackend> Controller<B> {
     }
 
     fn backspace(&mut self) {
+        if std::mem::take(&mut self.model.select_all) {
+            self.clear_input();
+            return;
+        }
         if self.model.secret {
             self.pw.pop_char();
             self.model.dots = self.pw.len_chars();
@@ -444,13 +480,23 @@ impl<B: GreeterBackend> Controller<B> {
         self.model.text.clear();
     }
 
+    /// Ctrl+A: select the whole field (only when it has content), like any text box.
+    fn select_all(&mut self) {
+        let has_content = if self.model.secret {
+            !self.pw.is_empty()
+        } else {
+            !self.model.text.is_empty()
+        };
+        self.model.select_all = has_content;
+    }
+
     fn toggle_reveal(&mut self) {
         if !self.model.secret || self.pw.is_empty() {
-            self.model.revealed_text = None;
+            self.drop_revealed();
             return;
         }
         if self.model.revealed_text.is_some() {
-            self.model.revealed_text = None;
+            self.drop_revealed();
         } else {
             self.model.revealed_text = Some(self.pw.as_str().to_string());
         }
@@ -667,6 +713,21 @@ impl<B: GreeterBackend> Controller<B> {
         dirty
     }
 
+    /// Earliest controller deadline: the delayed session start or the idle return to the clock.
+    fn next_deadline(&self, idle_timeout_live: bool) -> Option<Instant> {
+        let mut dl = self.pending_session_user.as_ref().map(|(_, when)| *when);
+        if idle_timeout_live
+            && matches!(
+                self.model.state,
+                ViewState::Signin | ViewState::Wrong | ViewState::Notice
+            )
+        {
+            let idle = self.last_activity + Duration::from_secs(self.model.cfg.idle_seconds as u64);
+            dl = Some(dl.map_or(idle, |d| d.min(idle)));
+        }
+        dl
+    }
+
     fn set_layout(&mut self, group: usize, xkb_h: Option<&XkbHandle>) {
         if group >= self.model.layout_codes.len() {
             return;
@@ -695,7 +756,12 @@ impl<B: GreeterBackend> Controller<B> {
         } else {
             0
         };
-        let label = xkb::layout_label(&self.model.layout_codes[g]);
+        let label = self
+            .model
+            .layout_codes
+            .get(g)
+            .map(|c| xkb::layout_label(c))
+            .unwrap_or_else(|| self.model.layout_label.clone());
         if label != self.model.layout_label
             || caps != self.model.caps
             || g != self.model.layout_index
@@ -746,8 +812,9 @@ impl<B: GreeterBackend> Controller<B> {
         }
 
         let effective_caps = caps_mod || self.model.caps;
+        let level3 = xkb_h.is_some_and(|xh| u16::from(state) & xh.level3_mask() != 0);
         let char_ks = xkb_h
-            .map(|xh| xh.keysym_for(keycode, self.model.layout_index, shift, effective_caps))
+            .map(|xh| xh.keysym_for(keycode, self.model.layout_index, shift, effective_caps, level3))
             .filter(|&k| k != 0)
             .unwrap_or_else(|| pkeys.shifted_keysym(keycode, shift || effective_caps));
         let typed = xkb::keysym_to_char(char_ks);
@@ -798,9 +865,20 @@ impl<B: GreeterBackend> Controller<B> {
                 }
                 true
             }
+            XK_DELETE | XK_KP_DELETE => {
+                // The caret always sits at the end, so Delete only removes a selection.
+                if std::mem::take(&mut self.model.select_all) {
+                    self.clear_input();
+                }
+                true
+            }
             0x0075 | 0x0055 if ctrl_only => {
                 // Ctrl+U clears password
                 self.clear_input();
+                true
+            }
+            0x0061 | 0x0041 if ctrl_only => {
+                self.select_all();
                 true
             }
             _ if ctrl_only => false,
@@ -809,7 +887,8 @@ impl<B: GreeterBackend> Controller<B> {
                     self.type_char(ch);
                     true
                 } else {
-                    false
+                    // Arrows / Home / End etc. drop a Ctrl+A selection like any text box.
+                    std::mem::take(&mut self.model.select_all)
                 }
             }
         }
@@ -842,6 +921,9 @@ impl<B: GreeterBackend> Controller<B> {
             || name.starts_with("amenu");
         if !is_menu_btn {
             self.model.open_menu = OpenMenu::None;
+        }
+        if name != "eye" {
+            self.model.select_all = false;
         }
 
         match name {
@@ -918,9 +1000,15 @@ impl<B: GreeterBackend> Controller<B> {
             }
             s if s.starts_with("user:") => {
                 let idx = if s == "user:other" {
-                    -1
+                    Some(-1)
                 } else {
-                    s[5..].parse::<i32>().unwrap_or(0)
+                    s[5..]
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|&i| i >= 0 && (i as usize) < self.model.users.len())
+                };
+                let Some(idx) = idx else {
+                    return;
                 };
                 if idx != self.model.sel || self.model.state != ViewState::Signin {
                     self.model.sel = idx;
@@ -948,6 +1036,7 @@ impl<B: GreeterBackend> Controller<B> {
             "slide": (self.model.slide * 100.0).round() / 100.0,
             "dots": self.model.dots,
             "revealed": self.model.revealed_text.is_some(),
+            "select_all": self.model.select_all,
             "text": if self.model.secret { "" } else { &self.model.text },
             "prompt": self.model.prompt,
             "secret": self.model.secret,
@@ -1308,6 +1397,9 @@ fn resolve_scale_for_outputs(
             }
         }
     };
+    if !s.is_finite() {
+        s = 1.0;
+    }
     // Ensure vertical fit (matching screens.py FIT_MIN_HEIGHT = 720)
     while s > 1.0 && (win_h as f32) / s < 720.0 {
         s -= 0.25;
@@ -1607,17 +1699,25 @@ fn run_with_backend<B: GreeterBackend>(
 
     // Main zero-flicker event loop (X11 + GLib pump + OutCubic slide animation + minute clock)
     let xfd = conn.stream().as_raw_fd();
+    // Caps Lock / layout changes arrive as XKB StateNotify; poll XkbGetState only without them.
+    let xkb_events = if opts.preview { None } else { xkb::enable_xkb_state_events(&conn) };
     let mut last_minute = current_minute_key();
     let mut last_kbd_poll = Instant::now();
     let mut last_ptr_poll = Instant::now();
     let mut running = true;
+    // An event x11rb buffered while waiting for a reply: `poll()` on the socket can't see it.
+    let mut carried_event: Option<Event> = None;
 
     while running && !STOP.load(Ordering::SeqCst) {
         let mut need_redraw = false;
         let mut last_motion: Option<(i32, i32)> = None;
         let mut switch_output: Option<usize> = None;
+        let mut xkb_state_changed = false;
 
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = carried_event
+            .take()
+            .or_else(|| conn.poll_for_event().ok().flatten())
+        {
             match ev {
                 Event::Expose(ex) => {
                     if ex.window == win {
@@ -1727,6 +1827,11 @@ fn run_with_backend<B: GreeterBackend>(
                 Event::KeyRelease(kr) => {
                     if ctl.on_key_release(kr.detail, &pkeys, xkb_h.as_ref()) {
                         need_redraw = true;
+                    }
+                }
+                Event::Unknown(ref raw) => {
+                    if xkb_events.is_some_and(|first| xkb::is_xkb_state_notify(raw, first)) {
+                        xkb_state_changed = true;
                     }
                 }
                 _ => {}
@@ -1861,30 +1966,35 @@ fn run_with_backend<B: GreeterBackend>(
             need_redraw = true;
         }
 
-        // Periodic XKB / Caps Lock poll (250 ms) & minute clock check & idle timeout
-        if last_kbd_poll.elapsed() >= Duration::from_millis(250) {
+        // XKB / Caps Lock: event-driven (StateNotify), or a 250 ms XkbGetState poll as fallback
+        let kbd_poll_due = xkb_events.is_none()
+            && !opts.preview
+            && last_kbd_poll.elapsed() >= Duration::from_millis(KBD_POLL_MS);
+        if kbd_poll_due {
             last_kbd_poll = Instant::now();
-            if !opts.preview && ctl.sync_xkb(xkb_h.as_ref()) {
+        }
+        if !opts.preview && (xkb_state_changed || kbd_poll_due) && ctl.sync_xkb(xkb_h.as_ref()) {
+            need_redraw = true;
+        }
+        // Minute clock tick (also refreshes the network indicator)
+        if ctl.model.fixed_time.is_none() {
+            let mk = current_minute_key();
+            if mk != last_minute {
+                last_minute = mk;
+                ctl.model.net_up = conf::network_up();
                 need_redraw = true;
             }
-            if ctl.model.fixed_time.is_none() {
-                let mk = current_minute_key();
-                if mk != last_minute {
-                    last_minute = mk;
-                    ctl.model.net_up = conf::network_up();
-                    need_redraw = true;
-                }
-            }
-            if matches!(
-                ctl.model.state,
-                ViewState::Signin | ViewState::Wrong | ViewState::Notice
-            ) && !opts.preview
-            {
-                let idle_s = Duration::from_secs(ctl.model.cfg.idle_seconds as u64);
-                if ctl.last_activity.elapsed() >= idle_s {
-                    ctl.back_to_clock();
-                    need_redraw = true;
-                }
+        }
+        // Idle return to the clock view
+        if matches!(
+            ctl.model.state,
+            ViewState::Signin | ViewState::Wrong | ViewState::Notice
+        ) && !opts.preview
+        {
+            let idle_s = Duration::from_secs(ctl.model.cfg.idle_seconds as u64);
+            if ctl.last_activity.elapsed() >= idle_s {
+                ctl.back_to_clock();
+                need_redraw = true;
             }
         }
 
@@ -1900,14 +2010,60 @@ fn run_with_backend<B: GreeterBackend>(
             ctl.dump_state(false);
         }
 
-        let timeout_ms = if ctl.anim.active { 8 } else { 25 };
-        let mut pfd = libc::pollfd {
+        if !running || STOP.load(Ordering::SeqCst) {
+            break;
+        }
+
+        // Sleep until the X socket / a backend fd is readable or the next real deadline: zero
+        // periodic wakeups while the login screen sits idle.
+        let now = Instant::now();
+        let mut deadlines: Vec<Instant> = Vec::with_capacity(4);
+        if let Some(d) = ctl.next_deadline(!opts.preview) {
+            deadlines.push(d);
+        }
+        if ctl.model.fixed_time.is_none() {
+            deadlines.push(now + ms_until_next_minute());
+        }
+        if xkb_events.is_none() && !opts.preview {
+            deadlines.push(last_kbd_poll + Duration::from_millis(KBD_POLL_MS));
+        }
+        if opts.size_override.is_none() && outs.len() > 1 {
+            deadlines.push(last_ptr_poll + Duration::from_millis(PTR_POLL_MS));
+        }
+        let _ = conn.flush();
+        carried_event = conn.poll_for_event().ok().flatten();
+        let mut timeout_ms = loop_timeout_ms(
+            now,
+            &deadlines,
+            ctl.anim.active,
+            ctl.backend.has_pending() || carried_event.is_some(),
+        );
+
+        let backend_poll = ctl.backend.poll_prepare();
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(8);
+        pfds.push(libc::pollfd {
             fd: xfd,
             events: libc::POLLIN,
             revents: 0,
+        });
+        let n_backend = match backend_poll {
+            Some((fds, backend_timeout)) => {
+                timeout_ms = merge_timeout(timeout_ms, backend_timeout);
+                let n = fds.len();
+                pfds.extend(fds);
+                Some(n)
+            }
+            None => {
+                // Backend can't expose its fds: bounded polling keeps it serviced.
+                timeout_ms = merge_timeout(timeout_ms, FALLBACK_POLL_MS);
+                None
+            }
         };
         unsafe {
-            libc::poll(&mut pfd, 1, timeout_ms);
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+        }
+        if n_backend.is_some() {
+            ctl.backend.poll_finish(&mut pfds[1..]);
         }
     }
 
@@ -1926,6 +2082,53 @@ fn run_with_backend<B: GreeterBackend>(
     } else {
         EXIT_FAIL
     }
+}
+
+/// Fallback XKB state poll period when XKB StateNotify isn't available.
+const KBD_POLL_MS: u64 = 250;
+/// Multi-monitor pointer re-check period (catches EnterNotify lost under a grab).
+const PTR_POLL_MS: u64 = 120;
+/// Poll period when the backend can't expose its file descriptors.
+const FALLBACK_POLL_MS: i32 = 25;
+/// Slide animation frame period (~120 Hz).
+const ANIM_FRAME_MS: i32 = 8;
+/// Safety cap for a single wait (also bounds a signal that lands just before `poll`).
+const MAX_WAIT_MS: i32 = 30_000;
+
+/// `poll()` timeout for one loop pass: 0 with work queued, one frame while animating, otherwise
+/// the time until the earliest deadline (rounded up so the deadline has passed on wake-up).
+fn loop_timeout_ms(now: Instant, deadlines: &[Instant], animating: bool, work_queued: bool) -> i32 {
+    if work_queued {
+        return 0;
+    }
+    let mut t = MAX_WAIT_MS;
+    if animating {
+        t = t.min(ANIM_FRAME_MS);
+    }
+    for d in deadlines {
+        let left = d.saturating_duration_since(now);
+        let ms = left.as_micros().div_ceil(1000).min(MAX_WAIT_MS as u128) as i32;
+        t = t.min(ms);
+    }
+    t.max(0)
+}
+
+/// Combine a loop timeout with a backend timeout (`-1` = none).
+fn merge_timeout(ours: i32, backend: i32) -> i32 {
+    if backend < 0 {
+        ours
+    } else {
+        ours.min(backend)
+    }
+}
+
+/// Time until the next wall-clock minute starts (+5 ms so the minute key has changed).
+fn ms_until_next_minute() -> Duration {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let into = now.as_millis() % 60_000;
+    Duration::from_millis((60_000 - into) as u64 + 5)
 }
 
 fn current_minute_key() -> i64 {
@@ -2288,6 +2491,103 @@ mod tests {
     }
 
     #[test]
+    fn test_altgr_level3_and_shift_caps_case_selection() {
+        use crate::xkb::{keysym_to_char, pick_level_keysym};
+        let ch = |levels, shift, caps, l3| keysym_to_char(pick_level_keysym(levels, shift, caps, l3));
+        // Ukrainian <AD07>: г Г ґ Ґ (ґ is AltGr+г in the standard ua layout)
+        let ghe = [0x06c7, 0x06e7, 0x06ad, 0x06bd];
+        assert_eq!(ch(ghe, false, false, false), Some('г'));
+        assert_eq!(ch(ghe, false, false, true), Some('ґ'));
+        assert_eq!(ch(ghe, true, false, true), Some('Ґ'));
+        assert_eq!(ch(ghe, false, true, true), Some('Ґ'));
+        assert_eq!(ch(ghe, true, true, true), Some('ґ'));
+        // Ukrainian <AD12>: ї Ї
+        let yi = [0x06a7, 0x06b7, 0, 0];
+        assert_eq!(ch(yi, false, false, false), Some('ї'));
+        assert_eq!(ch(yi, true, false, false), Some('Ї'));
+        // Key without level 3: AltGr falls back to levels 1/2
+        let a = [0x61, 0x41, 0, 0];
+        assert_eq!(ch(a, false, false, true), Some('a'));
+        // Caps Lock inverts letters only; Shift+Caps types lowercase like the session does
+        assert_eq!(ch(a, false, true, false), Some('A'));
+        assert_eq!(ch(a, true, true, false), Some('a'));
+        assert_eq!(ch(a, true, false, false), Some('A'));
+        let one = [0x31, 0x21, 0, 0];
+        assert_eq!(ch(one, false, true, false), Some('1'));
+        assert_eq!(ch(one, true, true, false), Some('!'));
+        // Ukrainian letter with Caps Lock and no explicit upper level still uppercases
+        assert_eq!(ch([0x06c7, 0, 0, 0], false, true, false), Some('Г'));
+    }
+
+    #[test]
+    fn test_ctrl_a_select_all_replace_and_clear() {
+        let backend = MockBackend::new("alex", false, "");
+        let model = GreeterModel::new(1920, 1080, 1.0, GreeterConfig::default());
+        let mut ctl = Controller::new(backend, model, true, None);
+        ctl.init_backend().unwrap();
+        ctl.lift(true);
+        ctl.pump_backend();
+        assert_eq!(ctl.model.state, ViewState::Signin);
+
+        // Empty field: Ctrl+A selects nothing
+        ctl.select_all();
+        assert!(!ctl.model.select_all);
+
+        // Ctrl+A then Backspace clears the whole password
+        for c in "пароль".chars() {
+            ctl.type_char(c);
+        }
+        ctl.select_all();
+        assert!(ctl.model.select_all);
+        ctl.backspace();
+        assert_eq!(ctl.model.dots, 0);
+        assert!(ctl.pw.is_empty());
+        assert!(!ctl.model.select_all);
+
+        // Ctrl+A then typing replaces the selection; a revealed password stays revealed
+        for c in "abc".chars() {
+            ctl.type_char(c);
+        }
+        ctl.activate("eye", None);
+        ctl.select_all();
+        ctl.activate("eye", None);
+        ctl.activate("eye", None);
+        assert!(ctl.model.select_all, "eye clicks keep the selection");
+        ctl.type_char('ґ');
+        assert_eq!(ctl.pw.as_str(), "ґ");
+        assert_eq!(ctl.model.dots, 1);
+        assert_eq!(ctl.model.revealed_text.as_deref(), Some("ґ"));
+        assert!(!ctl.model.select_all);
+
+        // Plain Backspace without a selection removes one character only
+        ctl.type_char('x');
+        ctl.backspace();
+        assert_eq!(ctl.pw.as_str(), "ґ");
+
+        // Other clicks and submits drop the selection
+        ctl.select_all();
+        ctl.activate("layout", None);
+        assert!(!ctl.model.select_all);
+        ctl.select_all();
+        ctl.submit();
+        assert!(!ctl.model.select_all);
+
+        // Non-secret (user name) field works the same way
+        ctl.pump_backend();
+        ctl.activate("ok", None);
+        ctl.model.sel = -1;
+        ctl.start_auth();
+        ctl.pump_backend();
+        assert!(!ctl.model.secret);
+        for c in "maria".chars() {
+            ctl.type_char(c);
+        }
+        ctl.select_all();
+        ctl.type_char('o');
+        assert_eq!(ctl.model.text, "o");
+    }
+
+    #[test]
     fn test_clock_and_fixed_time_formatting() {
         let ft = render::parse_fixed_time("2026-12-02 10:24").expect("valid date");
         let (t24, ap24, d24) = render::format_clock_date(true, Some(ft));
@@ -2386,15 +2686,38 @@ mod tests {
         assert!(ctl.model.notice.contains("Preview mode"));
     }
 
+    /// `$DISPLAY` only when it names a private test server (`:100` and up).
+    fn hidden_test_display() -> Option<String> {
+        let d = env::var("DISPLAY").ok()?;
+        let num: u32 = d.strip_prefix(':')?.split('.').next()?.parse().ok()?;
+        (num >= 100).then_some(d)
+    }
+
+    #[test]
+    fn test_hidden_test_display_filter() {
+        let parse = |d: &str| -> Option<u32> {
+            let n: u32 = d.strip_prefix(':')?.split('.').next()?.parse().ok()?;
+            (n >= 100).then_some(n)
+        };
+        assert_eq!(parse(":0"), None);
+        assert_eq!(parse(":1"), None);
+        assert_eq!(parse(":99.0"), None);
+        assert_eq!(parse(":141"), Some(141));
+        assert_eq!(parse("localhost:141"), None);
+        assert_eq!(parse(""), None);
+    }
+
     #[test]
     fn test_nfua_logo_3x3_strict_90_deg_sharp_corners() {
         // Verify NFUA 3x3 Logo Rule #1: strictly sharp 90-degree corners (ZERO rounded/blended pixels)
-        let (conn, _) = match RustConnection::connect(None) {
+        // Only ever on a private test display (>= :100), never the user's session screen.
+        let Some(disp) = hidden_test_display() else {
+            eprintln!("no hidden test DISPLAY (>= :100): skipped");
+            return;
+        };
+        let (conn, _) = match RustConnection::connect(Some(&disp)) {
             Ok(c) => c,
-            Err(_) => {
-                // Fallback: verify using offline buffer check via default_picture + artwork test
-                return;
-            }
+            Err(_) => return,
         };
         let mut surf = nfua_common_rs::shm_surface::ShmSurface::new(&conn);
         surf.ensure_size(&conn, 128, 128);
@@ -2434,6 +2757,239 @@ mod tests {
         assert!(ok);
         assert_eq!(chk["ok"], true);
         assert_eq!(chk["picture"], "(built-in blue)");
+    }
+
+    #[test]
+    fn test_artwork_degenerate_sizes_never_panic() {
+        // 1 px wide/high sources used to hit `clamp(0.0, sw - 1.001)` with max < min.
+        for (w, h) in [(1, 1), (1, 50), (50, 1), (0, 0), (0, 10), (2, 2)] {
+            let img = artwork::RgbImage::solid(w, h, (10, 20, 30));
+            let out = img.resize_bilinear(64, 36);
+            assert_eq!(out.data.len(), 64 * 36 * 3, "{w}x{h}");
+            let acr = img.acrylic_blur(1, 1, 0.0);
+            assert_eq!(acr.data.len(), (acr.w * acr.h * 3) as usize);
+            let acr = img.acrylic_blur(u32::MAX, u32::MAX, f32::NAN);
+            assert_eq!(acr.data.len(), (acr.w * acr.h * 3) as usize);
+        }
+        // A truncated buffer (corrupt decode) must not index out of range either.
+        let bad = artwork::RgbImage { w: 100, h: 100, data: vec![0; 10] };
+        assert_eq!(bad.resize_bilinear(8, 8).data.len(), 8 * 8 * 3);
+        // 1x1 colour survives resize exactly.
+        let one = artwork::RgbImage::solid(1, 1, (200, 100, 50));
+        assert_eq!(&one.resize_bilinear(3, 3).data[..3], &[200, 100, 50]);
+    }
+
+    #[test]
+    fn test_keysyms_shared_table_ukrainian_only_plus_keypad() {
+        // Shared nfua_common_rs table: Ukrainian letters decode, non-Ukrainian Cyrillic does not.
+        assert_eq!(xkb::keysym_to_char(0x06ad), Some('ґ'));
+        assert_eq!(xkb::keysym_to_char(0x06a4), Some('є'));
+        for ks in [0x06a3u32, 0x06b3, 0x06d9, 0x06dc, 0x06df, 0x06f9, 0x06fc, 0x06ff] {
+            assert_eq!(xkb::keysym_to_char(ks), None, "{ks:#x}");
+        }
+        // Keypad stays accepted in password fields.
+        assert_eq!(xkb::keysym_to_char(0xffb0), Some('0'));
+        assert_eq!(xkb::keysym_to_char(0xffb9), Some('9'));
+        assert_eq!(xkb::keysym_to_char(0xffaa), Some('*'));
+        assert_eq!(xkb::keysym_to_char(0xffaf), Some('/'));
+        // Latin-1 upper half and Unicode keysyms; control code points rejected.
+        assert_eq!(xkb::keysym_to_char(0x00e9), Some('é'));
+        assert_eq!(xkb::keysym_to_char(0x0100_0491), Some('ґ'));
+        assert_eq!(xkb::keysym_to_char(0x0100_0007), None);
+        assert_eq!(xkb::keysym_to_char(0xffff_ffff), None);
+        // Same level-picking rules as every other NFUA text field.
+        let lv = [0x06c7, 0x06e7, 0x06ad, 0x06bd];
+        for &(sh, caps, l3) in &[(false, false, false), (true, false, true), (true, true, true)] {
+            assert_eq!(
+                xkb::pick_level_keysym(lv, sh, caps, l3),
+                nfua_common_rs::xkb::pick_level_keysym(lv, sh, caps, l3)
+            );
+        }
+        // Layout badges: unlisted codes get the generic upper-case fallback.
+        assert_eq!(xkb::layout_label("ua"), "УКР");
+        assert_eq!(xkb::layout_label("ru"), "RU");
+        assert_eq!(xkb::layout_label(""), "");
+        assert_eq!(xkb::layout_label("ґґґґ"), "ҐҐҐ");
+    }
+
+    #[test]
+    fn test_loop_timeout_is_deadline_driven_not_periodic() {
+        let now = Instant::now();
+        // Idle with no deadlines: one long sleep, no periodic wakeups.
+        assert_eq!(loop_timeout_ms(now, &[], false, false), MAX_WAIT_MS);
+        // Queued work never waits.
+        assert_eq!(loop_timeout_ms(now, &[now + Duration::from_secs(5)], true, true), 0);
+        // Animation frames.
+        assert_eq!(loop_timeout_ms(now, &[], true, false), ANIM_FRAME_MS);
+        // Earliest deadline wins, rounded up to whole ms.
+        let t = loop_timeout_ms(
+            now,
+            &[now + Duration::from_millis(900), now + Duration::from_micros(40_200)],
+            false,
+            false,
+        );
+        assert_eq!(t, 41);
+        // Past deadlines → 0, far deadlines → capped.
+        assert_eq!(loop_timeout_ms(now + Duration::from_secs(1), &[now], false, false), 0);
+        assert_eq!(
+            loop_timeout_ms(now, &[now + Duration::from_secs(3600)], false, false),
+            MAX_WAIT_MS
+        );
+        assert_eq!(merge_timeout(500, -1), 500);
+        assert_eq!(merge_timeout(500, 20), 20);
+        assert_eq!(merge_timeout(5, 20), 5);
+        let m = ms_until_next_minute();
+        assert!(m > Duration::from_millis(0) && m <= Duration::from_millis(60_005));
+    }
+
+    #[test]
+    fn test_controller_deadlines_and_reveal_wipe() {
+        let backend = MockBackend::new("alex", false, "");
+        let mut cfg = GreeterConfig::default();
+        cfg.idle_seconds = 60;
+        let model = GreeterModel::new(1280, 720, 1.0, cfg);
+        let mut ctl = Controller::new(backend, model, true, None);
+        ctl.init_backend().unwrap();
+        // Clock view: no controller deadline at all.
+        assert!(ctl.next_deadline(true).is_none());
+        ctl.lift(true);
+        assert!(ctl.backend.has_pending());
+        ctl.pump_backend();
+        assert!(!ctl.backend.has_pending());
+        let dl = ctl.next_deadline(true).expect("idle deadline in sign-in view");
+        let left = dl.saturating_duration_since(Instant::now());
+        assert!(left > Duration::from_secs(58) && left <= Duration::from_secs(60));
+        assert!(ctl.next_deadline(false).is_none());
+        // A pending session start is an earlier deadline.
+        ctl.pending_session_user = Some(("alex".into(), Instant::now() + Duration::from_millis(60)));
+        let dl2 = ctl.next_deadline(false).unwrap();
+        assert!(dl2.saturating_duration_since(Instant::now()) <= Duration::from_millis(60));
+        ctl.pending_session_user = None;
+
+        // Revealed password copy is dropped on every wipe path.
+        for ch in "пароль1".chars() {
+            ctl.type_char(ch);
+        }
+        ctl.toggle_reveal();
+        assert_eq!(ctl.model.revealed_text.as_deref(), Some("пароль1"));
+        ctl.backspace();
+        assert_eq!(ctl.model.revealed_text.as_deref(), Some("пароль"));
+        ctl.clear_input();
+        assert!(ctl.model.revealed_text.is_none());
+        assert_eq!(ctl.model.dots, 0);
+        ctl.type_char('x');
+        ctl.toggle_reveal();
+        ctl.back_to_clock();
+        assert!(ctl.model.revealed_text.is_none());
+    }
+
+    #[test]
+    fn test_sync_xkb_and_activate_with_hostile_inputs() {
+        let backend = MockBackend::new("alex", true, "");
+        let model = GreeterModel::new(640, 400, 1.0, GreeterConfig::default());
+        let mut ctl = Controller::new(backend, model, true, None);
+        ctl.init_backend().unwrap();
+        ctl.model.layout_codes.clear();
+        // No layouts at all: layout actions are no-ops, never an index panic.
+        ctl.set_layout(0, None);
+        ctl.next_layout(None);
+        assert!(!ctl.sync_xkb(None));
+        ctl.lift(true);
+        ctl.pump_backend();
+        for name in [
+            "lmenu:", "lmenu:999999999999999999999", "smenu:-1", "smenu:4294967296", "user:",
+            "user:-7", "user:99", "menu:", "menu:Format disk", "amenu:", "", "\u{0}",
+        ] {
+            ctl.activate(name, None);
+        }
+        // Out-of-range / malformed user indices are ignored: the selection stays valid.
+        assert!(ctl.model.sel >= 0 && (ctl.model.sel as usize) < ctl.model.users.len());
+        assert!(ctl.selected_user_name().is_some());
+        // Oversized / control-laden typing is bounded and filtered.
+        ctl.activate("user:other", None);
+        ctl.pump_backend();
+        assert!(!ctl.model.secret);
+        for _ in 0..1000 {
+            ctl.type_char('ґ');
+        }
+        ctl.type_char('\u{7}');
+        assert_eq!(ctl.model.text.chars().count(), 256);
+    }
+
+    #[test]
+    fn test_ini_chaos_garbage_never_panics() {
+        let samples: Vec<String> = vec![
+            String::new(),
+            "\0\0\0".into(),
+            "[greeter\nscale=nan\nscale=inf\nscale=-1e40\nidle-seconds=-99999999999\n".into(),
+            "[greeter]\nscale=\ncursor-size=1e30\ncursor-size=-5\nidle-seconds=abc\n".into(),
+            "[greeter]\n".to_string() + &"picture=".repeat(10_000),
+            "=\n==\n[]\n[greeter]\n=x\nfont-family=$(rm -rf ~)\ncursor-theme=../../etc\n".into(),
+            String::from_utf8_lossy(&[0xff, 0xfe, b'[', 0x80, b']', b'\n', 0xc3]).into_owned(),
+        ];
+        for s in &samples {
+            let cfg = GreeterConfig::parse_ini(s);
+            assert!((10..=600).contains(&cfg.idle_seconds));
+            if let ScaleSetting::Fixed(v) = cfg.scale {
+                assert!(v.is_finite() && (1.0..=4.0).contains(&v));
+            }
+            assert!(!cfg.font_family.contains("$("));
+            assert!(!cfg.cursor_theme.contains('/'));
+        }
+    }
+
+    #[test]
+    fn test_glib_poll_cycle_dispatches_timeouts() {
+        // Real libglib: a 20 ms GLib timeout must surface as a ≤20 ms poll timeout and fire
+        // on finish(), proving the prepare/query/poll/check/dispatch glue (no LightDM needed).
+        use std::sync::atomic::AtomicUsize;
+        static FIRED: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn on_timeout(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+            FIRED.fetch_add(1, Ordering::SeqCst);
+            0 // G_SOURCE_REMOVE
+        }
+        let Some(mut gp) = ldm::GlibPoll::open() else {
+            eprintln!("libglib-2.0 not available: skipped");
+            return;
+        };
+        type FnTimeoutAdd = unsafe extern "C" fn(
+            u32,
+            extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int,
+            *mut std::ffi::c_void,
+        ) -> u32;
+        let add: FnTimeoutAdd = unsafe {
+            let name = std::ffi::CString::new("libglib-2.0.so.0").unwrap();
+            let lib = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            assert!(!lib.is_null());
+            let sym = std::ffi::CString::new("g_timeout_add").unwrap();
+            let p = libc::dlsym(lib, sym.as_ptr());
+            assert!(!p.is_null());
+            std::mem::transmute::<*mut std::ffi::c_void, FnTimeoutAdd>(p)
+        };
+        let Some((mut fds, t0)) = gp.prepare() else {
+            eprintln!("GLib default context owned elsewhere: skipped");
+            return;
+        };
+        gp.finish(&mut fds);
+        let _ = t0;
+        unsafe { add(20, on_timeout, std::ptr::null_mut()) };
+        let started = Instant::now();
+        while FIRED.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(2) {
+            let (mut fds, t) = gp.prepare().expect("context acquirable");
+            assert!(t <= 20, "GLib timeout {t} must bound the wait");
+            let t = if t < 0 { 50 } else { t };
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, t) };
+            gp.finish(&mut fds);
+        }
+        assert_eq!(FIRED.load(Ordering::SeqCst), 1);
+        // Idle context afterwards: GLib reports no deadline of its own.
+        let (mut fds, t) = gp.prepare().unwrap();
+        gp.finish(&mut fds);
+        assert!(t == -1 || t > 20, "unexpected leftover GLib deadline {t}");
+        // Unbalanced prepare is closed by the next prepare / Drop without deadlock.
+        let _ = gp.prepare();
+        let _ = gp.prepare();
+        drop(gp);
     }
 
     #[test]
@@ -2486,8 +3042,20 @@ mod tests {
         }
 
         // Pick a free display >= :100 (preferring :336..:339, falling back to :630..:649 if stale locks exist)
-        let mut chosen_disp: Option<String> = None;
-        for d in (336u32..=339).chain(630u32..=649) {
+        // `NFUA_GREETER_TEST_DISPLAY=:N` (N >= 100) pins the display the test may start.
+        let mut chosen_disp: Option<String> = env::var("NFUA_GREETER_TEST_DISPLAY")
+            .ok()
+            .filter(|d| {
+                d.strip_prefix(':')
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|n| n >= 100)
+            });
+        let candidates: Vec<u32> = if chosen_disp.is_some() {
+            Vec::new()
+        } else {
+            (336u32..=339).chain(630u32..=649).collect()
+        };
+        for d in candidates {
             let lock = format!("/tmp/.X{d}-lock");
             let sock = format!("/tmp/.X11-unix/X{d}");
             if !std::path::Path::new(&lock).exists() && !std::path::Path::new(&sock).exists() {
@@ -2527,19 +3095,24 @@ mod tests {
         let _ = fs::create_dir_all(&tmp);
         let state_file = tmp.join("ui-state.json");
         let exe = env::current_exe().expect("test exe");
-        // Locate compiled nfua-greeter-rs binary (release or debug)
-        let bin = exe
-            .ancestors()
-            .find_map(|p| {
-                let rel = p.join("release").join("nfua-greeter-rs");
-                if rel.is_file() {
-                    return Some(rel);
-                }
-                let dbg = p.join("debug").join("nfua-greeter-rs");
-                if dbg.is_file() {
-                    return Some(dbg);
-                }
-                None
+        // `NFUA_GREETER_TEST_BIN` pins the binary under test; otherwise locate the compiled
+        // nfua-greeter-rs binary (release or debug)
+        let pinned = env::var_os("NFUA_GREETER_TEST_BIN")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+        let bin = pinned
+            .or_else(|| {
+                exe.ancestors().find_map(|p| {
+                    let rel = p.join("release").join("nfua-greeter-rs");
+                    if rel.is_file() {
+                        return Some(rel);
+                    }
+                    let dbg = p.join("debug").join("nfua-greeter-rs");
+                    if dbg.is_file() {
+                        return Some(dbg);
+                    }
+                    None
+                })
             })
             .expect("compiled nfua-greeter-rs binary");
 

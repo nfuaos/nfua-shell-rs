@@ -6,10 +6,11 @@
 use std::env;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::model::{run_captured, Captured};
 
 pub const COMMAND: &str = "nfua-restore";
 const READ_TIMEOUT_SECS: u64 = 20;
@@ -73,34 +74,11 @@ fn why_from_stderr(stderr: &str) -> String {
 }
 
 fn run_with_timeout(cmd: &str, args: &[&str], timeout_secs: u64) -> Result<(i32, String, String), String> {
-    let mut child = Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                let out = child.wait_with_output().map_err(|e| e.to_string())?;
-                return Ok((
-                    out.status.code().unwrap_or(1),
-                    String::from_utf8_lossy(&out.stdout).into_owned(),
-                    String::from_utf8_lossy(&out.stderr).into_owned(),
-                ));
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("timed out after {timeout_secs} s"));
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(e) => return Err(e.to_string()),
-        }
+    let mut c = Command::new(cmd);
+    c.args(args).stdin(Stdio::null());
+    match run_captured(&mut c, timeout_secs).map_err(|e| e.to_string())? {
+        Captured::Done(rc, out, err) => Ok((rc, out, err)),
+        Captured::TimedOut => Err(format!("timed out after {timeout_secs} s")),
     }
 }
 

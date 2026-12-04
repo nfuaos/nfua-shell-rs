@@ -18,6 +18,7 @@ use nfua_common_rs::shm_surface::{
 };
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 use nfua_common_rs::theme;
+use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::x11::{workarea, Rect as ScreenRect};
 use serde_json::{json, Value};
 use x11rb::connection::Connection;
@@ -96,7 +97,7 @@ pub const HELP_SECTIONS: [(&str, &[&str]); 4] = [
         &[
             "Find (Ctrl+F), Find Next (F3), Find Previous (Shift+F3), and Replace (Ctrl+H).",
             "Jump directly to any line with Go To (Ctrl+G) or by clicking Ln/Col in the Status Bar.",
-            "Select any text and press Ctrl+E (or Edit / right-click -> Search with Google...) to look it up on the web.",
+            "Select any text and press Ctrl+E (or Edit / right-click -> Search the web...) to look it up on the web.",
         ],
     ),
     (
@@ -301,25 +302,30 @@ fn modal_focus_should_return(focus: Window, modal: Window) -> bool {
     focus == modal || focus == x11rb::NONE
 }
 
-fn wait_events(conn: &RustConnection, test_listener: Option<&UnixListener>, timeout_ms: i32) {
+thread_local! {
+    /// An event x11rb had already queued when a dialog loop was about to sleep.
+    static CARRY_EVENT: std::cell::RefCell<Option<Event>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Next X11 event for a dialog loop: the one [`wait_events`] set aside first, then the queue.
+fn next_event(conn: &RustConnection) -> Option<Event> {
+    CARRY_EVENT
+        .with(|c| c.borrow_mut().take())
+        .or_else(|| conn.poll_for_event().ok().flatten())
+}
+
+/// Sleep until X11 / test-socket activity, a stop signal, or `deadline` (`None` = no timeout,
+/// so an idle dialog causes 0 wakeups).
+fn wait_events(conn: &RustConnection, test_listener: Option<&UnixListener>, deadline: Option<Duration>) {
+    // A reply wait after the drain (e.g. `root_origin`) can pull an event into x11rb's own
+    // queue; the socket is then quiet and poll() would not report it.
+    if let Ok(Some(ev)) = conn.poll_for_event() {
+        CARRY_EVENT.with(|c| *c.borrow_mut() = Some(ev));
+        return;
+    }
     let xfd = conn.stream().as_raw_fd();
     let tfd = test_listener.map(|l| l.as_raw_fd()).unwrap_or(-1);
-    let mut pfds = [
-        libc::pollfd {
-            fd: xfd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: tfd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    let nfds = if tfd >= 0 { 2 } else { 1 };
-    unsafe {
-        libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms);
-    }
+    crate::sleep_until_ready(xfd, tfd, deadline, false);
 }
 
 fn wrap_text_lines(
@@ -590,7 +596,7 @@ pub fn show_unsaved_dialog(
     let mut open = true;
     while open && !crate::stop_requested() {
         let mut dirty = false;
-        while let Ok(Some(ev)) = ctx.conn.poll_for_event() {
+        while let Some(ev) = next_event(ctx.conn) {
             match ev {
                 Event::Expose(e) if e.window == mw.win && e.count == 0 => {
                     dirty = true;
@@ -639,7 +645,7 @@ pub fn show_unsaved_dialog(
                 Event::KeyPress(kp) if kp.event == mw.win => {
                     let ks = ctx.pkeys.group0_keysym(kp.detail);
                     let shift = kp.state.contains(KeyButMask::SHIFT);
-                    let ch = (ks as u8 as char).to_ascii_lowercase();
+                    let ch = crate::shortcut_char(ks);
                     match ks {
                         XK_ESCAPE => {
                             choice = UnsavedChoice::Cancel;
@@ -714,7 +720,7 @@ pub fn show_unsaved_dialog(
         }
 
         if open {
-            wait_events(ctx.conn, ctx.test_listener, 40);
+            wait_events(ctx.conn, ctx.test_listener, None);
         }
     }
 
@@ -994,9 +1000,11 @@ pub fn show_font_dialog(
             );
             mw.surf.fill_rect(tr.x, tr.y, tr.w, tr.h, pal.sb_track);
             let max_s = shown_families.len().saturating_sub(fam_vis_rows).max(1);
-            let th = (((fam_vis_rows as f32 / shown_families.len() as f32) * tr.h as f32).round()
-                as i32)
-                .clamp(s(22), tr.h);
+            let th = clamp_len(
+                ((fam_vis_rows as f32 / shown_families.len() as f32) * tr.h as f32).round() as i32,
+                s(22),
+                tr.h,
+            );
             let avail = (tr.h - th).max(0);
             let ty = tr.y + ((fam_scroll.min(max_s) as f32 / max_s as f32) * avail as f32).round() as i32;
             let thumb = Rect::new(tr.x + s(2), ty, (tr.w - s(4)).max(4), th);
@@ -1114,9 +1122,11 @@ pub fn show_font_dialog(
             );
             mw.surf.fill_rect(tr.x, tr.y, tr.w, tr.h, pal.sb_track);
             let max_s = FONT_SIZES.len().saturating_sub(size_vis_rows).max(1);
-            let th = (((size_vis_rows as f32 / FONT_SIZES.len() as f32) * tr.h as f32).round()
-                as i32)
-                .clamp(s(22), tr.h);
+            let th = clamp_len(
+                ((size_vis_rows as f32 / FONT_SIZES.len() as f32) * tr.h as f32).round() as i32,
+                s(22),
+                tr.h,
+            );
             let avail = (tr.h - th).max(0);
             let ty = tr.y + ((size_scroll.min(max_s) as f32 / max_s as f32) * avail as f32).round() as i32;
             let thumb = Rect::new(tr.x + s(2), ty, (tr.w - s(4)).max(4), th);
@@ -1273,7 +1283,7 @@ pub fn show_font_dialog(
     let mut open = true;
     while open && !crate::stop_requested() {
         let mut dirty = false;
-        while let Ok(Some(ev)) = ctx.conn.poll_for_event() {
+        while let Some(ev) = next_event(ctx.conn) {
             match ev {
                 Event::Expose(e) if e.window == mw.win && e.count == 0 => {
                     dirty = true;
@@ -1651,7 +1661,9 @@ pub fn show_font_dialog(
         }
 
         if open {
-            wait_events(ctx.conn, ctx.test_listener, 40);
+            let blink_due = (drag == FontDrag::None)
+                .then(|| Duration::from_millis(530).saturating_sub(last_blink.elapsed()));
+            wait_events(ctx.conn, ctx.test_listener, blink_due);
         }
     }
 
@@ -1901,8 +1913,11 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
         if max_scroll > 0 {
             let tr = Rect::new(list_rect.x + list_rect.w - sb_w, list_rect.y, sb_w, list_rect.h);
             mw.surf.fill_rect(tr.x, tr.y, tr.w, tr.h, pal.sb_track);
-            let th = (((list_rect.h as f32 / total_h.max(1) as f32) * tr.h as f32).round() as i32)
-                .clamp(s(24), tr.h);
+            let th = clamp_len(
+                ((list_rect.h as f32 / total_h.max(1) as f32) * tr.h as f32).round() as i32,
+                s(24),
+                tr.h,
+            );
             let avail = (tr.h - th).max(0);
             let ty = tr.y + ((*scroll_px as f32 / max_scroll as f32) * avail as f32).round() as i32;
             let thumb = Rect::new(tr.x + s(2), ty, (tr.w - s(4)).max(4), th);
@@ -1961,7 +1976,7 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
     let mut open = true;
     while open && !crate::stop_requested() {
         let mut dirty = false;
-        while let Ok(Some(ev)) = ctx.conn.poll_for_event() {
+        while let Some(ev) = next_event(ctx.conn) {
             match ev {
                 Event::Expose(e) if e.window == mw.win && e.count == 0 => {
                     dirty = true;
@@ -2110,7 +2125,7 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
         }
 
         if open {
-            wait_events(ctx.conn, ctx.test_listener, 40);
+            wait_events(ctx.conn, ctx.test_listener, None);
         }
     }
 
@@ -2357,8 +2372,11 @@ pub fn show_help_dialog(
                 body_rect.h - bdr_px * 2,
             );
             mw.surf.fill_rect(tr.x, tr.y, tr.w, tr.h, pal.sb_track);
-            let th = (((body_rect.h as f32 / total_h.max(1) as f32) * tr.h as f32).round() as i32)
-                .clamp(s(24), tr.h);
+            let th = clamp_len(
+                ((body_rect.h as f32 / total_h.max(1) as f32) * tr.h as f32).round() as i32,
+                s(24),
+                tr.h,
+            );
             let avail = (tr.h - th).max(0);
             let ty = tr.y + ((*scroll_px as f32 / max_scroll as f32) * avail as f32).round() as i32;
             let thumb = Rect::new(tr.x + s(2), ty, (tr.w - s(4)).max(4), th);
@@ -2425,7 +2443,7 @@ pub fn show_help_dialog(
     let mut open = true;
     while open && !crate::stop_requested() {
         let mut dirty = false;
-        while let Ok(Some(ev)) = ctx.conn.poll_for_event() {
+        while let Some(ev) = next_event(ctx.conn) {
             match ev {
                 Event::Expose(e) if e.window == mw.win && e.count == 0 => {
                     dirty = true;
@@ -2579,7 +2597,7 @@ pub fn show_help_dialog(
         }
 
         if open {
-            wait_events(ctx.conn, ctx.test_listener, 40);
+            wait_events(ctx.conn, ctx.test_listener, None);
         }
     }
 
@@ -2932,7 +2950,7 @@ pub fn show_page_setup_dialog(ctx: &mut DialogCtx<'_>, initial: &PageSetup) -> O
     let mut open = true;
     while open && !crate::stop_requested() {
         let mut dirty = false;
-        while let Ok(Some(ev)) = ctx.conn.poll_for_event() {
+        while let Some(ev) = next_event(ctx.conn) {
             match ev {
                 Event::Expose(e) if e.window == mw.win && e.count == 0 => dirty = true,
                 Event::Expose(e) if e.window == ctx.parent_win && e.count == 0 => {
@@ -3049,7 +3067,7 @@ pub fn show_page_setup_dialog(ctx: &mut DialogCtx<'_>, initial: &PageSetup) -> O
             mw.present(ctx.conn);
         }
         if open {
-            wait_events(ctx.conn, ctx.test_listener, 40);
+            wait_events(ctx.conn, ctx.test_listener, None);
         }
     }
     mw.destroy(ctx.conn);
@@ -3399,7 +3417,7 @@ pub fn show_print_dialog(
     let mut open = true;
     while open && !crate::stop_requested() {
         let mut dirty = false;
-        while let Ok(Some(ev)) = ctx.conn.poll_for_event() {
+        while let Some(ev) = next_event(ctx.conn) {
             match ev {
                 Event::Expose(e) if e.window == mw.win && e.count == 0 => dirty = true,
                 Event::Expose(e) if e.window == ctx.parent_win && e.count == 0 => {
@@ -3478,7 +3496,7 @@ pub fn show_print_dialog(
             mw.present(ctx.conn);
         }
         if open {
-            wait_events(ctx.conn, ctx.test_listener, 40);
+            wait_events(ctx.conn, ctx.test_listener, None);
         }
     }
     mw.destroy(ctx.conn);

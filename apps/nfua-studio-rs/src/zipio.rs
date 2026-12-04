@@ -254,6 +254,14 @@ fn is_unsafe_zip_name(name: &str) -> bool {
 /// Safely unpack a ZIP archive into `into`, rejecting zip-slip, symlinks, >20000 files, >200MB.
 /// If the archive wraps a single top-level directory containing `list_name`, steps into it.
 pub fn safe_unzip(path: &Path, into: &Path, list_name: &str) -> Result<PathBuf, String> {
+    // Refuse oversized archives before reading them into memory (a zip can never be larger
+    // than its stored entries plus headers, so the unpack cap bounds the file too).
+    let size = fs::metadata(path)
+        .map_err(|e| format!("not a zip that can be read ({e})"))?
+        .len();
+    if size > ZIP_MAX_BYTES {
+        return Err("the zip is larger than 200 MB".to_string());
+    }
     let data = fs::read(path).map_err(|e| format!("not a zip that can be read ({e})"))?;
     if data.len() < 22 {
         return Err("not a zip that can be read (file too small)".to_string());
@@ -474,4 +482,63 @@ pub fn write_zip(dest: &Path, items: &[(String, Vec<u8>)]) -> Result<(), String>
         format!("zip rename failed: {e}")
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nfua-studio-zipio-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).expect("scratch dir");
+        d
+    }
+
+    #[test]
+    fn malformed_archives_are_refused_without_panicking() {
+        let d = scratch("malformed");
+        let out = d.join("out");
+        let cases: &[(&str, &[u8])] = &[
+            ("empty.zip", b""),
+            ("short.zip", b"PK\x03\x04"),
+            ("garbage.zip", &[0xffu8; 300]),
+            // EOCD claiming one entry with a central directory far past the end.
+            (
+                "eocd.zip",
+                b"PK\x05\x06\0\0\0\0\x01\0\x01\0\x10\0\0\0\xff\xff\xff\x7f\0\0",
+            ),
+        ];
+        for (name, bytes) in cases {
+            let p = d.join(name);
+            fs::write(&p, bytes).expect("write case");
+            assert!(safe_unzip(&p, &out, "list.json").is_err(), "{name} must be refused");
+        }
+        assert!(safe_unzip(&d.join("missing.zip"), &out, "list.json").is_err());
+        assert!(!is_zip_file(&d.join("missing.zip")));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn oversized_archive_is_refused_before_reading() {
+        let d = scratch("oversized");
+        let p = d.join("huge.zip");
+        // Sparse file: no real disk use, but larger than the unpack cap.
+        let f = fs::File::create(&p).expect("create");
+        f.set_len(ZIP_MAX_BYTES + 1).expect("set_len");
+        drop(f);
+        let err = safe_unzip(&p, &d.join("out"), "list.json").unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn traversal_names_are_unsafe() {
+        for bad in ["../x", "a/../../x", "/etc/x", "\\x", "C:x", "a\\..\\x"] {
+            assert!(is_unsafe_zip_name(bad), "{bad}");
+        }
+        for ok in ["pack/list.json", "icons/a..b.svg", "x"] {
+            assert!(!is_unsafe_zip_name(ok), "{ok}");
+        }
+    }
 }

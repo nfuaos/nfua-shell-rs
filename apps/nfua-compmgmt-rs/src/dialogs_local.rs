@@ -45,6 +45,10 @@ impl Rect {
     }
 }
 
+/// One-line About footer; the shared About dialog draws it on a single line, so it must stay
+/// short enough for the narrowest dialog (was clipped mid-word at 200 %).
+pub const ABOUT_FOOTER: &str = "Changes nothing itself; every hosted tool keeps its own safeguards.";
+
 pub fn show_about_compmgmt(
     conn: &RustConnection,
     screen_num: usize,
@@ -62,7 +66,7 @@ pub fn show_about_compmgmt(
             "Hosts Task Scheduler, Event Viewer, Device Manager, Disk Management, Services, and Local Users and Groups.",
             "Built-in Shared Folders view (Shares, Sessions, Open Files) and Performance summary linking to Task Manager.",
             "Relays each hosted tool's menus, toolbar actions, and shortcuts inside the console.",
-            "Customizable layout (View > Customize...) for Console Tree, Standard Toolbar, Status Bar, and Action Pane.",
+            "Customizable layout (... menu > Customize View...) for Console Tree, Standard Toolbar, Status Bar, and Action Pane.",
         ],
         shortcuts: &[
             ("Alt+Left", "Navigate back"),
@@ -70,7 +74,7 @@ pub fn show_about_compmgmt(
             ("Alt+Enter", "Open Properties for selected item"),
             ("F5", "Refresh current view"),
         ],
-        footer: "Changes nothing itself; each hosted tool keeps its own permission prompts and automation-session read-only safeguards.",
+        footer: ABOUT_FOOTER,
     };
     dialogs::show_about_dialog(
         conn,

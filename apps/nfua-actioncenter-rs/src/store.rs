@@ -274,7 +274,16 @@ impl Entry {
             .and_then(|x| x.as_array())
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
+                    .filter_map(|x| x.as_str())
+                    // Links are handed to `xdg-open`: a hand-edited or corrupt
+                    // history must not smuggle in `file://`, option-like `-x`
+                    // or other schemes that `links()` would never produce.
+                    .filter(|u| {
+                        (u.starts_with("http://") || u.starts_with("https://"))
+                            && u.len() < 2048
+                            && !u.chars().any(char::is_whitespace)
+                    })
+                    .map(String::from)
                     .take(5)
                     .collect()
             })
@@ -356,7 +365,7 @@ impl Store {
                         let drop_n = ents.len() - MAX_ENTRIES;
                         ents.drain(0..drop_n);
                     }
-                    let max_uid = ents.iter().map(|e| e.uid + 1).max().unwrap_or(1);
+                    let max_uid = ents.iter().map(|e| e.uid.saturating_add(1)).max().unwrap_or(1);
                     let disk_next = data.get("next_uid").and_then(|x| x.as_u64()).unwrap_or(1);
                     self.next_uid = disk_next.max(max_uid);
                     self.entries = ents;
@@ -424,7 +433,7 @@ impl Store {
 
     pub fn new_uid(&mut self) -> u64 {
         let u = self.next_uid;
-        self.next_uid += 1;
+        self.next_uid = self.next_uid.saturating_add(1);
         u
     }
 
@@ -809,4 +818,42 @@ fn desktop_or_bin_exists(key: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_entry_drops_unsafe_links_and_image_names() {
+        let v = json!({
+            "uid": 7,
+            "app": "Mail",
+            "image": "../../escape.png",
+            "links": [
+                "https://ok.example/a",
+                "file:///etc/passwd",
+                "--help",
+                "javascript:alert(1)",
+                "http://bad example/with space",
+                42,
+                "http://ok.example/b"
+            ]
+        });
+        let e = Entry::from_json(&v).expect("entry");
+        assert_eq!(e.links, vec!["https://ok.example/a", "http://ok.example/b"]);
+        assert!(e.image.is_empty());
+        assert!(Entry::from_json(&json!({"app": "no uid"})).is_none());
+        assert!(Entry::from_json(&json!([1, 2])).is_none());
+    }
+
+    #[test]
+    fn markup_helpers_survive_truncated_and_multibyte_input() {
+        for s in ["&", "&#", "&#x;", "&#xFFFFFFFF;", "<", "<b", "а&amp", "ґ<br", "&#55296;", "<a href=\"", "<a href='http://x"] {
+            let _ = unescape_html(s);
+            let _ = strip_tags(s);
+            let _ = links(s);
+        }
+        assert_eq!(unescape_html("&lt;ї&gt;"), "<ї>");
+    }
 }

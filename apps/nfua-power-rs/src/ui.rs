@@ -23,12 +23,14 @@ use nfua_common_rs::context_menu::{
 };
 use nfua_common_rs::dialogs::{self, AboutInfo};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::paths;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{self, PhysicalKeys, ShmSurface};
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme::ThemeCache;
+use nfua_common_rs::theme::{self as shell_theme, ThemeCache};
+use nfua_common_rs::xkb;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::{json, Map, Value};
@@ -38,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt as _, EventMask, KeyButMask};
+use x11rb::protocol::xproto::{ConnectionExt as _, EventMask, KeyButMask, Mapping};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
@@ -218,6 +220,8 @@ struct AppState {
     search_text: String,
     search_focused: bool,
     result_error: Option<String>,
+    /// Opened from an automation session (CLAUDE* / NFUA_AUTOMATION): show everything, change nothing.
+    read_only: bool,
     scroll_y: i32,
     content_h: i32,
     viewport_h: i32,
@@ -242,9 +246,16 @@ enum CrumbTarget {
 
 impl AppState {
     fn new(opts: &UiOpts) -> Self {
+        let mut st = Self::offline(opts);
+        st.refresh();
+        st
+    }
+
+    /// State with built-in defaults, before the first `refresh()` (no tools, no buses).
+    fn offline(opts: &UiOpts) -> Self {
         // All four power plans are always shown directly under Preferred plans; keep `--show-extra` accepted for compatibility.
         let _ = opts.show_extra;
-        let mut st = Self {
+        Self {
             page: opts.page,
             history: vec![opts.page],
             pos: 0,
@@ -288,6 +299,7 @@ impl AppState {
             search_text: String::new(),
             search_focused: false,
             result_error: None,
+            read_only: cooling::in_automation(),
             scroll_y: 0,
             content_h: 0,
             viewport_h: 0,
@@ -302,15 +314,15 @@ impl AppState {
             theme_pin: "follow".into(),
             theme_override: opts.theme_override,
             pal: Palette::resolve("follow", opts.theme_override),
-        };
-        st.refresh();
-        st
+        }
     }
 
     fn refresh(&mut self) {
+        // One `powerprofilesctl list` per refresh, shared by every reader below.
         self.plans = power::plans();
-        self.settings = power::settings(None, None);
-        self.outside = power::outside_state();
+        let active = power::active_plan_from(Some(&self.plans));
+        self.settings = power::settings(Some(&active), None);
+        self.outside = power::outside_state_with(&self.plans);
         self.upower = power::upower(None);
         if self.laptop_demo {
             self.upower.reachable = true;
@@ -518,8 +530,19 @@ impl AppState {
         }
     }
 
+    /// True (and the reason shown) when this window must not change anything.
+    fn refuse_write(&mut self) -> bool {
+        if self.read_only {
+            self.result_error = Some(READ_ONLY_TEXT.into());
+        }
+        self.read_only
+    }
+
     fn choose_plan(&mut self, name: &str) {
         if self.plans.active.as_deref() == Some(name) {
+            return;
+        }
+        if self.refuse_write() {
             return;
         }
         let (ok, text) = power::set_plan(name);
@@ -530,9 +553,12 @@ impl AppState {
     }
 
     fn set_theme(&mut self, key: &str) {
-        let mut vals = Map::new();
-        vals.insert("theme".into(), json!(key));
-        let _ = power::send_settings(&vals);
+        if !self.read_only {
+            let mut vals = Map::new();
+            vals.insert("theme".into(), json!(key));
+            let _ = power::send_settings(&vals);
+        }
+        // Read-only sessions still switch the look of this window, they just do not save it.
         self.theme_override = None;
         self.theme_pin = key.to_string();
         self.pal = Palette::resolve(&self.theme_pin, None);
@@ -551,7 +577,8 @@ impl AppState {
         self.edit_draft.ac_battery_auto_profile = false;
     }
 
-    fn save_edit(&mut self, go_back_to_plans: bool) {
+    /// Per-plan timeouts and the other Edit Plan Settings values, taken from the drafts.
+    fn edit_payload(&self) -> (Map<String, Value>, Map<String, Value>) {
         let mut timeouts = Map::new();
         timeouts.insert("display_off".into(), json!(self.edit_draft.display_off));
         if self.can_sleep {
@@ -583,17 +610,36 @@ impl AppState {
                 json!(self.edit_draft.ac_battery_auto_profile),
             );
         }
-        let (ok, text) = power::send_plan_timeouts(&self.edit_draft.plan, &timeouts);
+        (timeouts, other)
+    }
+
+    /// Write a payload; `Err` carries the "Not saved" text.
+    fn write_payload(
+        plan: &str,
+        timeouts: &Map<String, Value>,
+        settings: &[&Map<String, Value>],
+    ) -> Result<(), String> {
+        let (ok, text) = power::send_plan_timeouts(plan, timeouts);
         if !ok {
-            self.result_error = Some(format!("Not saved: {text}"));
+            return Err(format!("Not saved: {text}"));
+        }
+        for vals in settings.iter().filter(|m| !m.is_empty()) {
+            let (ok, text) = power::send_settings(vals);
+            if !ok {
+                return Err(format!("Not saved: {text}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn save_edit(&mut self, go_back_to_plans: bool) {
+        if self.refuse_write() {
             return;
         }
-        if !other.is_empty() {
-            let (ok2, text2) = power::send_settings(&other);
-            if !ok2 {
-                self.result_error = Some(format!("Not saved: {text2}"));
-                return;
-            }
+        let (timeouts, other) = self.edit_payload();
+        if let Err(e) = Self::write_payload(&self.edit_draft.plan, &timeouts, &[&other]) {
+            self.result_error = Some(e);
+            return;
         }
         if go_back_to_plans {
             self.navigate(Page::Plans, true);
@@ -603,6 +649,9 @@ impl AppState {
     }
 
     fn save_buttons(&mut self) {
+        if self.refuse_write() {
+            return;
+        }
         let mut vals = Map::new();
         vals.insert("button".into(), json!(self.buttons_draft.button));
         vals.insert("sleep_button".into(), json!(self.buttons_draft.sleep_button));
@@ -630,27 +679,27 @@ impl AppState {
         }
     }
 
+    /// Everything Advanced settings' OK / Apply writes, from ONE snapshot of the drafts.
+    /// (It used to save the timeouts first, which refreshed and reloaded every draft from disk,
+    /// so the hard disk, idle lock, button, wakeup password and lid edits were thrown away.)
+    fn advanced_payload(&self) -> (Map<String, Value>, Map<String, Value>, Map<String, Value>) {
+        let (timeouts, other) = self.edit_payload();
+        let globals = advanced_global_values(
+            &self.buttons_draft,
+            &self.edit_draft,
+            self.adv_plan_is_active(),
+            self.laptop,
+        );
+        (timeouts, other, globals)
+    }
+
     fn save_advanced(&mut self, close_after: bool) {
-        self.save_edit(false);
-        if self.result_error.is_some() {
+        if self.refuse_write() {
             return;
         }
-        let mut vals = Map::new();
-        vals.insert("button".into(), json!(self.buttons_draft.button));
-        vals.insert("sleep_button".into(), json!(self.buttons_draft.sleep_button));
-        vals.insert(
-            "wakeup_password".into(),
-            json!(self.buttons_draft.wakeup_password),
-        );
-        vals.insert("hdd_spindown".into(), json!(self.edit_draft.hdd_spindown));
-        vals.insert("lock_on_idle".into(), json!(self.edit_draft.lock_on_idle));
-        if self.laptop {
-            vals.insert("lid".into(), json!(self.buttons_draft.lid));
-            vals.insert("lid_battery".into(), json!(self.buttons_draft.lid_battery));
-        }
-        let (ok, text) = power::send_settings(&vals);
-        if !ok {
-            self.result_error = Some(format!("Not saved: {text}"));
+        let (timeouts, other, globals) = self.advanced_payload();
+        if let Err(e) = Self::write_payload(&self.edit_draft.plan, &timeouts, &[&other, &globals]) {
+            self.result_error = Some(e);
             return;
         }
         if close_after {
@@ -658,6 +707,10 @@ impl AppState {
         } else {
             self.refresh();
         }
+    }
+
+    fn adv_plan_is_active(&self) -> bool {
+        plan_is_active(self.plans.active.as_deref(), &self.edit_draft.plan)
     }
 
     fn address_string(&self) -> String {
@@ -680,6 +733,7 @@ impl AppState {
         st.insert("started".into(), json!(self.started_cmds));
         st.insert("theme".into(), json!(if self.pal.light { "light" } else { "dark" }));
         st.insert("laptop".into(), json!(self.laptop));
+        st.insert("read_only".into(), json!(self.read_only));
 
         match self.page {
             Page::Plans => {
@@ -2683,11 +2737,16 @@ fn render_advanced_page(
         items: Vec<TreeItem>,
     }
 
+    let adv_active = st.adv_plan_is_active();
     let hdd_items = vec![TreeItem {
         key: "hdd_spindown",
-        label: "Turn off hard disk after".into(),
+        label: if adv_active {
+            "Turn off hard disk after".into()
+        } else {
+            "Turn off hard disk after (set when this plan is chosen)".into()
+        },
         value: power::time_text(st.edit_draft.hdd_spindown),
-        editable: true,
+        editable: adv_active,
     }];
 
     let mut display_items = vec![TreeItem {
@@ -2741,13 +2800,17 @@ fn render_advanced_page(
     });
     sleep_items.push(TreeItem {
         key: "lock_on_idle",
-        label: "Lock screen on idle".into(),
+        label: if adv_active {
+            "Lock screen on idle".into()
+        } else {
+            "Lock screen on idle (set when this plan is chosen)".into()
+        },
         value: if st.edit_draft.lock_on_idle {
             "Yes".into()
         } else {
             "No".into()
         },
-        editable: true,
+        editable: adv_active,
     });
 
     let mut btn_items = vec![
@@ -3152,6 +3215,9 @@ fn show_dropdown(
     )
 }
 
+const READ_ONLY_TEXT: &str =
+    "Read-only: Power Options was opened from an automation session, so nothing was changed.";
+
 fn time_menu_items(current: i64) -> Vec<MenuItem> {
     power::time_items(Some(current))
         .into_iter()
@@ -3312,16 +3378,33 @@ pub fn run_ui(opts: UiOpts) -> i32 {
 
     let mut clipboard = ClipboardManager::new(&conn).ok();
     let keys = PhysicalKeys::from_connection(&conn);
+    // Typed text follows the active layout (group bits), so Ukrainian letters reach the search box.
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
+    let mut tkeys = SearchKeys::from_connection(&conn);
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut theme_cache = ThemeCache::new();
+    // Shell theme / font changes arrive through inotify, so an idle window sleeps in poll(2)
+    // with no timeout (0 wakeups) instead of stat-polling the files four times a second.
+    let mut theme_watch =
+        FileWatcher::new(&[shell_theme::theme_file(), shell_theme::fonts_file()]).ok();
+    let mut theme_poll_due = theme_watch.is_none();
+    // SIGTERM / SIGINT / SIGHUP leave the loop, so geometry is saved and the socket removed.
+    let term = crate::daemon::TermSignals::install().ok();
     let mut running = true;
+    // A menu-bar menu the user moved to with the pointer / arrow keys: reopened on the next
+    // pass so the menu bar is repainted with the new title highlighted first.
+    let mut pending_menu: Option<usize> = None;
+    // A left-button release only counts as a click when its press also reached this window.
+    // Popup menus pick their item on the press and close, so the matching release would land
+    // here and click whatever lies under the picked item (e.g. collapse a tree group).
+    let mut clicks = ClickTracker::default();
 
     while running {
         let mut dirty = false;
         let mut title_changed = false;
 
         // Check shell theme/font live updates
-        if theme_cache.refresh() {
+        if theme_poll_due && theme_cache.refresh() {
             text.reload_smoothing();
             st.pal = Palette::resolve(&st.theme_pin, st.theme_override);
             dirty = true;
@@ -3357,8 +3440,20 @@ pub fn run_ui(opts: UiOpts) -> i32 {
         // Drain X11 events (coalesce MotionNotify to eliminate redundant repaints)
         let mut last_motion: Option<(i32, i32)> = None;
         let mut pending_click: Option<(i32, i32)> = None;
+        // Hit zones move under a still pointer after a scroll, a click or a closed popup.
+        let mut rehover = false;
 
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(e) => {
+                    // X server gone: poll(2) would report POLLHUP at once forever (a busy spin).
+                    eprintln!("nfua-power: X connection lost: {e}");
+                    running = false;
+                    break;
+                }
+            };
             match ev {
                 Event::Expose(_) => dirty = true,
                 Event::ConfigureNotify(cfg) => {
@@ -3383,6 +3478,14 @@ pub fn run_ui(opts: UiOpts) -> i32 {
                     if let Some(ref mut cb) = clipboard {
                         cb.handle_selection_clear(&ev);
                     }
+                }
+                Event::MappingNotify(m) if m.request != Mapping::POINTER => {
+                    tkeys = SearchKeys::from_connection(&conn);
+                }
+                Event::Unknown(ref raw)
+                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
+                {
+                    tkeys = SearchKeys::from_connection(&conn);
                 }
                 Event::LeaveNotify(_) => {
                     let mut changed = false;
@@ -3414,6 +3517,7 @@ pub fn run_ui(opts: UiOpts) -> i32 {
                 }
                 Event::ButtonPress(bp) => {
                     if bp.detail == 1 {
+                        clicks.press();
                         if let Some(sb) = st.body_sb {
                             if let Some((grab, jump)) =
                                 sb.on_press(bp.event_x as i32, bp.event_y as i32)
@@ -3431,20 +3535,21 @@ pub fn run_ui(opts: UiOpts) -> i32 {
                         let max_s = (st.content_h - st.viewport_h).max(0);
                         if bp.detail == 4 {
                             st.scroll_y = (st.scroll_y - step).max(0);
-                            dirty = true;
                         } else {
                             st.scroll_y = (st.scroll_y + step).min(max_s);
-                            dirty = true;
                         }
+                        dirty = true;
+                        rehover = true;
                     }
                 }
                 Event::ButtonRelease(br) if br.detail == 1 => {
+                    let is_click = clicks.release();
                     if st.sb_drag.take().is_some() {
                         let mx = br.event_x as i32;
                         let my = br.event_y as i32;
                         st.sb_hover = st.body_sb.is_some_and(|sb| sb.hit_track(mx, my));
                         dirty = true;
-                    } else {
+                    } else if is_click {
                         pending_click = Some((br.event_x as i32, br.event_y as i32));
                     }
                 }
@@ -3483,9 +3588,8 @@ pub fn run_ui(opts: UiOpts) -> i32 {
                             // Backspace
                             st.search_text.pop();
                             dirty = true;
-                        } else if let Some(ch) = keysym_to_ascii(&conn, kp.detail, kp.state) {
-                            if st.search_text.len() < 64 {
-                                st.search_text.push(ch);
+                        } else if let Some(ch) = search_char(&tkeys, kp.detail, u16::from(kp.state)) {
+                            if push_search_char(&mut st.search_text, ch) {
                                 dirty = true;
                             }
                         }
@@ -3506,17 +3610,11 @@ pub fn run_ui(opts: UiOpts) -> i32 {
                 st.sb_hover = next_sb_hover;
                 dirty = true;
             }
-            let hit = if next_sb_hover {
-                None
+            let (next_hover, next_cursor) = if next_sb_hover {
+                (None, CursorKind::Arrow)
             } else {
-                st.hits
-                    .iter()
-                    .rev()
-                    .find(|h| h.rect.contains(mx, my))
-                    .cloned()
+                hover_at(&st.hits, mx, my)
             };
-            let next_hover = hit.as_ref().filter(|h| h.enabled).map(|h| h.id.clone());
-            let next_cursor = hit.map(|h| h.cursor).unwrap_or(CursorKind::Arrow);
             cursors.set(&conn, win.window, next_cursor);
             if next_hover != st.hover {
                 st.hover = next_hover;
@@ -3524,13 +3622,22 @@ pub fn run_ui(opts: UiOpts) -> i32 {
             }
         }
 
-        if let Some((cx, cy)) = pending_click {
-            let hit = st
-                .hits
-                .iter()
-                .rev()
-                .find(|h| h.rect.contains(cx, cy))
-                .cloned();
+        let menu_hit = pending_menu
+            .take()
+            .and_then(|idx| st.hits.iter().find(|h| h.id == HitId::Menu(idx)).cloned());
+        if menu_hit.is_some() || pending_click.is_some() {
+            let hit = menu_hit.or_else(|| {
+                let (cx, cy) = pending_click?;
+                st.hits.iter().rev().find(|h| h.rect.contains(cx, cy)).cloned()
+            });
+            rehover = true;
+            if let Some(HitId::Menu(idx)) = hit.as_ref().filter(|h| h.enabled).map(|h| &h.id) {
+                // Show the opened menu's title highlighted while its popup is up.
+                st.hover = Some(HitId::Menu(*idx));
+                render_app(&mut st, &mut surf, &mut text, &mut icon_loader, scale);
+                let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                dirty = true;
+            }
             let was_search = st.search_focused;
             st.search_focused = matches!(hit.as_ref().map(|h| &h.id), Some(HitId::Search));
             if was_search != st.search_focused {
@@ -3608,18 +3715,15 @@ pub fn run_ui(opts: UiOpts) -> i32 {
                                 }
                             }
                         }
-                        HitId::Menu(mut menu_idx) => {
+                        HitId::Menu(menu_idx) => {
                             let (ox, oy) = window_root_origin(&conn, win.root, win.window);
                             let root_rects: Vec<(i32, i32, i32, i32)> = st
                                 .menubar_rects
                                 .iter()
                                 .map(|r| (ox + r.x, oy + r.y, r.w, r.h))
                                 .collect();
-                            loop {
-                                let items = build_menubar_items(menu_idx, &st.theme_pin);
-                                let Some(&(rx, ry, _, rh)) = root_rects.get(menu_idx) else {
-                                    break;
-                                };
+                            let items = build_menubar_items(menu_idx, &st.theme_pin);
+                            if let Some(&(rx, ry, _, rh)) = root_rects.get(menu_idx) {
                                 match show_menubar_menu_with_expose(
                                     &conn,
                                     screen_num,
@@ -3636,8 +3740,9 @@ pub fn run_ui(opts: UiOpts) -> i32 {
                                     menu_idx,
                                 ) {
                                     MenuOutcome::SwitchMenu(next_idx) => {
-                                        menu_idx = next_idx;
-                                        continue;
+                                        // Reopen on the next pass, after the menu bar shows
+                                        // the new title highlighted.
+                                        pending_menu = Some(next_idx);
                                     }
                                     MenuOutcome::Picked(action) => {
                                         match action.as_str() {
@@ -3720,9 +3825,8 @@ pub fn run_ui(opts: UiOpts) -> i32 {
                                             }
                                             _ => {}
                                         }
-                                        break;
                                     }
-                                    MenuOutcome::Closed => break,
+                                    MenuOutcome::Closed => {}
                                 }
                             }
                         }
@@ -3749,6 +3853,7 @@ pub fn run_ui(opts: UiOpts) -> i32 {
                             title_changed = true;
                             dirty = true;
                         }
+                        HitId::FanBoostCheck if st.refuse_write() => dirty = true,
                         HitId::FanBoostCheck => {
                             let fb_mode = st
                                 .settings
@@ -3766,6 +3871,7 @@ pub fn run_ui(opts: UiOpts) -> i32 {
                             st.refresh();
                             dirty = true;
                         }
+                        HitId::VendorFanCombo if st.refuse_write() => dirty = true,
                         HitId::VendorFanCombo => {
                             let cur = st
                                 .settings
@@ -4130,7 +4236,9 @@ pub fn run_ui(opts: UiOpts) -> i32 {
                                             })
                                         })
                                         .collect();
-                                    if let Some(p) = show_dropdown(&conn, screen_num, win.root, win.window, &mut text, &mut icon_loader, anchor, &items, scale, st.pal.light, &mut present_host) {
+                                    if let Some(p) = show_dropdown(&conn, screen_num, win.root, win.window, &mut text, &mut icon_loader, anchor, &items, scale, st.pal.light, &mut present_host)
+                                        .filter(|_| !st.refuse_write())
+                                    {
                                         let (ok, err) = cooling::set_platform_profile(&p, None);
                                         if !ok {
                                             st.result_error = Some(err);
@@ -4151,7 +4259,9 @@ pub fn run_ui(opts: UiOpts) -> i32 {
                                             })
                                         })
                                         .collect();
-                                    if let Some(p) = show_dropdown(&conn, screen_num, win.root, win.window, &mut text, &mut icon_loader, anchor, &items, scale, st.pal.light, &mut present_host) {
+                                    if let Some(p) = show_dropdown(&conn, screen_num, win.root, win.window, &mut text, &mut icon_loader, anchor, &items, scale, st.pal.light, &mut present_host)
+                                        .filter(|_| !st.refuse_write())
+                                    {
                                         let mut vals = Map::new();
                                         vals.insert("fan_boost".into(), json!(p));
                                         let _ = power::send_settings(&vals);
@@ -4187,6 +4297,22 @@ pub fn run_ui(opts: UiOpts) -> i32 {
 
         if dirty {
             render_app(&mut st, &mut surf, &mut text, &mut icon_loader, scale);
+            if rehover && pending_menu.is_none() && st.sb_drag.is_none() {
+                let ptr = conn
+                    .query_pointer(win.window)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .filter(|r| r.same_screen);
+                let (next_hover, next_cursor) = match ptr {
+                    Some(r) => hover_at(&st.hits, i32::from(r.win_x), i32::from(r.win_y)),
+                    None => (None, CursorKind::Arrow),
+                };
+                cursors.set(&conn, win.window, next_cursor);
+                if next_hover != st.hover {
+                    st.hover = next_hover;
+                    render_app(&mut st, &mut surf, &mut text, &mut icon_loader, scale);
+                }
+            }
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
         }
 
@@ -4214,9 +4340,45 @@ pub fn run_ui(opts: UiOpts) -> i32 {
                 });
             }
         }
+        let watch_idx = theme_watch.as_ref().map(|w| {
+            pfds.push(libc::pollfd {
+                fd: w.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            pfds.len() - 1
+        });
+        let term_idx = term.as_ref().map(|t| {
+            pfds.push(libc::pollfd {
+                fd: t.read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            pfds.len() - 1
+        });
+        let wait_ms = ui_poll_timeout(pending_menu.is_some(), theme_watch.is_some());
         // SAFETY: Valid pollfd array.
         unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 250);
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, wait_ms);
+        }
+        if let Some(i) = term_idx {
+            if pfds[i].revents & libc::POLLIN != 0 {
+                if let Some(ref t) = term {
+                    t.drain();
+                }
+            }
+        }
+        if crate::daemon::TermSignals::requested() {
+            running = false;
+        }
+        theme_poll_due = theme_watch.is_none();
+        if let (Some(i), Some(w)) = (watch_idx, theme_watch.as_mut()) {
+            if pfds[i].revents & libc::POLLIN != 0 && !w.drain_changes().is_empty() {
+                theme_poll_due = true;
+            }
+        }
+        if !running {
+            break;
         }
     }
 
@@ -4233,7 +4395,21 @@ pub fn run_ui(opts: UiOpts) -> i32 {
         drop(srv);
         let _ = std::fs::remove_file(&ui_sock);
     }
+    drop(term);
     0
+}
+
+/// poll(2) timeout of the window loop: a pending menu-bar switch runs at once; otherwise the
+/// window sleeps until X11, its socket, a signal or the theme watcher wakes it. Without an
+/// inotify watcher it falls back to checking the theme files every 250 ms.
+fn ui_poll_timeout(pending_menu: bool, theme_watched: bool) -> i32 {
+    if pending_menu {
+        0
+    } else if theme_watched {
+        -1
+    } else {
+        250
+    }
 }
 
 fn build_menubar_items(menu_idx: usize, theme_pin: &str) -> Vec<MenuItem> {
@@ -4275,21 +4451,276 @@ fn build_menubar_items(menu_idx: usize, theme_pin: &str) -> Vec<MenuItem> {
     }
 }
 
-fn keysym_to_ascii(conn: &RustConnection, detail: u8, state: KeyButMask) -> Option<char> {
-    let shift = state.contains(KeyButMask::SHIFT);
-    let rep = conn.get_keyboard_mapping(detail, 1).ok()?.reply().ok()?;
-    let per = rep.keysyms_per_keycode as usize;
-    if per == 0 || rep.keysyms.is_empty() {
+fn plan_is_active(active: Option<&str>, plan: &str) -> bool {
+    active.unwrap_or("balanced") == plan
+}
+
+/// Global (not per-plan) settings written by Advanced settings' OK / Apply. Hard disk spindown
+/// and idle lock follow the ACTIVE plan, so a non-active plan picked in the combo must not
+/// overwrite them (they are set from its defaults when that plan is chosen).
+fn advanced_global_values(
+    buttons: &ButtonsDraft,
+    edit: &EditDraft,
+    plan_active: bool,
+    laptop: bool,
+) -> Map<String, Value> {
+    let mut vals = Map::new();
+    vals.insert("button".into(), json!(buttons.button));
+    vals.insert("sleep_button".into(), json!(buttons.sleep_button));
+    vals.insert("wakeup_password".into(), json!(buttons.wakeup_password));
+    if plan_active {
+        vals.insert("hdd_spindown".into(), json!(edit.hdd_spindown));
+        vals.insert("lock_on_idle".into(), json!(edit.lock_on_idle));
+    }
+    if laptop {
+        vals.insert("lid".into(), json!(buttons.lid));
+        vals.insert("lid_battery".into(), json!(buttons.lid_battery));
+    }
+    vals
+}
+
+/// Pairs left-button presses and releases seen by the main window.
+#[derive(Debug, Default)]
+struct ClickTracker {
+    armed: bool,
+}
+
+impl ClickTracker {
+    fn press(&mut self) {
+        self.armed = true;
+    }
+
+    /// True when this release completes a press this window saw.
+    fn release(&mut self) -> bool {
+        std::mem::take(&mut self.armed)
+    }
+}
+
+/// Hover target and cursor for a pointer at (`mx`, `my`): the topmost hit zone wins; disabled
+/// zones keep their cursor but never highlight.
+fn hover_at(hits: &[HitZone], mx: i32, my: i32) -> (Option<HitId>, CursorKind) {
+    let hit = hits.iter().rev().find(|h| h.rect.contains(mx, my));
+    (
+        hit.filter(|h| h.enabled).map(|h| h.id.clone()),
+        hit.map(|h| h.cursor).unwrap_or(CursorKind::Arrow),
+    )
+}
+
+/// Printable character typed with `keycode` under `state`, in the active layout. Ctrl / Alt
+/// chords are shortcuts, never text.
+fn search_char(tkeys: &SearchKeys, keycode: u8, state: u16) -> Option<char> {
+    // Control (bit 2) or Mod1 / Alt (bit 3).
+    if state & (0x4 | 0x8) != 0 {
         return None;
     }
-    let sym = if shift && per > 1 && rep.keysyms[1] != 0 {
-        rep.keysyms[1]
-    } else {
-        rep.keysyms[0]
-    };
-    if (0x20..=0x7e).contains(&sym) {
-        char::from_u32(sym)
-    } else {
-        None
+    xkb::keysym_to_char(tkeys.map.lookup_with_level3(keycode, state, tkeys.level3))
+        .filter(|c| !c.is_control())
+}
+
+/// The shared layout-aware keymap (`nfua_common_rs::xkb`) plus the live AltGr modifier.
+struct SearchKeys {
+    map: xkb::CoreKeymap,
+    level3: u16,
+}
+
+impl SearchKeys {
+    fn from_connection(conn: &RustConnection) -> Self {
+        let map = xkb::CoreKeymap::from_connection(conn);
+        let level3 = xkb::level3_mask(conn, &map);
+        Self { map, level3 }
+    }
+}
+
+const SEARCH_MAX_CHARS: usize = 64;
+
+/// Append one typed character, counting characters (not UTF-8 bytes, which cut Cyrillic text
+/// to half the length).
+fn push_search_char(text: &mut String, ch: char) -> bool {
+    if text.chars().count() >= SEARCH_MAX_CHARS {
+        return false;
+    }
+    text.push(ch);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drafts(plan: &str) -> (ButtonsDraft, EditDraft) {
+        (
+            ButtonsDraft {
+                button: "ask".into(),
+                sleep_button: "nothing".into(),
+                button_battery: "ask".into(),
+                sleep_button_battery: "nothing".into(),
+                lid: "sleep".into(),
+                lid_battery: "sleep".into(),
+                wakeup_password: true,
+            },
+            EditDraft {
+                plan: plan.into(),
+                display_off: 10,
+                sleep_after: 30,
+                display_off_battery: 5,
+                sleep_after_battery: 15,
+                display_method: "dpms".into(),
+                saver_threshold: 20,
+                ac_battery_auto_profile: false,
+                hdd_spindown: 20,
+                lock_on_idle: true,
+            },
+        )
+    }
+
+    #[test]
+    fn advanced_apply_on_inactive_plan_keeps_global_disk_and_lock() {
+        // Regression: Power saver active (spindown 10), Advanced settings showing Balanced,
+        // Apply wrote Balanced's spindown 20 over the active plan's value.
+        assert!(!plan_is_active(Some("power-saver"), "balanced"));
+        assert!(plan_is_active(None, "balanced"));
+        let (b, e) = drafts("balanced");
+        let vals = advanced_global_values(&b, &e, false, false);
+        assert!(vals.get("hdd_spindown").is_none());
+        assert!(vals.get("lock_on_idle").is_none());
+        assert_eq!(vals["button"], json!("ask"));
+        assert!(vals.get("lid").is_none());
+
+        let vals = advanced_global_values(&b, &e, true, true);
+        assert_eq!(vals["hdd_spindown"], json!(20));
+        assert_eq!(vals["lock_on_idle"], json!(true));
+        assert_eq!(vals["lid_battery"], json!("sleep"));
+    }
+
+    #[test]
+    fn advanced_apply_keeps_every_edit_from_one_snapshot() {
+        // Regression: Apply / OK saved the timeouts first, which refreshed and reloaded the
+        // drafts from disk, so a new hard disk time (and button / password / lid edits) was lost.
+        let mut st = AppState::offline(&UiOpts::default());
+        st.plans.active = Some("power-saver".into());
+        st.edit_draft.plan = "power-saver".into();
+        st.edit_draft.hdd_spindown = 45;
+        st.edit_draft.display_off = 7;
+        st.edit_draft.lock_on_idle = false;
+        st.buttons_draft.button = "shutdown".into();
+        st.buttons_draft.wakeup_password = false;
+        let (timeouts, _other, globals) = st.advanced_payload();
+        assert_eq!(timeouts["display_off"], json!(7));
+        assert_eq!(globals["hdd_spindown"], json!(45));
+        assert_eq!(globals["lock_on_idle"], json!(false));
+        assert_eq!(globals["button"], json!("shutdown"));
+        assert_eq!(globals["wakeup_password"], json!(false));
+
+        // Same edits on a plan that is not active: its timeouts are saved, the global disk /
+        // lock values of the active plan are left alone.
+        st.edit_draft.plan = "balanced".into();
+        let (timeouts, _other, globals) = st.advanced_payload();
+        assert_eq!(timeouts["display_off"], json!(7));
+        assert!(globals.get("hdd_spindown").is_none());
+        assert_eq!(globals["button"], json!("shutdown"));
+    }
+
+    #[test]
+    fn read_only_session_refuses_every_save() {
+        let mut st = AppState::offline(&UiOpts::default());
+        st.read_only = true;
+        assert!(st.refuse_write());
+        assert_eq!(st.result_error.as_deref(), Some(READ_ONLY_TEXT));
+        st.read_only = false;
+        st.result_error = None;
+        assert!(!st.refuse_write());
+        assert!(st.result_error.is_none());
+    }
+
+    fn zone(x: i32, id: HitId, enabled: bool) -> HitZone {
+        HitZone {
+            rect: Rect { x, y: 0, w: 10, h: 10 },
+            id,
+            cursor: CursorKind::Pointer,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn popup_release_never_clicks_the_window_below() {
+        // Regression: picking "Balanced" in the Advanced plan combo also collapsed the
+        // "Hard disk" group under the picked item, because the popup consumed the press and
+        // the release reached the main window.
+        let mut c = ClickTracker::default();
+        assert!(!c.release(), "release after a popup pick (press went to the popup)");
+        c.press();
+        assert!(c.release());
+        assert!(!c.release(), "one press gives one click");
+    }
+
+    #[test]
+    fn hover_at_picks_topmost_enabled_zone() {
+        let hits = vec![
+            zone(0, HitId::Menu(0), true),
+            zone(20, HitId::Menu(2), false),
+            zone(0, HitId::Menu(1), true), // drawn later = on top
+        ];
+        assert_eq!(hover_at(&hits, 5, 5), (Some(HitId::Menu(1)), CursorKind::Pointer));
+        assert_eq!(hover_at(&hits, 25, 5), (None, CursorKind::Pointer));
+        assert_eq!(hover_at(&hits, 50, 5), (None, CursorKind::Arrow));
+    }
+
+    #[test]
+    fn search_box_takes_ukrainian_letters() {
+        // Regression: the search box only accepted ASCII keysyms of the first layout, so
+        // Ukrainian typing produced nothing (single `ua` layout) or Latin letters (`us,ua`).
+        let km = SearchKeys {
+            map: xkb::CoreKeymap::from_parts(
+                10,
+                4,
+                vec![
+                    0x0071, 0x0051, 0x06ca, 0x06ea, // q Q й Й
+                    0x0073, 0x0053, 0x06a6, 0x06b6, // s S і І
+                ],
+            ),
+            level3: 0x80,
+        };
+        let g2 = 1u16 << 13;
+        assert_eq!(search_char(&km, 10, 0), Some('q'));
+        assert_eq!(search_char(&km, 10, g2), Some('й'));
+        assert_eq!(search_char(&km, 10, g2 | 1), Some('Й'));
+        assert_eq!(search_char(&km, 11, g2), Some('і'));
+        // Ctrl / Alt chords are shortcuts, never text.
+        assert_eq!(search_char(&km, 10, g2 | 0x4), None);
+        assert_eq!(search_char(&km, 10, 0x8), None);
+
+        let mut text = String::new();
+        for _ in 0..100 {
+            push_search_char(&mut text, 'ї');
+        }
+        assert_eq!(text.chars().count(), SEARCH_MAX_CHARS);
+        assert!(!push_search_char(&mut text, 'a'));
+    }
+
+    #[test]
+    fn search_box_altgr_and_single_ua_layout() {
+        // AltGr (Mod5) reaches the Ukrainian `ґ` on the `г` key; Caps Lock flips letters only.
+        let km = SearchKeys {
+            map: xkb::CoreKeymap::from_parts(10, 6, vec![0x75, 0x55, 0x06c7, 0x06e7, 0x06ad, 0x06bd]),
+            level3: 0x80,
+        };
+        let g2 = 1u16 << 13;
+        assert_eq!(search_char(&km, 10, g2 | 0x80), Some('ґ'));
+        assert_eq!(search_char(&km, 10, g2 | 0x80 | 1), Some('Ґ'));
+        assert_eq!(search_char(&km, 10, g2 | 2), Some('Г'));
+        assert_eq!(search_char(&km, 10, 0), Some('u'));
+        // Out-of-range keycodes and an empty keymap type nothing (no panic).
+        assert_eq!(search_char(&km, 3, 0), None);
+        assert_eq!(search_char(&km, 250, 0), None);
+        let empty = SearchKeys { map: xkb::CoreKeymap::default(), level3: 0x80 };
+        assert_eq!(search_char(&empty, 10, 0), None);
+    }
+
+    #[test]
+    fn idle_window_sleeps_without_timeout() {
+        // Pillar 3: with the inotify theme watcher the idle window never wakes on a timer.
+        assert_eq!(ui_poll_timeout(false, true), -1);
+        assert_eq!(ui_poll_timeout(true, true), 0);
+        assert_eq!(ui_poll_timeout(false, false), 250);
     }
 }

@@ -522,7 +522,7 @@ fn scrub_ips(input: &str) -> String {
             && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b':'))
         {
             let mut j = i + 2;
-            if j + 5 <= bytes.len() && input[j..j + 5].eq_ignore_ascii_case("ffff:") {
+            if j + 5 <= bytes.len() && bytes[j..j + 5].eq_ignore_ascii_case(b"ffff:") {
                 j += 5;
             }
             let ip_start = j;

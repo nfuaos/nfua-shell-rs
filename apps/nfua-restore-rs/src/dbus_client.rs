@@ -289,54 +289,67 @@ impl RestoreClient {
             });
 
         let stop = Arc::new(AtomicBool::new(false));
-        let mut listener_handle = None;
+        let mut listener: Option<(Connection, thread::JoinHandle<()>)> = None;
 
         if let Some(mut cb) = on_progress {
             let stop_c = Arc::clone(&stop);
-            let addr_c = self.address.clone();
             let tok_c = token.clone();
-            if let Ok(sig_conn) = open_connection(addr_c.as_deref()) {
-                listener_handle = Some(thread::spawn(move || {
-                    let rule = MatchRule::builder()
-                        .msg_type(zbus::message::Type::Signal)
-                        .interface(IFACE)
-                        .ok()
-                        .and_then(|b| b.member("Progress").ok())
-                        .and_then(|b| b.path(OBJ_PATH).ok())
-                        .map(|b| b.build());
-                    let Ok(Some(rule)) = Ok::<_, ()>(rule) else {
-                        return;
-                    };
-                    let Ok(iter) = MessageIterator::for_match_rule(rule, &sig_conn, Some(64)) else {
-                        return;
-                    };
-                    for msg in iter {
-                        if stop_c.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if let Ok(m) = msg {
-                            if let Ok((t, phase, pct, text)) =
-                                m.body().deserialize::<(String, String, f64, String)>()
-                            {
-                                if t == tok_c {
-                                    cb(&phase, pct, &text);
+            // Subscribe before the call starts (no early Progress signal is lost) and keep a
+            // handle on the signal connection: closing it is what ends the listener thread.
+            // Without that, `MessageIterator` blocks until some later Progress signal arrives,
+            // so every finished job left one thread and one bus connection behind.
+            let sub = open_connection(self.address.as_deref()).ok().and_then(|sig_conn| {
+                let rule = MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .interface(IFACE)
+                    .ok()
+                    .and_then(|b| b.member("Progress").ok())
+                    .and_then(|b| b.path(OBJ_PATH).ok())
+                    .map(|b| b.build())?;
+                let iter = MessageIterator::for_match_rule(rule, &sig_conn, Some(64)).ok()?;
+                Some((sig_conn, iter))
+            });
+            if let Some((sig_conn, iter)) = sub {
+                let spawned = thread::Builder::new()
+                    .name("nfua-restore-progress".into())
+                    .spawn(move || {
+                        for msg in iter {
+                            if stop_c.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Ok(m) = msg {
+                                if let Ok((t, phase, pct, text)) =
+                                    m.body().deserialize::<(String, String, f64, String)>()
+                                {
+                                    if t == tok_c {
+                                        cb(&phase, pct, &text);
+                                    }
                                 }
                             }
                         }
-                    }
-                }));
+                    });
+                if let Ok(h) = spawned {
+                    listener = Some((sig_conn, h));
+                }
             }
         }
 
-        let call_conn = open_connection(self.address.as_deref())?;
-        let proxy = Proxy::new(&call_conn, BUS_NAME, OBJ_PATH, IFACE).map_err(map_zbus_error)?;
-        let payload = req.to_string();
-        let res: Result<String, zbus::Error> = proxy.call(method, &(payload.as_str(),));
+        let res = open_connection(self.address.as_deref()).and_then(|call_conn| {
+            let proxy = Proxy::new(&call_conn, BUS_NAME, OBJ_PATH, IFACE).map_err(map_zbus_error)?;
+            let payload = req.to_string();
+            proxy
+                .call::<_, _, String>(method, &(payload.as_str(),))
+                .map_err(map_zbus_error)
+        });
 
         stop.store(true, Ordering::Relaxed);
-        drop(listener_handle);
+        if let Some((sig_conn, handle)) = listener {
+            // Shutting the socket down ends the iterator, so the join returns promptly.
+            let _ = sig_conn.close();
+            let _ = handle.join();
+        }
 
-        let s = res.map_err(map_zbus_error)?;
+        let s = res?;
         parse_json_obj(&s)
     }
 }
@@ -347,4 +360,94 @@ fn parse_json_obj(s: &str) -> Result<Map<String, Value>, ServiceError> {
     val.as_object()
         .cloned()
         .ok_or_else(|| ServiceError::new("Failed", "helper response was not a JSON object"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// Private `dbus-daemon` on a temp socket, killed by its own pid on drop.
+    struct PrivateBus {
+        child: Child,
+        dir: std::path::PathBuf,
+        address: String,
+    }
+
+    impl PrivateBus {
+        fn start() -> Option<Self> {
+            let dir = env::temp_dir().join(format!("nfua-restore-bus-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).ok()?;
+            let conf = dir.join("bus.conf");
+            std::fs::write(
+                &conf,
+                format!(
+                    "<busconfig><type>session</type><listen>unix:dir={}</listen>\
+                     <policy context=\"default\"><allow send_destination=\"*\"/>\
+                     <allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>",
+                    dir.display()
+                ),
+            )
+            .ok()?;
+            let mut child = Command::new("dbus-daemon")
+                .arg(format!("--config-file={}", conf.display()))
+                .args(["--nofork", "--print-address=1", "--nopidfile"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let mut line = String::new();
+            let ok = child
+                .stdout
+                .take()
+                .map(|o| BufReader::new(o).read_line(&mut line).is_ok())
+                .unwrap_or(false);
+            let address = line.trim().to_string();
+            let bus = Self { child, dir, address };
+            (ok && !bus.address.is_empty()).then_some(bus)
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn progress_threads() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        std::fs::read_to_string(e.path().join("comm"))
+                            .is_ok_and(|c| c.trim_end() == "nfua-restore-pr")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn test_job_progress_listener_never_outlives_the_call() {
+        let Some(bus) = PrivateBus::start() else {
+            eprintln!("dbus-daemon not available: skipped");
+            return;
+        };
+        let client = RestoreClient::connect(Some(&bus.address)).expect("private bus");
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            // No helper owns the name: the call fails at once with NotInstalled.
+            let res = client.delete(&["missing-id".to_string()], Some(|_: &str, _: f64, _: &str| {}));
+            let err = res.expect_err("no helper on the private bus");
+            assert_eq!(err.kind, "NotInstalled", "{err:?}");
+            assert!(t0.elapsed() < Duration::from_secs(10), "job must not hang on the listener");
+        }
+        assert_eq!(progress_threads(), 0, "every Progress listener thread is joined");
+    }
 }

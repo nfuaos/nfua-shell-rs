@@ -369,8 +369,13 @@ impl<'a> Parser<'a> {
                         return None;
                     }
                     left = match (left, right) {
+                        // `checked_*`: `i128::MIN // -1` overflows and `div_euclid` panics
+                        // even in release builds (panic = abort would kill the daemon).
                         (Num::Int(a), Num::Int(b)) if b != 0 => {
-                            Num::Int(a.div_euclid(b) - i128::from(b < 0 && a % b != 0))
+                            match (a.checked_div_euclid(b), a.checked_rem(b)) {
+                                (Some(q), Some(r)) => Num::Int(q - i128::from(b < 0 && r != 0)),
+                                _ => Num::Float((left.as_f64() / rf).floor()),
+                            }
                         }
                         _ => Num::Float((left.as_f64() / rf).floor()),
                     };
@@ -529,7 +534,7 @@ fn eval_func(name: &str, args: &[Num]) -> Option<Num> {
         "round" if args.len() == 1 => Num::Float(args[0].as_f64().round()),
         "round" if args.len() == 2 => {
             let digits = args[1].as_exact_i128()?;
-            if digits.abs() > 12 {
+            if !(-12..=12).contains(&digits) {
                 return None;
             }
             let factor = 10f64.powi(digits as i32);
@@ -827,7 +832,7 @@ fn eval_base_conversion(s: &str) -> Option<CalcResult> {
             if rest.trim().starts_with('(') && rest_orig.ends_with(')') {
                 let inner = rest_orig[1..rest_orig.len() - 1].trim();
                 let val = eval_ast(inner)?.as_exact_i128()?;
-                if val.abs() <= MAX_BASE_INT {
+                if val.unsigned_abs() <= MAX_BASE_INT.unsigned_abs() {
                     let out = fmt_base(val, fn_name);
                     return Some(CalcResult {
                         name: format!("= {out}"),
@@ -847,7 +852,7 @@ fn eval_base_conversion(s: &str) -> Option<CalcResult> {
     if let Some((left, right)) = split_conversion_last(s) {
         if let Some(lbl) = base_target(right) {
             let val = eval_ast(left)?.as_exact_i128()?;
-            if val.abs() <= MAX_BASE_INT {
+            if val.unsigned_abs() <= MAX_BASE_INT.unsigned_abs() {
                 let out = fmt_base(val, lbl);
                 return Some(CalcResult {
                     name: format!("= {out}"),
@@ -1405,5 +1410,27 @@ mod tests {
         let c = evaluate("$100 to UAH").expect("currency");
         assert_eq!(c.unit, "UAH");
         assert!(c.sub.contains("USD → UAH"));
+    }
+
+    #[test]
+    fn test_i128_min_edge_cases_never_panic() {
+        // i128::MIN is reachable as `-MAX - 1`; these used to panic (div_euclid / abs overflow).
+        let m = "(-0x7fffffffffffffffffffffffffffffff-1)";
+        for e in [
+            format!("hex{m}"),
+            format!("{m} to hex"),
+            format!("{m}//-1"),
+            format!("{m}%-1"),
+            format!("round(1,{m})"),
+            format!("abs{m}"),
+            format!("-{m}"),
+        ] {
+            let r = std::panic::catch_unwind(|| evaluate(&e));
+            assert!(r.is_ok(), "panicked on {e}");
+        }
+        assert_eq!(evaluate("7//-2").map(|r| r.value), Some("-4".into()));
+        assert_eq!(evaluate("-7//-2").map(|r| r.value), Some("3".into()));
+        assert_eq!(evaluate("-7//2").map(|r| r.value), Some("-4".into()));
+        assert!(evaluate("round(1, 13)").is_none());
     }
 }

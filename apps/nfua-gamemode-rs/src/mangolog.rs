@@ -481,8 +481,7 @@ pub fn compare(run_list: &[Value], game: Option<&str>, a: &str, b: &str) -> Valu
             } else {
                 None
             };
-            let stdev = if vals.len() >= 2 {
-                let m = mean.unwrap();
+            let stdev = if let (Some(m), true) = (mean, vals.len() >= 2) {
                 let var = vals.iter().map(|v| (v - m) * (v - m)).sum::<f64>()
                     / ((vals.len() - 1) as f64);
                 Some(var.sqrt())

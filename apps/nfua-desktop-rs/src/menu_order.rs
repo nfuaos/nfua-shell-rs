@@ -761,7 +761,8 @@ pub fn show_menu_arranger_dialog_titled(
                 if d.active && d.src_idx < rows.len() {
                     let line_h = sp(2, scale).max(2);
                     let raw_line_y = list_y + t1 + ((d.drop_idx as i32 - scroll as i32) * row_h) - line_h / 2;
-                    let line_y = raw_line_y.clamp(list_y + t1, list_y + list_h - t1 - line_h);
+                    // `max` first: a list shorter than one line must not make `min > max` (clamp panics).
+                    let line_y = raw_line_y.min(list_y + list_h - t1 - line_h).max(list_y + t1);
                     let lx = list_x + t1 + sp(4, scale);
                     let lw = inner_w - sp(8, scale);
                     surf.fill_rect(lx, line_y, lw, line_h, accent);

@@ -1039,7 +1039,9 @@ pub fn apply_preset(
     }
     let avail = available_part_ids();
     let avail_set: BTreeSet<String> = avail.iter().cloned().collect();
-    let parts_obj = preset.get("parts").and_then(Value::as_object).unwrap();
+    let Some(parts_obj) = preset.get("parts").and_then(Value::as_object) else {
+        return Err(store::StoreError::Failed("\"parts\" must be an object".into()));
+    };
     let want: Vec<String> = avail
         .iter()
         .filter(|pid| parts_obj.contains_key(*pid))
@@ -1602,7 +1604,9 @@ pub fn plan(preset: &Value) -> Result<Value, String> {
         return Err(bad.join("; "));
     }
     let avail: BTreeSet<String> = available_part_ids().into_iter().collect();
-    let parts_obj = preset.get("parts").and_then(Value::as_object).unwrap();
+    let Some(parts_obj) = preset.get("parts").and_then(Value::as_object) else {
+        return Err("\"parts\" must be an object".into());
+    };
     let mut parts_diff = Map::new();
     let mut skipped = Map::new();
 
@@ -1710,14 +1714,11 @@ pub fn plan(preset: &Value) -> Result<Value, String> {
         } else {
             format!(" (the installed ones come back for {})", back.join(", "))
         };
-        out.as_object_mut().unwrap().insert(
-            "launchers".into(),
-            json!({
-                "apps": apps,
-                "back_to_installed": back,
-                "then": format!("the library renders their launcher icons{back_note}; the Start menu's --restart when a file changed"),
-            }),
-        );
+        out["launchers"] = json!({
+            "apps": apps,
+            "back_to_installed": back,
+            "then": format!("the library renders their launcher icons{back_note}; the Start menu's --restart when a file changed"),
+        });
     }
 
     Ok(out)

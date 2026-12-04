@@ -539,6 +539,11 @@ impl Fence {
 
 /// Bottom-up directory walk that never follows symlinks and never crosses `dev`.
 /// Returns `(dir_path, subdirs, files)`.
+///
+/// Entries whose names are not valid UTF-8 are skipped: the `&str` based Fence
+/// could never address them again (a lossy `U+FFFD` copy names a different
+/// file), so listing them only produced phantom sizes and phantom "removed"
+/// counts. They are left untouched and their folder simply stays non-empty.
 pub fn walk(top: &str, dev: Option<u64>) -> Vec<(String, Vec<String>, Vec<String>)> {
     let mut stack = vec![top.to_string()];
     let mut out = Vec::new();
@@ -547,8 +552,10 @@ pub fn walk(top: &str, dev: Option<u64>) -> Vec<(String, Vec<String>, Vec<String
         let mut files = Vec::new();
         if let Ok(rd) = fs::read_dir(&d) {
             for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let p = entry.path();
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let p = format!("{}/{name}", d.trim_end_matches('/'));
                 let Ok(md) = fs::symlink_metadata(&p) else {
                     continue;
                 };
@@ -559,7 +566,7 @@ pub fn walk(top: &str, dev: Option<u64>) -> Vec<(String, Vec<String>, Vec<String
                         }
                     }
                     dirs.push(name);
-                    stack.push(p.to_string_lossy().into_owned());
+                    stack.push(p);
                 } else {
                     files.push(name);
                 }

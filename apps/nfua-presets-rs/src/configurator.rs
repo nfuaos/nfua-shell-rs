@@ -46,13 +46,61 @@ use crate::wheel_render::{
 
 pub const TITLE: &str = "Start button & wheel";
 pub const DEFAULT_W_LOGICAL: f32 = 1140.0;
-pub const DEFAULT_H_LOGICAL: f32 = 740.0;
+/// Tall enough that the whole Start button tab (effects, logo designer and the
+/// "Program rules" card) fits without scrolling; see `start_tab_content_h_logical`.
+pub const DEFAULT_H_LOGICAL: f32 = 890.0;
 const MIN_W_LOGICAL: f32 = 880.0;
 const MIN_H_LOGICAL: f32 = 580.0;
 const PT_TO_PX: f32 = 96.0 / 72.0;
 const UI_LPX: f32 = 9.0 * PT_TO_PX;
 const TITLE_LPX: f32 = 9.3 * PT_TO_PX;
 const SMALL_LPX: f32 = 8.4 * PT_TO_PX;
+
+// Window chrome around the tab pane (logical px): outer pad, tab strip, footer.
+const CHROME_PAD_LOGICAL: f32 = 10.0;
+const CHROME_TAB_H_LOGICAL: f32 = 25.0;
+const CHROME_FOOTER_H_LOGICAL: f32 = 32.0;
+const CHROME_FOOTER_GAP_LOGICAL: f32 = 8.0;
+// Start tab: pane inner padding (top / bottom) and the three cards.
+const START_PAD_TOP_LOGICAL: f32 = 12.0;
+const START_PAD_BOT_LOGICAL: f32 = 4.0;
+const START_CARD1_H_LOGICAL: f32 = 58.0;
+const START_CARD2_H_LOGICAL: f32 = 508.0;
+const START_LAYERS_EXTRA_H_LOGICAL: f32 = 140.0;
+const START_CARD3_H_LOGICAL: f32 = 188.0;
+const START_CARD_GAP_LOGICAL: f32 = 10.0;
+const START_TAIL_LOGICAL: f32 = 8.0;
+
+/// Full scrollable height of the Start button tab's cards (logical px).
+#[cfg(test)]
+pub fn start_tab_content_h_logical(layers_expanded: bool) -> f32 {
+    START_CARD1_H_LOGICAL
+        + START_CARD_GAP_LOGICAL
+        + START_CARD2_H_LOGICAL
+        + if layers_expanded { START_LAYERS_EXTRA_H_LOGICAL } else { 0.0 }
+        + START_CARD_GAP_LOGICAL
+        + START_CARD3_H_LOGICAL
+        + START_TAIL_LOGICAL
+}
+
+/// Visible height of the Start tab's scroll view for a window `win_h` logical px tall.
+#[cfg(test)]
+pub fn start_tab_view_h_logical(win_h: f32) -> f32 {
+    let pane_h = (win_h
+        - (CHROME_PAD_LOGICAL + CHROME_TAB_H_LOGICAL)
+        - CHROME_FOOTER_H_LOGICAL
+        - CHROME_FOOTER_GAP_LOGICAL
+        - CHROME_PAD_LOGICAL)
+        .max(200.0);
+    (pane_h - START_PAD_TOP_LOGICAL - START_PAD_BOT_LOGICAL).max(100.0)
+}
+
+/// Top and bottom of the "Program rules" card in scroll content coordinates (logical px).
+#[cfg(test)]
+pub fn start_rules_card_span_logical(layers_expanded: bool) -> (f32, f32) {
+    let top = start_tab_content_h_logical(layers_expanded) - START_TAIL_LOGICAL - START_CARD3_H_LOGICAL;
+    (top, top + START_CARD3_H_LOGICAL)
+}
 
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_F1: u32 = 0xffbe;
@@ -2154,11 +2202,11 @@ impl Configurator {
         let existing_names: Vec<String> = self
             .all_patterns()
             .into_iter()
-            .map(|p| p.name.to_ascii_lowercase())
+            .map(|p| fold_name(&p.name))
             .collect();
         let mut nm = want_name.clone();
         let mut n = 2usize;
-        while existing_names.contains(&nm.to_ascii_lowercase()) {
+        while existing_names.contains(&fold_name(&nm)) {
             nm = format!("{want_name} {n}");
             n += 1;
         }
@@ -2336,7 +2384,6 @@ impl Configurator {
     ) -> ConfigAction {
         let kc = ev.detail;
         let ctrl = ev.state.contains(KeyButMask::CONTROL);
-        let shift = ev.state.contains(KeyButMask::SHIFT);
 
         if phys_keys.is_keycode(kc, XK_F1) {
             self.show_about(conn, screen_num, text, icons);
@@ -2452,17 +2499,14 @@ impl Configurator {
                     return ConfigAction::None;
                 }
                 if !ctrl {
-                    let sym = phys_keys.shifted_keysym(kc, shift);
-                    if (0x20..=0x7e).contains(&sym) {
-                        if chars.len() < max_len {
-                            chars.insert(pos, sym as u8 as char);
-                            *s = chars.into_iter().collect();
-                            self.caret = pos + 1;
-                            if focus != FocusField::FilterInput {
-                                self.update_dirty_status();
-                            }
-                            self.needs_repaint = true;
+                    // Active layout group (Ukrainian, accented Latin...), not just group-0 ASCII.
+                    let typed = crate::typing::typed_char(conn, kc, ev.state);
+                    if let Some(new_caret) = typed.and_then(|ch| insert_typed(s, pos, max_len, ch)) {
+                        self.caret = new_caret;
+                        if focus != FocusField::FilterInput {
+                            self.update_dirty_status();
                         }
+                        self.needs_repaint = true;
                     }
                 }
             }
@@ -2514,10 +2558,10 @@ impl Configurator {
 
         let w = self.w as i32;
         let h = self.h as i32;
-        let pad = self.px(10.0);
-        let tab_h = self.px(25.0);
-        let footer_h = self.px(32.0);
-        let footer_gap = self.px(8.0);
+        let pad = self.px(CHROME_PAD_LOGICAL);
+        let tab_h = self.px(CHROME_TAB_H_LOGICAL);
+        let footer_h = self.px(CHROME_FOOTER_H_LOGICAL);
+        let footer_gap = self.px(CHROME_FOOTER_GAP_LOGICAL);
         let pane_y = pad + tab_h;
         let pane_h = (h - pane_y - footer_h - footer_gap - pad).max(self.px(200.0));
         let pane_rect = Rect::new(pad, pane_y, (w - 2 * pad).max(self.px(400.0)), pane_h);
@@ -2726,12 +2770,12 @@ impl Configurator {
             1.0 * self.scale,
         );
 
-        let filt = self.filter_text.trim().to_ascii_lowercase();
+        let filt = fold_name(self.filter_text.trim());
         let row_h = self.px(30.0);
         let mut ry = list_r.y + self.px(6.0);
         for i in 0..self.items.len() {
             let p = self.items[i].clone();
-            if !filt.is_empty() && !p.name.to_ascii_lowercase().contains(&filt) {
+            if !filt.is_empty() && !fold_name(&p.name).contains(&filt) {
                 continue;
             }
             if ry + row_h > list_r.y + list_r.h - self.px(4.0) {
@@ -2756,7 +2800,15 @@ impl Configurator {
             let sw_r = 6.0 * self.scale;
             let sw_cx = rr.x as f32 + self.px(14.0) as f32;
             let sw_cy = rr.y as f32 + rr.h as f32 * 0.5;
-            draw_circle(&mut self.surface, sw_cx, sw_cy, sw_r, model::parse_rgb(&p.colour), None);
+            // Thin outline so a white (Normal) or very pale dot stays visible on a light list.
+            draw_circle(
+                &mut self.surface,
+                sw_cx,
+                sw_cy,
+                sw_r,
+                model::parse_rgb(&p.colour),
+                Some(pal.border),
+            );
             let lbl = if self.active_id.as_deref() == Some(p.id.as_str()) {
                 format!("{}  •  Active", p.name)
             } else {
@@ -3207,7 +3259,9 @@ impl Configurator {
 
         let mut gy = glow_y + self.px(24.0);
         let g_row_h = self.px(20.0);
-        let items_snap = self.items.clone();
+        // Glowing presets first, then the "no glow" lines, so the legend reads top-down.
+        let mut items_snap = self.items.clone();
+        items_snap.sort_by_key(|p| model::glow_colour(p).is_none());
         for p in &items_snap {
             if gy + g_row_h > right_card.y + right_card.h - self.px(6.0) {
                 break;
@@ -3330,13 +3384,15 @@ impl Configurator {
         let pad = self.px(12.0);
         let sb_w = self.px(12.0);
         let content_w = pane.w - 2 * pad - sb_w;
-        let inner_top = pane.y + pad;
-        let inner_bot = pane.y + pane.h - self.px(4.0);
+        let inner_top = pane.y + self.px(START_PAD_TOP_LOGICAL);
+        let inner_bot = pane.y + pane.h - self.px(START_PAD_BOT_LOGICAL);
 
-        let card1_h = self.px(58.0);
-        let card2_h = self.px(508.0) + if self.layers_expanded { self.px(140.0) } else { 0 };
-        let card3_h = self.px(188.0);
-        let total_h = card1_h + self.px(10.0) + card2_h + self.px(10.0) + card3_h + self.px(8.0);
+        let card1_h = self.px(START_CARD1_H_LOGICAL);
+        let card2_h = self.px(START_CARD2_H_LOGICAL)
+            + if self.layers_expanded { self.px(START_LAYERS_EXTRA_H_LOGICAL) } else { 0 };
+        let card3_h = self.px(START_CARD3_H_LOGICAL);
+        let gap = self.px(START_CARD_GAP_LOGICAL);
+        let total_h = card1_h + gap + card2_h + gap + card3_h + self.px(START_TAIL_LOGICAL);
         let view_h = (inner_bot - inner_top).max(self.px(100.0));
         self.start_max_scroll = (total_h - view_h).max(0);
         self.start_scroll_y = self.start_scroll_y.clamp(0, self.start_max_scroll);
@@ -3380,7 +3436,7 @@ impl Configurator {
         }
 
         // ---- Card 2: "Patterns & button designer" ----
-        let c2 = Rect::new(cx, c1.y + c1.h + self.px(10.0), content_w, card2_h);
+        let c2 = Rect::new(cx, c1.y + c1.h + gap, content_w, card2_h);
         if c2.y + c2.h > inner_top && c2.y < inner_bot {
             self.draw_card(pal, c2);
             let p_x = self.px(14.0);
@@ -3429,11 +3485,11 @@ impl Configurator {
             );
 
             let all_pats: Vec<LogoPattern> = self.all_patterns().into_iter().cloned().collect();
-            let filt = self.filter_text.trim().to_ascii_lowercase();
+            let filt = fold_name(self.filter_text.trim());
             let prow_h = self.px(30.0);
             let mut pry = plist_r.y + self.px(6.0);
             for (idx, pat) in all_pats.iter().enumerate() {
-                if !filt.is_empty() && !pat.name.to_ascii_lowercase().contains(&filt) {
+                if !filt.is_empty() && !fold_name(&pat.name).contains(&filt) {
                     continue;
                 }
                 if pry + prow_h > plist_r.y + plist_r.h - self.px(4.0) {
@@ -3913,7 +3969,8 @@ impl Configurator {
             let anim_txt = if cur_pat.glow.is_some() && cur_pat.anim != "none" {
                 "Live animated preview"
             } else {
-                "Live preview"
+                // The card header already says "Live preview"; don't print it twice.
+                "Static preview (no animation)"
             };
             self.draw_left_text(
                 text,
@@ -3961,7 +4018,7 @@ impl Configurator {
         }
 
         // ---- Card 3: "Program rules (first matching rule wins)" ----
-        let c3 = Rect::new(cx, c2.y + c2.h + self.px(10.0), content_w, card3_h);
+        let c3 = Rect::new(cx, c2.y + c2.h + gap, content_w, card3_h);
         if c3.y + c3.h > inner_top && c3.y < inner_bot {
             self.draw_card(pal, c3);
             let p_x = self.px(14.0);
@@ -4325,7 +4382,7 @@ impl Configurator {
             r.y as f32 + r.h as f32 * 0.5,
             sw_d as f32 * 0.5,
             model::parse_rgb(hex),
-            None,
+            Some(pal.border),
         );
         self.draw_left_text(
             text,
@@ -4745,5 +4802,94 @@ impl Configurator {
             y += lh;
         }
         (y - r.y).max(lh)
+    }
+}
+
+/// Insert one typed character at `pos` (in chars) when the field has room; returns the new
+/// caret. Lengths are counted in characters, so Cyrillic text gets the same room as Latin.
+fn insert_typed(s: &mut String, pos: usize, max_len: usize, ch: char) -> Option<usize> {
+    let mut chars: Vec<char> = s.chars().collect();
+    if chars.len() >= max_len || ch.is_control() {
+        return None;
+    }
+    let pos = pos.min(chars.len());
+    chars.insert(pos, ch);
+    *s = chars.into_iter().collect();
+    Some(pos + 1)
+}
+
+/// Case-insensitive key for names and the list filter (Unicode-aware, so "Тиша" and
+/// "тиша" count as the same name).
+pub(crate) fn fold_name(s: &str) -> String {
+    s.to_lowercase()
+}
+
+#[cfg(test)]
+mod typing_regression_tests {
+    use super::*;
+
+    #[test]
+    fn test_insert_typed_accepts_ukrainian_letters() {
+        let mut s = String::from("Тиа");
+        assert_eq!(insert_typed(&mut s, 2, 32, 'ш'), Some(3));
+        assert_eq!(s, "Тиша");
+        assert_eq!(insert_typed(&mut s, 99, 32, 'ї'), Some(5));
+        assert_eq!(s, "Тишаї");
+        assert_eq!(insert_typed(&mut s, 0, 32, 'Ґ'), Some(1));
+        assert_eq!(s, "ҐТишаї");
+    }
+
+    #[test]
+    fn test_insert_typed_counts_chars_not_bytes() {
+        // 32 Cyrillic chars = 64 bytes: still exactly full, not over.
+        let mut s: String = "ж".repeat(31);
+        assert_eq!(insert_typed(&mut s, 31, 32, 'є'), Some(32));
+        assert_eq!(s.chars().count(), 32);
+        assert_eq!(insert_typed(&mut s, 32, 32, 'є'), None, "field is full");
+        assert_eq!(insert_typed(&mut String::new(), 0, 32, '\u{7}'), None);
+    }
+
+    #[test]
+    fn test_fold_name_folds_cyrillic_case() {
+        assert_eq!(fold_name("Тиша ҐАНОК"), fold_name("тиша ґанок"));
+        assert!(fold_name("Їжак").contains(&fold_name("ЖА")));
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn program_rules_card_fits_default_window_without_scrolling() {
+        let view = start_tab_view_h_logical(DEFAULT_H_LOGICAL);
+        let (_, rules_bottom) = start_rules_card_span_logical(false);
+        assert!(
+            rules_bottom <= view,
+            "Program rules card ends at {rules_bottom} but the default view is only {view} tall"
+        );
+        assert!(start_tab_content_h_logical(false) <= view);
+    }
+
+    #[test]
+    fn program_rules_card_reachable_by_scrolling_at_min_size_and_expanded_layers() {
+        for layers in [false, true] {
+            for win_h in [MIN_H_LOGICAL, DEFAULT_H_LOGICAL] {
+                let view = start_tab_view_h_logical(win_h);
+                let total = start_tab_content_h_logical(layers);
+                let max_scroll = (total - view).max(0.0);
+                let (top, bottom) = start_rules_card_span_logical(layers);
+                // Scrolled to the end, the whole card sits inside the view.
+                assert!(top - max_scroll >= 0.0, "layers={layers} h={win_h}");
+                assert!(bottom - max_scroll <= view, "layers={layers} h={win_h}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_height_fits_a_1080p_workarea() {
+        // 1920x1080 at 100 % with a 40 px taskbar.
+        assert!(DEFAULT_H_LOGICAL <= 1040.0);
+        assert!(DEFAULT_H_LOGICAL >= MIN_H_LOGICAL);
     }
 }

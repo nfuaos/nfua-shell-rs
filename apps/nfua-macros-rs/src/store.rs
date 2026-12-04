@@ -382,9 +382,43 @@ pub fn export_bundle(rules: &[Rule], file_path: &Path) -> Result<Value, StoreErr
     Ok(bundle)
 }
 
+/// Largest rules bundle `--import` / Import… will read (a real bundle is a few KiB).
+pub const MAX_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Expand a leading `~` / `~/` in a path typed by the user (the GUI prompt and CLI arguments
+/// are not shell-expanded, so `~/rules.json` used to create a literal `~` folder).
+pub fn expand_user_path(raw: &str) -> PathBuf {
+    let t = raw.trim();
+    if t == "~" {
+        return nfua_common_rs::paths::home_dir();
+    }
+    if let Some(rest) = t.strip_prefix("~/") {
+        return nfua_common_rs::paths::home_dir().join(rest);
+    }
+    PathBuf::from(t)
+}
+
 /// Read and validate an import JSON file without modifying anything.
 pub fn parse_import_file(file_path: &Path) -> Result<Vec<Rule>, StoreError> {
-    let raw_text = fs::read_to_string(file_path).map_err(|e| StoreError::Io(e.to_string()))?;
+    use std::io::Read;
+    let meta = fs::metadata(file_path).map_err(|e| StoreError::Io(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(StoreError::Io(format!(
+            "{} is not a regular file",
+            file_path.display()
+        )));
+    }
+    if meta.len() > MAX_IMPORT_BYTES {
+        return Err(StoreError::Validation(format!(
+            "{} is too large to be a rules bundle ({} bytes, limit {MAX_IMPORT_BYTES})",
+            file_path.display(),
+            meta.len()
+        )));
+    }
+    let mut raw_text = String::new();
+    fs::File::open(file_path)
+        .and_then(|f| f.take(MAX_IMPORT_BYTES + 1).read_to_string(&mut raw_text))
+        .map_err(|e| StoreError::Io(e.to_string()))?;
     let mut raw: Value =
         serde_json::from_str(&raw_text).map_err(|e| StoreError::Validation(e.to_string()))?;
     if raw.is_array() {
@@ -502,4 +536,50 @@ pub fn import_file(
         save_rules(&merged, Some(p), env_map, false)?;
     }
     Ok((merged, summary))
+}
+
+#[cfg(test)]
+mod import_path_tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nfua-macros-import-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).expect("temp dir");
+        d
+    }
+
+    #[test]
+    fn tilde_paths_expand_to_home() {
+        let home = nfua_common_rs::paths::home_dir();
+        assert_eq!(expand_user_path("~"), home);
+        assert_eq!(expand_user_path("  ~/x/rules.json "), home.join("x/rules.json"));
+        assert_eq!(expand_user_path("/tmp/~/a"), PathBuf::from("/tmp/~/a"));
+        assert_eq!(expand_user_path("~other/a"), PathBuf::from("~other/a"));
+    }
+
+    #[test]
+    fn malformed_and_hostile_import_files_are_refused_cleanly() {
+        let d = tmp("hostile");
+        // Directory, missing file, empty, truncated, wrong shape, invalid UTF-8.
+        assert!(parse_import_file(&d).is_err());
+        assert!(parse_import_file(&d.join("missing.json")).is_err());
+        for (name, body) in [
+            ("empty.json", &b""[..]),
+            ("trunc.json", &b"{\"rules\": [{\"type\": \"snip"[..]),
+            ("shape.json", &b"{\"rules\": 42}"[..]),
+            ("bytes.json", &b"\xff\xfe\x00garbage"[..]),
+        ] {
+            let p = d.join(name);
+            fs::write(&p, body).expect("write");
+            assert!(parse_import_file(&p).is_err(), "{name}");
+        }
+        // Oversized bundles are refused before being read into memory.
+        let big = d.join("big.json");
+        let f = fs::File::create(&big).expect("create");
+        f.set_len(MAX_IMPORT_BYTES + 1).expect("sparse file");
+        let err = parse_import_file(&big).unwrap_err().to_string();
+        assert!(err.contains("too large"), "{err}");
+        let _ = fs::remove_dir_all(&d);
+    }
 }

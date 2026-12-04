@@ -21,6 +21,62 @@ use serde_json::{json, Map, Value};
 
 pub const PROG: &str = "nfua-window-memory";
 pub const MAX_LOG_BYTES: u64 = 256 * 1024;
+/// A spot file is one short line; anything bigger is not ours and is ignored.
+const MAX_SPOT_BYTES: u64 = 4096;
+
+/// Largest absolute screen coordinate / size accepted from spot files, the CLI, or X11 replies.
+/// X11 itself caps coordinates at `i16` and sizes at `u16`, so this is generous while keeping every
+/// sum/difference in `geom::fit` / `geom::browser_rect` far away from `i32` overflow.
+pub const COORD_LIMIT: i32 = 1 << 16;
+/// Largest WM frame border width (`_NET_FRAME_EXTENTS` left/top) accepted.
+pub const FRAME_LIMIT: i32 = 4096;
+
+/// Clamp a screen coordinate into `-COORD_LIMIT..=COORD_LIMIT`.
+pub fn clamp_coord(v: i64) -> i32 {
+    v.clamp(-i64::from(COORD_LIMIT), i64::from(COORD_LIMIT)) as i32
+}
+
+/// Clamp a width/height into `0..=COORD_LIMIT`.
+pub fn clamp_size(v: i64) -> i32 {
+    v.clamp(0, i64::from(COORD_LIMIT)) as i32
+}
+
+/// Clamp a frame border width into `0..=FRAME_LIMIT`.
+pub fn clamp_frame(v: i64) -> i32 {
+    v.clamp(0, i64::from(FRAME_LIMIT)) as i32
+}
+
+impl Spot {
+    /// Same spot with every field range-limited (see [`COORD_LIMIT`]).
+    pub fn sanitized(self) -> Self {
+        Self {
+            x: clamp_coord(i64::from(self.x)),
+            y: clamp_coord(i64::from(self.y)),
+            w: clamp_size(i64::from(self.w)),
+            h: clamp_size(i64::from(self.h)),
+        }
+    }
+
+    /// True when every field is already inside the accepted range.
+    pub fn in_range(self) -> bool {
+        self == self.sanitized()
+    }
+}
+
+impl Frame {
+    /// Same frame with both borders range-limited to `0..=FRAME_LIMIT`.
+    pub fn sanitized(self) -> Self {
+        Self {
+            left: clamp_frame(i64::from(self.left)),
+            top: clamp_frame(i64::from(self.top)),
+        }
+    }
+
+    /// True when both borders are already inside `0..=FRAME_LIMIT`.
+    pub fn in_range(self) -> bool {
+        self == self.sanitized()
+    }
+}
 
 /// A saved window geometry: frame outer top-left `(x, y)` and client `(w, h)` in screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +203,9 @@ pub fn log_error(sp: &StatePaths, text: &str) {
             return;
         }
     }
-    eprintln!("{PROG}: {text}");
+    // Not `eprintln!`: it panics on EPIPE, and the forked recorder may outlive its launcher's
+    // stderr reader; with `panic = "abort"` that would kill the recorder mid-session.
+    let _ = writeln!(io::stderr(), "{PROG}: {text}");
     let _ = append_log(&sp.log_file, text);
 }
 
@@ -369,9 +427,15 @@ pub fn save_spot(
     res
 }
 
-/// Read raw `(Spot, Option<Frame>)` from `spots_dir/name` without clamping.
+/// Read `(Spot, Option<Frame>)` from `spots_dir/name` without work-area fitting. Values are only
+/// range-limited (see [`COORD_LIMIT`] / [`FRAME_LIMIT`]) so a corrupt or hand-edited file can never
+/// drive later geometry arithmetic into `i32` overflow. Files over 4 KiB are ignored.
 pub fn read_raw_spot(sp: &StatePaths, name: &str) -> Option<(Spot, Option<Frame>)> {
     let path = sp.spot_path(name)?;
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SPOT_BYTES {
+        return None;
+    }
     let text = fs::read_to_string(path).ok()?;
     let nums: Vec<i32> = text
         .split_whitespace()
@@ -385,12 +449,16 @@ pub fn read_raw_spot(sp: &StatePaths, name: &str) -> Option<(Spot, Option<Frame>
         y: nums[1],
         w: nums[2],
         h: nums[3],
-    };
+    }
+    .sanitized();
     let frame = if nums.len() >= 6 {
-        Some(Frame {
-            left: nums[4],
-            top: nums[5],
-        })
+        Some(
+            Frame {
+                left: nums[4],
+                top: nums[5],
+            }
+            .sanitized(),
+        )
     } else {
         None
     };
@@ -566,6 +634,93 @@ mod tests {
         assert_eq!(res, "copied");
         assert!(sp.old_state_dir.is_dir() && !is_symlink(&sp.old_state_dir));
         assert!(sp.spots_dir.join("d").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_corrupt_spot_files_never_panic_and_are_range_limited() {
+        let (dir, sp) = tmp_state("corrupt");
+        fs::create_dir_all(&sp.spots_dir).unwrap();
+        let cases: &[(&str, &[u8])] = &[
+            ("empty", b""),
+            ("short", b"1 2 3"),
+            ("garbage", b"\xff\xfe not numbers at all"),
+            ("letters", b"a b c d e f"),
+        ];
+        for (name, bytes) in cases {
+            fs::write(sp.spots_dir.join(name), bytes).unwrap();
+            assert_eq!(read_raw_spot(&sp, name), None, "{name}");
+        }
+        fs::write(
+            sp.spots_dir.join("huge"),
+            "2147483647 -2147483648 2147483647 2147483647 -2147483648 2147483647\n",
+        )
+        .unwrap();
+        let (s, f) = read_raw_spot(&sp, "huge").unwrap();
+        assert_eq!(
+            s,
+            Spot { x: COORD_LIMIT, y: -COORD_LIMIT, w: COORD_LIMIT, h: COORD_LIMIT }
+        );
+        assert_eq!(f, Some(Frame { left: 0, top: FRAME_LIMIT }));
+        assert!(s.in_range() && f.unwrap().in_range());
+        assert!(!Spot { x: i32::MAX, y: 0, w: 100, h: 100 }.in_range());
+        assert!(!Frame { left: -1, top: 0 }.in_range());
+
+        // Oversized file (> 4 KiB) and a directory named like a spot are ignored.
+        let mut big = "10 20 300 400 ".to_string();
+        big.push_str(&"9 ".repeat(4000));
+        fs::write(sp.spots_dir.join("big"), big).unwrap();
+        assert_eq!(read_raw_spot(&sp, "big"), None);
+        fs::create_dir_all(sp.spots_dir.join("adir")).unwrap();
+        assert_eq!(read_raw_spot(&sp, "adir"), None);
+        // list_spots skips all of them without panicking and keeps the clamped valid one.
+        let names: Vec<String> = list_spots(&sp).into_iter().map(|t| t.0).collect();
+        assert_eq!(names, vec!["huge".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fifo_spot_file_does_not_block() {
+        let (dir, sp) = tmp_state("fifo");
+        fs::create_dir_all(&sp.spots_dir).unwrap();
+        let fifo = sp.spots_dir.join("pipe");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // Opening a FIFO for reading with no writer would block forever; must return None at once.
+        assert_eq!(read_raw_spot(&sp, "pipe"), None);
+        assert!(list_spots(&sp).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_spots_dir_is_a_file_or_missing() {
+        let (dir, sp) = tmp_state("notdir");
+        assert!(list_spots(&sp).is_empty());
+        assert_eq!(read_raw_spot(&sp, "x"), None);
+        assert_eq!(delete_spot(&sp, "x").unwrap(), false);
+        fs::create_dir_all(&sp.app_dir).unwrap();
+        fs::write(&sp.spots_dir, "not a dir").unwrap();
+        assert!(list_spots(&sp).is_empty());
+        assert!(save_spot(&sp, "x", Spot { x: 0, y: 0, w: 200, h: 200 }, None).is_err());
+        // Failed save leaves no temp file behind next to the bogus spots "dir".
+        let leftovers: Vec<_> = fs::read_dir(&sp.app_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_corrupt_migration_mark_is_tolerated() {
+        let (dir, sp) = tmp_state("mark");
+        fs::create_dir_all(&sp.spots_dir).unwrap();
+        for junk in ["", "{", "[1,2]", "null", "{\"link\": 5}"] {
+            fs::write(&sp.mark_file, junk).unwrap();
+            assert_eq!(migrate(&sp), "done", "{junk:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

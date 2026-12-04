@@ -148,7 +148,7 @@ fn builtin_locale(name: &str) -> Option<LocaleInfo> {
         "nl_NL" | "nl_BE" => Some(mk("%d-%m-%Y", ",", ".")),
         // Ukrainian & Central/Northern/Eastern European DD.MM.YYYY
         "uk_UA" | "pl_PL" | "cs_CZ" | "sk_SK" | "fi_FI" | "nb_NO" | "nn_NO" | "et_EE"
-        | "ru_RU" | "be_BY" | "bg_BG" | "ro_RO" | "hr_HR" | "sr_RS" | "sl_SI" | "tr_TR"
+        | "be_BY" | "bg_BG" | "ro_RO" | "hr_HR" | "sr_RS" | "sl_SI" | "tr_TR"
         | "lv_LV" => Some(mk("%d.%m.%Y", ",", "\u{00a0}")),
         "de_DE" | "de_AT" => Some(mk("%d.%m.%Y", ",", ".")),
         "de_CH" | "fr_CH" | "it_CH" => Some(mk("%d.%m.%Y", ".", "'")),
@@ -644,3 +644,50 @@ pub fn fmt_num(n: usize) -> String {
 pub fn fmt_size(bytes: u64) -> String {
     current().fmt_size(bytes)
 }
+
+#[cfg(test)]
+mod chaos_tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_or_hostile_region_file_falls_back_to_system() {
+        let dir = std::env::temp_dir().join(format!("nfua-programs-region-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let f = dir.join("region.json");
+        for raw in [
+            "",
+            "{",
+            "[1,2,3]",
+            "null",
+            "{\"numbers\": 5, \"dates\": [], \"decimal\": \"ab\", \"group\": \"\\n\"}",
+            "{\"date_short\": \"no percent\", \"decimal\": \"%\", \"group\": \"1\"}",
+        ] {
+            fs::write(&f, raw).unwrap();
+            let st = read_settings_file(&f);
+            assert_eq!(st.numbers, "system", "{raw:?}");
+            assert_eq!(st.dates, "system", "{raw:?}");
+            assert!(st.date_short.is_empty() && st.decimal.is_empty() && st.group.is_empty(), "{raw:?}");
+        }
+        // Missing file and a directory in its place are harmless too.
+        let _ = fs::remove_file(&f);
+        assert_eq!(read_settings_file(&f).numbers, "system");
+        assert_eq!(read_settings_file(&dir).numbers, "system");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn odd_date_patterns_never_panic() {
+        for pat in ["", "%", "%%", "%-", "%E", "%O", "%-_0^#", "%Ед.%m", "ґ%d%", "%q%Y"] {
+            let _ = format_pattern(pat, 2026, 12, 4);
+        }
+        assert_eq!(format_pattern("%d.%m.%Y", 2026, 12, 4), "04.12.2026");
+        assert_eq!(format_pattern("%-d/%e", 2026, 1, 4), "4/ 4");
+    }
+
+    #[test]
+    fn russian_locale_is_not_in_the_builtin_table() {
+        assert!(builtin_locale("ru_RU").is_none());
+        assert!(builtin_locale("uk_UA").is_some());
+    }
+}
+

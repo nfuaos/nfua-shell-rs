@@ -309,6 +309,23 @@ pub struct SelectState {
     pub free_pts: Vec<(f32, f32)>,
     pub floating: Option<FloatingPiece>,
     pub drag_mode: Option<SelectDragMode>,
+    /// Shape of a finished free-form selection; only valid while `rect == lasso.rect`.
+    pub lasso: Option<LassoShape>,
+}
+
+/// A finished free-form selection: its bounding rect, per-pixel mask and outline.
+#[derive(Debug, Clone)]
+pub struct LassoShape {
+    pub rect: IRect,
+    pub mask: Vec<bool>,
+    pub pts: Vec<(f32, f32)>,
+}
+
+impl SelectState {
+    /// The free-form mask of the current selection, if it is a free-form one.
+    pub fn active_lasso(&self) -> Option<&LassoShape> {
+        self.lasso.as_ref().filter(|l| Some(l.rect) == self.rect)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1924,7 +1941,7 @@ fn render_options_bar(
             draw_checkbox(surf, text, hits, &mut x, "Italic", st.cfg.opts.text_italic, HitAction::ToggleTextItalic);
             draw_checkbox(surf, text, hits, &mut x, "Smooth", st.cfg.opts.text_smooth, HitAction::ToggleSmooth);
             draw_checkbox(surf, text, hits, &mut x, "Background (colour 2)", st.cfg.opts.text_opaque, HitAction::ToggleTextOpaque);
-            draw_dim(surf, text, &mut x, "Arial.  Ctrl+Enter or click outside places the text.");
+            draw_dim(surf, text, &mut x, "Ctrl+Enter or click outside places the text.");
         }
         ToolKind::Select | ToolKind::Free => {
             if let Some(ref fp) = st.select.floating {
@@ -2134,7 +2151,7 @@ fn render_canvas_viewport(
     }
 
     // Floating selection / pasted image piece
-    if let Some(ref fp) = st.select.floating {
+    if let Some(fp) = st.select.floating.as_ref().filter(|fp| fp.w > 0 && fp.h > 0 && fp.rgba.len() >= fp.w as usize * fp.h as usize * 4) {
         let bw = surf.width() as usize;
         let dst = surf.pixels_mut();
         let (fx0, fy0) = v.img_to_win(fp.x as f32, fp.y as f32);
@@ -2170,7 +2187,10 @@ fn render_canvas_viewport(
 
     // Selection marching-ants rectangle (hide while crop handles are drawn over it)
     if st.crop.is_none() {
-        if let Some(r) = st.select.rect {
+        if let (Some(l), None) = (st.select.active_lasso(), st.select.floating.as_ref()) {
+            let wpts: Vec<(f32, f32)> = l.pts.iter().map(|&(ix, iy)| v.img_to_win(ix, iy)).collect();
+            draw_lasso_outline(surf, &wpts, true);
+        } else if let Some(r) = st.select.rect {
             if !r.is_empty() {
                 let (x0, y0) = v.img_to_win(r.x0 as f32, r.y0 as f32);
                 let (x1, y1) = v.img_to_win(r.x1 as f32, r.y1 as f32);
@@ -2178,7 +2198,7 @@ fn render_canvas_viewport(
             }
         } else if st.select.free_pts.len() > 1 {
             let wpts: Vec<(f32, f32)> = st.select.free_pts.iter().map(|&(ix, iy)| v.img_to_win(ix, iy)).collect();
-            icons::draw_aa_dashed_polyline(surf, &wpts, false, 1.5, 4.0, 4.0, (255, 255, 255));
+            draw_lasso_outline(surf, &wpts, false);
         }
     }
 
@@ -2473,6 +2493,13 @@ pub fn resolve_shape_endpoints(sd: &ShapeDrag) -> ((f32, f32), (f32, f32)) {
     (a, b)
 }
 
+/// Free-form selection outline: white dashes over a solid black line, so it stays
+/// visible on both light and dark pixels (like the rectangle's marching ants).
+fn draw_lasso_outline(surf: &mut ShmSurface, wpts: &[(f32, f32)], closed: bool) {
+    icons::draw_aa_dashed_polyline(surf, wpts, closed, 1.5, f32::MAX / 4.0, 0.0, (0, 0, 0));
+    icons::draw_aa_dashed_polyline(surf, wpts, closed, 1.5, 4.0, 4.0, (255, 255, 255));
+}
+
 fn draw_marching_ants_rect(surf: &mut ShmSurface, x0: i32, y0: i32, x1: i32, y1: i32) {
     let (lx, rx) = (x0.min(x1), x0.max(x1));
     let (ty, by) = (y0.min(y1), y0.max(y1));
@@ -2503,6 +2530,15 @@ fn draw_marching_ants_rect(surf: &mut ShmSurface, x0: i32, y0: i32, x1: i32, y1:
     }
 }
 
+/// Left edge of the selection-size pill: centred under the rectangle, kept inside the view.
+/// When the pill is wider than the view (minimum window size at 200 % with the Layers panel
+/// open) it pins to the left edge instead of panicking in `clamp(min, max)` with min > max.
+pub(crate) fn size_pill_x(v: &Viewport, rx0: i32, rw: i32, pw: i32, pad: i32) -> i32 {
+    let lo = v.vx + pad;
+    let hi = (v.vx + v.vw - pw - pad).max(lo);
+    (rx0 + (rw - pw) / 2).clamp(lo, hi)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_size_pill(
     surf: &mut ShmSurface,
@@ -2518,7 +2554,7 @@ fn draw_size_pill(
     let tw = text.measure_width(txt, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
     let pw = tw + s(16);
     let ph = s(20);
-    let px = (rx0 + (rw - pw) / 2).clamp(v.vx + s(2), v.vx + v.vw - pw - s(2));
+    let px = size_pill_x(v, rx0, rw, pw, s(2));
     let mut py = ry1 + s(8);
     if py + ph > v.vy + v.vh - s(2) {
         py = (ry1 - ph - s(8)).max(v.vy + s(2));

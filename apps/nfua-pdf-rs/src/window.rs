@@ -12,6 +12,7 @@ use nfua_common_rs::text::TextEngine;
 use nfua_common_rs::theme;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::window_icon::encode_net_wm_icon;
+use nfua_common_rs::xkb;
 use nfua_common_rs::xdnd::XdndTarget;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -104,7 +105,11 @@ pub fn run(file: Option<&Path>, page: u32) -> Result<(), String> {
     let mut xdnd = XdndTarget::new(&conn)?;
     xdnd.advertise(&conn, win)?;
     let clipboard = ClipboardManager::new(&conn)?;
+    // XKB-aware first: otherwise the server reports layout group 0 for every key and
+    // Ukrainian typed into the find field comes out as Latin letters.
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
     let mut keys = PhysicalKeys::from_connection(&conn);
+    let mut text_keys = TextKeys::from_connection(&conn);
     let mut theme_watch = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
 
     let mut surf = ShmSurface::new(&conn);
@@ -146,7 +151,15 @@ pub fn run(file: Option<&Path>, page: u32) -> Result<(), String> {
                         dirty = true;
                     }
                 }
-                Event::MappingNotify(_) => keys = PhysicalKeys::from_connection(&conn),
+                Event::MappingNotify(_) => {
+                    keys = PhysicalKeys::from_connection(&conn);
+                    text_keys = TextKeys::from_connection(&conn);
+                }
+                // An XKB-aware client gets XKB NewKeyboard / Map notifies instead.
+                Event::Unknown(ref raw) if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) => {
+                    keys = PhysicalKeys::from_connection(&conn);
+                    text_keys = TextKeys::from_connection(&conn);
+                }
                 Event::ClientMessage(cm) => {
                     if cm.type_ == zw.wm_protocols {
                         if cm.data.as_data32()[0] == zw.wm_delete_window {
@@ -182,7 +195,7 @@ pub fn run(file: Option<&Path>, page: u32) -> Result<(), String> {
                 }
                 Event::ButtonRelease(br) if br.detail == 1 => dirty |= viewer.on_release(),
                 Event::KeyPress(kp) => {
-                    let key = decode_key(&conn, &keys, &kp, viewer.wants_text());
+                    let key = decode_key(&text_keys, &keys, &kp, viewer.wants_text());
                     dirty |= viewer.on_key(key);
                 }
                 _ => {}
@@ -341,12 +354,12 @@ fn save_geometry(
 // Keyboard
 // ---------------------------------------------------------------------------
 
-fn decode_key(conn: &RustConnection, keys: &PhysicalKeys, kp: &KeyPressEvent, text: bool) -> Key {
+fn decode_key(text_keys: &TextKeys, keys: &PhysicalKeys, kp: &KeyPressEvent, text: bool) -> Key {
     let sym = keys.group0_keysym(kp.detail);
     let ctrl = kp.state.contains(KeyButMask::CONTROL);
     let alt = kp.state.contains(KeyButMask::MOD1);
     let ch = if text && !ctrl && !alt {
-        typed_char(conn, kp.detail, kp.state)
+        text_keys.typed_char(kp.detail, u16::from(kp.state))
     } else {
         None
     };
@@ -359,58 +372,40 @@ fn decode_key(conn: &RustConnection, keys: &PhysicalKeys, kp: &KeyPressEvent, te
     }
 }
 
-/// Character typed in the active keyboard layout (US, Ukrainian and Unicode keysyms).
-fn typed_char(conn: &RustConnection, keycode: u8, state: KeyButMask) -> Option<char> {
-    let rep = conn.get_keyboard_mapping(keycode, 1).ok()?.reply().ok()?;
-    let syms = &rep.keysyms;
-    let sym_at = |col: usize| syms.get(col).copied().filter(|&s| s != 0);
-    if state.contains(KeyButMask::MOD2) {
-        // Num Lock: the number pad's digits sit in the second column.
-        if let Some(sym @ 0xffb0..=0xffb9) = sym_at(1) {
-            return char::from_u32(sym - 0xffb0 + u32::from(b'0'));
-        }
-    }
-    // State bits 13-14 carry the active layout group, two columns per group.
-    let group = usize::from((u16::from(state) >> 13) & 0x3);
-    let base = if sym_at(group * 2).is_some() { group * 2 } else { 0 };
-    let shift = state.contains(KeyButMask::SHIFT);
-    let shifted = if shift { sym_at(base + 1) } else { None };
-    let ch = keysym_to_char(shifted.or_else(|| sym_at(base))?)?;
-    if state.contains(KeyButMask::LOCK) && ch.is_alphabetic() {
-        if shift {
-            ch.to_lowercase().next()
-        } else {
-            ch.to_uppercase().next()
-        }
-    } else {
-        Some(ch)
-    }
+/// Layout-aware text input: the whole core keymap read once (and again after a keymap change)
+/// instead of one server round trip per key press.
+pub struct TextKeys {
+    map: xkb::CoreKeymap,
+    level3_mask: u16,
 }
 
-pub fn keysym_to_char(sym: u32) -> Option<char> {
-    /// Keysyms `0x6c0..=0x6df` (lowercase). The uppercase letters follow 0x20 higher.
-    const CYRILLIC: &str = "юабцдефгхийклмнопярстужвьызшэщчъ";
-    match sym {
-        0x20..=0x7e | 0xa0..=0xff => char::from_u32(sym),
-        0x0100_0000..=0x0110_ffff => char::from_u32(sym - 0x0100_0000),
-        0x06a3 => Some('ё'),
-        0x06a4 => Some('є'),
-        0x06a6 => Some('і'),
-        0x06a7 => Some('ї'),
-        0x06ad => Some('ґ'),
-        0x06ae => Some('ў'),
-        0x06b0 => Some('№'),
-        0x06b3 => Some('Ё'),
-        0x06b4 => Some('Є'),
-        0x06b6 => Some('І'),
-        0x06b7 => Some('Ї'),
-        0x06bd => Some('Ґ'),
-        0x06be => Some('Ў'),
-        0x06c0..=0x06df => CYRILLIC.chars().nth((sym - 0x06c0) as usize),
-        0x06e0..=0x06ff => CYRILLIC
-            .chars()
-            .nth((sym - 0x06e0) as usize)
-            .and_then(|c| c.to_uppercase().next()),
-        _ => None,
+/// Num Lock modifier bit (`Mod2`) of a core key state.
+const STATE_NUM_LOCK: u16 = 1 << 4;
+const XK_KP_0: u32 = 0xffb0;
+const XK_KP_9: u32 = 0xffb9;
+
+impl TextKeys {
+    pub fn from_connection(conn: &RustConnection) -> Self {
+        let map = xkb::CoreKeymap::from_connection(conn);
+        let level3_mask = xkb::level3_mask(conn, &map);
+        Self { map, level3_mask }
+    }
+
+    pub fn from_parts(map: xkb::CoreKeymap, level3_mask: u16) -> Self {
+        Self { map, level3_mask }
+    }
+
+    /// Character typed in the active layout group (US, Ukrainian, AltGr levels, Caps Lock,
+    /// Unicode keysyms). With Num Lock on, the number pad types its digits.
+    pub fn typed_char(&self, keycode: u8, state: u16) -> Option<char> {
+        if state & STATE_NUM_LOCK != 0 {
+            let kp = self
+                .map
+                .lookup_with_level3(keycode, state | xkb::STATE_SHIFT, self.level3_mask);
+            if (XK_KP_0..=XK_KP_9).contains(&kp) {
+                return char::from_u32(kp - XK_KP_0 + u32::from(b'0'));
+            }
+        }
+        xkb::keysym_to_char(self.map.lookup_with_level3(keycode, state, self.level3_mask))
     }
 }

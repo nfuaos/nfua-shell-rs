@@ -568,6 +568,12 @@ pub fn config_path() -> PathBuf {
         .join("config.json")
 }
 
+/// Saturating `i64 -> i32` for numbers read from a (possibly hand-edited) config file, so
+/// `4294967297` stays huge (and is clamped) instead of wrapping to `1`.
+pub(crate) fn sat_i32(v: i64) -> i32 {
+    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
 pub fn run_dir() -> PathBuf {
     if let Ok(p) = env::var("NFUA_PAINT_RUN") {
         if !p.is_empty() {
@@ -619,7 +625,7 @@ impl PaintConfig {
                     arr[2].as_i64(),
                     arr[3].as_i64(),
                 ) {
-                    cfg.geometry = Some([x as i32, y as i32, w as i32, h as i32]);
+                    cfg.geometry = Some([sat_i32(x), sat_i32(y), sat_i32(w), sat_i32(h)]);
                 }
             }
         }
@@ -655,10 +661,10 @@ impl PaintConfig {
             }
         }
         if let Some(v) = map.get("jpeg_quality").and_then(|v| v.as_i64()) {
-            cfg.jpeg_quality = (v as i32).clamp(1, 100);
+            cfg.jpeg_quality = sat_i32(v).clamp(1, 100);
         }
         if let Some(v) = map.get("webp_quality").and_then(|v| v.as_i64()) {
-            cfg.webp_quality = (v as i32).clamp(1, 100);
+            cfg.webp_quality = sat_i32(v).clamp(1, 100);
         }
         if let Some(s) = map.get("last_dir").and_then(|v| v.as_str()) {
             cfg.last_dir = s.to_string();
@@ -672,13 +678,13 @@ impl PaintConfig {
         if let Some(Value::Array(ns)) = map.get("new_size") {
             if ns.len() == 2 {
                 if let (Some(w), Some(h)) = (ns[0].as_u64(), ns[1].as_u64()) {
-                    cfg.new_size = ((w as u32).clamp(1, 16000), (h as u32).clamp(1, 16000));
+                    cfg.new_size = (w.clamp(1, 16000) as u32, h.clamp(1, 16000) as u32);
                 }
             }
         }
         if let Some(Value::Object(opts)) = map.get("opts") {
             let get_i = |tool: &str, key: &str| -> Option<i32> {
-                opts.get(tool)?.get(key)?.as_i64().map(|v| v as i32)
+                opts.get(tool)?.get(key)?.as_i64().map(sat_i32)
             };
             let get_b = |tool: &str, key: &str| -> Option<bool> {
                 opts.get(tool)?.get(key)?.as_bool()
@@ -809,14 +815,14 @@ fn key_defs() -> Vec<KeyDef> {
         KeyDef { key: "opts.ellipse.size", values: "1..500", default_json: json!(3), doc: "ellipse tool: size" },
         KeyDef { key: "opts.ellipse.mode", values: "outline, both, fill", default_json: json!("outline"), doc: "ellipse tool: shape fill style" },
         KeyDef { key: "opts.ellipse.smooth", values: "on/off", default_json: json!(true), doc: "ellipse tool: smooth switch" },
-        KeyDef { key: "opts.text.size", values: "1..500", default_json: json!(32), doc: "text tool: size" },
+        KeyDef { key: "opts.text.size", values: "4..1000", default_json: json!(32), doc: "text tool: size" },
         KeyDef { key: "opts.text.bold", values: "on/off", default_json: json!(false), doc: "text tool: bold switch" },
         KeyDef { key: "opts.text.italic", values: "on/off", default_json: json!(false), doc: "text tool: italic switch" },
         KeyDef { key: "opts.text.smooth", values: "on/off", default_json: json!(true), doc: "text tool: smooth switch" },
         KeyDef { key: "opts.text.opaque", values: "on/off", default_json: json!(false), doc: "text tool: opaque switch" },
         KeyDef { key: "opts.fill.tol", values: "0..100", default_json: json!(10), doc: "fill tool: tolerance" },
-        KeyDef { key: "opts.blur.size", values: "1..500", default_json: json!(10), doc: "blur tool: block size" },
-        KeyDef { key: "opts.pixelate.size", values: "1..500", default_json: json!(12), doc: "pixelate tool: block size" },
+        KeyDef { key: "opts.blur.size", values: "1..200", default_json: json!(10), doc: "blur tool: block size" },
+        KeyDef { key: "opts.pixelate.size", values: "2..200", default_json: json!(12), doc: "pixelate tool: block size" },
     ]
 }
 
@@ -1031,14 +1037,14 @@ pub fn try_cli_hooks(args: &[String]) -> Option<i32> {
                         None => Err("expected outline, both, or fill".into()),
                     },
                     "opts.ellipse.smooth" => parse_bool(v).map(|b| { cfg.opts.ellipse_smooth = b; json!(b) }),
-                    "opts.text.size" => parse_int(v, 1, 500).map(|n| { cfg.opts.text_size = n; json!(n) }),
+                    "opts.text.size" => parse_int(v, 4, 1000).map(|n| { cfg.opts.text_size = n; json!(n) }),
                     "opts.text.bold" => parse_bool(v).map(|b| { cfg.opts.text_bold = b; json!(b) }),
                     "opts.text.italic" => parse_bool(v).map(|b| { cfg.opts.text_italic = b; json!(b) }),
                     "opts.text.smooth" => parse_bool(v).map(|b| { cfg.opts.text_smooth = b; json!(b) }),
                     "opts.text.opaque" => parse_bool(v).map(|b| { cfg.opts.text_opaque = b; json!(b) }),
                     "opts.fill.tol" => parse_int(v, 0, 100).map(|n| { cfg.opts.fill_tol = n; json!(n) }),
-                    "opts.blur.size" => parse_int(v, 1, 500).map(|n| { cfg.opts.blur_size = n; json!(n) }),
-                    "opts.pixelate.size" => parse_int(v, 1, 500).map(|n| { cfg.opts.pixelate_size = n; json!(n) }),
+                    "opts.blur.size" => parse_int(v, 1, 200).map(|n| { cfg.opts.blur_size = n; json!(n) }),
+                    "opts.pixelate.size" => parse_int(v, 2, 200).map(|n| { cfg.opts.pixelate_size = n; json!(n) }),
                     _ => Err(format!("unknown key {k}")),
                 };
                 match res {

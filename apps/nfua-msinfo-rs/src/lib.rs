@@ -13,6 +13,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
@@ -32,6 +33,7 @@ use nfua_common_rs::theme::{self, ThemeTarget};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::CursorManager;
+use nfua_common_rs::xkb;
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -374,6 +376,78 @@ fn save_splitter_width(tree_w_logical: f32, right_w_logical: f32) {
     let _ = config::merge_write(&state_file(), &changes, &[], false);
 }
 
+/// Set by SIGTERM / SIGINT: the main loop saves geometry and exits cleanly.
+static STOP: AtomicBool = AtomicBool::new(false);
+/// Write end of the self-pipe that wakes an idle `poll(2)` when a signal lands.
+static SIG_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_stop_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+    let fd = SIG_WAKE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let b = [1u8];
+        // SAFETY: write(2) is async-signal-safe; the fd is a non-blocking pipe end.
+        unsafe {
+            let _ = libc::write(fd, b.as_ptr().cast(), 1);
+        }
+    }
+}
+
+/// Self-pipe for signal wake-ups; closed (and unregistered first) on drop.
+struct SignalPipe {
+    rd: i32,
+    wr: i32,
+}
+
+impl SignalPipe {
+    fn install() -> Option<Self> {
+        let mut fds = [-1i32; 2];
+        // SAFETY: `fds` is a valid 2-int array.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            return None;
+        }
+        SIG_WAKE_FD.store(fds[1], Ordering::SeqCst);
+        let handler: extern "C" fn(libc::c_int) = on_stop_signal;
+        for sig in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: plain sigaction with an async-signal-safe handler.
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = handler as usize;
+                sa.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(sig, &sa, std::ptr::null_mut());
+            }
+        }
+        Some(Self { rd: fds[0], wr: fds[1] })
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        // SAFETY: non-blocking read into a stack buffer.
+        while unsafe { libc::read(self.rd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    }
+}
+
+impl Drop for SignalPipe {
+    fn drop(&mut self) {
+        SIG_WAKE_FD.store(-1, Ordering::SeqCst);
+        // SAFETY: closing fds this struct owns.
+        unsafe {
+            libc::close(self.rd);
+            libc::close(self.wr);
+        }
+    }
+}
+
+/// `poll(2)` timeout for one idle main-loop pass: sleep until an fd wakes us (`-1`) unless a
+/// toast has to disappear, then exactly until it does.
+fn idle_poll_ms(toast_left_ms: Option<u64>) -> i32 {
+    match toast_left_ms {
+        Some(left) => i32::try_from(left).unwrap_or(i32::MAX).max(1),
+        None => -1,
+    }
+}
+
 fn run_gui(
     initial_page: Option<PageId>,
     find_init: Option<String>,
@@ -488,7 +562,11 @@ fn run_gui(
     let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
     window_geom::raise_and_activate(&conn, zwin.root, zwin.window);
 
+    // XKB-aware connection: key states carry the active layout group, so the Find field types
+    // Ukrainian letters on a Ukrainian layout (shortcuts keep using the group-0 keysym).
+    let _ = xkb::enable_xkb_text_input(&conn);
     let pkeys = PhysicalKeys::from_connection(&conn);
+    let sig_pipe = SignalPipe::install();
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut clipboard = ClipboardManager::new(&conn).ok();
     let mut server = if !standalone {
@@ -507,7 +585,11 @@ fn run_gui(
     let mut dirty = false;
     let mut need_present = false;
 
+    let mut stashed_ev: Option<Event> = None;
     while running {
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
         // 1. Poll IPC commands
         if let Some(ref mut srv) = server {
             let mut should_quit = false;
@@ -582,7 +664,7 @@ fn run_gui(
         let mut resize_to: Option<(u32, u32)> = None;
         let mut pending_action: Option<String> = None;
 
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = stashed_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
             match ev {
                 Event::Expose(e) if e.window == zwin.window && e.count == 0 => {
                     need_present = true;
@@ -626,25 +708,14 @@ fn run_gui(
                     // Mouse wheel
                     if WheelCoalescer::dir_from_button(b.detail).is_some() {
                         let shift = b.state.contains(KeyButMask::SHIFT);
-                        if state.layout.tree_outer.contains(bx, by) {
-                            let step = state.tree_row_h();
-                            match b.detail {
-                                4 => state.tree_scroll_y = (state.tree_scroll_y - step).max(0),
-                                5 => state.tree_scroll_y += step,
-                                _ => {}
-                            }
-                            dirty = true;
-                        } else if state.layout.table_outer.contains(bx, by)
-                            || state.layout.main_canvas.contains(bx, by)
-                        {
-                            let step = state.table_row_h();
-                            match b.detail {
-                                4 if !shift => state.table_scroll_y = (state.table_scroll_y - step).max(0),
-                                5 if !shift => state.table_scroll_y += step,
-                                4 | 6 => state.table_scroll_x = (state.table_scroll_x - step).max(0),
-                                5 | 7 => state.table_scroll_x += step,
-                                _ => {}
-                            }
+                        let (rows, horizontal) = match b.detail {
+                            4 => (-1, shift),
+                            5 => (1, shift),
+                            6 => (-1, true),
+                            7 => (1, true),
+                            _ => (0, false),
+                        };
+                        if rows != 0 && state.wheel_scroll(bx, by, rows, horizontal) {
                             dirty = true;
                         }
                         continue;
@@ -805,6 +876,13 @@ fn run_gui(
                                 start_x: bx,
                                 start_w: ws[col_idx],
                             };
+                            continue;
+                        }
+                        // 5b. Header click sorts list pages
+                        if let Some(ci) = state.header_col_at(bx, by) {
+                            if state.toggle_sort(ci) {
+                                dirty = true;
+                            }
                             continue;
                         }
                         // 6. Scrollbar clicks
@@ -1097,7 +1175,9 @@ fn run_gui(
                                 state.find_cursor = state.find_text.len();
                                 dirty = true;
                             } else if !ctrl && !alt {
-                                if let Some(ch) = ui::keysym_to_char(ks) {
+                                if let Some(ch) = ui::typed_char(&conn, k.detail, u16::from(k.state))
+                                    .or_else(|| ui::keysym_to_char(ks))
+                                {
                                     let mut buf = [0u8; 4];
                                     state.find_insert_str(ch.encode_utf8(&mut buf));
                                     dirty = true;
@@ -1336,8 +1416,12 @@ fn run_gui(
                     ) {
                         let start = state.current_page_def().path.clone();
                         let report = info::export_text(&mut state.src, Some(&start));
-                        if fs::write(&dest, report).is_ok() {
-                            state.set_toast("Report exported");
+                        match fs::write(&dest, report) {
+                            Ok(()) => state.set_toast("Report exported"),
+                            Err(e) => {
+                                eprintln!("{APP}: export to {} failed: {e}", dest.display());
+                                state.set_error_toast(format!("Export failed: {e}"));
+                            }
                         }
                     }
                     dirty = true;
@@ -1378,12 +1462,28 @@ fn run_gui(
             need_present = false;
         }
 
-        if !running {
+        if !running || STOP.load(Ordering::SeqCst) {
             break;
         }
 
-        // Wait on X11 + IPC + inotify fds with 50ms timeout (0% idle CPU!)
-        let mut pfds = Vec::with_capacity(6);
+        // An event x11rb already read off the socket (during render / clipboard replies) would
+        // not make the fd readable again: handle it now instead of sleeping on it.
+        stashed_ev = match conn.poll_for_event() {
+            Ok(ev) => ev,
+            Err(e) => {
+                eprintln!("{APP}: X11 connection lost: {e}");
+                break;
+            }
+        };
+        let timeout = if stashed_ev.is_some() {
+            0
+        } else {
+            idle_poll_ms(state.toast_remaining_ms())
+        };
+
+        // Wait on X11 + IPC + inotify + signal fds: no fixed tick, so an idle window costs
+        // zero wakeups (the only timer is a visible toast's expiry).
+        let mut pfds = Vec::with_capacity(7);
         pfds.push(libc::pollfd {
             fd: conn.stream().as_raw_fd(),
             events: libc::POLLIN,
@@ -1410,8 +1510,24 @@ fn run_gui(
                 revents: 0,
             });
         }
-        unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 50);
+        if let Some(ref sp) = sig_pipe {
+            pfds.push(libc::pollfd {
+                fd: sp.rd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        // SAFETY: `pfds` is a live Vec of initialized pollfd structs.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
+        if let Some(ref sp) = sig_pipe {
+            sp.drain();
+        }
+        // X server gone (socket hung up with nothing left to read): exit instead of spinning.
+        if rc > 0
+            && pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+            && pfds[0].revents & libc::POLLIN == 0
+        {
+            break;
         }
     }
 
@@ -1735,6 +1851,285 @@ mod tests {
             }
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_find_next_reveals_row_on_page_with_hero_cards() {
+        // Regression: Find Next switched to System Summary and scrolled with the previous
+        // page's table height (no hero cards, no scrollbar), leaving the hit off screen.
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let root = fake_root("reveal");
+        write_rel(&root, "/etc/os-release", "PRETTY_NAME=\"Testix 1.0\"\n");
+        write_rel(&root, "/proc/cmdline", "BOOT_IMAGE=/vmlinuz ro uniqueneedle=1\n");
+        write_rel(&root, "/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 500 kB\n");
+        let mut app = AppState::new(Src::new(Some(&root)), 2.0, false, "#0078d7".into());
+        let (w, h) = (1920, 1280);
+        app.show_page(PageId::EnvironmentVariables);
+        app.auto_fit_columns(&mut text);
+        app.compute_layout(w, h, &mut text);
+        app.open_find();
+        app.find_text = "uniqueneedle".into();
+        let hit = app.find_next().unwrap();
+        assert_eq!(hit.0, PageId::SystemSummary);
+        let row = hit.1.unwrap();
+        app.auto_fit_columns(&mut text);
+        app.compute_layout(w, h, &mut text);
+        let rh = app.table_row_h();
+        let top = row as i32 * rh;
+        assert!(
+            top >= app.table_scroll_y
+                && top + rh <= app.table_scroll_y + app.layout.table_body.h,
+            "row {row} at {top}..{} not inside {}..{}",
+            top + rh,
+            app.table_scroll_y,
+            app.table_scroll_y + app.layout.table_body.h
+        );
+        // The tree keeps the selected category in view with the find bar open.
+        let vis = app.visible_tree_nodes();
+        let idx = vis.iter().position(|&id| id == PageId::SystemSummary).unwrap() as i32;
+        let trh = app.tree_row_h();
+        assert!(idx * trh >= app.tree_scroll_y);
+        assert!(idx * trh + trh <= app.tree_scroll_y + app.layout.tree_inner.h);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_tiny_and_huge_windows_render_both_themes_without_panic() {
+        // Chaos: every page family x Dark/Light x degenerate window sizes, with the find bar
+        // open, a long query, an error toast and a scrolled table. Nothing may panic.
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let root = fake_root("tiny");
+        write_rel(&root, "/etc/os-release", "PRETTY_NAME=\"Testix 1.0\"\n");
+        write_rel(&root, "/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 500 kB\n");
+        write_rel(&root, "/proc/cmdline", "ro quiet\n");
+        let pages = [
+            PageId::SystemSummary,
+            PageId::EnvironmentVariables,
+            PageId::RunningTasks,
+            PageId::Services,
+        ];
+        let sizes = [(1u32, 1u32), (7, 3), (60, 40), (300, 180), (3840, 2160)];
+        for light in [false, true] {
+            for scale in [1.0f32, 2.0] {
+                let mut app = AppState::new(Src::new(Some(&root)), scale, light, "#0078d7".into());
+                for &pg in &pages {
+                    app.show_page(pg);
+                    app.open_find();
+                    app.find_text = "\u{456}\u{457}\u{454}\u{491} long query ".repeat(8);
+                    app.find_cursor = app.find_text.len();
+                    app.set_error_toast("Could not write the export file");
+                    app.table_scroll_y = 1_000_000;
+                    app.table_scroll_x = 1_000_000;
+                    app.tree_scroll_y = 1_000_000;
+                    for &(w, h) in &sizes {
+                        let mut surf = ShmSurface::new_offscreen(w, h);
+                        app.render(&mut surf, &mut text);
+                        assert!(app.table_scroll_y >= 0 && app.tree_scroll_y >= 0);
+                        let _ = app.wheel_scroll(0, 0, 3, false);
+                        let _ = app.wheel_scroll(w as i32 / 2, h as i32 / 2, -50, true);
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_find_field_types_active_layout_letters() {
+        // Rows like a US + Ukrainian keymap: [g1 lower, g1 upper, g2 lower, g2 upper].
+        let a_key = [0x61, 0x41, 0x6c6, 0x6e6]; // a A ф Ф
+        let s_key = [0x73, 0x53, 0x6a6, 0x6b6]; // s S і І
+        let g2: u16 = 1 << 13;
+        assert_eq!(ui::decode_typed_row(&a_key, 0), Some('a'));
+        assert_eq!(ui::decode_typed_row(&a_key, 1), Some('A'));
+        assert_eq!(ui::decode_typed_row(&a_key, g2), Some('\u{444}'));
+        assert_eq!(ui::decode_typed_row(&a_key, g2 | 1), Some('\u{424}'));
+        assert_eq!(ui::decode_typed_row(&s_key, g2), Some('\u{456}'));
+        assert_eq!(ui::decode_typed_row(&s_key, g2 | 2), Some('\u{406}'), "Caps Lock");
+        assert_eq!(ui::decode_typed_row(&[0xff0d, 0, 0, 0], g2), None, "Return types nothing");
+        assert_eq!(ui::decode_typed_row(&[], g2), None);
+        assert_eq!(ui::decode_typed_row(&[0x61], 0xffff), Some('a'), "short row, all mods");
+        // Legacy Ukrainian keysyms and Unicode keysyms decode; control points do not.
+        assert_eq!(ui::keysym_to_char(0x06ad), Some('\u{491}'));
+        assert_eq!(ui::keysym_to_char(0x0100_0457), Some('\u{457}'));
+        assert_eq!(ui::keysym_to_char(0x0100_0007), None);
+
+        // The Export path field accepts the decoded letters (fed back as keysyms).
+        let mut e = ui::PathEdit::new("");
+        for ch in "/tmp/\u{437}\u{432}\u{456}\u{442}.txt".chars() {
+            e.key(xkb::char_to_keysym(ch), false);
+        }
+        assert_eq!(e.value, "/tmp/\u{437}\u{432}\u{456}\u{442}.txt");
+        assert_eq!(e.cursor, e.value.len());
+    }
+
+    #[test]
+    fn test_idle_loop_sleeps_until_event_or_toast_expiry() {
+        assert_eq!(idle_poll_ms(None), -1, "idle window: no timer wakeups at all");
+        assert_eq!(idle_poll_ms(Some(0)), 1, "an expired toast is cleared on the next pass");
+        assert_eq!(idle_poll_ms(Some(1500)), 1500);
+        assert_eq!(idle_poll_ms(Some(u64::MAX)), i32::MAX);
+
+        let root = fake_root("toast");
+        let mut app = AppState::new(Src::new(Some(&root)), 1.0, true, "#0078d7".into());
+        assert_eq!(app.toast_remaining_ms(), None);
+        app.set_toast("Copied");
+        let left = app.toast_remaining_ms().unwrap();
+        assert!(left > 1500 && left <= 2200, "{left}");
+        app.set_error_toast("Failed");
+        let left = app.toast_remaining_ms().unwrap();
+        assert!(left > 3500 && left <= 4400, "{left}");
+        assert!(!app.expire_toast());
+        app.toast = Some(("old".into(), Instant::now() - Duration::from_secs(10)));
+        assert_eq!(app.toast_remaining_ms(), Some(0));
+        assert!(app.expire_toast());
+        assert_eq!(app.toast_remaining_ms(), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_palette_contrast_dark_and_light() {
+        use nfua_common_rs::theme::contrast_ratio_rgb as cr;
+        for light in [false, true] {
+            for accent in ["#0078d7", "#e81123", "#ffb900", "#00cc6a", "not-a-color", ""] {
+                let p = ui::Palette::for_mode(light, accent);
+                let m = if light { "light" } else { "dark" };
+                assert!(cr(p.text, p.window) >= 7.0, "{m} {accent}: text/window");
+                assert!(cr(p.table_text, p.table) >= 7.0, "{m} {accent}: text/table");
+                assert!(cr(p.table_text, p.table_alt) >= 7.0, "{m} {accent}: text/alt rows");
+                assert!(cr(p.row_sel_text, p.row_sel) >= 4.5, "{m} {accent}: selected row");
+                assert!(cr(p.text, p.hover) >= 4.5, "{m} {accent}: hover row");
+                assert!(cr(p.text_dim, p.table) >= 3.0, "{m} {accent}: dim text");
+                assert!(cr(p.field_text, p.field) >= 7.0, "{m} {accent}: find field");
+                assert!(cr(p.redacted_fg, p.redacted_bg) >= 4.5, "{m} {accent}: redacted pill");
+            }
+        }
+    }
+
+    #[test]
+    fn test_wheel_scroll_moves_hover_with_content_and_clamps() {
+        // Regression: after a wheel scroll the hover highlight stayed on the row that used to be
+        // under the pointer, and the tree could scroll past its end until the next repaint.
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let root = fake_root("wheel");
+        let mut app = AppState::new(Src::new(Some(&root)), 2.0, false, "#0078d7".into());
+        for id in [PageId::HardwareResources, PageId::Components, PageId::SoftwareEnvironment] {
+            app.expanded.insert(id);
+        }
+        let (w, h) = (1920, 900);
+        app.auto_fit_columns(&mut text);
+        app.compute_layout(w, h, &mut text);
+        let ti = app.layout.tree_inner;
+        let rh = app.tree_row_h();
+        let (x, y) = (ti.x + ti.w / 2, ti.y + 3 * rh + rh / 2);
+        app.update_hover(x, y);
+        assert_eq!(app.hover, HoverTarget::TreeRow(3));
+        assert!(app.wheel_scroll(x, y, 1, false));
+        assert_eq!(app.tree_scroll_y, rh);
+        assert_eq!(app.hover, HoverTarget::TreeRow(4));
+        for _ in 0..200 {
+            app.wheel_scroll(x, y, 1, false);
+        }
+        let max = app.visible_tree_nodes().len() as i32 * rh - ti.h;
+        assert_eq!(app.tree_scroll_y, max.max(0));
+        assert!(!app.wheel_scroll(x, y, 1, false), "no movement past the end");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_header_click_sorts_list_pages_only() {
+        use std::cmp::Ordering;
+        assert_eq!(ui::sort_cmp("9", "10"), Ordering::Less);
+        assert_eq!(ui::sort_cmp("-20", "0"), Ordering::Less);
+        assert_eq!(ui::sort_cmp("20.00 KB", "14.14 MB"), Ordering::Less);
+        assert_eq!(ui::sort_cmp("1500 kB", "2 MB"), Ordering::Less);
+        assert_eq!(ui::sort_cmp("bash", "Xvfb"), Ordering::Less);
+        assert_eq!(ui::sort_cmp("", "a"), Ordering::Greater);
+
+        let root = fake_root("sort");
+        write_rel(&root, "/proc/modules", "zeta 2048 0 - Live 0x0\nalpha 1048576 1 - Live 0x0\nmid 65536 0 - Live 0x0\n");
+        let mut app = AppState::new(Src::new(Some(&root)), 1.0, false, "#0078d7".into());
+        app.show_page(PageId::SystemDrivers);
+        let names = |a: &AppState| a.current_rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>();
+        let report = names(&app);
+        assert!(app.sortable());
+        app.current_row = Some(0);
+        let focused = app.current_rows[0].clone();
+        assert!(app.toggle_sort(0));
+        assert_eq!(names(&app), vec!["alpha", "mid", "zeta"]);
+        // The focused row stays selected after the re-order.
+        assert_eq!(app.current_row.map(|i| app.current_rows[i].clone()), Some(focused));
+        assert!(app.toggle_sort(0));
+        assert_eq!(names(&app), vec!["zeta", "mid", "alpha"]);
+        assert!(app.toggle_sort(0));
+        assert_eq!(app.sort, None);
+        assert_eq!(names(&app), report);
+        // Size column sorts by value, not by text.
+        app.toggle_sort(1);
+        assert_eq!(names(&app), vec!["zeta", "mid", "alpha"]);
+        // A page switch resets the sort.
+        app.show_page(PageId::SystemDrivers);
+        assert_eq!(app.sort, None);
+        // Item/Value pages keep the report order.
+        app.show_page(PageId::SystemSummary);
+        assert!(!app.sortable());
+        assert!(!app.toggle_sort(0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_export_path_field_ctrl_chords_and_selection() {
+        // Regression: Ctrl+A in the Export dialog inserted a literal "a", so
+        // "<default>a/tmp/x.txt" was written to a missing folder and failed silently.
+        use ui::{EditOutcome, PathEdit};
+        let ch = |c: char| u32::from(c);
+        let mut e = PathEdit::new("/home/u/msinfo.txt");
+        assert!(e.all_selected, "default path starts selected");
+        assert_eq!(e.key(ch('a'), true), EditOutcome::Redraw);
+        assert!(e.all_selected);
+        for c in "/tmp/x.txt".chars() {
+            e.key(ch(c), false);
+        }
+        assert_eq!(e.value, "/tmp/x.txt");
+        // Other control chords never insert letters.
+        assert_eq!(e.key(ch('c'), true), EditOutcome::None);
+        assert_eq!(e.key(ch('v'), true), EditOutcome::None);
+        assert_eq!(e.value, "/tmp/x.txt");
+        // Home / Delete / End / Backspace.
+        e.key(0xff50, false);
+        e.key(0xffff, false);
+        assert_eq!(e.value, "tmp/x.txt");
+        e.key(0xff57, false);
+        e.key(0xff08, false);
+        assert_eq!(e.value, "tmp/x.tx");
+        // Select all + Backspace clears; Left ends the selection without deleting.
+        e.key(ch('a'), true);
+        e.key(0xff51, false);
+        assert!(!e.all_selected);
+        assert_eq!((e.value.as_str(), e.cursor), ("tmp/x.tx", 0));
+        e.key(ch('A'), true);
+        e.key(0xff08, false);
+        assert_eq!(e.value, "");
+        assert_eq!(e.chosen_path(), None);
+        assert_eq!(e.key(0xff1b, false), EditOutcome::Cancel);
+        assert_eq!(e.key(0xff0d, false), EditOutcome::Accept);
+        let e = PathEdit::new("  /tmp/r.txt ");
+        assert_eq!(e.chosen_path(), Some(PathBuf::from("/tmp/r.txt")));
+
+        // A failed export is reported with an error toast that a later success clears.
+        let root = fake_root("toast");
+        let mut app = AppState::new(Src::new(Some(&root)), 1.0, false, "#0078d7".into());
+        app.set_error_toast("Export failed: x");
+        assert!(app.toast_error);
+        app.set_toast("Report exported");
+        assert!(!app.toast_error);
         let _ = fs::remove_dir_all(&root);
     }
 

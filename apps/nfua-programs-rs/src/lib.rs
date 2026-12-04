@@ -12,6 +12,7 @@ mod cpucheck;
 mod dialogs_ui;
 mod icons;
 mod inventory;
+mod keymap;
 mod region;
 mod theme;
 mod ui;
@@ -29,6 +30,7 @@ use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
@@ -45,14 +47,14 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask};
+use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, Mapping};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
@@ -309,12 +311,115 @@ enum EnrichMsg {
     CpuGaps(u64, HashMap<String, String>),
 }
 
+/// Sender for enrichment results that also wakes the main loop's idle `poll(2)`, so the loop
+/// can sleep until something happens instead of waking every 50 ms to check the channel.
+#[derive(Clone)]
+struct EnrichTx {
+    tx: mpsc::Sender<EnrichMsg>,
+    /// Write end of the main loop's wake pipe (`None` if the pipe could not be created: the
+    /// loop then falls back to a short poll timeout).
+    wake: Option<Arc<OwnedFd>>,
+}
+
+impl EnrichTx {
+    fn send(&self, msg: EnrichMsg) -> Result<(), ()> {
+        self.tx.send(msg).map_err(|_| ())?;
+        if let Some(ref w) = self.wake {
+            wake_write(w.as_raw_fd());
+        }
+        Ok(())
+    }
+}
+
+/// Set by SIGTERM / SIGINT: the main loop saves the window geometry and exits cleanly.
+static STOP: AtomicBool = AtomicBool::new(false);
+/// Write end of the wake pipe for the signal handler (`-1` when not installed).
+static SIG_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Write one byte to a non-blocking wake pipe (async-signal-safe; a full pipe already wakes).
+fn wake_write(fd: RawFd) {
+    if fd >= 0 {
+        let b = [1u8];
+        // SAFETY: write(2) on a pipe fd with a valid 1-byte buffer; errors are irrelevant.
+        unsafe {
+            libc::write(fd, b.as_ptr().cast(), 1);
+        }
+    }
+}
+
+/// Empty a non-blocking wake pipe.
+fn drain_wake(fd: RawFd) {
+    let mut buf = [0u8; 64];
+    loop {
+        // SAFETY: read(2) into a valid local buffer on a non-blocking fd.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+/// Non-blocking close-on-exec pipe `(read, write)`.
+fn wake_pipe() -> Option<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as RawFd; 2];
+    // SAFETY: pipe2 writes two fds into the valid 2-element array on success.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: both fds were just created by pipe2 and are owned by nobody else.
+    Some(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+extern "C" fn on_stop_signal(_sig: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+    wake_write(SIG_WAKE_FD.load(Ordering::SeqCst));
+}
+
+/// SIGTERM / SIGINT end the main loop through [`STOP`] instead of killing the process mid-way.
+fn install_stop_handlers() {
+    // SAFETY: a zeroed sigaction with a plain handler and an empty mask is valid; the handler
+    // only touches atomics and write(2).
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_stop_signal as extern "C" fn(libc::c_int) as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+/// Theme / region files are polled this often when inotify is unavailable.
+const FILE_POLL_MS: i32 = 350;
+/// Without a wake pipe the enrichment channel is checked this often.
+const NO_WAKE_POLL_MS: i32 = 50;
+/// While IPC clients are connected the loop wakes this often so idle ones time out.
+const IPC_CLIENT_POLL_MS: i32 = 500;
+
+/// `poll(2)` timeout for one main-loop pass: `-1` (sleep until an fd is ready) when every
+/// source of work can wake the loop by itself, otherwise the shortest fallback interval.
+fn loop_poll_ms(have_wake_pipe: bool, have_file_watcher: bool, ipc_clients: usize) -> i32 {
+    let mut ms = -1;
+    let mut cap = |v: i32| ms = if ms < 0 { v } else { ms.min(v) };
+    if !have_wake_pipe {
+        cap(NO_WAKE_POLL_MS);
+    }
+    if !have_file_watcher {
+        cap(FILE_POLL_MS);
+    }
+    if ipc_clients > 0 {
+        cap(IPC_CLIENT_POLL_MS);
+    }
+    ms
+}
+
 fn spawn_enrichment(
     gen: u64,
     ctx: EnvCtx,
     inv: &Inventory,
     want_system: bool,
-    tx: mpsc::Sender<EnrichMsg>,
+    tx: EnrichTx,
 ) {
     let deb_pkgs: Vec<(String, String)> = inv
         .programs
@@ -387,15 +492,7 @@ fn spawn_enrichment(
 // X11 GUI Application
 // ---------------------------------------------------------------------------
 
-fn keysym_to_char(sym: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&sym) {
-        char::from_u32(sym)
-    } else if (0x0100_0000..=0x0110_ffff).contains(&sym) {
-        char::from_u32(sym - 0x0100_0000)
-    } else {
-        None
-    }
-}
+use crate::keymap::{keysym_to_char, TextKeymap};
 
 fn run_gui(
     ctx: EnvCtx,
@@ -458,7 +555,10 @@ fn run_gui(
     };
     text.set_mode(TextMode::from(shell_theme::font_smoothing()));
     let mut icons_mgr = ProgramIcons::new();
-    let pkeys = PhysicalKeys::from_connection(&conn);
+    let mut pkeys = PhysicalKeys::from_connection(&conn);
+    let xkb_event = keymap::enable_xkb_text_input(&conn);
+    let mut tkeys = TextKeymap::from_connection(&conn);
+    let mut l3mask = keymap::level3_mask(&conn, &tkeys);
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut clip = ClipboardManager::new(&conn).ok();
 
@@ -538,7 +638,28 @@ fn run_gui(
     let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
 
     // Kick off async background enrichment
-    let (enrich_tx, enrich_rx) = mpsc::channel::<EnrichMsg>();
+    let (enrich_raw_tx, enrich_rx) = mpsc::channel::<EnrichMsg>();
+    // Wake pipe: enrichment results and SIGTERM / SIGINT break the idle poll(2) at once.
+    let wake = wake_pipe();
+    let wake_rd = wake.as_ref().map(|(r, _)| r.as_raw_fd());
+    let wake_wr = wake.map(|(r, w)| (r, Arc::new(w)));
+    let enrich_tx = EnrichTx {
+        tx: enrich_raw_tx,
+        wake: wake_wr.as_ref().map(|(_, w)| Arc::clone(w)),
+    };
+    if let Some((_, ref w)) = wake_wr {
+        SIG_WAKE_FD.store(w.as_raw_fd(), Ordering::SeqCst);
+    }
+    install_stop_handlers();
+    // inotify replaces the 350 ms stat polling of the theme, fonts and region files.
+    let mut file_watcher = FileWatcher::new(&[
+        shell_theme::theme_file(),
+        shell_theme::fonts_file(),
+        region::region_file(),
+    ])
+    .ok();
+    // An event x11rb already read off the socket while the loop was about to sleep.
+    let mut stashed_event: Option<Event> = None;
     let mut scan_gen = 1u64;
     let mut scans_count = 1u64;
     spawn_enrichment(scan_gen, ctx.clone(), &inv, ui_state.show_system, enrich_tx.clone());
@@ -551,6 +672,12 @@ fn run_gui(
     let mut win_h = wh;
 
     while running {
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Some(fd) = wake_rd {
+            drain_wake(fd);
+        }
         // 1. Drain background enrichment updates
         let mut enriched_any = false;
         while let Ok(msg) = enrich_rx.try_recv() {
@@ -591,8 +718,12 @@ fn run_gui(
             ui_state.rebuild_filtered(&inv);
         }
 
-        // 2. Live theme & region watcher check (every 350 ms)
-        if last_theme_check.elapsed() >= Duration::from_millis(350) {
+        // 2. Live theme & region reload: on inotify changes (or every 350 ms without inotify)
+        let files_changed = match file_watcher.as_mut() {
+            Some(w) => !w.drain_changes().is_empty(),
+            None => last_theme_check.elapsed() >= Duration::from_millis(FILE_POLL_MS as u64),
+        };
+        if files_changed {
             last_theme_check = Instant::now();
             if theme_watcher.refresh() {
                 let snap = theme_watcher.snapshot();
@@ -736,8 +867,11 @@ fn run_gui(
         let mut pending_motion: Option<(i32, i32)> = None;
         let mut pending_expose = false;
         let mut pending_resize: Option<(u32, u32)> = None;
+        // Clicks, wheel and keys can scroll the list or close a popup menu without any pointer
+        // motion: the hover highlight is then re-synced from the real pointer position.
+        let mut need_hover_sync = false;
 
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = stashed_event.take().or_else(|| conn.poll_for_event().ok().flatten()) {
             match ev {
                 Event::Expose(_) => {
                     pending_expose = true;
@@ -748,6 +882,19 @@ fn run_gui(
                     if nw > 0 && nh > 0 && (nw != win_w || nh != win_h) {
                         pending_resize = Some((nw, nh));
                     }
+                }
+                Event::MappingNotify(m) if m.request != Mapping::POINTER => {
+                    // Layout switched (setxkbmap, new keyboard): re-read both key tables.
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    tkeys = TextKeymap::from_connection(&conn);
+                    l3mask = keymap::level3_mask(&conn, &tkeys);
+                }
+                Event::Unknown(ref raw)
+                    if xkb_event.is_some_and(|code| keymap::is_xkb_keymap_change(raw, code)) =>
+                {
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    tkeys = TextKeymap::from_connection(&conn);
+                    l3mask = keymap::level3_mask(&conn, &tkeys);
                 }
                 Event::FocusIn(_) => {
                     ui_state.window_active = true;
@@ -790,6 +937,7 @@ fn run_gui(
                     ui_state.dragging_scroll = None;
                 }
                 Event::ButtonPress(bp) => {
+                    need_hover_sync = true;
                     let x = bp.event_x as i32;
                     let y = bp.event_y as i32;
                     let root_x = bp.root_x as i32;
@@ -899,12 +1047,13 @@ fn run_gui(
                             t.elapsed() < Duration::from_millis(400) && *prev == hit
                         })
                         .unwrap_or(false);
-                    last_click = Some((Instant::now(), hit.clone()));
+                    // A double click consumes the pair: a third click starts a new one instead of
+                    // counting as a second double click (which re-opened the uninstall dialog).
+                    last_click = if is_double { None } else { Some((Instant::now(), hit.clone())) };
 
                     // Clicking outside address bar exits address edit
                     if ui_state.focus == FocusArea::Address && hit != HitTarget::AddressBar {
-                        ui_state.focus = FocusArea::List;
-                        ui_state.dirty = true;
+                        ui_state.set_focus(FocusArea::List);
                     }
 
                     match hit {
@@ -1066,12 +1215,11 @@ fn run_gui(
                             ui_state.start_address_edit();
                         }
                         HitTarget::SearchBox => {
-                            ui_state.focus = FocusArea::Search;
-                            ui_state.dirty = true;
+                            ui_state.set_focus(FocusArea::Search);
                         }
                         HitTarget::SearchClear => {
                             ui_state.search_text.clear();
-                            ui_state.focus = FocusArea::List;
+                            ui_state.set_focus(FocusArea::List);
                             ui_state.rebuild_filtered(&inv);
                         }
                         HitTarget::LeftLinkHome => {
@@ -1239,12 +1387,13 @@ fn run_gui(
                                             .join("nfua/programs/log");
                                         let _ = fs::create_dir_all(&log_dir);
                                         if let Some(op) = ctx.tool("xdg-open") {
-                                            let _ = Command::new(op)
-                                                .arg(&log_dir)
-                                                .stdin(Stdio::null())
-                                                .stdout(Stdio::null())
-                                                .stderr(Stdio::null())
-                                                .spawn();
+                                            let _ = paths::spawn_reaped(
+                                                Command::new(op)
+                                                    .arg(&log_dir)
+                                                    .stdin(Stdio::null())
+                                                    .stdout(Stdio::null())
+                                                    .stderr(Stdio::null()),
+                                            );
                                         }
                                     }
                                     "about" => {
@@ -1283,13 +1432,16 @@ fn run_gui(
                             ui_state.rebuild_filtered(&inv);
                         }
                         HitTarget::CmdView => {
-                            let anchor_x = root_x - x + ui_state.layout.cmd_view.x - ((160.0 * scale) as i32);
+                            // Right edge of the View button: the menu is right-aligned to it, so it
+                            // never sticks out past the window's right edge.
+                            let anchor_right =
+                                root_x - x + ui_state.layout.cmd_view.x + ui_state.layout.cmd_view.w;
                             let anchor_y = root_y - y
                                 + ui_state.layout.cmd_view.y
                                 + ui_state.layout.cmd_view.h;
                             open_view_menu(
                                 &conn, screen_num, &mut text, &mut icons_mgr, &pal, scale,
-                                anchor_x.max(4), anchor_y, &mut ui_state, &cfg_path, &surf,
+                                anchor_right, anchor_y, &mut ui_state, &cfg_path, &surf,
                                 zwin.window, zwin.gc, zwin.depth,
                             );
                         }
@@ -1335,7 +1487,7 @@ fn run_gui(
                             ui_state.dirty = true;
                         }
                         HitTarget::Row(ri) => {
-                            ui_state.focus = FocusArea::List;
+                            ui_state.set_focus(FocusArea::List);
                             ui_state.select_row(ri, &inv);
                             if is_double && ui_state.view == ViewKind::Programs {
                                 trigger_uninstall_flow(
@@ -1350,28 +1502,29 @@ fn run_gui(
                             if let Some(p) = ui_state.selected_program(&inv) {
                                 if p.homepage.starts_with("http://") || p.homepage.starts_with("https://") {
                                     if let Some(op) = ctx.tool("xdg-open") {
-                                        let _ = Command::new(op)
-                                            .arg(&p.homepage)
-                                            .stdin(Stdio::null())
-                                            .stdout(Stdio::null())
-                                            .stderr(Stdio::null())
-                                            .spawn();
+                                        let _ = paths::spawn_reaped(
+                                            Command::new(op)
+                                                .arg(&p.homepage)
+                                                .stdin(Stdio::null())
+                                                .stdout(Stdio::null())
+                                                .stderr(Stdio::null()),
+                                        );
                                     }
                                 }
                             }
                         }
                         HitTarget::None => {
-                            ui_state.focus = FocusArea::List;
-                            ui_state.dirty = true;
+                            ui_state.set_focus(FocusArea::List);
                         }
                     }
                 }
                 Event::KeyPress(kp) => {
+                    need_hover_sync = true;
                     let ctrl = kp.state.contains(KeyButMask::CONTROL);
                     let alt = kp.state.contains(KeyButMask::MOD1);
-                    let shift = kp.state.contains(KeyButMask::SHIFT);
                     let sym0 = pkeys.group0_keysym(kp.detail);
-                    let sym_s = pkeys.shifted_keysym(kp.detail, shift);
+                    // Typed text follows the active layout (US / Ukrainian); shortcuts use sym0.
+                    let sym_s = tkeys.lookup_with_level3(kp.detail, u16::from(kp.state), l3mask);
 
                     // Global shortcuts
                     if sym0 == XK_F1 {
@@ -1403,8 +1556,7 @@ fn run_gui(
                     }
                     if sym0 == XK_F3 || (ctrl && matches!(sym0, 0x0066 | 0x0065)) {
                         // F3 / Ctrl+F / Ctrl+E
-                        ui_state.focus = FocusArea::Search;
-                        ui_state.dirty = true;
+                        ui_state.set_focus(FocusArea::Search);
                         continue;
                     }
                     if sym0 == XK_F4 || (alt && sym0 == 0x0064) || (ctrl && sym0 == 0x006c) {
@@ -1448,7 +1600,7 @@ fn run_gui(
                         FocusArea::Search => {
                             if sym0 == XK_ESCAPE {
                                 ui_state.search_text.clear();
-                                ui_state.focus = FocusArea::List;
+                                ui_state.set_focus(FocusArea::List);
                                 ui_state.rebuild_filtered(&inv);
                             } else if sym0 == XK_RETURN || sym0 == XK_KP_ENTER {
                                 if ui_state.selected_row_index(&inv).is_none()
@@ -1456,26 +1608,24 @@ fn run_gui(
                                 {
                                     ui_state.select_row(0, &inv);
                                 }
-                                ui_state.focus = FocusArea::List;
-                                ui_state.dirty = true;
+                                ui_state.set_focus(FocusArea::List);
                             } else if sym0 == XK_BACKSPACE {
-                                ui_state.search_text.pop();
-                                ui_state.rebuild_filtered(&inv);
+                                ui_state.search_backspace(ctrl, &inv);
+                            } else if ctrl && sym0 == 0x0061 {
+                                // Ctrl+A selects the whole search text; the next key replaces it.
+                                ui_state.search_select_all();
                             } else if !ctrl && !alt {
                                 if let Some(ch) = keysym_to_char(sym_s) {
-                                    ui_state.search_text.push(ch);
-                                    ui_state.rebuild_filtered(&inv);
+                                    ui_state.search_type(ch, &inv);
                                 }
                             }
                         }
                         FocusArea::Address => {
                             if sym0 == XK_ESCAPE {
-                                ui_state.focus = FocusArea::List;
-                                ui_state.dirty = true;
+                                ui_state.set_focus(FocusArea::List);
                             } else if sym0 == XK_RETURN || sym0 == XK_KP_ENTER {
                                 let txt = ui_state.address_text.clone();
-                                ui_state.focus = FocusArea::List;
-                                ui_state.dirty = true;
+                                ui_state.set_focus(FocusArea::List);
                                 match ui_state.resolve_address(&txt) {
                                     Some("programs") => {
                                         ui_state.set_view(ViewKind::Programs, true, &inv)
@@ -1492,12 +1642,13 @@ fn run_gui(
                                     }
                                 }
                             } else if sym0 == XK_BACKSPACE {
-                                ui_state.address_text.pop();
+                                ui_state.address_backspace(ctrl);
+                            } else if ctrl && sym0 == 0x0061 {
+                                ui_state.address_all_selected = !ui_state.address_text.is_empty();
                                 ui_state.dirty = true;
                             } else if !ctrl && !alt {
                                 if let Some(ch) = keysym_to_char(sym_s) {
-                                    ui_state.address_text.push(ch);
-                                    ui_state.dirty = true;
+                                    ui_state.address_type(ch);
                                 }
                             }
                         }
@@ -1556,6 +1707,22 @@ fn run_gui(
             break;
         }
 
+        if need_hover_sync
+            && pending_motion.is_none()
+            && ui_state.resizing_col.is_none()
+            && ui_state.dragging_scroll.is_none()
+        {
+            if let Ok(Ok(qp)) = conn.query_pointer(zwin.window).map(|c| c.reply()) {
+                let (px_, py_) = (qp.win_x as i32, qp.win_y as i32);
+                if qp.same_screen && px_ >= 0 && py_ >= 0 && px_ < win_w as i32 && py_ < win_h as i32 {
+                    pending_motion = Some((px_, py_));
+                } else if ui_state.hover != HitTarget::None {
+                    ui_state.hover = HitTarget::None;
+                    ui_state.dirty = true;
+                }
+            }
+        }
+
         // Apply coalesced resize
         if let Some((nw, nh)) = pending_resize {
             win_w = nw;
@@ -1610,13 +1777,36 @@ fn run_gui(
             let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
         }
 
-        // 5. Block in `poll(2)` waiting on X11 fd + IPC listener/client fds (zero busy spin!)
-        let mut pfds = Vec::with_capacity(8);
+        // 5. Block in `poll(2)` on the X11 fd, the wake pipe, inotify and the IPC fds. Before
+        // sleeping, make sure x11rb holds no already-read event (it would wait for the next one).
+        let _ = conn.flush();
+        if let Ok(Some(ev)) = conn.poll_for_event() {
+            stashed_event = Some(ev);
+            continue;
+        }
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut pfds = Vec::with_capacity(10);
         pfds.push(libc::pollfd {
             fd: x11_fd,
             events: libc::POLLIN,
             revents: 0,
         });
+        if let Some(fd) = wake_rd {
+            pfds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if let Some(ref w) = file_watcher {
+            pfds.push(libc::pollfd {
+                fd: w.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         if let Some(ref srv) = server {
             pfds.push(libc::pollfd {
                 fd: srv.listener_fd(),
@@ -1631,10 +1821,14 @@ fn run_gui(
                 });
             }
         }
+        let ipc_clients = server.as_ref().map_or(0, |srv| srv.client_fds().len());
+        let timeout = loop_poll_ms(wake_rd.is_some(), file_watcher.is_some(), ipc_clients);
+        // SAFETY: `pfds` is a valid, initialised array of `pfds.len()` pollfd entries.
         unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 50);
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
         }
     }
+    SIG_WAKE_FD.store(-1, Ordering::SeqCst);
 
     // Save outer geometry drift-free before closing
     if let Some(ref st) = geom_store {
@@ -1683,11 +1877,8 @@ fn launch_control_panel(ctx: &EnvCtx, place: &str) {
     } else {
         cmd.args(["--control", place]);
     }
-    let _ = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    // Reaped on a helper thread: a launched Control Panel never lingers as a zombie.
+    let _ = paths::spawn_reaped(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1745,7 +1936,7 @@ fn open_view_menu(
     icons_mgr: &mut ProgramIcons,
     pal: &Palette,
     scale: f32,
-    root_x: i32,
+    right_x: i32,
     root_y: i32,
     ui_state: &mut AppUi,
     cfg_path: &Path,
@@ -1768,6 +1959,8 @@ fn open_view_menu(
             }),
         );
     }
+    let menu_w = context_menu::measure_menu(&items, text, scale).width as i32;
+    let root_x = view_menu_x(right_x, menu_w);
     let mut repaint = || {
         let _ = surf.present(conn, win, gc, depth);
     };
@@ -1794,6 +1987,19 @@ fn open_view_menu(
     let _ = surf.present(conn, win, gc, depth);
 }
 
+/// Prefix the confirm dialog body with the read-only reason when `may_change` refuses changes.
+fn with_read_only_note(body: &str, gate: &(bool, String)) -> String {
+    match gate {
+        (true, _) => body.to_string(),
+        (false, why) => format!("Read-only: nothing will be changed ({why}).\n\n{body}"),
+    }
+}
+
+/// Left edge of a menu `menu_w` wide right-aligned to `right_x`, kept 4 px inside the screen.
+fn view_menu_x(right_x: i32, menu_w: i32) -> i32 {
+    (right_x - menu_w.max(0)).max(4)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_row_menu_action(
     act: &str,
@@ -1812,7 +2018,7 @@ fn handle_row_menu_action(
     clip: &mut Option<ClipboardManager>,
     scan_gen: &mut u64,
     scans_count: &mut u64,
-    enrich_tx: &mpsc::Sender<EnrichMsg>,
+    enrich_tx: &EnrichTx,
     gc: u32,
     depth: u8,
 ) {
@@ -1903,7 +2109,7 @@ fn trigger_uninstall_flow(
     ui_state: &mut AppUi,
     scan_gen: &mut u64,
     scans_count: &mut u64,
-    enrich_tx: &mpsc::Sender<EnrichMsg>,
+    enrich_tx: &EnrichTx,
     gc: u32,
     depth: u8,
 ) {
@@ -1953,6 +2159,9 @@ fn trigger_uninstall_flow(
     } else {
         format!("Are you sure you want to uninstall {}?", pl.title)
     };
+    // Say up front when this run cannot change anything (the refusal used to show only after
+    // the user had confirmed).
+    let body = with_read_only_note(&body, &uninstall::may_change(ctx));
     let purge_label = if !repair && pl.can_purge {
         Some(pl.purge_text.as_str())
     } else {
@@ -2200,6 +2409,54 @@ mod tests {
     use super::*;
     use crate::inventory::{glob_match, maintainer_name, parse_dpkg_status_text};
     use crate::uninstall::{is_valid_flatpak_ref, is_valid_pkg_name, is_valid_snap_name, SimResult};
+
+    #[test]
+    fn confirm_body_names_the_read_only_gate() {
+        assert_eq!(with_read_only_note("Plan", &(true, String::new())), "Plan");
+        let b = with_read_only_note("Plan", &(false, "test run".into()));
+        assert!(b.starts_with("Read-only: nothing will be changed (test run)."));
+        assert!(b.ends_with("\n\nPlan"));
+    }
+
+    #[test]
+    fn view_menu_is_right_aligned_to_the_button() {
+        assert_eq!(view_menu_x(1000, 440), 560);
+        assert_eq!(view_menu_x(100, 440), 4);
+        assert_eq!(view_menu_x(100, -5), 100);
+    }
+
+    #[test]
+    fn idle_loop_sleeps_without_a_timeout_when_every_source_can_wake_it() {
+        // Wake pipe + inotify + no IPC client: poll(2) sleeps until an fd is ready (0 wakeups).
+        assert_eq!(loop_poll_ms(true, true, 0), -1);
+        // Fallbacks only when a wake source is missing.
+        assert_eq!(loop_poll_ms(false, true, 0), NO_WAKE_POLL_MS);
+        assert_eq!(loop_poll_ms(true, false, 0), FILE_POLL_MS);
+        assert_eq!(loop_poll_ms(true, true, 2), IPC_CLIENT_POLL_MS);
+        assert_eq!(loop_poll_ms(false, false, 1), NO_WAKE_POLL_MS);
+    }
+
+    #[test]
+    fn enrichment_send_wakes_the_loop_and_survives_a_closed_receiver() {
+        let (rd, wr) = wake_pipe().expect("pipe");
+        let (tx, rx) = mpsc::channel();
+        let etx = EnrichTx { tx, wake: Some(Arc::new(wr)) };
+        assert!(etx.send(EnrichMsg::FolderSize(1, "k".into(), 7)).is_ok());
+        let mut pfd = libc::pollfd { fd: rd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd.
+        let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+        assert_eq!(n, 1, "wake pipe must be readable after a send");
+        drain_wake(rd.as_raw_fd());
+        // SAFETY: one valid pollfd.
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0, "drained");
+        assert!(matches!(rx.try_recv(), Ok(EnrichMsg::FolderSize(1, _, 7))));
+        // Many sends never block on a full non-blocking pipe.
+        for _ in 0..100_000 {
+            let _ = etx.send(EnrichMsg::FolderSize(1, String::new(), 0));
+        }
+        drop(rx);
+        assert!(etx.send(EnrichMsg::FolderSize(1, String::new(), 0)).is_err());
+    }
 
     #[test]
     fn test_parse_dpkg_status_fast_and_accurate() {

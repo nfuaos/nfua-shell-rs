@@ -1624,20 +1624,6 @@ pub fn render_main_dialog(
                             false,
                             false,
                         );
-                    } else if d.disabled && d.card_name.is_some() {
-                        draw_pill_button(
-                            surf,
-                            text,
-                            sd_r,
-                            "Enable",
-                            pal,
-                            scale,
-                            PillStyle::Primary,
-                            true,
-                            state.hover_hit == Some(MainHit::CardToggleEnable(dir, i)),
-                            state.pressed_hit == Some(MainHit::CardToggleEnable(dir, i)),
-                        );
-                        layout.hits.push((sd_r, MainHit::CardToggleEnable(dir, i)));
                     } else {
                         let can_def = !d.disabled && !d.unplugged();
                         draw_pill_button(
@@ -1722,7 +1708,9 @@ pub fn render_main_dialog(
                         if d.disabled { "Enable" } else { "Disable" },
                         pal,
                         scale,
-                        PillStyle::Ghost,
+                        // The one Enable button of a disabled row stands out; it is not repeated
+                        // in the Set Default slot (two buttons that hovered and pressed as one).
+                        if d.disabled && has_card { PillStyle::Primary } else { PillStyle::Ghost },
                         has_card,
                         state.hover_hit == Some(MainHit::CardToggleEnable(dir, i)),
                         state.pressed_hit == Some(MainHit::CardToggleEnable(dir, i)),

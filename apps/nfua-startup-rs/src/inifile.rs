@@ -391,6 +391,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_desktop_files_never_panic() {
+        let cases = [
+            "",
+            "\n\n",
+            "[",
+            "[]",
+            "[Desktop Entry",
+            "Exec=no group\n",
+            "[Desktop Entry]\nExec=\n",
+            "[Desktop Entry]\nExec=\"unterminated\n",
+            "[Desktop Entry]\nExec='single\n",
+            "[Desktop Entry]\nExec=sh -c\n",
+            "[Desktop Entry]\nExec=sh -c \"\"\n",
+            "[Desktop Entry]\nExec=foo \\\n",
+            "[Desktop Entry]\nHidden\nOnlyShowIn=;;;\nNotShowIn=\n",
+            "[Desktop Entry]\r\nHidden=true\r\nExec=мої-нотатки --шлях\r\n",
+            "[Desktop Entry]\u{0}\nExec=\u{0}\n",
+        ];
+        let desks = vec!["XFCE".to_string()];
+        for c in cases {
+            let _ = groups(c);
+            let _ = parse_exec(c);
+            let _ = entry_programs(c);
+            let _ = show_in(c, &desks);
+            let _ = is_hidden(c);
+            let off = set_key(c, DE, "Hidden", Some("true"));
+            assert!(is_hidden(&off), "{c:?}");
+            let back = set_key(&off, DE, "Hidden", None);
+            assert!(!is_hidden(&back), "{c:?}");
+        }
+        let long = format!("[Desktop Entry]\nExec={}\n", "a\"b ".repeat(20_000));
+        let _ = parse_exec(&long);
+        assert_eq!(shlex_split("\"open"), None);
+        assert_eq!(shlex_split("'open"), None);
+        assert_eq!(shlex_split(""), Some(vec![]));
+    }
+
+    #[test]
     fn roundtrip_hidden_byte_identical() {
         let orig = "[Desktop Entry]\nType=Application\nName=Test App\nExec=/usr/bin/foo --bar\n";
         let off = set_key(orig, DE, "Hidden", Some("true"));

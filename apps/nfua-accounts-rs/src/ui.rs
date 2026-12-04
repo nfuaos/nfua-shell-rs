@@ -40,16 +40,20 @@ use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
+use nfua_common_rs::inotify::FileWatcher;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt, EventMask, KeyButMask, PropMode, Window,
+    AtomEnum, ConnectionExt, EventMask, KeyButMask, Mapping, PropMode, Window,
 };
 use x11rb::protocol::Event;
+use crate::keymap::{self, keysym_to_char, TextKeymap};
 use x11rb::rust_connection::RustConnection;
 
 const XK_BACKSPACE: u32 = 0xff08;
+const XK_ISO_LEFT_TAB: u32 = 0xfe20;
 const XK_F5: u32 = 0xffc2;
 const XK_PAGE_UP: u32 = 0xff55;
 const XK_PAGE_DOWN: u32 = 0xff56;
@@ -418,6 +422,8 @@ struct AppState {
     history: Vec<(CplPage, Option<String>, String)>,
     forward: Vec<(CplPage, Option<String>, String)>,
     cpl_scroll: i32,
+    /// Largest useful `cpl_scroll` for the current page, measured at every render.
+    cpl_max_scroll: i32,
     // CPL form fields
     f_name: TextField,
     f_display: TextField,
@@ -437,6 +443,8 @@ struct AppState {
     lusr_sel_user: usize,
     lusr_sel_group: usize,
     lusr_scroll: i32,
+    /// Rows that fit in the Local Users & Groups table (measured at every render).
+    lusr_rows_visible: usize,
     // Netplwiz state
     net_tab: usize,
     net_sel: usize,
@@ -479,6 +487,7 @@ impl AppState {
             history: Vec::new(),
             forward: Vec::new(),
             cpl_scroll: 0,
+            cpl_max_scroll: 0,
             f_name: TextField::new("", 100),
             f_display: TextField::new("", 100).with_placeholder("New account name"),
             f_login: TextField::new("", names::MAX_LEN),
@@ -496,6 +505,7 @@ impl AppState {
             lusr_sel_user: 0,
             lusr_sel_group: 0,
             lusr_scroll: 0,
+            lusr_rows_visible: 1,
             net_tab: 0,
             net_sel: 0,
             net_must_sign_in: auto.is_empty(),
@@ -736,9 +746,7 @@ impl AppState {
     fn go_up(&mut self) {
         match self.page {
             CplPage::Home | CplPage::Manage => {
-                let _ = Command::new("nfua-settings")
-                    .args(["--page", "control"])
-                    .spawn();
+                spawn_reaped(Command::new("nfua-settings").args(["--page", "control"]));
             }
             CplPage::User | CplPage::Create => self.navigate_cpl(CplPage::Manage, None, true),
             CplPage::Confirm => {
@@ -1302,6 +1310,66 @@ fn render(
     }
 }
 
+/// One past the lowest row in `y_from..y_to` holding a pixel (from column `x0` on) that is not
+/// the page background, or `None` when that band is empty.
+fn painted_bottom(surf: &ShmSurface, x0: i32, y_from: i32, y_to: i32, bg: (u8, u8, u8)) -> Option<i32> {
+    let w = surf.width() as usize;
+    let rows = surf.height() as i32;
+    let x0 = (x0.max(0) as usize).min(w);
+    let pat = [bg.2, bg.1, bg.0];
+    let px = surf.pixels();
+    for y in (y_from.max(0)..y_to.min(rows)).rev() {
+        let row = y as usize * w * 4;
+        let Some(line) = px.get(row + x0 * 4..row + w * 4) else {
+            continue;
+        };
+        if line.chunks_exact(4).any(|p| p[..3] != pat) {
+            return Some(y + 1);
+        }
+    }
+    None
+}
+
+/// Largest useful scroll offset: content reaching `content_bottom` (screen y at the current
+/// `scroll`) plus `pad` must just fit above `view_bottom`. Never negative.
+fn cpl_max_scroll(scroll: i32, content_bottom: i32, view_bottom: i32, pad: i32) -> i32 {
+    scroll
+        .saturating_add(content_bottom)
+        .saturating_add(pad)
+        .saturating_sub(view_bottom)
+        .max(0)
+}
+
+/// Highest useful first row of a list with `rows` entries and `visible` rows on screen: the
+/// last page stays full instead of scrolling down to a single row.
+fn lusr_max_first_row(rows: usize, visible: usize) -> usize {
+    rows.saturating_sub(visible.max(1))
+}
+
+/// First row the Local Users & Groups table draws for a stored scroll offset.
+fn lusr_first_row(scroll: i32, rows: usize, visible: usize) -> usize {
+    (scroll.max(0) as usize).min(lusr_max_first_row(rows, visible))
+}
+
+/// Scroll offset that keeps row `sel` inside the `visible` rows starting at `scroll`.
+fn scroll_to_show(scroll: i32, sel: usize, visible: usize) -> i32 {
+    let first = scroll.max(0) as usize;
+    let visible = visible.max(1);
+    let first = if sel < first {
+        sel
+    } else if sel >= first + visible {
+        sel + 1 - visible
+    } else {
+        first
+    };
+    i32::try_from(first).unwrap_or(i32::MAX)
+}
+
+/// Panic-free scroll clamp (`max` may be negative on a page shorter than the window).
+fn clamp_scroll(v: i32, max: i32) -> i32 {
+    v.max(0).min(max.max(0))
+}
+
 fn render_cpl(
     app: &mut AppState,
     surf: &mut ShmSurface,
@@ -1373,6 +1441,7 @@ fn render_cpl(
         py += bh + px(12.0, scale);
     }
 
+    let first_page_hit = app.hits.len();
     match app.page {
         CplPage::Home => render_cpl_home(app, surf, text, icons, px0, py, content_w, scale, pal),
         CplPage::Manage => render_cpl_manage(app, surf, text, icons, px0, py, content_w, scale, pal),
@@ -1391,6 +1460,19 @@ fn render_cpl(
             render_cpl_confirm(app, surf, text, icons, px0, py, content_w, scale, pal)
         }
     }
+
+    // Measure how far the page reaches (lowest hit region, then any painted pixel below it)
+    // so the wheel / Page Down stop at the real end instead of a fixed 600 px.
+    let hit_bottom = app.hits[first_page_hit..]
+        .iter()
+        .map(|hr| hr.rect.y + hr.rect.h)
+        .max();
+    let scan_from = hit_bottom.unwrap_or(body_y).clamp(body_y, h);
+    let painted = painted_bottom(surf, px0, scan_from, h, pal.cp_page);
+    // Content touching the last row is clipped: allow one more Page Down step beyond it.
+    let painted = painted.map(|b| if b >= h { h + px(120.0, scale) } else { b });
+    let content_bottom = hit_bottom.max(painted).unwrap_or(body_y);
+    app.cpl_max_scroll = cpl_max_scroll(app.cpl_scroll, content_bottom, h, px(24.0, scale));
 
     // 2. Left Navigation Sidebar (Code C nav pills on Titanium Neon sidebar)
     surf.fill_rect(0, body_y, nav_w, body_h, pal.cp_nav);
@@ -1711,7 +1793,72 @@ fn draw_user_role_pills(
     let gap_y = px(6.0, scale);
     let pill_h = px(22.0, scale);
 
-    let mut pills: Vec<(&str, (u8, u8, u8), (u8, u8, u8), Option<(u8, u8, u8)>)> = Vec::new();
+    let pills = user_role_pills(u, auto_user, pal);
+    let mut cx = x;
+    let mut cy = y;
+    for (lbl, bg, fg, dot) in pills {
+        let pw = user_pill_width(text, lbl, dot.is_some(), scale);
+        if cx > x && cx + pw > max_x {
+            cx = x;
+            cy += pill_h + gap_y;
+        }
+        let (drawn_w, _) =
+            widgets::draw_pill_badge(surf, text, cx, cy, lbl, bg, fg, dot, scale, pal);
+        cx += drawn_w + gap_x;
+    }
+    cy + pill_h
+}
+
+type UserPill = (&'static str, (u8, u8, u8), (u8, u8, u8), Option<(u8, u8, u8)>);
+
+/// Width of one role/status pill as laid out by [`draw_user_role_pills`].
+fn user_pill_width(text: &mut TextEngine, lbl: &str, dot: bool, scale: f32) -> i32 {
+    let dot_extra = if dot {
+        px(6.0, scale).max(5) + px(5.0, scale)
+    } else {
+        0
+    };
+    px(18.0, scale) + dot_extra + text.measure_width(lbl, 11.0, scale, FontRole::UiBold)
+}
+
+/// Number of rows a left-to-right wrapping strip of `widths` needs inside `avail` pixels
+/// (same rule as [`draw_user_role_pills`]: an item wraps only when it is not first on its row).
+fn wrapped_row_count(widths: &[i32], avail: i32, gap: i32) -> usize {
+    if widths.is_empty() {
+        return 1;
+    }
+    let mut rows = 1;
+    let mut cx = 0;
+    for &w in widths {
+        if cx > 0 && cx + w > avail {
+            rows += 1;
+            cx = 0;
+        }
+        cx += w + gap;
+    }
+    rows
+}
+
+/// Height of the role/status pill strip for `u` inside `avail` pixels.
+fn user_role_pills_height(
+    text: &mut TextEngine,
+    u: &User,
+    auto_user: &str,
+    avail: i32,
+    scale: f32,
+    pal: &Palette,
+) -> i32 {
+    let widths: Vec<i32> = user_role_pills(u, auto_user, pal)
+        .iter()
+        .map(|(lbl, _, _, dot)| user_pill_width(text, lbl, dot.is_some(), scale))
+        .collect();
+    let rows = wrapped_row_count(&widths, avail, px(6.0, scale)) as i32;
+    rows * px(22.0, scale) + (rows - 1) * px(6.0, scale)
+}
+
+/// Semantic role/status pills for `u` (label, background, foreground, dot colour).
+fn user_role_pills(u: &User, auto_user: &str, pal: &Palette) -> Vec<UserPill> {
+    let mut pills: Vec<UserPill> = Vec::new();
     if u.admin() {
         pills.push((
             "Administrator",
@@ -1760,26 +1907,7 @@ fn draw_user_role_pills(
             Some(pal.accent),
         ));
     }
-
-    let mut cx = x;
-    let mut cy = y;
-    for (lbl, bg, fg, dot) in pills {
-        let dot_extra = if dot.is_some() {
-            px(6.0, scale).max(5) + px(5.0, scale)
-        } else {
-            0
-        };
-        let pw =
-            px(18.0, scale) + dot_extra + text.measure_width(lbl, 11.0, scale, FontRole::UiBold);
-        if cx > x && cx + pw > max_x {
-            cx = x;
-            cy += pill_h + gap_y;
-        }
-        let (drawn_w, _) =
-            widgets::draw_pill_badge(surf, text, cx, cy, lbl, bg, fg, dot, scale, pal);
-        cx += drawn_w + gap_x;
-    }
-    cy + pill_h
+    pills
 }
 
 /// Draw a horizontal wrapping row of Code C full-pill buttons. Returns bottom Y.
@@ -1834,6 +1962,29 @@ fn draw_pill_action_row(
     cy + bh
 }
 
+/// Height of a [`draw_user_tile`] card of width `w`: grows with the pill rows so wrapped
+/// status pills (Administrator · Current Session · Auto sign-in…) stay inside the card.
+fn user_tile_height(
+    text: &mut TextEngine,
+    u: &User,
+    auto_user: &str,
+    w: i32,
+    avatar_logical: f32,
+    scale: f32,
+    pal: &Palette,
+) -> i32 {
+    let av = px(avatar_logical, scale);
+    let pad = px(14.0, scale);
+    let name_h = px(20.0, scale);
+    let handle_h = px(16.0, scale);
+    let tx_off = pad + av + px(14.0, scale);
+    let avail = w - tx_off - pad;
+    let pills_h =
+        user_role_pills_height(text, u, auto_user, avail, scale, pal) + px(4.0, scale);
+    let text_block_h = name_h + handle_h + px(6.0, scale) + pills_h;
+    av.max(text_block_h) + pad * 2
+}
+
 /// Draw a Code C user card (clickable elevated `draw_card` on Manage, or compact `tok.card2`
 /// summary strip inside form cards).
 #[allow(clippy::too_many_arguments)]
@@ -1848,17 +1999,16 @@ fn draw_user_tile(
     w: i32,
     avatar_logical: f32,
     clickable: bool,
+    min_h: i32,
     scale: f32,
     pal: &Palette,
 ) -> i32 {
     let auto_user = AL::effective().user;
+    let card_h = user_tile_height(text, u, &auto_user, w, avatar_logical, scale, pal).max(min_h);
     let av = px(avatar_logical, scale);
     let pad = px(14.0, scale);
     let name_h = px(20.0, scale);
     let handle_h = px(16.0, scale);
-    let pills_est = px(26.0, scale);
-    let text_block_h = name_h + handle_h + px(6.0, scale) + pills_est;
-    let card_h = av.max(text_block_h) + pad * 2;
     let bw = px(1.0, scale).max(1);
 
     let bg_for_cutout = if clickable {
@@ -2221,19 +2371,38 @@ fn render_cpl_home(
         scale,
         FontRole::UiRegular,
     );
+    // "Choose account…" sits right of the status text; the keyring note starts below both, so
+    // its full-width lines never run under the button (seen in Light at 200%).
+    let ch_lbl = "Choose account…";
+    let has_chooser = app.state.users.len() > 1;
+    let ch_w = text.measure_width(ch_lbl, 11.5, scale, FontRole::UiRegular) + px(24.0, scale);
+    let ch_h = px(26.0, scale);
+    let status_max_w = if has_chooser {
+        (inner_w - ch_w - px(12.0, scale)).max(px(140.0, scale))
+    } else {
+        inner_w
+    };
     let status_lines = widgets::wrap_lines(
         text,
         &status_line,
-        inner_w - if app.state.users.len() > 1 { px(140.0, scale) } else { 0 },
+        status_max_w,
         12.0,
         scale,
         FontRole::UiRegular,
     );
+    let status_block_h = {
+        let text_h = (status_lines.len() as i32) * px(16.5, scale);
+        if has_chooser {
+            text_h.max(ch_h - px(2.0, scale))
+        } else {
+            text_h
+        }
+    };
     let blocker_h = if blockers.is_empty() { 0 } else { px(22.0, scale) };
     let sign_h = pad
         + px(26.0, scale)
         + px(6.0, scale)
-        + (status_lines.len() as i32) * px(16.5, scale)
+        + status_block_h
         + px(6.0, scale)
         + (note_lines.len() as i32) * px(16.0, scale)
         + blocker_h
@@ -2265,11 +2434,8 @@ fn render_cpl_home(
     });
     sy += tog_r.h + px(6.0, scale);
 
-    let mut status_max_w = inner_w;
-    if app.state.users.len() > 1 {
-        let ch_lbl = "Choose account…";
-        let ch_w = text.measure_width(ch_lbl, 11.5, scale, FontRole::UiRegular) + px(24.0, scale);
-        let ch_h = px(26.0, scale);
+    let mut chooser_bottom = sy;
+    if has_chooser {
         let ch_r = Rect::new(inner_x + inner_w - ch_w, sy - px(2.0, scale), ch_w, ch_h);
         let ch_hov = can && app.hover_idx == Some(app.hits.len());
         widgets::draw_button(
@@ -2285,7 +2451,7 @@ fn render_cpl_home(
             },
             enabled: can,
         });
-        status_max_w = (inner_w - ch_w - px(12.0, scale)).max(px(140.0, scale));
+        chooser_bottom = ch_r.y + ch_r.h;
     }
 
     let sh = widgets::draw_wrapped_text(
@@ -2300,7 +2466,7 @@ fn render_cpl_home(
         FontRole::UiRegular,
         if auto_on { pal.text } else { pal.text_dim },
     );
-    sy += sh + px(6.0, scale);
+    sy = (sy + sh).max(chooser_bottom) + px(6.0, scale);
     let nh = widgets::draw_wrapped_text(
         surf,
         text,
@@ -2703,8 +2869,15 @@ fn render_cpl_manage(
     };
     let card_w = if cols == 2 { (w - gap) / 2 } else { w };
     let mut row_y = y;
+    let auto_user = AL::effective().user;
     let mut i = 0;
     while i < users.len() {
+        // Both tiles of a row share one height so their bottoms line up.
+        let row_h = users[i..users.len().min(i + cols)]
+            .iter()
+            .map(|u| user_tile_height(text, u, &auto_user, card_w, 52.0, scale, pal))
+            .max()
+            .unwrap_or(0);
         let h0 = draw_user_tile(
             app,
             surf,
@@ -2716,6 +2889,7 @@ fn render_cpl_manage(
             card_w,
             52.0,
             true,
+            row_h,
             scale,
             pal,
         );
@@ -2732,6 +2906,7 @@ fn render_cpl_manage(
                 card_w,
                 52.0,
                 true,
+                row_h,
                 scale,
                 pal,
             );
@@ -3187,7 +3362,7 @@ fn render_cpl_name(
     let iw = w - pad * 2;
     let mut cy = y + pad;
 
-    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, scale, pal)
+    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, 0, scale, pal)
         + px(14.0, scale);
     cy += widgets::draw_wrapped_text(
         surf,
@@ -3272,7 +3447,7 @@ fn render_cpl_password(
     let iw = w - pad * 2;
     let mut cy = y + pad;
 
-    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, scale, pal)
+    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, 0, scale, pal)
         + px(12.0, scale);
     if u.me {
         let note = format!(
@@ -3656,7 +3831,7 @@ fn render_cpl_type(
     let iw = w - pad * 2;
     let mut cy = y + pad;
 
-    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, scale, pal)
+    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, 0, scale, pal)
         + px(14.0, scale);
 
     let t = px(1.0, scale).max(1);
@@ -3941,7 +4116,7 @@ fn render_cpl_delete(
     let iw = w - pad * 2;
     let mut cy = y + pad;
 
-    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, scale, pal)
+    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, 0, scale, pal)
         + px(14.0, scale);
     let base = rules::delete(&app.state, &u, false);
     if !base.ok {
@@ -4044,7 +4219,7 @@ fn render_cpl_confirm(
     let iw = w - pad * 2;
     let mut cy = y + pad;
 
-    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, scale, pal)
+    cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, 0, scale, pal)
         + px(12.0, scale);
     let Some(v) = app.confirm_verdict.clone() else {
         return;
@@ -4386,6 +4561,7 @@ fn render_lusrmgr(
     let row_h = px(32.0, scale);
     let data_y0 = card_y + hdr_h + px(8.0, scale);
     let max_rows = ((table_h - hdr_h - px(14.0, scale)) / row_h).max(1) as usize;
+    app.lusr_rows_visible = max_rows;
 
     if app.lusr_node == LusrNode::Users {
         let c0 = px(150.0, scale);
@@ -4418,7 +4594,7 @@ fn render_lusrmgr(
         }
 
         let users: Vec<User> = app.lusr_users().into_iter().cloned().collect();
-        let start = (app.lusr_scroll.max(0) as usize).min(users.len().saturating_sub(1));
+        let start = lusr_first_row(app.lusr_scroll, users.len(), max_rows);
         let mini_av = px(22.0, scale);
         for (vis_i, u) in users.iter().skip(start).take(max_rows).enumerate() {
             let idx = start + vis_i;
@@ -4620,7 +4796,7 @@ fn render_lusrmgr(
         );
 
         let groups: Vec<A::Group> = app.lusr_groups().into_iter().cloned().collect();
-        let start = (app.lusr_scroll.max(0) as usize).min(groups.len().saturating_sub(1));
+        let start = lusr_first_row(app.lusr_scroll, groups.len(), max_rows);
         for (vis_i, g) in groups.iter().skip(start).take(max_rows).enumerate() {
             let idx = start + vis_i;
             let ry = data_y0 + (vis_i as i32) * row_h;
@@ -6607,10 +6783,10 @@ fn handle_action(
                 app.net_tab = 0;
             }
             "controlpanel" => {
-                let _ = Command::new("nfua-settings").args(["--page", "control"]).spawn();
+                spawn_reaped(Command::new("nfua-settings").args(["--page", "control"]));
             }
             "pcsettings" => {
-                let _ = Command::new("nfua-settings").args(["--page", "signin"]).spawn();
+                spawn_reaped(Command::new("nfua-settings").args(["--page", "signin"]));
             }
             _ => {}
         },
@@ -7711,14 +7887,149 @@ fn window_origin(conn: &RustConnection, win: Window) -> (i32, i32) {
         .unwrap_or((0, 0))
 }
 
-fn keysym_to_char(ks: u32) -> Option<char> {
-    if (0x20..=0x7e).contains(&ks) {
-        return char::from_u32(ks);
+
+/// Keys of the enabled text fields on screen, in drawing (top-to-bottom) order.
+fn focusable_field_keys(hits: &[HitRegion]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for h in hits {
+        if let HitAction::FocusField(k) = &h.action {
+            if h.enabled && !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
     }
-    if (0x0100_0000..=0x0110_ffff).contains(&ks) {
-        return char::from_u32(ks - 0x0100_0000);
+    keys
+}
+
+/// Field that Tab (or Shift+Tab when `back`) moves to from `current`, wrapping around.
+fn cycle_field_key(keys: &[String], current: Option<&str>, back: bool) -> Option<String> {
+    if keys.is_empty() {
+        return None;
     }
-    None
+    let n = keys.len();
+    let next = match current.and_then(|c| keys.iter().position(|k| k == c)) {
+        Some(i) if back => (i + n - 1) % n,
+        Some(i) => (i + 1) % n,
+        None if back => n - 1,
+        None => 0,
+    };
+    Some(keys[next].clone())
+}
+
+/// Text a KeyPress types into a focused field: the active layout group's character, or `None`
+/// for Ctrl/Alt chords (Ctrl+Z, Alt+F … must never insert a letter). AltGr (Mod5) still types.
+/// Timed theme re-check, used only when inotify is unavailable.
+const THEME_FALLBACK_POLL: Duration = Duration::from_millis(500);
+
+/// Milliseconds for poll(2), rounded up so a sub-millisecond remainder never spins at 0 ms.
+fn poll_timeout_ms(d: Duration) -> i32 {
+    let ms = d.as_micros().div_ceil(1000).max(1);
+    i32::try_from(ms).unwrap_or(i32::MAX)
+}
+
+/// Block until one of `fds` is readable (or hung up) or `timeout_ms` passes (-1 = no timeout).
+/// EINTR and errors just return: the caller re-checks everything on every pass.
+fn wait_readable(fds: &[RawFd], timeout_ms: i32) {
+    let mut pfds: Vec<libc::pollfd> = fds
+        .iter()
+        .filter(|&&fd| fd >= 0)
+        .map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+        .collect();
+    // SAFETY: `pfds` is a valid, initialised array of `pfds.len()` pollfd entries.
+    unsafe {
+        libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+    }
+}
+
+/// SIGTERM / SIGINT / SIGHUP delivered through a `signalfd`, so the main loop can exit cleanly
+/// from poll(2) without a signal handler.
+struct StopSignals {
+    fd: OwnedFd,
+}
+
+impl StopSignals {
+    fn mask() -> libc::sigset_t {
+        // SAFETY: sigset_t is plain data; sigemptyset/sigaddset initialise it.
+        unsafe {
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut mask);
+            libc::sigaddset(&mut mask, libc::SIGTERM);
+            libc::sigaddset(&mut mask, libc::SIGINT);
+            libc::sigaddset(&mut mask, libc::SIGHUP);
+            mask
+        }
+    }
+
+    fn new() -> Option<Self> {
+        let mask = Self::mask();
+        // SAFETY: valid mask pointer; on signalfd failure the signals are unblocked again so
+        // the window never ends up ignoring SIGTERM.
+        unsafe {
+            if libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
+                return None;
+            }
+            let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+            if fd < 0 {
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
+                return None;
+            }
+            Some(Self { fd: OwnedFd::from_raw_fd(fd) })
+        }
+    }
+
+    fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    /// True when a stop signal is pending (drains all of them).
+    fn take(&self) -> bool {
+        let mut got = false;
+        loop {
+            // SAFETY: reading into a properly sized, zeroed signalfd_siginfo.
+            let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+            let sz = std::mem::size_of::<libc::signalfd_siginfo>();
+            let n = unsafe {
+                libc::read(self.fd.as_raw_fd(), (&mut info as *mut libc::signalfd_siginfo).cast(), sz)
+            };
+            if n != sz as isize {
+                return got;
+            }
+            got = true;
+        }
+    }
+}
+
+impl Drop for StopSignals {
+    fn drop(&mut self) {
+        let mask = Self::mask();
+        // SAFETY: valid mask pointer; restores the default delivery for this thread.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Start a helper window (Settings) without blocking the UI and reap it when it exits, so a
+/// long-running Accounts window never collects zombie children.
+fn spawn_reaped(cmd: &mut Command) -> bool {
+    let Ok(mut child) = cmd.stdin(std::process::Stdio::null()).spawn() else {
+        return false;
+    };
+    let reaper = std::thread::Builder::new()
+        .name("nfua-accounts-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    reaper.is_ok()
+}
+
+fn typed_char(keys: &TextKeymap, keycode: u8, state: u16) -> Option<char> {
+    const CONTROL: u16 = 1 << 2;
+    const MOD1: u16 = 1 << 3;
+    if state & (CONTROL | MOD1) != 0 {
+        return None;
+    }
+    keysym_to_char(keys.lookup(keycode, state))
 }
 
 // ---------------------------------------------------------------------------
@@ -7733,6 +8044,10 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
             return 1;
         }
     };
+    // Block SIGTERM / SIGINT / SIGHUP before any helper thread (D-Bus) starts, so every
+    // thread inherits the mask and the signals arrive on `stop` for a clean exit (geometry
+    // saved, cursors and the SHM segment released) instead of killing the process mid-frame.
+    let stop = StopSignals::new();
     let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
     let mut app = AppState::new(&opts);
     let (default_w, default_h, geom_key) = match app.mode {
@@ -7820,16 +8135,26 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
                 &bytes,
             );
         }
+        let _ = conn.flush();
+        // Computer Management handshake: upgrade from plain XEmbed to the embed protocol.
+        nfua_common_rs::cli::announce_embed(win.window, "nfua-accounts", Default::default());
     }
 
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, ww, wh);
-    let mut text = TextEngine::new(None).expect("FreeType text engine");
+    let Some(mut text) = TextEngine::new(None) else {
+        eprintln!("nfua-accounts-rs: no usable font found (FreeType text engine failed)");
+        surf.release(&conn);
+        return 1;
+    };
     text.set_mode(TextMode::from(theme::font_smoothing()));
     let mut icons = IconLoader::new();
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut clip = ClipboardManager::new(&conn).ok();
-    let phys_keys = PhysicalKeys::from_connection(&conn);
+    let mut phys_keys = PhysicalKeys::from_connection(&conn);
+    // XKB-aware so KeyPress carries the active layout group (Ukrainian typing).
+    let xkb_event = keymap::enable_xkb_text_input(&conn);
+    let mut text_keys = TextKeymap::from_connection(&conn);
 
     // Zero-flash: paint first frame BEFORE mapping!
     render(&mut app, &mut surf, &mut text, &mut icons, scale);
@@ -7856,6 +8181,11 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
     let mut last_title = app.window_title();
     let mut dirty = false;
     let mut last_theme_poll = Instant::now();
+    // Theme / font-smoothing live reload: inotify on the two config files, so an idle window
+    // sleeps in poll(2) with no timeout. Without inotify it falls back to a 500 ms check.
+    let mut theme_watch = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+    // An event x11rb read into its queue while the loop was about to sleep.
+    let mut pending: Option<Event> = None;
 
     while !app.should_quit {
         // Poll IPC server if running in single-instance mode
@@ -7868,8 +8198,17 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
             }
         }
 
-        // Periodic theme/font-smoothing live reload
-        if last_theme_poll.elapsed() >= Duration::from_millis(500) {
+        if stop.as_ref().is_some_and(StopSignals::take) {
+            app.should_quit = true;
+            break;
+        }
+
+        // Theme/font-smoothing live reload (inotify-driven; timed fallback without inotify)
+        let theme_due = match theme_watch.as_mut() {
+            Some(w) => !w.drain_changes().is_empty(),
+            None => last_theme_poll.elapsed() >= THEME_FALLBACK_POLL,
+        };
+        if theme_due {
             last_theme_poll = Instant::now();
             if app.theme_cache.refresh() {
                 text.set_mode(TextMode::from(app.theme_cache.snapshot().font_smoothing));
@@ -7879,8 +8218,32 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
 
         // Drain all queued X11 events (coalesce motion!)
         let mut last_motion: Option<(i32, i32)> = None;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match pending.take() {
+                Some(ev) => ev,
+                None => match conn.poll_for_event() {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => break,
+                    Err(e) => {
+                        // X server gone: quit instead of spinning on a dead socket.
+                        eprintln!("nfua-accounts-rs: X11 connection lost: {e}");
+                        app.should_quit = true;
+                        break;
+                    }
+                },
+            };
             match ev {
+                Event::MappingNotify(m) if m.request != Mapping::POINTER => {
+                    // Layout reconfigured (setxkbmap, new keyboard): re-read both key tables.
+                    phys_keys = PhysicalKeys::from_connection(&conn);
+                    text_keys = TextKeymap::from_connection(&conn);
+                }
+                Event::Unknown(ref raw)
+                    if xkb_event.is_some_and(|code| keymap::is_xkb_keymap_change(raw, code)) =>
+                {
+                    phys_keys = PhysicalKeys::from_connection(&conn);
+                    text_keys = TextKeymap::from_connection(&conn);
+                }
                 Event::Expose(e) if e.count == 0 => {
                     let _ = surf.present(&conn, win.window, win.gc, win.depth);
                 }
@@ -7926,11 +8289,23 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
                         if step != 0 {
                             match app.mode {
                                 ViewMode::Cpl => {
-                                    app.cpl_scroll = (app.cpl_scroll + step * px(18.0, scale))
-                                        .clamp(0, px(600.0, scale));
+                                    app.cpl_scroll = clamp_scroll(
+                                        app.cpl_scroll + step * px(18.0, scale),
+                                        app.cpl_max_scroll,
+                                    );
                                 }
                                 ViewMode::Lusrmgr => {
-                                    app.lusr_scroll = (app.lusr_scroll + step).max(0);
+                                    // Same bound as the renderer's first row, so extra
+                                    // notches past the end never pile up.
+                                    let rows = if app.lusr_node == LusrNode::Users {
+                                        app.lusr_users().len()
+                                    } else {
+                                        app.lusr_groups().len()
+                                    };
+                                    app.lusr_scroll = clamp_scroll(
+                                        app.lusr_scroll + step,
+                                        lusr_max_first_row(rows, app.lusr_rows_visible) as i32,
+                                    );
                                 }
                                 ViewMode::Netplwiz => {}
                             }
@@ -8109,11 +8484,20 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
                                 f.end();
                                 dirty = true;
                             }
-                        } else if base_ks == XK_TAB {
-                            // Basic field focus cycling
-                            app.focused_field = None;
+                        } else if base_ks == XK_TAB || ks == XK_ISO_LEFT_TAB {
+                            // Tab / Shift+Tab move to the next / previous field on screen.
+                            let keys = focusable_field_keys(&app.hits);
+                            app.focused_field = cycle_field_key(
+                                &keys,
+                                app.focused_field.as_deref(),
+                                shift || ks == XK_ISO_LEFT_TAB,
+                            );
                             dirty = true;
-                        } else if let Some(ch) = keysym_to_char(ks) {
+                        } else if let Some(ch) = typed_char(
+                            &text_keys,
+                            kp.detail,
+                            u16::from(kp.state),
+                        ) {
                             let is_login = matches!(
                                 app.focused_field.as_deref(),
                                 Some("login") | Some("modal_login")
@@ -8140,11 +8524,15 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
                     } else if base_ks == XK_UP {
                         match app.mode {
                             ViewMode::Lusrmgr => {
-                                if app.lusr_node == LusrNode::Users {
+                                let sel = if app.lusr_node == LusrNode::Users {
                                     app.lusr_sel_user = app.lusr_sel_user.saturating_sub(1);
+                                    app.lusr_sel_user
                                 } else {
                                     app.lusr_sel_group = app.lusr_sel_group.saturating_sub(1);
-                                }
+                                    app.lusr_sel_group
+                                };
+                                app.lusr_scroll =
+                                    scroll_to_show(app.lusr_scroll, sel, app.lusr_rows_visible);
                                 dirty = true;
                             }
                             ViewMode::Netplwiz => {
@@ -8156,13 +8544,17 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
                     } else if base_ks == XK_DOWN {
                         match app.mode {
                             ViewMode::Lusrmgr => {
-                                if app.lusr_node == LusrNode::Users {
+                                let sel = if app.lusr_node == LusrNode::Users {
                                     let max_i = app.lusr_users().len().saturating_sub(1);
                                     app.lusr_sel_user = (app.lusr_sel_user + 1).min(max_i);
+                                    app.lusr_sel_user
                                 } else {
                                     let max_i = app.lusr_groups().len().saturating_sub(1);
                                     app.lusr_sel_group = (app.lusr_sel_group + 1).min(max_i);
-                                }
+                                    app.lusr_sel_group
+                                };
+                                app.lusr_scroll =
+                                    scroll_to_show(app.lusr_scroll, sel, app.lusr_rows_visible);
                                 dirty = true;
                             }
                             ViewMode::Netplwiz => {
@@ -8173,10 +8565,12 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
                             ViewMode::Cpl => {}
                         }
                     } else if base_ks == XK_PAGE_DOWN {
-                        app.cpl_scroll = (app.cpl_scroll + px(120.0, scale)).min(px(600.0, scale));
+                        app.cpl_scroll =
+                            clamp_scroll(app.cpl_scroll + px(120.0, scale), app.cpl_max_scroll);
                         dirty = true;
                     } else if base_ks == XK_PAGE_UP {
-                        app.cpl_scroll = (app.cpl_scroll - px(120.0, scale)).max(0);
+                        app.cpl_scroll =
+                            clamp_scroll(app.cpl_scroll - px(120.0, scale), app.cpl_max_scroll);
                         dirty = true;
                     }
                 }
@@ -8215,7 +8609,37 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
             let _ = conn.flush();
         }
 
-        std::thread::sleep(Duration::from_millis(8));
+        if app.should_quit {
+            break;
+        }
+        // Sleep until X11 / IPC / theme / signal input arrives. Check x11rb's own queue first:
+        // replies read during render may have queued events that poll(2) would never report.
+        match conn.poll_for_event() {
+            Ok(Some(ev)) => pending = Some(ev),
+            Ok(None) => {
+                let mut fds = vec![conn.stream().as_raw_fd()];
+                if let Some(ref srv) = server {
+                    fds.push(srv.listener_fd());
+                    fds.extend(srv.client_fds());
+                }
+                if let Some(ref w) = theme_watch {
+                    fds.push(w.as_raw_fd());
+                }
+                if let Some(ref sfd) = stop {
+                    fds.push(sfd.raw_fd());
+                }
+                let timeout = if theme_watch.is_some() {
+                    -1
+                } else {
+                    poll_timeout_ms(THEME_FALLBACK_POLL.saturating_sub(last_theme_poll.elapsed()))
+                };
+                wait_readable(&fds, timeout);
+            }
+            Err(e) => {
+                eprintln!("nfua-accounts-rs: X11 connection lost: {e}");
+                break;
+            }
+        }
     }
 
     // Save exact outer geometry on clean close
@@ -8236,5 +8660,196 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
         if app.dialog_changed { 0 } else { 1 }
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod qa_tests {
+    use super::*;
+
+    fn admin_me() -> User {
+        User {
+            name: "qaadmin".into(),
+            real_name: "Тестовий Адміністратор".into(),
+            uid: 1000,
+            account_type: A::ADMINISTRATOR,
+            signed_in: true,
+            me: true,
+            autologin: true,
+            ..User::default()
+        }
+    }
+
+    #[test]
+    fn wrapped_row_count_matches_the_pill_layout_rule() {
+        assert_eq!(wrapped_row_count(&[], 100, 6), 1);
+        assert_eq!(wrapped_row_count(&[40, 40], 100, 6), 1);
+        assert_eq!(wrapped_row_count(&[40, 40, 40], 100, 6), 2);
+        // A single pill wider than the slot never forces an empty first row.
+        assert_eq!(wrapped_row_count(&[150], 100, 6), 1);
+        assert_eq!(wrapped_row_count(&[150, 150, 150], 100, 6), 3);
+    }
+
+    #[test]
+    fn user_tile_grows_so_wrapped_pills_stay_inside_the_card() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let pal = Palette::for_mode(ThemeMode::Dark, "#0a84ff");
+        let scale = 2.0;
+        let u = admin_me();
+        // Administrator · Current Session · Auto sign-in in a half-width Other Users tile.
+        let narrow = px(310.0, scale);
+        let wide = px(900.0, scale);
+        let h_narrow = user_tile_height(&mut text, &u, "", narrow, 52.0, scale, &pal);
+        let h_wide = user_tile_height(&mut text, &u, "", wide, 52.0, scale, &pal);
+        assert!(h_narrow > h_wide, "narrow {h_narrow} vs wide {h_wide}");
+
+        // Bottom of the last pill row must sit inside the card (above the bottom padding).
+        let pad = px(14.0, scale);
+        let av = px(52.0, scale);
+        let avail = narrow - (pad + av + px(14.0, scale)) - pad;
+        let pills_h = user_role_pills_height(&mut text, &u, "", avail, scale, &pal);
+        assert!(pills_h > px(22.0, scale), "pills must wrap at this width");
+        let pills_bottom = pad + px(20.0, scale) + px(16.0, scale) + px(6.0, scale) + pills_h;
+        assert!(pills_bottom <= h_narrow - pad, "{pills_bottom} > {}", h_narrow - pad);
+    }
+
+    fn hit(action: HitAction, enabled: bool) -> HitRegion {
+        HitRegion {
+            rect: Rect::new(0, 0, 10, 10),
+            action,
+            cursor: CursorKind::Pointer,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn tab_cycles_through_enabled_fields_in_screen_order() {
+        let hits = vec![
+            hit(HitAction::FocusField("pw1".into()), true),
+            hit(HitAction::Refresh, true),
+            hit(HitAction::FocusField("pw2".into()), true),
+            hit(HitAction::FocusField("locked".into()), false),
+            hit(HitAction::FocusField("hint".into()), true),
+            hit(HitAction::FocusField("pw2".into()), true),
+        ];
+        let keys = focusable_field_keys(&hits);
+        assert_eq!(keys, ["pw1", "pw2", "hint"]);
+        assert_eq!(cycle_field_key(&keys, Some("pw1"), false).as_deref(), Some("pw2"));
+        assert_eq!(cycle_field_key(&keys, Some("hint"), false).as_deref(), Some("pw1"));
+        assert_eq!(cycle_field_key(&keys, Some("pw1"), true).as_deref(), Some("hint"));
+        assert_eq!(cycle_field_key(&keys, Some("gone"), false).as_deref(), Some("pw1"));
+        assert_eq!(cycle_field_key(&keys, None, true).as_deref(), Some("hint"));
+        assert_eq!(cycle_field_key(&[], Some("pw1"), false), None);
+    }
+
+    #[test]
+    fn w2_poll_timeout_rounds_up_and_never_overflows() {
+        assert_eq!(poll_timeout_ms(Duration::ZERO), 1);
+        assert_eq!(poll_timeout_ms(Duration::from_micros(1)), 1);
+        assert_eq!(poll_timeout_ms(Duration::from_micros(1001)), 2);
+        assert_eq!(poll_timeout_ms(Duration::from_millis(500)), 500);
+        assert_eq!(poll_timeout_ms(Duration::from_secs(u64::MAX)), i32::MAX);
+    }
+
+    #[test]
+    fn w2_wait_readable_wakes_on_input_and_honours_the_timeout() {
+        let mut p = [0 as libc::c_int; 2];
+        // SAFETY: valid two-int array for pipe(2).
+        assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+        let t0 = Instant::now();
+        wait_readable(&[p[0], -1], 30);
+        assert!(t0.elapsed() >= Duration::from_millis(25), "timeout honoured");
+        // SAFETY: writing one byte from a valid buffer to the pipe's write end.
+        assert_eq!(unsafe { libc::write(p[1], b"x".as_ptr().cast(), 1) }, 1);
+        let t1 = Instant::now();
+        wait_readable(&[p[0]], 5_000);
+        assert!(t1.elapsed() < Duration::from_secs(2), "readable fd wakes at once");
+        wait_readable(&[], 0);
+        // SAFETY: closing the two fds this test opened.
+        unsafe {
+            libc::close(p[0]);
+            libc::close(p[1]);
+        }
+    }
+
+    #[test]
+    fn w2_cpl_scroll_stops_at_the_real_content_end() {
+        // Page shorter than the window: no scrolling at all.
+        assert_eq!(cpl_max_scroll(0, 500, 1280, 48), 0);
+        // Content 400 px past the window bottom (+48 pad).
+        assert_eq!(cpl_max_scroll(0, 1680, 1280, 48), 448);
+        // Same page already scrolled by 200: the end stays put.
+        assert_eq!(cpl_max_scroll(200, 1480, 1280, 48), 448);
+        // Extreme values saturate instead of overflowing.
+        assert_eq!(cpl_max_scroll(i32::MAX, i32::MAX, 0, i32::MAX), i32::MAX);
+        assert_eq!(cpl_max_scroll(0, i32::MIN, i32::MAX, 0), 0);
+
+        assert_eq!(clamp_scroll(-50, 300), 0);
+        assert_eq!(clamp_scroll(450, 300), 300);
+        assert_eq!(clamp_scroll(120, 300), 120);
+        // A negative maximum (tiny / short page) never panics and pins to 0.
+        assert_eq!(clamp_scroll(10, -40), 0);
+    }
+
+    #[test]
+    fn w2_lusrmgr_scroll_keeps_the_last_page_full_and_the_selection_visible() {
+        assert_eq!(lusr_max_first_row(12, 12), 0);
+        assert_eq!(lusr_max_first_row(30, 12), 18);
+        assert_eq!(lusr_max_first_row(0, 0), 0);
+        assert_eq!(lusr_first_row(-4, 30, 12), 0);
+        assert_eq!(lusr_first_row(100, 30, 12), 18);
+        assert_eq!(lusr_first_row(5, 0, 12), 0);
+        // Selection above / inside / below the visible window.
+        assert_eq!(scroll_to_show(10, 4, 12), 4);
+        assert_eq!(scroll_to_show(10, 15, 12), 10);
+        assert_eq!(scroll_to_show(10, 25, 12), 14);
+        assert_eq!(scroll_to_show(-3, 0, 0), 0);
+        assert_eq!(scroll_to_show(0, usize::MAX - 1, 1), i32::MAX);
+    }
+
+    #[test]
+    fn w2_painted_bottom_finds_the_lowest_content_row() {
+        let bg = (0x20, 0x20, 0x20);
+        let mut surf = ShmSurface::new_offscreen(60, 40);
+        surf.clear(bg);
+        assert_eq!(painted_bottom(&surf, 10, 0, 40, bg), None);
+        surf.fill_rect(20, 12, 5, 4, (0xff, 0, 0));
+        assert_eq!(painted_bottom(&surf, 10, 0, 40, bg), Some(16));
+        // Content left of the scanned column is ignored (the sidebar is not page content).
+        assert_eq!(painted_bottom(&surf, 30, 0, 40, bg), None);
+        // Out-of-range bands and columns never panic.
+        assert_eq!(painted_bottom(&surf, -5, -10, 400, bg), Some(16));
+        assert_eq!(painted_bottom(&surf, 999, 0, 40, bg), None);
+        assert_eq!(painted_bottom(&surf, 0, 30, 10, bg), None);
+        // A 0x0 request becomes a 1x1 surface: one background pixel, nothing painted.
+        let mut tiny = ShmSurface::new_offscreen(0, 0);
+        tiny.clear(bg);
+        assert_eq!(painted_bottom(&tiny, 0, 0, 10, bg), None);
+    }
+
+    #[test]
+    fn w2_spawn_reaped_reports_missing_helpers() {
+        assert!(!spawn_reaped(&mut Command::new("/nonexistent/nfua-accounts-helper")));
+        assert!(spawn_reaped(&mut Command::new("true")));
+    }
+
+    #[test]
+    fn typed_text_follows_the_active_ukrainian_layout_group() {
+        // keycode 42: g G Cyrillic_pe Cyrillic_PE ; keycode 43: backslash bar ґ Ґ (us,ua).
+        let keys = TextKeymap::from_parts(42, 4, vec![
+            0x67, 0x47, 0x06d0, 0x06f0, //
+            0x5c, 0x7c, 0x06ad, 0x06bd,
+        ]);
+        let g2 = 1 << 13;
+        assert_eq!(typed_char(&keys, 42, 0), Some('g'));
+        assert_eq!(typed_char(&keys, 42, g2), Some('п'));
+        assert_eq!(typed_char(&keys, 42, g2 | 1), Some('П'));
+        assert_eq!(typed_char(&keys, 43, g2), Some('ґ'));
+        assert_eq!(typed_char(&keys, 43, g2 | 1), Some('Ґ'));
+        // Ctrl / Alt chords never insert text (Ctrl+Z, Alt+G …), in any group.
+        assert_eq!(typed_char(&keys, 42, 1 << 2), None);
+        assert_eq!(typed_char(&keys, 42, g2 | (1 << 3)), None);
     }
 }

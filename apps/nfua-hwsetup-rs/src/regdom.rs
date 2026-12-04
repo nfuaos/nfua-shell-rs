@@ -957,6 +957,7 @@ pub fn run_helper_daemon(args: &[String]) -> i32 {
     };
     let _server = match zbus::blocking::connection::Builder::system()
         .and_then(|b| b.name(BUS_NAME))
+        .map(|b| b.allow_name_replacements(false).replace_existing_names(false))
         .and_then(|b| b.serve_at(OBJ_PATH, iface))
         .and_then(|b| b.build())
     {

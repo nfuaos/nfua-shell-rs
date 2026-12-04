@@ -5,6 +5,7 @@
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme as shell_theme;
+use nfua_common_rs::scrollbar::clamp_len;
 
 use crate::doc::{char_to_byte, tokenize_line, Document, Pos, TokenKind};
 use crate::fonts::EditorFont;
@@ -87,6 +88,9 @@ pub struct UiState {
     pub find_query: String,
     pub repl_query: String,
     pub goto_input: String,
+    /// The Go To field still holds its prefilled line number, shown selected:
+    /// the first typed digit / paste replaces it instead of appending to it.
+    pub goto_prefilled: bool,
     pub path_input: String,
     pub match_case: bool,
     pub wrap_around: bool,
@@ -106,6 +110,7 @@ impl Default for UiState {
             find_query: String::new(),
             repl_query: String::new(),
             goto_input: String::new(),
+            goto_prefilled: false,
             path_input: String::new(),
             match_case: false,
             wrap_around: true,
@@ -424,6 +429,23 @@ pub fn visual_row_of(rows: &[VisualRow], pos: Pos) -> usize {
     rows.len().saturating_sub(1)
 }
 
+/// Last caret column that still belongs to visual row `idx`. On a wrapped row
+/// that continues on the next row, `col_end` is also the next row's first
+/// column (and `visual_row_of` maps it there), so the caret stops one column
+/// earlier. Otherwise End / Up / Down on a wrapped line jumped one row too far
+/// and Up could get stuck at a row boundary.
+pub fn row_caret_end(rows: &[VisualRow], idx: usize) -> usize {
+    let Some(r) = rows.get(idx) else {
+        return 0;
+    };
+    let continues = rows.get(idx + 1).is_some_and(|n| n.line == r.line);
+    if continues && r.col_end > r.col_start {
+        r.col_end - 1
+    } else {
+        r.col_end
+    }
+}
+
 /// Hit-test physical `(px, py)` inside the editor viewport to exact document `Pos`.
 pub fn hit_test_editor(
     ed_font: &mut EditorFont,
@@ -456,13 +478,7 @@ pub fn hit_test_editor(
             break;
         }
     }
-    let is_last_of_line = layout
-        .visual_rows
-        .get(ridx + 1)
-        .is_none_or(|n| n.line != vrow.line);
-    if !is_last_of_line && best_col >= vrow.col_end && vrow.col_end > vrow.col_start {
-        best_col = vrow.col_end - 1;
-    }
+    best_col = best_col.min(row_caret_end(&layout.visual_rows, ridx));
     Pos::new(vrow.line, best_col.min(line_str.chars().count()))
 }
 
@@ -485,6 +501,16 @@ pub fn pos_to_xy(
     let x = layout.text_x0 - ui.scroll_x + (xs[c] - xs[vrow.col_start]);
     let y = layout.editor_rect.y + ((ridx as i32 - ui.scroll_row as i32) * layout.row_h);
     (x, y)
+}
+
+/// Text typed or pasted into the inline bar field of `mode`: the Go To field
+/// keeps only ASCII digits (a line number), every other field takes it as is.
+pub fn bar_input_filter(mode: BarMode, input: &str) -> String {
+    if mode == BarMode::GoTo {
+        input.chars().filter(char::is_ascii_digit).collect()
+    } else {
+        input.to_string()
+    }
 }
 
 /// Ensure the caret is scrolled into view vertically and horizontally.
@@ -518,11 +544,21 @@ pub fn ensure_caret_visible(
         let xs = line_char_xs(ed_font, &doc.lines[doc.cur.line], lpx, scale);
         let cx = xs[doc.cur.col.min(xs.len() - 1)];
         let view_w = (layout.editor_rect.w - layout.gutter_w - (4.0 * scale).round() as i32).max(20);
-        if cx < ui.scroll_x {
-            ui.scroll_x = cx.saturating_sub((16.0 * scale).round() as i32);
-        } else if cx > ui.scroll_x + view_w - (12.0 * scale).round() as i32 {
-            ui.scroll_x = (cx - view_w + (24.0 * scale).round() as i32).max(0);
-        }
+        ui.scroll_x = caret_scroll_x(cx, ui.scroll_x, view_w, scale);
+    }
+}
+
+/// Horizontal scroll offset that keeps a caret at pixel `cx` in view.
+/// Never negative: `i32::saturating_sub` does not stop at 0, so the old
+/// `cx.saturating_sub(margin)` left a gap before column 1 after End → Home.
+pub fn caret_scroll_x(cx: i32, scroll_x: i32, view_w: i32, scale: f32) -> i32 {
+    let scroll_x = scroll_x.max(0);
+    if cx < scroll_x {
+        (cx - (16.0 * scale).round() as i32).max(0)
+    } else if cx > scroll_x + view_w - (12.0 * scale).round() as i32 {
+        (cx - view_w + (24.0 * scale).round() as i32).max(0)
+    } else {
+        scroll_x
     }
 }
 
@@ -717,7 +753,8 @@ pub fn render_frame(
                           text: &mut TextEngine,
                           r: Rect,
                           val: &str,
-                          focused: bool| {
+                          focused: bool,
+                          selected: bool| {
             surf.fill_rect(r.x, r.y, r.w, r.h, pal.inp_bg);
             surf.stroke_rect(
                 r.x,
@@ -728,6 +765,12 @@ pub fn render_frame(
                 if focused { pal.accent } else { pal.inp_bdr },
             );
             let ty = r.y + (r.h - (ui_asc + ui_desc)) / 2 + ui_asc;
+            let sel = focused && selected && !val.is_empty();
+            if sel {
+                let tw = text.measure_width(val, UI_LOGICAL_PX, scale, FontRole::UiRegular);
+                let sw = tw.min(r.w - s(10));
+                surf.fill_rect(r.x + s(5), r.y + s(4), sw + s(2), r.h - s(8), pal.sel_bg);
+            }
             let drawn = surf.draw_text(
                 text,
                 r.x + s(6),
@@ -737,9 +780,9 @@ pub fn render_frame(
                 UI_LOGICAL_PX,
                 scale,
                 FontRole::UiRegular,
-                pal.ed_fg,
+                if sel { pal.sel_fg } else { pal.ed_fg },
             );
-            if focused && ui.caret_visible {
+            if focused && ui.caret_visible && !sel {
                 let cx = (r.x + s(6) + drawn).min(r.x + r.w - s(4));
                 surf.fill_rect(cx, r.y + s(4), s(1).max(1), r.h - s(8), pal.caret);
             }
@@ -763,7 +806,7 @@ pub fn render_frame(
                     pal.menu_fg,
                 );
                 let inp1 = Rect::new(s(88), r1_y, s(220), bh);
-                draw_input(surf, text, inp1, &ui.find_query, ui.focus == InputFocus::BarPrimary);
+                draw_input(surf, text, inp1, &ui.find_query, ui.focus == InputFocus::BarPrimary, false);
                 bar_primary_rect = Some(inp1);
 
                 let mut bx = inp1.x + inp1.w + s(8);
@@ -836,7 +879,7 @@ pub fn render_frame(
                         pal.menu_fg,
                     );
                     let inp2 = Rect::new(s(88), r2_y, s(220), bh);
-                    draw_input(surf, text, inp2, &ui.repl_query, ui.focus == InputFocus::BarSecondary);
+                    draw_input(surf, text, inp2, &ui.repl_query, ui.focus == InputFocus::BarSecondary, false);
                     bar_secondary_rect = Some(inp2);
 
                     let rx = inp2.x + inp2.w + s(8);
@@ -868,7 +911,7 @@ pub fn render_frame(
                     pal.menu_fg,
                 );
                 let inp1 = Rect::new(s(108), r1_y, s(120), bh);
-                draw_input(surf, text, inp1, &ui.goto_input, ui.focus == InputFocus::BarPrimary);
+                draw_input(surf, text, inp1, &ui.goto_input, ui.focus == InputFocus::BarPrimary, ui.goto_prefilled);
                 bar_primary_rect = Some(inp1);
                 draw_btn(surf, text, &mut bar_buttons, inp1.x + inp1.w + s(8), r1_y, s(66), bh, "Go To", BarBtn::Confirm, None);
                 let hint = format!("1 .. {}", doc.lines.len());
@@ -902,7 +945,7 @@ pub fn render_frame(
                 let enc_w = if is_save { s(126) } else { 0 };
                 let inp_w = (w - s(230) - enc_w).max(s(140));
                 let inp1 = Rect::new(s(96), r1_y, inp_w, bh);
-                draw_input(surf, text, inp1, &ui.path_input, ui.focus == InputFocus::BarPrimary);
+                draw_input(surf, text, inp1, &ui.path_input, ui.focus == InputFocus::BarPrimary, false);
                 bar_primary_rect = Some(inp1);
                 let mut next_x = inp1.x + inp1.w + s(8);
                 if is_save {
@@ -1171,8 +1214,11 @@ pub fn render_frame(
         let track = Rect::new(ed_w, ed_y, sb_size, ed_h);
         surf.fill_rect(track.x, track.y, track.w, track.h, pal.sb_track);
         let max_scroll = total_rows.saturating_sub(visible_rows).max(1);
-        let thumb_h = (((visible_rows as f32 / total_rows.max(1) as f32) * track.h as f32).round() as i32)
-            .clamp(s(24), track.h);
+        let thumb_h = clamp_len(
+            ((visible_rows as f32 / total_rows.max(1) as f32) * track.h as f32).round() as i32,
+            s(24),
+            track.h,
+        );
         let avail_t = (track.h - thumb_h).max(0);
         let ty = track.y + ((ui.scroll_row.min(max_scroll) as f32 / max_scroll as f32) * avail_t as f32).round() as i32;
         let thumb = Rect::new(track.x + s(2), ty, (sb_size - s(4)).max(4), thumb_h);
@@ -1194,8 +1240,11 @@ pub fn render_frame(
         let view_w = (ed_w - gutter_w - base_margin * 2).max(1);
         let content_w = max_line_w.max(view_w + 1);
         let max_scroll = (content_w - view_w).max(1);
-        let thumb_w = (((view_w as f32 / content_w as f32) * track.w as f32).round() as i32)
-            .clamp(s(24), track.w);
+        let thumb_w = clamp_len(
+            ((view_w as f32 / content_w as f32) * track.w as f32).round() as i32,
+            s(24),
+            track.w,
+        );
         let avail_t = (track.w - thumb_w).max(0);
         let tx = track.x + ((ui.scroll_x.min(max_scroll) as f32 / max_scroll as f32) * avail_t as f32).round() as i32;
         let thumb = Rect::new(tx, track.y + s(2), thumb_w, (sb_size - s(4)).max(4));
@@ -1312,5 +1361,93 @@ pub fn render_frame(
         hscroll_thumb,
         status_cells,
         visual_rows,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(line: usize, col_start: usize, col_end: usize) -> VisualRow {
+        VisualRow { line, col_start, col_end }
+    }
+
+    /// Scrollbar thumbs used `.clamp(s(24), track.h)`, which panics once the track is shorter
+    /// than the minimum thumb (tiny window, Find bar open, 10 % zoom).
+    #[test]
+    fn render_frame_never_panics_on_tiny_windows() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let Some(mut ed_font) = EditorFont::new(None, "Regular", text.mode()) else {
+            return;
+        };
+        let long = "слово ".repeat(400);
+        let content = (0..300).map(|i| format!("{i} {long}")).collect::<Vec<_>>().join("\n");
+        let doc = Document::from_str(&content, None);
+        let empty = Document::from_str("", None);
+        let mut ui = UiState::default();
+        ui.scroll_row = 10_000;
+        ui.scroll_x = 1_000_000;
+        for (w, h) in [(1, 1), (40, 30), (320, 240), (320, 60), (90, 2160)] {
+            for wrap in [false, true] {
+                for zoom in [10, 100, 500] {
+                    let st = NotepadSettings { wrap, zoom, super_mode: true, ..Default::default() };
+                    for scale in [1.0, 2.0] {
+                        for d in [&doc, &empty] {
+                            let mut surf = ShmSurface::new_offscreen(w, h);
+                            let l = render_frame(&mut surf, &mut text, &mut ed_font, d, &st, &ui, scale, true, (0, 120, 215));
+                            for t in [l.vscroll_thumb, l.hscroll_thumb].into_iter().flatten() {
+                                assert!(t.w >= 0 && t.h >= 0, "{w}x{h}: {t:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn caret_scroll_x_never_goes_negative_after_end_then_home() {
+        // End on a long line scrolled far right, then Home (caret x = 0):
+        // the old `saturating_sub` left scroll_x at -32 and a gap before column 1.
+        assert_eq!(caret_scroll_x(0, 6104, 1960, 2.0), 0);
+        assert_eq!(caret_scroll_x(10, 6104, 1960, 2.0), 0);
+        assert_eq!(caret_scroll_x(5000, 6104, 1960, 2.0), 5000 - 32);
+        // Caret already visible: no change; stale negative input is repaired.
+        assert_eq!(caret_scroll_x(500, 100, 1960, 2.0), 100);
+        assert_eq!(caret_scroll_x(10, -32, 1960, 2.0), 0);
+        // Caret past the right edge scrolls just enough.
+        assert_eq!(caret_scroll_x(3000, 0, 1960, 2.0), 3000 - 1960 + 48);
+    }
+
+    #[test]
+    fn goto_field_accepts_digits_only_other_fields_take_everything() {
+        assert_eq!(bar_input_filter(BarMode::GoTo, "a4x2-"), "42");
+        assert_eq!(bar_input_filter(BarMode::GoTo, "Ї"), "");
+        assert_eq!(bar_input_filter(BarMode::Find, "a4 Ї-"), "a4 Ї-");
+        assert_eq!(bar_input_filter(BarMode::Replace, "x y"), "x y");
+        assert_eq!(bar_input_filter(BarMode::SavePath, "/tmp/a b.txt"), "/tmp/a b.txt");
+    }
+
+    #[test]
+    fn row_caret_end_stays_on_its_own_wrapped_row() {
+        // One logical line wrapped into three rows + a short second line.
+        let rows = [row(0, 0, 5), row(0, 5, 84), row(0, 84, 110), row(1, 0, 4)];
+        assert_eq!(row_caret_end(&rows, 0), 4);
+        assert_eq!(row_caret_end(&rows, 1), 83);
+        assert_eq!(row_caret_end(&rows, 2), 110); // last row of its line
+        assert_eq!(row_caret_end(&rows, 3), 4);
+        assert_eq!(row_caret_end(&rows, 9), 0);
+        // The column End / Up / Down put the caret at maps back to the same
+        // row, so End is idempotent and Up can always leave a row.
+        for idx in 0..rows.len() {
+            let p = Pos::new(rows[idx].line, row_caret_end(&rows, idx));
+            assert_eq!(visual_row_of(&rows, p), idx, "row {idx}");
+        }
+        // A one-column wrapped row keeps its only column.
+        let narrow = [row(0, 0, 1), row(0, 1, 2)];
+        assert_eq!(row_caret_end(&narrow, 0), 0);
+        assert_eq!(visual_row_of(&narrow, Pos::new(0, 0)), 0);
     }
 }

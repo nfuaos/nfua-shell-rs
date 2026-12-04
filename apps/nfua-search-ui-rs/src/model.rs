@@ -755,9 +755,20 @@ pub fn build_rows(
                 });
                 y += metrics.best_h + 4;
             }
+            // A typed path (e.g. `~/Documents`) can come back both as the best match and inside
+            // its own group: never list the same entry twice.
+            let best_key = res.best.as_ref().map(|b| b.key.as_str()).filter(|k| !k.is_empty());
             for g in &res.groups {
+                let items: Vec<&SearchItem> = g
+                    .items
+                    .iter()
+                    .filter(|it| best_key != Some(it.key.as_str()))
+                    .collect();
+                if items.is_empty() {
+                    continue;
+                }
                 let title = if g.more > 0 {
-                    format!("{} ({}+)", g.title, g.items.len() + g.more)
+                    format!("{} ({}+)", g.title, items.len() + g.more)
                 } else {
                     g.title.clone()
                 };
@@ -771,7 +782,7 @@ pub fn build_rows(
                     items: Vec::new(),
                 });
                 y += metrics.head_h;
-                for it in &g.items {
+                for it in items {
                     rows.push(Row {
                         kind: RowKind::Item,
                         y,
@@ -1523,6 +1534,65 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].kind, RowKind::Header);
         assert_eq!(rows[1].kind, RowKind::Tiles);
+    }
+
+    #[test]
+    fn test_build_rows_never_lists_best_match_twice() {
+        let folder = SearchItem::from_json(&serde_json::json!({
+            "type": "folder", "key": "file:/h/Documents", "name": "Documents",
+            "path": "/h/Documents", "dir": "/h", "cat": "folders"
+        }))
+        .unwrap();
+        let other = SearchItem::from_json(&serde_json::json!({
+            "type": "folder", "key": "file:/h/Docs old", "name": "Docs old",
+            "path": "/h/Docs old", "dir": "/h", "cat": "folders"
+        }))
+        .unwrap();
+        let web = SearchItem::from_json(&serde_json::json!({
+            "type": "web", "key": "web:~/Documents", "name": "~/Documents", "cat": "web"
+        }))
+        .unwrap();
+        let mk = |items: Vec<SearchItem>, more: usize| SearchGroup {
+            cat: "folders".into(),
+            title: "Folders".into(),
+            items,
+            more,
+        };
+        let res = SearchResponse {
+            best: Some(folder.clone()),
+            groups: vec![
+                mk(vec![folder.clone()], 0),
+                SearchGroup { cat: "web".into(), title: "Search the web".into(), items: vec![web], more: 0 },
+            ],
+            ..Default::default()
+        };
+        let (rows, _) = build_rows("~/Documents", 0, LayoutMode::Full, FULL_METRICS, 371, None, Some(&res), "");
+        let keys: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| r.item.as_ref().map(|i| i.key.as_str()))
+            .collect();
+        assert_eq!(keys, vec!["file:/h/Documents", "web:~/Documents"]);
+        // The emptied "Folders" group drops its header too
+        let heads: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.kind == RowKind::Header)
+            .map(|r| r.title.as_str())
+            .collect();
+        assert_eq!(heads, vec!["Best match", "Search the web"]);
+
+        // Group keeps its other items, and the "(N+)" count excludes the duplicate
+        let res = SearchResponse {
+            best: Some(folder.clone()),
+            groups: vec![mk(vec![folder, other], 3)],
+            ..Default::default()
+        };
+        let (rows, _) = build_rows("doc", 0, LayoutMode::Full, FULL_METRICS, 371, None, Some(&res), "");
+        let keys: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| r.item.as_ref().map(|i| i.key.as_str()))
+            .collect();
+        assert_eq!(keys, vec!["file:/h/Documents", "file:/h/Docs old"]);
+        assert!(rows.iter().any(|r| r.kind == RowKind::Header && r.title == "Folders (4+)"));
     }
 
     #[test]

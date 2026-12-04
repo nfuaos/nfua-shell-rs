@@ -13,7 +13,7 @@ use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Tr
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask,
-    Gravity, PropMode, StackMode, Window, WindowClass,
+    Gravity, InputFocus, MapState, PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -49,6 +49,38 @@ impl<T: Clone> RectHit<T> {
             .rev()
             .find(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
             .map(|r| r.tag.clone())
+    }
+}
+
+/// Blocking wait for the next X event inside a modal dialog loop that still
+/// honours SIGTERM / SIGINT. `wait_for_event` restarts its read after the
+/// handler runs (SA_RESTART), so a stop request used to hang until the user
+/// closed the dialog. `poll()` is never restarted, and the 1 s timeout covers a
+/// signal that lands between the flag check and the poll. Returns `None` on a
+/// stop request or a broken connection; callers treat that as Cancel.
+fn wait_modal_event(conn: &RustConnection) -> Option<x11rb::protocol::Event> {
+    use std::os::fd::AsRawFd;
+    loop {
+        if crate::stop_requested() {
+            return None;
+        }
+        match conn.poll_for_event() {
+            Ok(Some(ev)) => return Some(ev),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if conn.flush().is_err() {
+            return None;
+        }
+        let mut pfd = libc::pollfd {
+            fd: conn.stream().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let r = unsafe { libc::poll(&mut pfd, 1, 1000) };
+        if r > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 && (pfd.revents & libc::POLLIN) == 0 {
+            return None;
+        }
     }
 }
 
@@ -203,21 +235,39 @@ fn ellipsize(text: &mut TextEngine, s: &str, max_w: i32, pt: f32, scale: f32) ->
     out
 }
 
+/// Word-wraps `s` to `max_w` pixels. `scale` must be the same factor the
+/// text is drawn with (`scale * PT_TO_PX`), otherwise lines overflow and get
+/// clipped. Breaks at spaces; a single word wider than the line is split.
 fn wrap_lines(text: &mut TextEngine, s: &str, max_w: i32, pt: f32, scale: f32) -> Vec<String> {
+    wrap_lines_with(s, max_w, |t| text.measure_width(t, pt, scale, FontRole::UiRegular))
+}
+
+fn wrap_lines_with(s: &str, max_w: i32, mut measure: impl FnMut(&str) -> i32) -> Vec<String> {
     if s.is_empty() {
         return vec![String::new()];
     }
     let mut lines = Vec::new();
     for para in s.split('\n') {
         let mut cur = String::new();
-        for ch in para.chars() {
-            let mut cand = cur.clone();
-            cand.push(ch);
-            if !cur.is_empty() && text.measure_width(&cand, pt, scale, FontRole::UiRegular) > max_w {
-                lines.push(cur);
-                cur = ch.to_string();
-            } else {
-                cur.push(ch);
+        for word in para.split(' ') {
+            let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+            if measure(&cand) <= max_w {
+                cur = cand;
+                continue;
+            }
+            if !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+            }
+            // The word alone may still be too wide: split it by characters.
+            for ch in word.chars() {
+                let mut c2 = cur.clone();
+                c2.push(ch);
+                if !cur.is_empty() && measure(&c2) > max_w {
+                    lines.push(std::mem::take(&mut cur));
+                    cur.push(ch);
+                } else {
+                    cur = c2;
+                }
             }
         }
         lines.push(cur);
@@ -295,14 +345,7 @@ fn create_modal_window(
         &CreateWindowAux::new()
             .background_pixmap(x11rb::NONE)
             .bit_gravity(Gravity::NORTH_WEST)
-            .event_mask(
-                EventMask::EXPOSURE
-                    | EventMask::STRUCTURE_NOTIFY
-                    | EventMask::KEY_PRESS
-                    | EventMask::BUTTON_PRESS
-                    | EventMask::POINTER_MOTION
-                    | EventMask::LEAVE_WINDOW,
-            ),
+            .event_mask(modal_event_mask()),
     )
     .ok()?;
     conn.create_gc(gc, win, &CreateGCAux::new()).ok()?;
@@ -340,7 +383,41 @@ fn create_modal_window(
             .stack_mode(StackMode::ABOVE),
     );
     let _ = conn.flush();
+    focus_when_viewable(conn, win);
     Some((win, gc, depth))
+}
+
+/// Events every modal dialog listens to. `BUTTON_RELEASE` is required: the
+/// confirm / notice / Run new task dialogs act on button release, and X only
+/// delivers a release to a client that selected it.
+fn modal_event_mask() -> EventMask {
+    EventMask::EXPOSURE
+        | EventMask::STRUCTURE_NOTIFY
+        | EventMask::KEY_PRESS
+        | EventMask::BUTTON_PRESS
+        | EventMask::BUTTON_RELEASE
+        | EventMask::POINTER_MOTION
+        | EventMask::LEAVE_WINDOW
+}
+
+/// Give the freshly mapped dialog the keyboard focus (Return / Escape /
+/// typing in Run new task) instead of leaving it on the main window. Waits
+/// briefly for the window manager to map it; focus reverts to the window
+/// under the pointer (normally the main window) when the dialog closes.
+fn focus_when_viewable(conn: &RustConnection, win: Window) {
+    for _ in 0..40 {
+        let viewable = conn
+            .get_window_attributes(win)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|a| a.map_state == MapState::VIEWABLE);
+        if viewable {
+            let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
+            let _ = conn.flush();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -533,7 +610,7 @@ pub fn show_affinity_dialog(
     let total_rows = ncpus.div_ceil(cols);
 
     loop {
-        let Ok(ev) = conn.wait_for_event() else { break };
+        let Some(ev) = wait_modal_event(conn) else { break };
         let mut dirty = false;
         match ev {
             Event::Expose(e) => {
@@ -705,7 +782,7 @@ fn render_properties_frame(
     text: &mut TextEngine,
     info: &ProcessDetails,
     active_tab: usize,
-    env_scroll: usize,
+    env_scroll: &mut usize,
     copied_notice: bool,
     hover_xy: (i32, i32),
     scale: f32,
@@ -854,7 +931,10 @@ fn render_properties_frame(
             );
         } else {
             let vis = ((box_h - s(12)) / row_h).max(1) as usize;
-            let start = env_scroll.min(info.environ.len().saturating_sub(vis));
+            // Clamp the caller's offset too, so wheel-down past the end does
+            // not build up invisible scroll that wheel-up must first undo.
+            let start = (*env_scroll).min(info.environ.len().saturating_sub(vis));
+            *env_scroll = start;
             for (slot, line) in info.environ.iter().skip(start).take(vis).enumerate() {
                 let ly = box_y + s(6) + (slot as i32) * row_h;
                 let ell = ellipsize(text, line, box_w - s(16), 8.6, scale * PT_TO_PX);
@@ -943,12 +1023,12 @@ pub fn show_properties_dialog(
     let mut env_scroll = 0usize;
     let mut copied_notice = false;
     let mut hover_xy = (-1, -1);
-    let mut hits = render_properties_frame(&mut surf, text, info, active_tab, env_scroll, copied_notice, hover_xy, scale, &pal);
+    let mut hits = render_properties_frame(&mut surf, text, info, active_tab, &mut env_scroll, copied_notice, hover_xy, scale, &pal);
     let _ = surf.present(conn, win, gc, depth);
     let _ = conn.flush();
 
     loop {
-        let Ok(ev) = conn.wait_for_event() else { break };
+        let Some(ev) = wait_modal_event(conn) else { break };
         let mut dirty = false;
         match ev {
             Event::Expose(e) => {
@@ -1022,7 +1102,7 @@ pub fn show_properties_dialog(
                 text,
                 info,
                 active_tab,
-                env_scroll,
+                &mut env_scroll,
                 copied_notice,
                 hover_xy,
                 scale,
@@ -1056,7 +1136,7 @@ pub fn save_properties_dialog_png(
     let pal = TmPalette::for_mode(light);
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w, h);
-    let _ = render_properties_frame(&mut surf, text, info, 0, 0, false, (-1, -1), scale, &pal);
+    let _ = render_properties_frame(&mut surf, text, info, 0, &mut 0, false, (-1, -1), scale, &pal);
     let ok = surf.save_png(out_path).is_ok();
     surf.release(conn);
     ok
@@ -1089,7 +1169,7 @@ pub fn show_confirm_dialog(
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let w = s(440) as u32;
     let pad = s(16);
-    let body_lines = wrap_lines(text, body, w as i32 - pad * 2, 9.0, scale);
+    let body_lines = wrap_lines(text, body, w as i32 - pad * 2, 9.0, scale * PT_TO_PX);
     let (_, _, lh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
     let h = (pad * 2 + s(32) + body_lines.len() as i32 * (lh + s(3)) + s(50))
         .clamp(s(165), s(360)) as u32;
@@ -1155,7 +1235,7 @@ pub fn show_confirm_dialog(
     let _ = conn.flush();
 
     let mut accepted = false;
-    while let Ok(ev) = conn.wait_for_event() {
+    while let Some(ev) = wait_modal_event(conn) {
         match ev {
             Event::Expose(e) if e.window == win => paint(&mut surf, text, hover_xy),
             Event::Expose(e) if e.window == parent => on_parent_expose(),
@@ -1225,7 +1305,7 @@ pub fn show_notice_dialog(
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let w = s(440) as u32;
     let pad = s(16);
-    let body_lines = wrap_lines(text, body, w as i32 - pad * 2, 9.0, scale);
+    let body_lines = wrap_lines(text, body, w as i32 - pad * 2, 9.0, scale * PT_TO_PX);
     let (_, _, lh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
     let h = (pad * 2 + s(32) + body_lines.len() as i32 * (lh + s(3)) + s(50))
         .clamp(s(160), s(360)) as u32;
@@ -1262,7 +1342,7 @@ pub fn show_notice_dialog(
     let _ = conn.map_window(win);
     let _ = conn.flush();
 
-    while let Ok(ev) = conn.wait_for_event() {
+    while let Some(ev) = wait_modal_event(conn) {
         match ev {
             Event::Expose(e) if e.window == win => paint(&mut surf, text, hover_xy),
             Event::Expose(e) if e.window == parent => on_parent_expose(),
@@ -1384,7 +1464,7 @@ pub fn show_wait_chain_dialog(
                  hxy: (i32, i32)| {
         surf.clear(pal.bg);
         let (la, _, llh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
-        let sum_lines = wrap_lines(text, summary, table_w, 9.0, scale);
+        let sum_lines = wrap_lines(text, summary, table_w, 9.0, scale * PT_TO_PX);
         let mut sy = pad;
         for ln in sum_lines.iter().take(2) {
             surf.draw_text(text, pad, sy + la, w as i32 - pad, ln, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
@@ -1409,8 +1489,8 @@ pub fn show_wait_chain_dialog(
             }
             let indent = s(8) + (row.depth as i32) * s(16);
             let pref = if row.depth == 0 { "" } else { "└ " };
-            let lbl = ellipsize(text, &format!("{pref}{}", row.label), (col0_w - indent - s(6)).max(s(40)), 9.0, scale);
-            let wait = ellipsize(text, &row.waiting_for, (table_w - col0_w - s(14)).max(s(60)), 9.0, scale);
+            let lbl = ellipsize(text, &format!("{pref}{}", row.label), (col0_w - indent - s(6)).max(s(40)), 9.0, scale * PT_TO_PX);
+            let wait = ellipsize(text, &row.waiting_for, (table_w - col0_w - s(14)).max(s(60)), 9.0, scale * PT_TO_PX);
             let by = ry + (row_h - llh) / 2 + la;
             surf.draw_text(text, table_x + indent, by, table_x + col0_w - s(4), &lbl, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
             let wcol = if row.blocked { pal.blue } else { pal.dim };
@@ -1429,7 +1509,7 @@ pub fn show_wait_chain_dialog(
     let _ = conn.flush();
 
     let mut end_pid: Option<u32> = None;
-    while let Ok(ev) = conn.wait_for_event() {
+    while let Some(ev) = wait_modal_event(conn) {
         let mut dirty = false;
         match ev {
             Event::Expose(e) if e.window == win => dirty = true,
@@ -1562,7 +1642,7 @@ pub fn show_run_task_dialog(
             "Type the name of a program, folder, document, or Internet resource, and it will be opened for you.",
             w as i32 - pad * 2,
             9.0,
-            scale,
+            scale * PT_TO_PX,
         );
         let mut iy = pad;
         for ln in intro.iter().take(2) {
@@ -1604,7 +1684,7 @@ pub fn show_run_task_dialog(
     let _ = conn.flush();
 
     let mut result = None;
-    while let Ok(ev) = conn.wait_for_event() {
+    while let Some(ev) = wait_modal_event(conn) {
         let mut dirty = false;
         match ev {
             Event::Expose(e) if e.window == win => dirty = true,
@@ -1750,7 +1830,7 @@ pub fn show_startup_properties_dialog(
         let col2 = pad + s(112);
         for (k, v) in &rows {
             surf.draw_text(text, pad, cy + la, col2 - s(6), k, 9.0, scale * PT_TO_PX, FontRole::UiBold, pal.dim);
-            let vv = ellipsize(text, v, (w as i32 - col2 - pad).max(s(60)), 9.0, scale);
+            let vv = ellipsize(text, v, (w as i32 - col2 - pad).max(s(60)), 9.0, scale * PT_TO_PX);
             surf.draw_text(text, col2, cy + la, w as i32 - pad, &vv, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
             cy += llh + s(4);
         }
@@ -1763,7 +1843,7 @@ pub fn show_startup_properties_dialog(
         let vis = ((box_h - s(8)) / (llh + s(2))).max(1) as usize;
         let mut py = cy + s(4);
         for ln in preview_lines.iter().skip(scroll).take(vis) {
-            let txt = ellipsize(text, ln, w as i32 - pad * 2 - s(12), 8.5, scale);
+            let txt = ellipsize(text, ln, w as i32 - pad * 2 - s(12), 8.5, scale * PT_TO_PX);
             surf.draw_text(text, pad + s(6), py + la, w as i32 - pad - s(6), &txt, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.dim);
             py += llh + s(2);
         }
@@ -1777,7 +1857,7 @@ pub fn show_startup_properties_dialog(
     let _ = conn.map_window(win);
     let _ = conn.flush();
 
-    while let Ok(ev) = conn.wait_for_event() {
+    while let Some(ev) = wait_modal_event(conn) {
         let mut dirty = false;
         match ev {
             Event::Expose(e) if e.window == win => dirty = true,
@@ -1827,4 +1907,35 @@ pub fn show_startup_properties_dialog(
     let _ = conn.flush();
     on_parent_expose();
     shm_surface::trim_heap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_modal_dialogs_receive_button_release() {
+        // Confirm / notice / Run new task buttons act on release; without this
+        // bit X never delivers it and the buttons are dead (End task stuck).
+        let m = modal_event_mask();
+        assert!(m.contains(EventMask::BUTTON_RELEASE));
+        assert!(m.contains(EventMask::BUTTON_PRESS));
+        assert!(m.contains(EventMask::KEY_PRESS));
+    }
+
+    #[test]
+    fn test_wrap_keeps_every_word_and_breaks_at_spaces() {
+        let body = "If an open program is associated with \"qadummy\" (PID 619346), it will close and you will lose any unsaved data.";
+        let measure = |t: &str| t.chars().count() as i32 * 10; // 10 px per char
+        let lines = wrap_lines_with(body, 400, measure);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|l| measure(l) <= 400), "{lines:?}");
+        assert_eq!(lines.join(" "), body, "no text may be lost");
+        // A single overlong word is split by characters, still losing nothing.
+        let long = "x".repeat(95);
+        let parts = wrap_lines_with(&long, 400, measure);
+        assert_eq!(parts.concat(), long);
+        assert!(parts.iter().all(|l| measure(l) <= 400));
+        assert_eq!(wrap_lines_with("", 400, measure), vec![String::new()]);
+    }
 }

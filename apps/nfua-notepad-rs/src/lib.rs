@@ -6,7 +6,7 @@
 //! - Rich system Font Picker (`Format -> Font...`) with family search, Regular/Italic/Bold/Bold Italic,
 //!   custom sizes, and live FreeType sample preview
 //! - Native modal Unsaved Changes confirmation (`Save` / `Don't Save` / `Cancel`) on close/new/open
-//! - `Search with Google...` (`Ctrl+E`) in `Edit` menu and editor right-click menu
+//! - `Search the web...` (`Ctrl+E`) in `Edit` menu and editor right-click menu
 //! - Complete `Help` menu (`View Help`, `Keyboard Shortcuts`, `About Notepad`)
 //! - Native HiDPI themed Xcursor loading via `libXcursor.so.1` + XRender (zero tiny legacy cursors)
 //! - Zero-ghost-blink startup via ICCCM `WM_NORMAL_HINTS` + exact `_NET_FRAME_EXTENTS` geometry persistence.
@@ -25,7 +25,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,7 @@ use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, show_menubar_menu_with_expose, MenuOutcome,
 };
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE,
@@ -98,6 +99,56 @@ pub(crate) fn stop_requested() -> bool {
     STOP.load(Ordering::SeqCst)
 }
 
+/// Block until `xfd` / `tfd` (if `>= 0`) is readable, a stop / reload signal arrives, or
+/// `deadline` passes (`None` = no timeout). The stop signals are blocked between the flag check
+/// and `ppoll`, which unblocks them atomically, so a signal that lands right before the sleep
+/// still wakes it (a plain `poll` with no timeout could miss it and never wake up).
+pub(crate) fn sleep_until_ready(xfd: i32, tfd: i32, deadline: Option<Duration>, wake_on_reload: bool) {
+    sleep_until_ready_with(xfd, tfd, -1, deadline, wake_on_reload);
+}
+
+/// [`sleep_until_ready`] that also wakes on `wfd` (the theme/fonts inotify fd; `-1` = none).
+/// Negative fds are ignored by `ppoll`.
+pub(crate) fn sleep_until_ready_with(
+    xfd: i32,
+    tfd: i32,
+    wfd: i32,
+    deadline: Option<Duration>,
+    wake_on_reload: bool,
+) {
+    let mut pfds = [
+        libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: tfd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: wfd, events: libc::POLLIN, revents: 0 },
+    ];
+    let nfds = pfds.len() as libc::nfds_t;
+    // Round up so a sub-millisecond remainder does not spin with a zero timeout.
+    let ts = deadline.map(|d| {
+        let d = d + Duration::from_micros(500);
+        libc::timespec {
+            tv_sec: d.as_secs().min(i32::MAX as u64) as libc::time_t,
+            tv_nsec: libc::c_long::from(d.subsec_nanos() as i32),
+        }
+    });
+    unsafe {
+        let mut block: libc::sigset_t = std::mem::zeroed();
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut block);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGUSR1] {
+            libc::sigaddset(&mut block, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut old);
+        // Modal dialogs leave a pending reload to the main loop (`wake_on_reload == false`),
+        // otherwise its flag would keep them from sleeping at all.
+        let reload = wake_on_reload && RELOAD_SETTINGS.load(Ordering::SeqCst);
+        if !STOP.load(Ordering::SeqCst) && !reload {
+            let tsp = ts.as_ref().map_or(std::ptr::null(), |t| t as *const libc::timespec);
+            libc::ppoll(pfds.as_mut_ptr(), nfds, tsp, &old);
+        }
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+    }
+}
+
 /// Sets the flag when dropped, so the watcher below also ends if the menu code panics.
 struct MenuDone<'a>(&'a AtomicBool, std::thread::Thread);
 
@@ -156,6 +207,19 @@ fn outside_click(win: Window) -> ButtonPressEvent {
 
 extern "C" fn on_usr1(_: libc::c_int) {
     RELOAD_SETTINGS.store(true, Ordering::SeqCst);
+}
+
+/// Lower-case Latin-1 character for a Ctrl / mnemonic shortcut keysym, or
+/// `'\0'` for every other keysym. A plain `ks as u8 as char` truncates
+/// function keysyms (`Home` 0xff50 -> 'P', `Left` 0xff51 -> 'Q', `Right`
+/// 0xff53 -> 'S', `Page_Down` 0xff56 -> 'V'), so Ctrl+Home printed, Ctrl+Left
+/// quit, Ctrl+Right saved and Ctrl+Page Down pasted.
+pub(crate) fn shortcut_char(ks: u32) -> char {
+    if ks < 0x100 {
+        (ks as u8 as char).to_ascii_lowercase()
+    } else {
+        '\0'
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,7 +330,76 @@ enum ExternalFileChoice {
     Unavailable,
 }
 
-fn try_external_file_dialog(save: bool, start_dir: &str, default_name: &str) -> ExternalFileChoice {
+/// Keep the parent window alive while a blocking external helper (the file
+/// chooser) runs: repaint it from its last frame on Expose and answer
+/// clipboard requests (pasting text copied in Notepad into the chooser's name
+/// field). Input events are dropped, so the window stays modal.
+fn pump_parent_expose(
+    conn: &RustConnection,
+    win: Window,
+    gc: u32,
+    depth: u8,
+    surf: &ShmSurface,
+    atoms: &X11Atoms,
+    own_clip: &str,
+) {
+    let mut exposed = false;
+    while let Ok(Some(ev)) = conn.poll_for_event() {
+        match ev {
+            Event::Expose(e) if e.window == win && e.count == 0 => exposed = true,
+            Event::SelectionRequest(req) => {
+                handle_selection_request(conn, atoms, &req, own_clip);
+            }
+            _ => {}
+        }
+    }
+    if exposed {
+        let _ = surf.present(conn, win, gc, depth);
+        let _ = conn.flush();
+    }
+}
+
+/// Run `cmd` to completion and return its stdout, calling `pump` every few
+/// milliseconds meanwhile so the caller's window keeps repainting (a plain
+/// `Command::output()` stalled the whole event loop: no repaint, no clipboard
+/// or test-socket replies until the dialog closed).
+/// `None` = the program could not be started.
+fn run_pumping(mut cmd: Command, pump: &mut dyn FnMut()) -> Option<(bool, String)> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = stdout.read_to_string(&mut out);
+        out
+    });
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                pump();
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    Some((ok, reader.join().unwrap_or_default()))
+}
+
+fn try_external_file_dialog(
+    save: bool,
+    start_dir: &str,
+    default_name: &str,
+    pump: &mut dyn FnMut(),
+) -> ExternalFileChoice {
     if env::var("NFUA_NOTEPAD_NO_PORTAL").as_deref() == Ok("1") {
         return ExternalFileChoice::Unavailable;
     }
@@ -285,13 +418,13 @@ fn try_external_file_dialog(save: bool, start_dir: &str, default_name: &str) -> 
         }
         cmd.arg(format!("--filename={}", p.display()));
     }
-    let Ok(out) = cmd.output() else {
+    let Some((ok, out)) = run_pumping(cmd, pump) else {
         return ExternalFileChoice::Unavailable;
     };
-    if !out.status.success() {
+    if !ok {
         return ExternalFileChoice::Cancelled;
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let s = out.trim().to_string();
     if s.is_empty() {
         ExternalFileChoice::Cancelled
     } else {
@@ -299,14 +432,19 @@ fn try_external_file_dialog(save: bool, start_dir: &str, default_name: &str) -> 
     }
 }
 
-fn begin_open_flow(doc: &mut Document, st: &mut NotepadSettings, ui: &mut UiState) {
+fn begin_open_flow(
+    doc: &mut Document,
+    st: &mut NotepadSettings,
+    ui: &mut UiState,
+    pump: &mut dyn FnMut(),
+) {
     let start_dir = doc
         .path
         .as_ref()
         .and_then(|p| p.parent())
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| st.last_dir.clone());
-    match try_external_file_dialog(false, &start_dir, "") {
+    match try_external_file_dialog(false, &start_dir, "", pump) {
         ExternalFileChoice::Picked(chosen) => match Document::load_file(&chosen, st.new_eol) {
             Ok(d) => {
                 if let Some(par) = chosen.parent() {
@@ -338,6 +476,7 @@ fn finish_destructive(
     st: &mut NotepadSettings,
     ui: &mut UiState,
     running: &mut bool,
+    pump: &mut dyn FnMut(),
 ) {
     match action {
         PendingDestructive::None => {}
@@ -352,9 +491,29 @@ fn finish_destructive(
             ui.focus = InputFocus::Editor;
         }
         PendingDestructive::Open => {
-            begin_open_flow(doc, st, ui);
+            begin_open_flow(doc, st, ui, pump);
         }
     }
+}
+
+/// Accent RGB of a shell theme snapshot (default blue when unparsable).
+fn theme_accent_rgb(th: &theme::ThemeSnapshot) -> (u8, u8, u8) {
+    theme::hex_to_rgb(&th.accent).unwrap_or((0, 120, 215))
+}
+
+/// Re-resolve dark mode + accent after `theme.json` changed; true when a repaint is needed.
+pub(crate) fn apply_live_theme(
+    st: &NotepadSettings,
+    th: &theme::ThemeSnapshot,
+    dark: &mut bool,
+    accent: &std::cell::Cell<(u8, u8, u8)>,
+) -> bool {
+    let new_dark = st.dark_for(th);
+    let new_accent = theme_accent_rgb(th);
+    let changed = new_dark != *dark || new_accent != accent.get();
+    *dark = new_dark;
+    accent.set(new_accent);
+    changed
 }
 
 fn run_notepad(opts: LaunchOpts) -> i32 {
@@ -406,6 +565,10 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
     let wa = workarea(&conn, root, full_screen);
     let scale = detect_scale_strict(Some(&conn), screen_num);
     let pkeys = PhysicalKeys::from_connection(&conn);
+    // XKB-aware client: the server then reports the active layout group (US / UA) in key
+    // states, which `decode_keypress_char` needs. Without it every key typed Latin letters.
+    // The XKB keymap events this selects are ignored (keysyms are read per key press).
+    let _ = nfua_common_rs::xkb::enable_xkb_text_input(&conn);
     let atoms = match X11Atoms::intern(&conn) {
         Ok(a) => a,
         Err(e) => {
@@ -416,7 +579,8 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
     let mut cursors = CursorSet::new(&conn, screen_num, scale);
 
     let th = theme::current_theme();
-    let accent = theme::hex_to_rgb(&th.accent).unwrap_or((0, 120, 215));
+    // Accent follows live theme.json changes (inotify below), shared with the action closures.
+    let accent_cell = std::cell::Cell::new(theme_accent_rgb(&th));
     let mut text = TextEngine::new(None).expect("TextEngine init");
     let text_mode = match theme::font_smoothing() {
         FontSmoothing::Off => TextMode::HardPixel,
@@ -425,6 +589,11 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
     text.set_mode(text_mode);
     let mut ed_font = EditorFont::new(st.font_family.as_deref(), &st.font_style, text_mode)
         .expect("EditorFont init");
+    // Live Dark/Light, accent and font smoothing: inotify on theme.json / fonts.json. The fd is
+    // non-blocking and only drained after the loop woke for some other reason or for it.
+    let theme_path = theme::theme_file();
+    let fonts_path = theme::fonts_file();
+    let mut theme_watcher = FileWatcher::new(&[theme_path.clone(), fonts_path.clone()]).ok();
     let mut icons = IconLoader::new();
 
     // Spawn additional windows when multiple file paths are passed on the CLI
@@ -584,7 +753,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
         &ui,
         scale,
         dark,
-        accent,
+        accent_cell.get(),
     );
 
     // Optional dialog proof capture (`--shot PNG --shot-dialog unsaved|font|about|help|shortcuts`)
@@ -600,7 +769,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
             text: &mut text,
             scale,
             dark,
-            accent,
+            accent: accent_cell.get(),
             own_clip: "",
             test_listener: None,
         };
@@ -697,10 +866,18 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
     let mut last_click_xy = (0i32, 0i32);
     let mut click_streak = 0u8;
     let mut last_blink = Instant::now();
-    let mut has_focus = true;
+    // Real focus state: a window that never gets focus (focus-stealing prevention, no WM)
+    // must not blink its caret, and so wake up, forever. FocusIn turns blinking on.
+    let mut has_focus = conn
+        .get_input_focus()
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .is_some_and(|r| r.focus == win);
     let mut pending_destructive = PendingDestructive::None;
     let mut last_normal_geom: (i32, i32, u32, u32) = (init_x, init_y, win_w, win_h);
     let mut geom_dirty_since: Option<Instant> = None;
+    // An event x11rb had already queued when the loop was about to sleep (see step 6).
+    let mut carry_ev: Option<Event> = None;
 
     let sync_title = |conn: &RustConnection, doc: &Document, last_title: &mut String| {
         let t = doc.window_title();
@@ -746,8 +923,9 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                pending_destructive: &mut PendingDestructive,
                                text: &mut TextEngine,
                                surf: &ShmSurface| {
+        let mut pump = || pump_parent_expose(&conn, win, gc, depth, surf, &atoms, own_clip);
         if !doc.is_modified() {
-            finish_destructive(action, doc, st, ui, running);
+            finish_destructive(action, doc, st, ui, running, &mut pump);
             return;
         }
         if action == PendingDestructive::Exit && st.restore_unsaved && st.keep_on_close {
@@ -771,7 +949,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
             text,
             scale,
             dark,
-            accent,
+            accent: accent_cell.get(),
             own_clip,
             test_listener: test_listener.as_ref(),
         };
@@ -782,14 +960,14 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
             }
             UnsavedChoice::DontSave => {
                 *pending_destructive = PendingDestructive::None;
-                finish_destructive(action, doc, st, ui, running);
+                finish_destructive(action, doc, st, ui, running, &mut pump);
             }
             UnsavedChoice::Save => {
                 if let Some(p) = doc.path.clone() {
                     match doc.save_to(&p) {
                         Ok(()) => {
                             *pending_destructive = PendingDestructive::None;
-                            finish_destructive(action, doc, st, ui, running);
+                            finish_destructive(action, doc, st, ui, running, &mut pump);
                         }
                         Err(e) => {
                             *pending_destructive = PendingDestructive::None;
@@ -798,14 +976,14 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     }
                 } else {
                     let start_dir = st.last_dir.clone();
-                    match try_external_file_dialog(true, &start_dir, "Untitled.txt") {
+                    match try_external_file_dialog(true, &start_dir, "Untitled.txt", &mut pump) {
                         ExternalFileChoice::Picked(chosen) => match doc.save_to(&chosen) {
                             Ok(()) => {
                                 if let Some(par) = chosen.parent() {
                                     st.last_dir = par.to_string_lossy().into_owned();
                                 }
                                 *pending_destructive = PendingDestructive::None;
-                                finish_destructive(action, doc, st, ui, running);
+                                finish_destructive(action, doc, st, ui, running, &mut pump);
                             }
                             Err(e) => {
                                 *pending_destructive = PendingDestructive::None;
@@ -889,7 +1067,9 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     }
                 } else {
                     let start_dir = st.last_dir.clone();
-                    match try_external_file_dialog(true, &start_dir, "Untitled.txt") {
+                    match try_external_file_dialog(true, &start_dir, "Untitled.txt", &mut || {
+                        pump_parent_expose(&conn, win, gc, depth, surf, &atoms, own_clip)
+                    }) {
                         ExternalFileChoice::Picked(chosen) => match doc.save_to(&chosen) {
                             Ok(()) => {
                                 if let Some(par) = chosen.parent() {
@@ -920,7 +1100,9 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|| st.last_dir.clone());
                 let def_name = doc.title_name();
-                match try_external_file_dialog(true, &start_dir, &def_name) {
+                match try_external_file_dialog(true, &start_dir, &def_name, &mut || {
+                    pump_parent_expose(&conn, win, gc, depth, surf, &atoms, own_clip)
+                }) {
                     ExternalFileChoice::Picked(chosen) => match doc.save_to(&chosen) {
                         Ok(()) => {
                             if let Some(par) = chosen.parent() {
@@ -954,7 +1136,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     text,
                     scale,
                     dark: *dark,
-                    accent,
+                    accent: accent_cell.get(),
                     own_clip,
                     test_listener: test_listener.as_ref(),
                 };
@@ -980,7 +1162,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     text,
                     scale,
                     dark: *dark,
-                    accent,
+                    accent: accent_cell.get(),
                     own_clip,
                     test_listener: test_listener.as_ref(),
                 };
@@ -1082,6 +1264,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
             "edit_goto" => {
                 ui.bar_mode = BarMode::GoTo;
                 ui.goto_input = (doc.cur.line + 1).to_string();
+                ui.goto_prefilled = true;
                 ui.focus = InputFocus::BarPrimary;
             }
             "edit_select_all" => {
@@ -1116,7 +1299,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     text,
                     scale,
                     dark: *dark,
-                    accent,
+                    accent: accent_cell.get(),
                     own_clip,
                     test_listener: test_listener.as_ref(),
                 };
@@ -1230,7 +1413,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     text,
                     scale,
                     dark: *dark,
-                    accent,
+                    accent: accent_cell.get(),
                     own_clip,
                     test_listener: test_listener.as_ref(),
                 };
@@ -1248,7 +1431,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     text,
                     scale,
                     dark: *dark,
-                    accent,
+                    accent: accent_cell.get(),
                     own_clip,
                     test_listener: test_listener.as_ref(),
                 };
@@ -1266,7 +1449,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     text,
                     scale,
                     dark: *dark,
-                    accent,
+                    accent: accent_cell.get(),
                     own_clip,
                     test_listener: test_listener.as_ref(),
                 };
@@ -1278,6 +1461,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
 
     let xfd = conn.stream().as_raw_fd();
     let tfd = test_listener.as_ref().map(|l| l.as_raw_fd()).unwrap_or(-1);
+    let wfd = theme_watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
     let mut running = true;
     let mut saver = session::SessionSaver::new(
         !opts.standalone && opts.shot.is_none() && opts.test_sock.is_none(),
@@ -1299,8 +1483,25 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
             need_repaint = true;
         }
 
+        // Live theme.json / fonts.json changes (Settings > Colors / Fonts)
+        if let Some(w) = theme_watcher.as_mut() {
+            let changed = w.drain_changes();
+            if changed.iter().any(|p| p == &theme_path)
+                && apply_live_theme(&st, &theme::current_theme(), &mut dark, &accent_cell)
+            {
+                need_repaint = true;
+            }
+            if changed.iter().any(|p| p == &fonts_path) {
+                text.reload_smoothing();
+                text.flush_cache();
+                ed_font.set_mode(text.mode());
+                ed_font.set_font(st.font_family.as_deref(), &st.font_style);
+                need_repaint = true;
+            }
+        }
+
         // 1. Drain ALL pending X11 events before repainting (prevents MotionNotify flood & flicker!)
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = carry_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
             match ev {
                 Event::Expose(e) if e.count == 0 => {
                     need_repaint = true;
@@ -1370,7 +1571,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                         text: &mut text,
                                         scale,
                                         dark,
-                                        accent,
+                                        accent: accent_cell.get(),
                                         own_clip: &own_clip,
                                         test_listener: test_listener.as_ref(),
                                     };
@@ -1652,7 +1853,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                     &ui,
                                     scale,
                                     dark,
-                                    accent,
+                                    accent_cell.get(),
                                 );
                                 let _ = surf.present(&conn, win, gc, depth);
                                 let _ = conn.flush();
@@ -1897,6 +2098,12 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                                     &mut st,
                                                     &mut ui,
                                                     &mut running,
+                                                    &mut || {
+                                                        pump_parent_expose(
+                                                            &conn, win, gc, depth, &surf, &atoms,
+                                                            &own_clip,
+                                                        )
+                                                    },
                                                 );
                                                 sync_title(&conn, &doc, &mut last_title);
                                             }
@@ -2061,7 +2268,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             need_repaint = true;
                         }
                     } else if bp.detail == 3 && layout.editor_rect.contains(px, py) {
-                        // Right-click in editor -> classic Notepad context menu (with Search with Google!)
+                        // Right-click in editor -> classic Notepad context menu (with Search the web...)
                         let pos = hit_test_editor(
                             &mut ed_font, &doc, &st, &ui, &layout, scale, px, py,
                         );
@@ -2077,7 +2284,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                 &ui,
                                 scale,
                                 dark,
-                                accent,
+                                accent_cell.get(),
                             );
                             let _ = surf.present(&conn, win, gc, depth);
                             let _ = conn.flush();
@@ -2156,7 +2363,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
 
                     // Global window shortcuts (layout-independent physical keycode!)
                     if ctrl && !alt {
-                        let ch_low = (ks as u8 as char).to_ascii_lowercase();
+                        let ch_low = shortcut_char(ks);
                         let act_opt: Option<&str> = match (ch_low, shift, ks) {
                             ('q', _, _) => Some("file_exit"),
                             ('n', false, _) => Some("file_new"),
@@ -2255,6 +2462,11 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
 
                     // Inline Bar Input Handling
                     if ui.focus != InputFocus::Editor {
+                        let bar_mode = ui.bar_mode;
+                        // The prefilled Go To number acts as a selection: the
+                        // first edit replaces it.
+                        let replace_prefill = bar_mode == BarMode::GoTo && ui.goto_prefilled;
+                        let mut edited = false;
                         let active_buf: &mut String = match (ui.bar_mode, ui.focus) {
                             (BarMode::Find | BarMode::Replace, InputFocus::BarPrimary) => {
                                 &mut ui.find_query
@@ -2329,52 +2541,80 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                 }
                                 BarMode::SavePath => {
                                     let p = PathBuf::from(ui.path_input.trim());
-                                    if doc.save_to(&p).is_ok() {
-                                        ui.bar_mode = BarMode::None;
-                                        ui.focus = InputFocus::Editor;
-                                        ui.status_notice = Some("Saved".to_string());
-                                        sync_title(&conn, &doc, &mut last_title);
-                                        let pend = pending_destructive;
-                                        pending_destructive = PendingDestructive::None;
-                                        finish_destructive(
-                                            pend,
-                                            &mut doc,
-                                            &mut st,
-                                            &mut ui,
-                                            &mut running,
-                                        );
-                                        sync_title(&conn, &doc, &mut last_title);
+                                    match doc.save_to(&p) {
+                                        Ok(()) => {
+                                            ui.bar_mode = BarMode::None;
+                                            ui.focus = InputFocus::Editor;
+                                            ui.status_notice = Some("Saved".to_string());
+                                            sync_title(&conn, &doc, &mut last_title);
+                                            let pend = pending_destructive;
+                                            pending_destructive = PendingDestructive::None;
+                                            finish_destructive(
+                                                pend,
+                                                &mut doc,
+                                                &mut st,
+                                                &mut ui,
+                                                &mut running,
+                                                &mut || {
+                                                    pump_parent_expose(
+                                                        &conn, win, gc, depth, &surf, &atoms,
+                                                        &own_clip,
+                                                    )
+                                                },
+                                            );
+                                            sync_title(&conn, &doc, &mut last_title);
+                                        }
+                                        Err(e) => ui.status_notice = Some(e),
                                     }
                                 }
                                 BarMode::None => {}
                             }
                             need_repaint = true;
                         } else if ks == XK_BACKSPACE {
-                            active_buf.pop();
+                            if replace_prefill {
+                                active_buf.clear();
+                            } else {
+                                active_buf.pop();
+                            }
+                            edited = true;
                             need_repaint = true;
-                        } else if ctrl && (ks as u8 as char).eq_ignore_ascii_case(&'v') {
+                        } else if ctrl && shortcut_char(ks) == 'v' {
                             if let Some(clip) = read_clipboard(&conn, win, &atoms, &own_clip) {
                                 let first_line = clip.lines().next().unwrap_or("");
-                                active_buf.push_str(first_line);
+                                let add = ui::bar_input_filter(bar_mode, first_line);
+                                if replace_prefill && !add.is_empty() {
+                                    active_buf.clear();
+                                }
+                                edited = !add.is_empty();
+                                active_buf.push_str(&add);
                                 need_repaint = true;
                             }
-                        } else if ctrl && (ks as u8 as char).eq_ignore_ascii_case(&'u') {
+                        } else if ctrl && shortcut_char(ks) == 'u' {
                             active_buf.clear();
+                            edited = true;
                             need_repaint = true;
                         } else if !ctrl && !alt {
                             if let Some(ch) = decode_keypress_char(&conn, kp.detail, kp.state) {
-                                if !ch.is_control() {
-                                    active_buf.push(ch);
+                                let add = ui::bar_input_filter(bar_mode, &ch.to_string());
+                                if !ch.is_control() && !add.is_empty() {
+                                    if replace_prefill {
+                                        active_buf.clear();
+                                    }
+                                    active_buf.push_str(&add);
+                                    edited = true;
                                     need_repaint = true;
                                 }
                             }
+                        }
+                        if edited {
+                            ui.goto_prefilled = false;
                         }
                         continue;
                     }
 
                     // Editor Keyboard Handling
                     if ctrl && !alt {
-                        let ch_low = (ks as u8 as char).to_ascii_lowercase();
+                        let ch_low = shortcut_char(ks);
                         match (ch_low, shift, ks) {
                             ('a', false, _) => {
                                 doc.select_all();
@@ -2581,6 +2821,8 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                             break;
                                         }
                                     }
+                                    best_c = best_c
+                                        .min(ui::row_caret_end(&layout.visual_rows, next_r));
                                     doc.set_cursor(Pos::new(vr.line, best_c), shift);
                                     doc.want_x = Some(want_x);
                                 }
@@ -2610,7 +2852,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             } else {
                                 let ridx = visual_row_of(&layout.visual_rows, doc.cur);
                                 let vr = layout.visual_rows[ridx];
-                                Pos::new(vr.line, vr.col_end)
+                                Pos::new(vr.line, ui::row_caret_end(&layout.visual_rows, ridx))
                             };
                             doc.set_cursor(target, shift);
                             doc.break_typing();
@@ -2626,7 +2868,10 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                 (ridx + step).min(layout.visual_rows.len().saturating_sub(1))
                             };
                             let vr = layout.visual_rows[next_r];
-                            let col = doc.cur.col.clamp(vr.col_start, vr.col_end);
+                            let col = doc.cur.col.clamp(
+                                vr.col_start,
+                                ui::row_caret_end(&layout.visual_rows, next_r).max(vr.col_start),
+                            );
                             doc.set_cursor(Pos::new(vr.line, col), shift);
                             doc.break_typing();
                             ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
@@ -2727,7 +2972,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     &atoms,
                     &cursors,
                     scale,
-                    accent,
+                    accent_cell.get(),
                     &mut surf,
                     &mut text,
                     &mut ed_font,
@@ -2784,7 +3029,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                 &ui,
                 scale,
                 dark,
-                accent,
+                accent_cell.get(),
             );
             let _ = surf.present(&conn, win, gc, depth);
             let _ = conn.flush();
@@ -2794,24 +3039,22 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
             continue;
         }
 
-        // 6. Block cleanly in poll() until X11 / test socket activity or next blink tick
-        let mut pfds = [
-            libc::pollfd {
-                fd: xfd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: tfd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let nfds = if tfd >= 0 { 2 } else { 1 };
-        let timeout_ms = if has_focus { 120 } else { 500 };
-        unsafe {
-            libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms);
+        // 6. Sleep until X11 / test socket activity, a signal, or the next real deadline
+        //    (caret blink while focused, geometry debounce, session snapshot). With nothing
+        //    pending the loop sleeps without a timeout: 0 wakeups while idle and unfocused.
+        if let Ok(Some(ev)) = conn.poll_for_event() {
+            // x11rb read this event into its own queue during a reply wait after the drain:
+            // the socket is quiet now, so poll() would not report it.
+            carry_ev = Some(ev);
+            continue;
         }
+        let blink_due = (has_focus && drag == DragMode::None)
+            .then(|| Duration::from_millis(530).saturating_sub(last_blink.elapsed()));
+        let geom_due =
+            geom_dirty_since.map(|t| Duration::from_millis(500).saturating_sub(t.elapsed()));
+        let snap_due = saver.pending_in(&doc, st.restore_unsaved);
+        let deadline = [blink_due, geom_due, snap_due].into_iter().flatten().min();
+        sleep_until_ready_with(xfd, tfd, wfd, deadline, true);
     }
 
     // Session persistence on exit:
@@ -3022,6 +3265,45 @@ mod tests {
     use crate::doc::{Document, Eol, Pos, TypingKind};
 
     #[test]
+    fn shortcut_char_ignores_function_keysyms() {
+        // Truncated to u8 these read as P / Q / S / V / W: Ctrl+Home printed,
+        // Ctrl+Left quit, Ctrl+Right saved, Ctrl+Page Down pasted.
+        for ks in [
+            XK_HOME, XK_LEFT, XK_UP, XK_RIGHT, XK_DOWN, XK_PAGE_UP, XK_PAGE_DOWN, XK_END,
+            XK_DELETE, XK_INSERT, XK_BACKSPACE, XK_RETURN, XK_TAB, XK_KP_ADD, XK_KP_SUBTRACT,
+            0xffc2, // F5
+            0x06c6, // Cyrillic_ef: no Latin shortcut either
+        ] {
+            assert_eq!(shortcut_char(ks), '\0', "keysym {ks:#x}");
+        }
+        assert_eq!(shortcut_char('s' as u32), 's');
+        assert_eq!(shortcut_char('S' as u32), 's');
+        assert_eq!(shortcut_char('=' as u32), '=');
+        assert_eq!(shortcut_char('0' as u32), '0');
+    }
+
+    #[test]
+    fn external_dialog_runner_keeps_pumping_and_returns_stdout() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 0.2; echo /tmp/picked.txt");
+        let mut pumps = 0u32;
+        let (ok, out) = run_pumping(cmd, &mut || pumps += 1).expect("sh starts");
+        assert!(ok);
+        assert_eq!(out.trim(), "/tmp/picked.txt");
+        // The parent window was serviced while the dialog was open.
+        assert!(pumps >= 3, "pumped only {pumps} times");
+
+        let mut cancel = Command::new("sh");
+        cancel.arg("-c").arg("exit 1");
+        let (ok, out) = run_pumping(cancel, &mut || {}).expect("sh starts");
+        assert!(!ok);
+        assert!(out.is_empty());
+
+        let missing = Command::new("/nonexistent/nfua-file-chooser");
+        assert!(run_pumping(missing, &mut || {}).is_none());
+    }
+
+    #[test]
     fn test_document_utf8_cyrillic_selection_replace_and_undo() {
         let mut doc = Document::from_str("Line one\nПривіт Київ — є і ї ґ!\nLine three", None);
         doc.select(Pos::new(1, 7), Pos::new(1, 11));
@@ -3080,19 +3362,89 @@ mod tests {
     }
 
     #[test]
+    fn live_theme_reload_updates_dark_and_accent() {
+        use nfua_common_rs::theme::{ThemeMode, ThemeSnapshot};
+        let snap = |mode: ThemeMode, accent: &str| ThemeSnapshot {
+            apps_mode: mode,
+            shell_mode: mode,
+            accent: accent.into(),
+            font_smoothing: FontSmoothing::Off,
+        };
+        let mut st = NotepadSettings::default();
+        st.theme = "follow".into();
+        let mut dark = true;
+        let accent = std::cell::Cell::new((0, 120, 215));
+        // Dark -> Light + new accent: both follow and a repaint is requested.
+        assert!(apply_live_theme(&st, &snap(ThemeMode::Light, "#e81123"), &mut dark, &accent));
+        assert!(!dark);
+        assert_eq!(accent.get(), (0xe8, 0x11, 0x23));
+        // Same theme again: no repaint.
+        assert!(!apply_live_theme(&st, &snap(ThemeMode::Light, "#e81123"), &mut dark, &accent));
+        // A pinned Notepad theme ignores the shell mode but still follows the accent.
+        st.theme = "dark".into();
+        dark = true;
+        assert!(apply_live_theme(&st, &snap(ThemeMode::Light, "#107c10"), &mut dark, &accent));
+        assert!(dark);
+        assert_eq!(accent.get(), (0x10, 0x7c, 0x10));
+    }
+
+    #[test]
+    fn sleep_until_ready_wakes_on_fd_and_deadline_only() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // Deadline: returns after ~it, not at once and not much later.
+        let t = Instant::now();
+        sleep_until_ready(fds[0], -1, Some(Duration::from_millis(60)), true);
+        let el = t.elapsed();
+        assert!(el >= Duration::from_millis(55) && el < Duration::from_secs(2), "{el:?}");
+        // Zero deadline never spins forever and never blocks.
+        let t = Instant::now();
+        sleep_until_ready(fds[0], -1, Some(Duration::ZERO), true);
+        assert!(t.elapsed() < Duration::from_millis(500));
+        // Readable fd with no deadline: wakes at once.
+        assert_eq!(unsafe { libc::write(fds[1], b"x".as_ptr().cast(), 1) }, 1);
+        let t = Instant::now();
+        sleep_until_ready(-1, fds[0], None, false);
+        assert!(t.elapsed() < Duration::from_millis(500));
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    #[test]
     fn test_keysym_cyrillic_and_latin_decoding() {
-        assert_eq!(x11_util::keysym_to_char(0x0041), Some('A'));
-        assert_eq!(x11_util::keysym_to_char(0x06a4), Some('є'));
-        assert_eq!(x11_util::keysym_to_char(0x06a6), Some('і'));
-        assert_eq!(x11_util::keysym_to_char(0x06a7), Some('ї'));
-        assert_eq!(x11_util::keysym_to_char(0x06ad), Some('ґ'));
-        assert_eq!(x11_util::keysym_to_char(0x06e1), Some('А'));
+        use x11_util::decode_keysyms_char as dec;
+        const G2: u16 = 1 << 13;
+        // One keycode, us,ua columns: a A ф Ф (+ AltGr level 3/4 for group 1: ä Ä).
+        let key = || vec![0x0061, 0x0041, 0x06c6, 0x06e6, 0x00e4, 0x00c4, 0, 0];
+        assert_eq!(dec(38, 8, key(), 0), Some('a'));
+        assert_eq!(dec(38, 8, key(), 1), Some('A')); // Shift
+        assert_eq!(dec(38, 8, key(), 2), Some('A')); // Caps Lock
+        assert_eq!(dec(38, 8, key(), 3), Some('a')); // Shift + Caps Lock
+        assert_eq!(dec(38, 8, key(), G2), Some('ф'));
+        assert_eq!(dec(38, 8, key(), G2 | 1), Some('Ф'));
+        assert_eq!(dec(38, 8, key(), 1 << 7), Some('ä')); // AltGr (Mod5)
+        // Ukrainian letters on their legacy keysyms.
+        for (ks, ch) in [(0x06a4, 'є'), (0x06a6, 'і'), (0x06a7, 'ї'), (0x06ad, 'ґ'), (0x06e1, 'А')] {
+            assert_eq!(dec(10, 2, vec![ks, 0], 0), Some(ch));
+        }
+        // Legacy keysyms of letters outside the Ukrainian alphabet are not text.
+        for ks in [0x06a3u32, 0x06d9, 0x06dc, 0x06df, 0x06f9] {
+            assert_eq!(dec(10, 2, vec![ks, 0], 0), None, "keysym {ks:#x}");
+        }
+        // Function keys / control code points / malformed or empty mappings never print.
+        assert_eq!(dec(10, 2, vec![0xff50, 0], 0), None); // Home
+        assert_eq!(dec(10, 2, vec![0x0100_000a, 0], 0), None); // Unicode LF
+        assert_eq!(dec(10, 0, vec![], 0), None);
+        assert_eq!(dec(10, 4, vec![0x61], G2 | 1), Some('A')); // truncated reply
     }
 
     #[test]
     fn test_cyrillic_and_legacy_encodings_roundtrip_and_autodetect() {
         let uk = "Привіт, Україно! Київ є вільним містом з гарною історією та культурою.";
-        let ru = "Привет, мир! Это проверка автоматического определения кириллических кодировок.";
+        // Ukrainian text without і / ї / є / ґ: encodable in CP866 and KOI8-R too.
+        let common = "Добрий ранок! Ми разом робимо чудову справу для нашого народу.";
         let west = "Bonjour café résumé naïve über München — 2026";
         let ce = "Příliš žluťoučký kůň úpěl ďábelské ódy";
 
@@ -3109,7 +3461,7 @@ mod tests {
             (Encoding::Utf32Be, uk),
             (Encoding::Cp1251, uk),
             (Encoding::Koi8U, uk),
-            (Encoding::Cp866, ru),
+            (Encoding::Cp866, common),
             (Encoding::Cp1125, uk),
         ] {
             let encoded = crate::doc::encode_bytes(sample, enc);
@@ -3124,7 +3476,7 @@ mod tests {
             assert!(!enc.menu_label().is_empty());
         }
         for (enc, sample) in [
-            (Encoding::Koi8R, ru),
+            (Encoding::Koi8R, common),
             (Encoding::Iso8859_5, uk),
             (Encoding::Cp1252, west),
             (Encoding::Cp1250, ce),
@@ -3148,15 +3500,22 @@ mod tests {
 
         let mut doc = Document::new_empty(Eol::Lf);
         assert!(!saver.save_now(&doc, true), "nothing typed, nothing to save");
+        assert_eq!(saver.pending_in(&doc, true), None, "idle: no wakeup needed");
         doc.lines = vec!["H".into()];
         doc.mark_unsaved();
         assert!(saver.save_now(&doc, true));
+        assert_eq!(saver.pending_in(&doc, true), None, "snapshot is current");
         doc.lines = vec!["Hello recovery test sentence".into()];
+        // The main loop must wake for the debounced snapshot (it sleeps without a timeout).
+        let due = saver.pending_in(&doc, true).expect("snapshot pending");
+        assert!(due <= Duration::from_millis(1500));
+        assert_eq!(saver.pending_in(&doc, false), None, "turned off: nothing pending");
         // Within the 1.5 s debounce the normal tick still holds only the old text ...
         saver.tick(&doc, true);
         assert_eq!(saved().as_deref(), Some("H"));
         // ... the snapshot taken before a menu opens does not wait.
         assert!(saver.save_now(&doc, true));
+        assert_eq!(saver.pending_in(&doc, true), None);
         assert!(saver.has_entry);
         assert_eq!(saved().as_deref(), Some("Hello recovery test sentence"));
 

@@ -401,7 +401,6 @@ impl EnvCtx {
             "pkexec" => "/usr/bin/pkexec".to_string(),
             "gio" => "/usr/bin/gio".to_string(),
             "steam" => "/usr/games/steam".to_string(),
-            "check-patches" => format!("{}/.local/bin/check-patches", self.home),
             "git" => "/usr/bin/git".to_string(),
             "xdg-open" => "/usr/bin/xdg-open".to_string(),
             _ => return None,
@@ -1249,7 +1248,10 @@ fn parse_apt_items(text: &str) -> Vec<(String, Vec<String>)> {
                 }
                 i += 1;
             }
-            let inner = &text[pstart..i.saturating_sub(1)];
+            // A truncated line ("foo (" or "foo (1.0, 2.0") has no closing ')': take the rest
+            // (slicing to `i - 1` there would start past the end and panic).
+            let end = if depth == 0 { i - 1 } else { i };
+            let inner = &text[pstart..end];
             if !name.is_empty() {
                 let fields: Vec<String> = inner.split(',').map(|s| s.trim().to_string()).collect();
                 out.push((name.to_string(), fields));
@@ -3213,4 +3215,61 @@ pub fn fmt_date(ts: i64) -> String {
 
 pub fn fmt_num(n: usize) -> String {
     crate::region::fmt_num(n)
+}
+
+#[cfg(test)]
+mod chaos_tests {
+    use super::*;
+
+    #[test]
+    fn apt_items_survive_truncated_and_odd_lines() {
+        // Used to panic: '(' as the very last byte sliced text[len..len-1].
+        assert_eq!(parse_apt_items("foo ("), vec![("foo".to_string(), vec![String::new()])]);
+        let r = parse_apt_items("foo (1.0, 2.0");
+        assert_eq!(r, vec![("foo".to_string(), vec!["1.0".to_string(), "2.0".to_string()])]);
+        for odd in ["", "(", ")", "((((", ",,, ,", "(a)(b", "ґанок:amd64 (1.0, 2.0)", "\u{0}"] {
+            let _ = parse_apt_items(odd);
+        }
+        let ok = parse_apt_items("a:amd64 (1.0, 2.0), b (3 (x), 4)");
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].1, vec!["1.0".to_string(), "2.0".to_string()]);
+    }
+
+    #[test]
+    fn apt_stamp_rejects_malformed_input() {
+        assert!(parse_apt_stamp("2026-12-04  10:11:12").is_some());
+        for bad in ["", "2026-12-04", "2026-13-04 10:11:12", "x-y-z a:b:c", "2026-12 10:11", "-- ::"] {
+            assert_eq!(parse_apt_stamp(bad), None, "{bad:?}");
+        }
+        // Huge numbers must not overflow.
+        let _ = parse_apt_stamp("2147483647-12-31 2147483647:2147483647:2147483647");
+    }
+
+    #[test]
+    fn dpkg_status_parser_survives_garbage() {
+        for junk in [
+            "",
+            "\n\n\n",
+            "Package:\n",
+            "Package: a\nStatus: install ok installed\nInstalled-Size: notanumber\n",
+            "Status: install ok installed\n\nVersion: 1\n",
+            " continuation without field\n:\n::::\n",
+            "Package: ґ\u{fffd}\nStatus: install ok installed\nVersion: \n",
+        ] {
+            let _ = parse_dpkg_status_text(junk);
+        }
+    }
+
+    #[test]
+    fn size_and_appimage_version_parsers_are_total() {
+        assert_eq!(parse_size_text("1,5 MB"), Some(1_500_000));
+        assert_eq!(parse_size_text("12\u{a0}kB"), Some(12_000));
+        for bad in ["", "MB", "12", "x MB", "1 parsecs"] {
+            assert_eq!(parse_size_text(bad), None, "{bad:?}");
+        }
+        assert_eq!(extract_appimage_version("Tool-v1.2.3-x86_64.AppImage"), "1.2.3");
+        for odd in ["", "-", "_v", "ґ-1.0", "a-ґ.1", "-v.", "x_9"] {
+            let _ = extract_appimage_version(odd);
+        }
+    }
 }

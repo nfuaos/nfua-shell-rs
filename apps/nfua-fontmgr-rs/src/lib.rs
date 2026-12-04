@@ -36,6 +36,7 @@ use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, WindowGeomStore};
 use nfua_common_rs::xcursor::CursorManager;
 use nfua_common_rs::xdnd::{XdndEvent, XdndTarget};
+use nfua_common_rs::xkb;
 
 use serde_json::{json, Map, Value};
 use std::env;
@@ -386,6 +387,17 @@ fn window_event_mask() -> EventMask {
         | EventMask::PROPERTY_CHANGE
 }
 
+/// poll(2) timeout for the idle loop: block until X11 / IPC / inotify wakes us (0 % idle CPU).
+/// Only while an IPC client is connected but silent do we wake every 250 ms so the shared
+/// line server can drop it after its idle timeout.
+fn idle_poll_timeout_ms(ipc_clients: usize) -> libc::c_int {
+    if ipc_clients > 0 {
+        250
+    } else {
+        -1
+    }
+}
+
 fn run_gui(
     parsed: ParsedArgs,
     mut server: Option<LineServer>,
@@ -405,7 +417,15 @@ fn run_gui(
     let mut text_eng = TextEngine::new(None).ok_or("failed to init FreeType TextEngine")?;
     let mut faces = FaceRenderer::new(text_eng.mode()).ok_or("failed to init FaceRenderer")?;
     let mut icons = IconLoader::new();
-    let phys_keys = PhysicalKeys::from_connection(&conn);
+    fontdb::migrate_hidden_globs();
+    // Become XKB-aware so core key events carry the active layout group (state bits 13-14);
+    // without it the server folds the group away and the Ukrainian layout typed Latin letters.
+    // The shared helper also selects XKB keymap-change events so a layout switch re-reads
+    // the cached keymap instead of costing a GetKeyboardMapping round trip per key press.
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
+    let mut phys_keys = PhysicalKeys::from_connection(&conn);
+    let mut text_keys = xkb::CoreKeymap::from_connection(&conn);
+    let mut level3 = xkb::level3_mask(&conn, &text_keys);
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut clip = ClipboardManager::new(&conn)?;
     let mut xdnd = XdndTarget::new(&conn)?;
@@ -528,6 +548,10 @@ fn run_gui(
     let mut last_click: Option<(Window, Instant, i32, i32)> = None;
     let mut should_quit = false;
     let x_fd = conn.stream().as_raw_fd();
+    let mut x_lost = false;
+    // An event x11rb already buffered (read while waiting for a reply during render) never wakes
+    // poll(2): it is fetched before blocking and handled first on the next pass.
+    let mut stashed_event: Option<Event> = None;
 
     while !should_quit && (folder.is_some() || !viewers.is_empty()) {
         // 1. Drain X11 events
@@ -536,7 +560,16 @@ fn run_gui(
         let mut pending_actions: Vec<FolderAction> = Vec::new();
         let mut any_installed = false;
 
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match stashed_event.take().map(|e| Ok(Some(e))).unwrap_or_else(|| conn.poll_for_event()) {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(_) => {
+                    // X server gone: stop instead of spinning on a hung-up socket in poll(2).
+                    x_lost = true;
+                    break;
+                }
+            };
             match ev {
                 Event::Expose(e) => {
                     if e.count == 0 {
@@ -568,6 +601,20 @@ fn run_gui(
                             viewers[vi].width = nw;
                             viewers[vi].height = nh;
                             viewer_dirty[vi] = true;
+                        }
+                    }
+                }
+                Event::DestroyNotify(e) => {
+                    // Window destroyed from outside (window manager crash, a killer tool):
+                    // close it like WM_DELETE_WINDOW so the process never lingers windowless.
+                    if let Some(ref mut f) = folder {
+                        if f.window_id() == e.window {
+                            f.closed = true;
+                        }
+                    }
+                    for v in viewers.iter_mut() {
+                        if v.window_id() == e.window {
+                            v.closed = true;
                         }
                     }
                 }
@@ -724,7 +771,16 @@ fn run_gui(
                     let shift = e.state.contains(KeyButMask::SHIFT);
                     let ctrl = e.state.contains(KeyButMask::CONTROL);
                     let alt = e.state.contains(KeyButMask::MOD1);
-                    let keysym = phys_keys.shifted_keysym(e.detail, shift);
+                    // Shortcuts (Ctrl / Alt) stay on the layout-independent physical key; typed
+                    // text follows the active layout (Ukrainian group) and a live mapping.
+                    let phys = phys_keys.shifted_keysym(e.detail, shift);
+                    let keysym = if ctrl || alt {
+                        phys
+                    } else {
+                        Some(text_keys.lookup_with_level3(e.detail, u16::from(e.state), level3))
+                            .filter(|&k| k != 0)
+                            .unwrap_or(phys)
+                    };
 
                     if let Some(ref mut f) = folder {
                         if f.window_id() == e.event {
@@ -752,6 +808,23 @@ fn run_gui(
                             viewer_dirty[vi] = true;
                         }
                     }
+                }
+                Event::MappingNotify(_) => {
+                    phys_keys = PhysicalKeys::from_connection(&conn);
+                    text_keys = xkb::CoreKeymap::from_connection(&conn);
+                    level3 = xkb::level3_mask(&conn, &text_keys);
+                }
+                Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
+                    phys_keys = PhysicalKeys::from_connection(&conn);
+                    text_keys = xkb::CoreKeymap::from_connection(&conn);
+                    level3 = xkb::level3_mask(&conn, &text_keys);
+                }
+                Event::Unknown(ref raw)
+                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
+                {
+                    phys_keys = PhysicalKeys::from_connection(&conn);
+                    text_keys = xkb::CoreKeymap::from_connection(&conn);
+                    level3 = xkb::level3_mask(&conn, &text_keys);
                 }
                 Event::SelectionRequest(req) => {
                     clip.handle_selection_request(&conn, &req);
@@ -1055,6 +1128,9 @@ fn run_gui(
                 vi += 1;
             }
         }
+        if x_lost {
+            return Err("X11 connection lost".into());
+        }
         if should_quit || (folder.is_none() && viewers.is_empty()) {
             break;
         }
@@ -1099,9 +1175,22 @@ fn run_gui(
                 revents: 0,
             });
         }
+        let _ = conn.flush();
+        match conn.poll_for_event() {
+            Ok(Some(ev)) => {
+                stashed_event = Some(ev);
+                continue;
+            }
+            Ok(None) => {}
+            Err(_) => return Err("X11 connection lost".into()),
+        }
+        let timeout = idle_poll_timeout_ms(server.as_ref().map_or(0, |s| s.client_fds().len()));
         // SAFETY: `pfds` is valid contiguous memory of `pfds.len()` `pollfd` structs.
         unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 250);
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
+        }
+        if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err("X11 connection lost".into());
         }
     }
 
@@ -1121,6 +1210,12 @@ fn run_gui(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_idle_loop_blocks_without_ipc_clients() {
+        assert_eq!(idle_poll_timeout_ms(0), -1, "no idle wakeups when nothing is pending");
+        assert!(idle_poll_timeout_ms(1) > 0, "a silent IPC client must still time out");
+    }
 
     #[test]
     fn test_parse_gui_args_variants() {

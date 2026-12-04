@@ -889,3 +889,101 @@ fn test_session_hotkeys_read_like_the_old_shortcut_channel() {
     assert_eq!(shortcut_at(&lines, "/commands/custom/override"), Some("true"));
     assert_eq!(hotkey_lines("{"), None);
 }
+
+/// Chaos: every parser that reads untrusted text (apps.toml, test logs, status
+/// answers, brand rules, Python sources, hotkey JSON) must never panic on
+/// random, truncated or multi-byte input.
+#[test]
+fn test_chaos_parsers_never_panic_on_random_input() {
+    use crate::doctor::{hotkey_lines, strip_py_comments_and_docstrings};
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    const ATOMS: &[&str] = &[
+        "\"", "'", "\"\"\"", "'''", "\\", "\n", "\r\n", "[", "]", "[[", "]]", "{", "}", "=", ".", ",",
+        "#", " ", "\t", "a", "key", "1", "-", "+", "\u{1b}[", "31m", "é", "ї", "€", "😀", "\\u", "\\U",
+        "00e9", "(", ")", "?", "*", "+", "|", "^", "$", "(?=", "(?!", "(?<=", "\\b", "\\d", "\\s",
+        "<Alt>", "<Primary>", ">", "<", "passed", "failed", " checks,", "/", "ALL OK", "Traceback",
+        "true", "false", "null", ":", "0x", "\u{0}",
+    ];
+    for _ in 0..4000 {
+        let n = (next() % 24) as usize;
+        let mut s = String::new();
+        for _ in 0..n {
+            s.push_str(ATOMS[(next() % ATOMS.len() as u64) as usize]);
+        }
+        let _ = toml_lite::parse(&s);
+        let _ = strip_ansi(&s);
+        let _ = parse_counts(&s);
+        let _ = failing_lines(&s);
+        let _ = output_problems(&s, Some(1), false, true);
+        let _ = read_json(&s);
+        let _ = shlex_split(&s, true);
+        let _ = shlex_split(&s, false);
+        let _ = fnmatch(&s, &s);
+        let _ = fnmatch("abc", &s);
+        let _ = canon_hotkey(&s);
+        let _ = hotkey_lines(&s);
+        let _ = parse_rules(&s, "fuzz");
+        let _ = display_key(Some(&s));
+        let lines = strip_py_comments_and_docstrings(&s);
+        assert!(lines.len() <= s.lines().count(), "no extra lines for {:?}", s);
+        if let Ok(rx) = Regex::new(&s) {
+            let _ = rx.find_all("aé ї 😀 passed 3 failed\n");
+            let _ = rx.blank_matches("x\u{1b}[31mé");
+        }
+    }
+}
+
+/// A background program that keeps the command's stdout open (a daemon from an
+/// app's own `--restart`) must not hang `run_cmd`: it returns the output read so
+/// far after a short grace, and a timeout returns at once too.
+#[test]
+fn test_run_cmd_does_not_hang_on_inherited_pipes() {
+    use crate::env_paths::run_cmd;
+    use std::time::{Duration, Instant};
+    let dir = std::env::temp_dir().join(format!("nfua-shell-runcmd-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let pidf = dir.join("bg.pid");
+    let kill_bg = |pidf: &Path| {
+        if let Ok(t) = fs::read_to_string(pidf) {
+            if let Ok(pid) = t.trim().parse::<i32>() {
+                if pid > 1 {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    };
+    let script = format!("echo hello; sleep 30 & echo $! > '{}'", pidf.display());
+    let t0 = Instant::now();
+    let (rc, out, _) = run_cmd(&["sh".into(), "-c".into(), script], 20.0, None, None);
+    let took = t0.elapsed();
+    kill_bg(&pidf);
+    assert_eq!(rc, Some(0));
+    assert_eq!(out.trim(), "hello");
+    assert!(took < Duration::from_secs(5), "returned after {:?}", took);
+
+    let _ = fs::remove_file(&pidf);
+    let script = format!("sleep 30 & echo $! > '{}'; exec sleep 30", pidf.display());
+    let t0 = Instant::now();
+    let (rc, _, err) = run_cmd(&["sh".into(), "-c".into(), script], 0.5, None, None);
+    let took = t0.elapsed();
+    kill_bg(&pidf);
+    assert_eq!(rc, None);
+    assert!(err.contains("timed out"), "{}", err);
+    assert!(took < Duration::from_secs(5), "timeout returned after {:?}", took);
+
+    let (rc, _, err) = run_cmd(&[], 1.0, None, None);
+    assert_eq!(rc, None);
+    assert!(!err.is_empty());
+    let (rc, _, _) = run_cmd(&["/nonexistent/nfua-no-such-tool".into()], 1.0, None, None);
+    assert_eq!(rc, None);
+    let _ = fs::remove_dir_all(&dir);
+}

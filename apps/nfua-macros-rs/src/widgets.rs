@@ -39,6 +39,34 @@ pub const UI_LPX: f32 = 12.0; // ~9pt at 96 DPI
 pub const TITLE_LPX: f32 = 16.0;
 pub const CHIP_LPX: f32 = 11.3; // ~8.5pt
 pub const BADGE_LPX: f32 = 10.8;
+/// Horizontal text padding on each side of a `draw_button` label (logical px).
+pub const BTN_PAD_LPX: f32 = 8.0;
+
+/// Width a template-variable chip needs so `draw_button` shows `{var}` without eliding it.
+pub fn chip_width(text: &mut TextEngine, var: &str, scale: f32) -> i32 {
+    let tok = format!("{{{var}}}");
+    text.measure_width(&tok, CHIP_LPX, scale, FontRole::Mono) + sc(BTN_PAD_LPX, scale) * 2 + sc(4.0, scale)
+}
+
+/// Lay out the `Insert:` label + one chip per template variable on a single row starting at
+/// `x0`. Shared by the snippet editor and the macro step editor so both size chips the same.
+pub fn chip_row(
+    text: &mut TextEngine,
+    vars: &[&str],
+    x0: i32,
+    y: i32,
+    scale: f32,
+) -> Vec<(String, UiRect)> {
+    let mut cx = x0 + text.measure_width("Insert:", UI_LPX, scale, FontRole::UiRegular) + sc(8.0, scale);
+    let chip_h = sc(26.0, scale);
+    let mut chips = Vec::new();
+    for &v in vars {
+        let cw = chip_width(text, v, scale);
+        chips.push((v.to_string(), UiRect::new(cx, y, cw, chip_h)));
+        cx += cw + sc(5.0, scale);
+    }
+    chips
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UiRect {
@@ -223,7 +251,7 @@ pub fn draw_button(
     }
 
     let (asc, _desc, lh) = text.line_metrics(lpx, scale, role);
-    let pad_h = sc(8.0, scale);
+    let pad_h = sc(BTN_PAD_LPX, scale);
     let avail = (r.w - pad_h * 2).max(4);
     let shown = text.elide_right(label, avail, lpx, scale, role);
     let tw = text.measure_width(&shown, lpx, scale, role);
@@ -957,8 +985,10 @@ impl TextInput {
                 let is_alpha = (b'a' as u32..=b'z' as u32).contains(&base_ks)
                     || (b'A' as u32..=b'Z' as u32).contains(&base_ks);
                 let eff_shift = if is_alpha { shift ^ caps } else { shift };
-                let ks = keys.shifted_keysym(kp.detail, eff_shift);
-                if let Some(ch) = keysym_to_printable(ks) {
+                // Layout-aware first (active XKB group: Ukrainian letters), then group 0.
+                let ch = crate::keymap::text_char(kp.detail, u16::from(kp.state))
+                    .or_else(|| keysym_to_printable(keys.shifted_keysym(kp.detail, eff_shift)));
+                if let Some(ch) = ch {
                     let mut buf = [0u8; 4];
                     self.insert_str(ch.encode_utf8(&mut buf));
                     return (true, true);

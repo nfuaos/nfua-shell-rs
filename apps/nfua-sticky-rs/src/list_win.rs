@@ -73,6 +73,9 @@ pub struct NotesListWindow {
     pub tab: usize, // 0 = Notes, 1 = Recently deleted
     pub search: String,
     pub search_focused: bool,
+    /// Ctrl+A in the search box: the whole query is selected (BackSpace / Delete clear it,
+    /// typing replaces it). The box has no caret movement, so this is its only selection.
+    pub search_all_selected: bool,
     pub notes_all: Vec<NoteRecord>,
     pub bad_files: Vec<String>,
     pub filtered: Vec<NoteRecord>,
@@ -178,6 +181,7 @@ impl NotesListWindow {
             tab: 0,
             search: String::new(),
             search_focused: true,
+            search_all_selected: false,
             notes_all: notes,
             bad_files: bad,
             filtered: Vec::new(),
@@ -711,6 +715,13 @@ impl NotesListWindow {
                 );
             }
         } else {
+            let mut field_text = pal.field_text;
+            if self.search_focused && self.search_all_selected {
+                let sw_px = text.measure_width(&self.search, 12.0, self.scale, FontRole::UiRegular);
+                let hl_w = sw_px.min(text_max - text_x).max(1);
+                self.surf.fill_rect(text_x, sy + self.s(6), hl_w, sh - self.s(12), pal.accent_text_bg);
+                field_text = pal.accent_text;
+            }
             self.surf.draw_text(
                 text,
                 text_x,
@@ -720,7 +731,7 @@ impl NotesListWindow {
                 12.0,
                 self.scale,
                 FontRole::UiRegular,
-                pal.field_text,
+                field_text,
             );
             if self.search_focused && self.caret_visible {
                 let sw_px = text.measure_width(&self.search, 12.0, self.scale, FontRole::UiRegular);
@@ -1068,6 +1079,7 @@ impl NotesListWindow {
         if in_r(self.new_btn_rect()) {
             return (false, ListAction::NewNote);
         }
+        self.search_all_selected = false;
         if !self.search.is_empty() && in_r(self.search_clear_rect()) {
             self.search.clear();
             self.search_focused = true;
@@ -1150,8 +1162,8 @@ impl NotesListWindow {
 
     pub fn on_key_press(
         &mut self,
-        conn: &RustConnection,
         pkeys: &PhysicalKeys,
+        tkeys: &x11_util::TextKeys,
         keycode: u8,
         state: KeyButMask,
     ) -> (bool, ListAction) {
@@ -1180,7 +1192,9 @@ impl NotesListWindow {
                     return (true, ListAction::None);
                 }
                 0x61 if self.search_focused => {
-                    return (false, ListAction::None);
+                    // Ctrl+A: select the whole query (was a silent no-op).
+                    let changed = search_select_all(&self.search, &mut self.search_all_selected);
+                    return (changed, ListAction::None);
                 }
                 _ => {}
             }
@@ -1236,27 +1250,38 @@ impl NotesListWindow {
         }
 
         if self.search_focused {
-            if sym == XK_BACKSPACE {
-                if self.search.pop().is_some() {
+            if sym == XK_BACKSPACE || (sym == XK_DELETE && self.search_all_selected) {
+                if search_backspace(&mut self.search, &mut self.search_all_selected) {
                     self.refilter();
                     return (true, ListAction::None);
                 }
                 return (false, ListAction::None);
             }
             if !ctrl && !alt {
-                if let Some(ch) = x11_util::decode_keypress_char(conn, keycode, state) {
-                    self.search.push(ch);
+                if let Some(ch) = tkeys.char_for(keycode, state) {
+                    search_insert(&mut self.search, &mut self.search_all_selected, ch);
                     self.refilter();
                     return (true, ListAction::None);
                 }
+            }
+            if self.search_all_selected && !ctrl && !is_modifier_keysym(sym) {
+                // Any other key (arrows, Home, End …) drops the selection.
+                self.search_all_selected = false;
+                return (true, ListAction::None);
             }
         }
 
         (false, ListAction::None)
     }
 
+    /// Next caret blink of the focused search box, or `None` when the list is idle.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.search_focused
+            .then(|| self.last_blink + Duration::from_millis(crate::note_win::CARET_BLINK_MS))
+    }
+
     pub fn tick_blink(&mut self) -> bool {
-        if self.search_focused && self.last_blink.elapsed() >= Duration::from_millis(530) {
+        if self.search_focused && self.last_blink.elapsed() >= Duration::from_millis(crate::note_win::CARET_BLINK_MS) {
             self.caret_visible = !self.caret_visible;
             self.last_blink = Instant::now();
             return true;
@@ -1314,4 +1339,37 @@ fn elide_text(
     }
     out.push('…');
     out
+}
+
+/// Ctrl+A in the search box. Returns true when something became selected.
+pub fn search_select_all(search: &str, all_selected: &mut bool) -> bool {
+    let want = !search.is_empty();
+    let changed = *all_selected != want;
+    *all_selected = want;
+    changed
+}
+
+/// BackSpace (or Delete over a selection) in the search box: a selected query is cleared at
+/// once, otherwise the last character goes. Returns true when the query changed.
+pub fn search_backspace(search: &mut String, all_selected: &mut bool) -> bool {
+    if std::mem::take(all_selected) {
+        let had = !search.is_empty();
+        search.clear();
+        return had;
+    }
+    search.pop().is_some()
+}
+
+/// A typed character in the search box: replaces a selected query, otherwise appends.
+pub fn search_insert(search: &mut String, all_selected: &mut bool, ch: char) {
+    if std::mem::take(all_selected) {
+        search.clear();
+    }
+    search.push(ch);
+}
+
+/// Shift / Ctrl / Alt / Super / Caps / Num / ISO level keys: pressing them alone must not
+/// drop a Ctrl+A selection (Ctrl is still held from the shortcut itself).
+fn is_modifier_keysym(sym: u32) -> bool {
+    (0xffe1..=0xffee).contains(&sym) || (0xfe01..=0xfe0f).contains(&sym) || sym == 0xff7f
 }

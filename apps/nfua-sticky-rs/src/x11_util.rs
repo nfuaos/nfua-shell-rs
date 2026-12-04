@@ -4,7 +4,7 @@
 //! - `_NET_WM_STATE_ABOVE` (Keep on top) & `_NET_WM_MOVERESIZE`
 //! - Genuine HiDPI themed Xcursors via `Xcur` binary parser + XRender `create_cursor` (ZERO `create_glyph_cursor`!)
 //! - Full X11 CLIPBOARD (plain text + `text/html`)
-//! - US + Ukrainian Cyrillic `KeyPress` decoding
+//! - US + Ukrainian `KeyPress` decoding through the shared `nfua_common_rs::xkb` keymap
 
 use std::collections::HashMap;
 use std::env;
@@ -124,8 +124,37 @@ pub fn set_frameless(conn: &RustConnection, win: Window, atoms: &X11Atoms) {
     );
 }
 
+/// ICCCM WM_SIZE_HINTS words (18 x 32-bit): USPosition | PPosition | PMinSize | PWinGravity,
+/// plus PMaxSize when `max` is given (a fixed-size dialog).
+pub fn size_hints_words(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    min_w: i32,
+    min_h: i32,
+    max: Option<(i32, i32)>,
+) -> [u32; 18] {
+    let mut hints = [0u32; 18];
+    hints[0] = 1 | 4 | 16 | 512;
+    hints[1] = x as u32;
+    hints[2] = y as u32;
+    hints[3] = w.max(1) as u32;
+    hints[4] = h.max(1) as u32;
+    hints[5] = min_w.max(1) as u32;
+    hints[6] = min_h.max(1) as u32;
+    if let Some((max_w, max_h)) = max {
+        hints[0] |= 32; // PMaxSize
+        hints[7] = max_w.max(1) as u32;
+        hints[8] = max_h.max(1) as u32;
+    }
+    hints[17] = 1; // NorthWestGravity = 1
+    hints
+}
+
 /// Set `WM_NORMAL_HINTS` (`USPosition | PPosition | PMinSize | PWinGravity`, `NorthWestGravity`)
 /// BEFORE `map_window` so the WM places the window at exact `(x, y)` with zero flash/drift.
+#[allow(clippy::too_many_arguments)]
 pub fn set_normal_hints(
     conn: &RustConnection,
     win: Window,
@@ -136,18 +165,7 @@ pub fn set_normal_hints(
     min_w: i32,
     min_h: i32,
 ) {
-    // ICCCM WM_SIZE_HINTS (18 x 32-bit fields):
-    // flags: USPosition (1) | PPosition (4) | PMinSize (16) | PWinGravity (512) = 533
-    let flags: u32 = 1 | 4 | 16 | 512;
-    let mut hints = [0u32; 18];
-    hints[0] = flags;
-    hints[1] = x as u32;
-    hints[2] = y as u32;
-    hints[3] = w.max(1) as u32;
-    hints[4] = h.max(1) as u32;
-    hints[5] = min_w.max(1) as u32;
-    hints[6] = min_h.max(1) as u32;
-    hints[17] = 1; // NorthWestGravity = 1
+    let hints = size_hints_words(x, y, w, h, min_w, min_h, None);
     let _ = conn.change_property32(
         PropMode::REPLACE,
         win,
@@ -155,6 +173,29 @@ pub fn set_normal_hints(
         AtomEnum::WM_SIZE_HINTS,
         &hints,
     );
+}
+
+/// Fixed-size dialog (confirm / about): min = max size and `_NET_WM_WINDOW_TYPE_DIALOG`, so the
+/// window manager offers no maximize / resize. The dialogs paint a fixed `w` x `h` surface: a
+/// resized or maximized frame showed stale garbage around it.
+pub fn set_fixed_dialog_hints(conn: &RustConnection, win: Window, x: i32, y: i32, w: i32, h: i32) {
+    let hints = size_hints_words(x, y, w, h, w, h, Some((w, h)));
+    let _ = conn.change_property32(
+        PropMode::REPLACE,
+        win,
+        AtomEnum::WM_NORMAL_HINTS,
+        AtomEnum::WM_SIZE_HINTS,
+        &hints,
+    );
+    let atom = |name: &[u8]| {
+        conn.intern_atom(false, name)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom)
+    };
+    if let (Some(wt), Some(dlg)) = (atom(b"_NET_WM_WINDOW_TYPE"), atom(b"_NET_WM_WINDOW_TYPE_DIALOG")) {
+        let _ = conn.change_property32(PropMode::REPLACE, win, wt, AtomEnum::ATOM, &[dlg]);
+    }
 }
 
 pub fn set_always_on_top(
@@ -786,70 +827,36 @@ pub fn clipboard_has_owner(conn: &RustConnection, win: Window, atoms: &X11Atoms,
 }
 
 // ---------------------------------------------------------------------------
-// US + Ukrainian Cyrillic KeyPress decoding
+// US + Ukrainian KeyPress decoding (shared `nfua_common_rs::xkb` tables + rules)
 // ---------------------------------------------------------------------------
 
-pub fn decode_keypress_char(conn: &RustConnection, keycode: u8, state: KeyButMask) -> Option<char> {
-    let min_kc = conn.setup().min_keycode;
-    if keycode < min_kc {
-        return None;
-    }
-    let rep = conn.get_keyboard_mapping(keycode, 1).ok()?.reply().ok()?;
-    let syms = &rep.keysyms;
-    if syms.is_empty() {
-        return None;
-    }
-    let shift = state.contains(KeyButMask::SHIFT);
-    let caps = state.contains(KeyButMask::LOCK);
-    let group = ((u16::from(state) >> 13) & 0x3) as usize;
-    let base_col = if group * 2 < syms.len() && syms[group * 2] != 0 {
-        group * 2
-    } else {
-        0
-    };
-    let unshifted = syms.get(base_col).copied().unwrap_or(0);
-    let shifted = syms.get(base_col + 1).copied().unwrap_or(0);
-    let sym = if shift && shifted != 0 { shifted } else { unshifted };
-    let ch = keysym_to_char(sym)?;
-    if caps && ch.is_alphabetic() {
-        if shift {
-            ch.to_lowercase().next()
-        } else {
-            ch.to_uppercase().next()
-        }
-    } else {
-        Some(ch)
-    }
+pub use nfua_common_rs::xkb::keysym_to_char;
+use nfua_common_rs::xkb::{self, CoreKeymap};
+
+/// Cached layout-aware keymap for text input: the full core keymap (every XKB group) plus the
+/// AltGr modifier mask. Read once at start-up and again only on a keymap change, so a key press
+/// costs no server round trip.
+#[derive(Debug, Clone, Default)]
+pub struct TextKeys {
+    map: CoreKeymap,
+    level3: u16,
 }
 
-pub fn keysym_to_char(sym: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&sym) || (0x00a0..=0x00ff).contains(&sym) {
-        return char::from_u32(sym);
+impl TextKeys {
+    pub fn from_connection(conn: &RustConnection) -> Self {
+        let map = CoreKeymap::from_connection(conn);
+        let level3 = xkb::level3_mask(conn, &map);
+        Self { map, level3 }
     }
-    if (0x0100_0000..=0x0110_ffff).contains(&sym) {
-        return char::from_u32(sym - 0x0100_0000);
+
+    #[cfg(test)]
+    pub fn from_parts(map: CoreKeymap, level3: u16) -> Self {
+        Self { map, level3 }
     }
-    let cyr = match sym {
-        0x06a1 => 'ђ', 0x06a2 => 'ѓ', 0x06a3 => 'ё', 0x06a4 => 'є', 0x06a5 => 'ѕ',
-        0x06a6 => 'і', 0x06a7 => 'ї', 0x06a8 => 'ј', 0x06a9 => 'љ', 0x06aa => 'њ',
-        0x06ab => 'ћ', 0x06ac => 'ќ', 0x06ad => 'ґ', 0x06ae => 'ў', 0x06af => 'џ',
-        0x06b0 => '№', 0x06b1 => 'Ђ', 0x06b2 => 'Ѓ', 0x06b3 => 'Ё', 0x06b4 => 'Є',
-        0x06b5 => 'Ѕ', 0x06b6 => 'І', 0x06b7 => 'Ї', 0x06b8 => 'Ј', 0x06b9 => 'Љ',
-        0x06ba => 'Њ', 0x06bb => 'Ћ', 0x06bc => 'Ќ', 0x06bd => 'Ґ', 0x06be => 'Ў',
-        0x06bf => 'Џ', 0x06c0 => 'ю', 0x06c1 => 'а', 0x06c2 => 'б', 0x06c3 => 'ц',
-        0x06c4 => 'д', 0x06c5 => 'е', 0x06c6 => 'ф', 0x06c7 => 'г', 0x06c8 => 'х',
-        0x06c9 => 'и', 0x06ca => 'й', 0x06cb => 'к', 0x06cc => 'л', 0x06cd => 'м',
-        0x06ce => 'н', 0x06cf => 'о', 0x06d0 => 'п', 0x06d1 => 'я', 0x06d2 => 'р',
-        0x06d3 => 'с', 0x06d4 => 'т', 0x06d5 => 'у', 0x06d6 => 'ж', 0x06d7 => 'в',
-        0x06d8 => 'ь', 0x06d9 => 'ы', 0x06da => 'з', 0x06db => 'ш', 0x06dc => 'э',
-        0x06dd => 'щ', 0x06de => 'ч', 0x06df => 'ъ', 0x06e0 => 'Ю', 0x06e1 => 'А',
-        0x06e2 => 'Б', 0x06e3 => 'Ц', 0x06e4 => 'Д', 0x06e5 => 'Е', 0x06e6 => 'Ф',
-        0x06e7 => 'Г', 0x06e8 => 'Х', 0x06e9 => 'И', 0x06ea => 'Й', 0x06eb => 'К',
-        0x06ec => 'Л', 0x06ed => 'М', 0x06ee => 'Н', 0x06ef => 'О', 0x06f0 => 'П',
-        0x06f1 => 'Я', 0x06f2 => 'Р', 0x06f3 => 'С', 0x06f4 => 'Т', 0x06f5 => 'У',
-        0x06f6 => 'Ж', 0x06f7 => 'В', 0x06f8 => 'Ь', 0x06f9 => 'Ы', 0x06fa => 'З',
-        0x06fb => 'Ш', 0x06fc => 'Э', 0x06fd => 'Щ', 0x06fe => 'Ч', 0x06ff => 'Ъ',
-        _ => return None,
-    };
-    Some(cyr)
+
+    /// Printable character for a core `KeyPress` (active XKB group, Shift, Caps Lock, AltGr).
+    pub fn char_for(&self, keycode: u8, state: KeyButMask) -> Option<char> {
+        keysym_to_char(self.map.lookup_with_level3(keycode, u16::from(state), self.level3))
+            .filter(|c| !c.is_control())
+    }
 }

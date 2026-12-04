@@ -5,6 +5,7 @@ use crate::devices::{self, Device, ProbeState};
 use crate::gioio;
 use crate::icons::{self, SlotIcons};
 use crate::importer::{self, ImportProgress, ImportResult};
+use crate::keytext::{self, TextKeymap};
 use crate::options_dlg;
 use crate::plan::{self, Group, Plan, GAPS};
 use crate::safety;
@@ -53,6 +54,8 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
+/// Theme re-check period when inotify is unavailable.
+const THEME_FALLBACK_CHECK: Duration = Duration::from_millis(1000);
 const RETRY_INTERVAL: Duration = Duration::from_millis(3000);
 const DEBOUNCE_MONITOR: Duration = Duration::from_millis(400);
 const DEBOUNCE_REGROUP: Duration = Duration::from_millis(350);
@@ -66,8 +69,39 @@ const XK_F1: u32 = 0xffbe;
 const XK_F5: u32 = 0xffc2;
 
 static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
+/// Read end of the signal self-pipe, so modal loops can sleep on it instead of polling.
+static SIGNAL_PIPE_RD: AtomicI32 = AtomicI32::new(-1);
+/// Set by SIGTERM / SIGINT / SIGHUP so nested modal loops (More options) close too:
+/// only the main loop reads the signal pipe.
+static TERM_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// True once a termination signal arrived; modal loops must give up and return.
+pub(crate) fn term_requested() -> bool {
+    TERM_REQUESTED.load(Ordering::Relaxed)
+}
+
+/// Read end of the signal self-pipe (`-1` if it could not be created). Modal loops add it to
+/// their `poll(2)` set (without draining it) so a termination signal wakes them at once.
+pub(crate) fn signal_pipe_rd() -> RawFd {
+    SIGNAL_PIPE_RD.load(Ordering::Relaxed)
+}
+
+/// How long the main loop may sleep in `poll(2)`: until the earliest pending deadline, or
+/// forever (`-1`) when nothing is due, so an idle window costs zero wakeups. Rounded up so
+/// a deadline is never woken for 1 ms early and then spun on.
+fn poll_timeout_ms(now: Instant, deadlines: &[Option<Instant>]) -> i32 {
+    match deadlines.iter().flatten().min() {
+        None => -1,
+        Some(&t) => {
+            let left = t.saturating_duration_since(now);
+            let ms = left.as_micros().div_ceil(1000);
+            i32::try_from(ms).unwrap_or(i32::MAX)
+        }
+    }
+}
 
 extern "C" fn handle_term_signal(_sig: libc::c_int) {
+    TERM_REQUESTED.store(true, Ordering::Relaxed);
     let fd = SIGNAL_PIPE_WR.load(Ordering::Relaxed);
     if fd >= 0 {
         let b = [1u8];
@@ -97,6 +131,20 @@ fn drain_fd(fd: RawFd) -> bool {
         }
     }
     got
+}
+
+/// Like [`drain_fd`], but also reports end-of-file (the writer closed the pipe).
+fn drain_fd_eof(fd: RawFd) -> (bool, bool) {
+    let mut buf = [0u8; 256];
+    let mut got = false;
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            got = true;
+        } else {
+            return (got, n == 0);
+        }
+    }
 }
 
 fn wake_fd(fd: RawFd) {
@@ -175,7 +223,91 @@ struct GroupHit {
     tick_rect: Rect,
     name_rect: Rect,
     strip_rect: Rect,
+    /// Furthest the strip may scroll right (0 when every tile fits).
+    max_scroll_x: i32,
     tiles: Vec<(usize, Rect, Rect)>, // (bundle_idx, tile_rect, cb_rect)
+}
+
+/// How far a strip of `n` tiles (`tile_w` wide, `gap` apart) can scroll inside `view_w`.
+fn strip_max_scroll(n: usize, tile_w: i32, gap: i32, view_w: i32) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    let n = i32::try_from(n).unwrap_or(i32::MAX / 2);
+    let content = n.saturating_mul(tile_w).saturating_add((n - 1).saturating_mul(gap));
+    (content - view_w).max(0)
+}
+
+/// What a left click on the Review page lands on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewClick {
+    SelectNew,
+    SelectAll,
+    SelectNone,
+    Slider,
+    ScrollThumb,
+    ScrollTrack,
+    Options,
+    Import,
+    Back,
+    GroupTick(usize),
+    GroupName(usize),
+    Tile(usize, usize),
+    Nothing,
+}
+
+/// Hit-test a Review-page click against the last painted frame.
+///
+/// The scrollbar only claims clicks inside its own track, so the footer buttons
+/// and the group cards stay clickable when the list is long enough to scroll.
+fn review_click_target(h: &FrameHits, mx: i32, my: i32) -> ReviewClick {
+    if h.link_new.contains(mx, my) {
+        return ReviewClick::SelectNew;
+    }
+    if h.link_all.contains(mx, my) {
+        return ReviewClick::SelectAll;
+    }
+    if h.link_none.contains(mx, my) {
+        return ReviewClick::SelectNone;
+    }
+    if h.slider_rect.contains(mx, my) {
+        return ReviewClick::Slider;
+    }
+    if let Some(th) = h.groups_sb_thumb {
+        if th.contains(mx, my) {
+            return ReviewClick::ScrollThumb;
+        }
+        if h.groups_sb_track.contains(mx, my) {
+            return ReviewClick::ScrollTrack;
+        }
+    }
+    if h.btn_options.contains(mx, my) {
+        return ReviewClick::Options;
+    }
+    if h.btn_import.contains(mx, my) {
+        return ReviewClick::Import;
+    }
+    if h.btn_rev_back.contains(mx, my) {
+        return ReviewClick::Back;
+    }
+    for (gi, gh) in h.group_hits.iter().enumerate() {
+        if gh.tick_rect.contains(mx, my) {
+            return ReviewClick::GroupTick(gi);
+        }
+        if gh.name_rect.contains(mx, my) {
+            return ReviewClick::GroupName(gi);
+        }
+        if let Some(&(bi, _, _)) = gh.tiles.iter().find(|(_, tr, _)| tr.contains(mx, my)) {
+            return ReviewClick::Tile(gi, bi);
+        }
+    }
+    ReviewClick::Nothing
+}
+
+/// New horizontal offset of a strip after one wheel step (`dir > 0` = left / up).
+fn strip_scroll_step(cur: i32, dir: i32, step: i32, max_sx: i32) -> i32 {
+    let next = if dir > 0 { cur - step } else { cur + step };
+    next.clamp(0, max_sx.max(0))
 }
 
 #[derive(Default)]
@@ -464,8 +596,11 @@ impl GioMonitor {
     fn poll_events(&mut self) -> (bool, bool) {
         let mut saw_output = false;
         if let Some(fd) = self.read_fd {
-            if drain_fd(fd) {
-                saw_output = true;
+            let (got, eof) = drain_fd_eof(fd);
+            saw_output = got;
+            if eof {
+                // Writer gone: stop polling the pipe (POLLHUP would wake poll(2) forever).
+                self.read_fd = None;
             }
         }
         let mut exited_early = false;
@@ -1496,10 +1631,19 @@ fn render_window(
                     let strip_h = s(THUMB_LOGICAL + 36);
                     let strip_r = Rect::new(gx, gy, gx_right - gx, strip_h);
                     ghit.strip_rect = strip_r;
-                    let scroll_x = state.group_uis.get(gi).map(|u| u.scroll_x).unwrap_or(0);
                     let tile_w = s(THUMB_LOGICAL + 16);
                     let tile_gap = s(10);
                     let tile_stride = tile_w + tile_gap;
+                    let max_sx = strip_max_scroll(g.bundles.len(), tile_w, tile_gap, strip_r.w);
+                    ghit.max_scroll_x = max_sx;
+                    let scroll_x = match state.group_uis.get_mut(gi) {
+                        Some(u) => {
+                            // Keep the strip inside its content after a resize or regroup.
+                            u.scroll_x = u.scroll_x.clamp(0, max_sx);
+                            u.scroll_x
+                        }
+                        None => 0,
+                    };
                     let thumb_sz = s(THUMB_LOGICAL);
                     let tcb_sz = s(16);
                     let strip_clip = Rect::new(
@@ -1813,11 +1957,17 @@ fn render_window(
 
                 let gt = plan::gap_text(gap_h);
                 let gt_w = text.measure_width(&gt, 12.0, scale, FontRole::UiRegular);
+                // Reserve the widest step label so the slider track never moves under the
+                // cursor while dragging ("4 hours" -> "7 days" changes the label width).
+                let gt_slot = GAPS
+                    .iter()
+                    .map(|&g| text.measure_width(&plan::gap_text(g), 12.0, scale, FontRole::UiRegular))
+                    .fold(gt_w, i32::max);
                 let slider_w = s(180);
                 let adj_lbl = "Adjust groups:";
                 let adj_w = text.measure_width(adj_lbl, 12.0, scale, FontRole::UiRegular);
                 let gt_x = w - pad - gt_w;
-                let slider_x = gt_x - s(10) - slider_w;
+                let slider_x = w - pad - gt_slot - s(10) - slider_w;
                 let adj_x = slider_x - s(10) - adj_w;
 
                 if adj_x > lx + s(12) {
@@ -2455,6 +2605,8 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
         return 1;
     };
 
+    // Report the active layout group in key events so Ukrainian text types as Ukrainian.
+    keytext::announce_xkb(&conn);
     let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
     let Some(mut text) = TextEngine::new(None) else {
         eprintln!("{APP}: libfreetype / libfontconfig unavailable");
@@ -2526,12 +2678,14 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
     let mut wheel = WheelCoalescer::new();
     let mut clip = ClipboardManager::new(&conn).expect("clipboard atoms");
     let mut menu_icons = IconLoader::new();
-    let pkeys = PhysicalKeys::from_connection(&conn);
+    let mut pkeys = PhysicalKeys::from_connection(&conn);
+    let mut text_keys = TextKeymap::from_connection(&conn);
 
     // Signal self-pipe for instant SIGTERM / SIGINT / SIGHUP exit
     let sig_pipe = create_nonblock_pipe();
     if let Some((_, wr)) = sig_pipe {
         SIGNAL_PIPE_WR.store(wr, Ordering::Relaxed);
+        SIGNAL_PIPE_RD.store(sig_pipe.map_or(-1, |(rd, _)| rd), Ordering::Relaxed);
         unsafe {
             libc::signal(libc::SIGTERM, handle_term_signal as *const () as usize);
             libc::signal(libc::SIGINT, handle_term_signal as *const () as usize);
@@ -2568,9 +2722,17 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
     }
 
     let keys_tbl = settings::key_table();
+    // Theme / font smoothing changes arrive through inotify on the shared config files; only
+    // without inotify does the loop fall back to a once-a-second check.
+    let mut theme_watch = nfua_common_rs::inotify::FileWatcher::new(&[
+        nfua_common_rs::theme::theme_file(),
+        nfua_common_rs::theme::fonts_file(),
+    ])
+    .ok();
     let mut last_theme_check = Instant::now();
     let shot_deadline = Instant::now() + Duration::from_secs(3);
 
+    let mut pending_ev: Option<x11rb::protocol::Event> = None;
     while !state.leaving {
         let mut dirty = false;
 
@@ -2743,9 +2905,11 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
             dirty = true;
         }
 
-        // 3. Check gio monitor output
+        // 3. Check gio monitor output. Always drain the pipe (it is in the poll set on every
+        // page; an undrained mount event would make poll(2) return at once forever), but
+        // only the Devices page acts on it: going back there refreshes the list anyway.
+        let (saw, exited_early) = monitor.poll_events();
         if state.page == Page::Devices {
-            let (saw, exited_early) = monitor.poll_events();
             if saw {
                 state.monitor_debounce_at = Some(Instant::now() + DEBOUNCE_MONITOR);
             }
@@ -2794,7 +2958,11 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                 dirty = true;
             }
         }
-        if last_theme_check.elapsed() >= Duration::from_millis(250) {
+        let theme_changed = match theme_watch.as_mut() {
+            Some(w) => !w.drain_changes().is_empty(),
+            None => last_theme_check.elapsed() >= THEME_FALLBACK_CHECK,
+        };
+        if theme_changed {
             last_theme_check = now;
             if state.refresh_theme(&mut slot_icons) {
                 dirty = true;
@@ -2876,8 +3044,13 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
 
         // 6. X11 events (coalescing MotionNotify for zero flicker)
         let mut pending_motion: Option<(i32, i32)> = None;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = pending_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
             match ev {
+                ref ev if keytext::is_keymap_change(ev) => {
+                    // Layouts were added / switched sets: re-read both key tables.
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    text_keys = TextKeymap::from_connection(&conn);
+                }
                 Event::Expose(e) if e.window == zfw.window && e.count == 0 => {
                     dirty = true;
                 }
@@ -2959,21 +3132,21 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                                 } else {
                                     let shift = bp.state.contains(KeyButMask::SHIFT);
                                     if shift || horiz {
-                                        if let Some((gi, _)) = state
+                                        if let Some((gi, max_sx)) = state
                                             .hits
                                             .group_hits
                                             .iter()
                                             .enumerate()
                                             .find(|(_, g)| g.strip_rect.contains(mx, my))
+                                            .map(|(gi, g)| (gi, g.max_scroll_x))
                                         {
                                             if let Some(gui) = state.group_uis.get_mut(gi) {
                                                 let step = widgets::px(60, scale);
-                                                if dir > 0 {
-                                                    gui.scroll_x = (gui.scroll_x - step).max(0);
-                                                } else {
-                                                    gui.scroll_x += step;
+                                                let next = strip_scroll_step(gui.scroll_x, dir, step, max_sx);
+                                                if next != gui.scroll_x {
+                                                    gui.scroll_x = next;
+                                                    dirty = true;
                                                 }
-                                                dirty = true;
                                             }
                                         }
                                     } else {
@@ -3157,25 +3330,30 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                         }
                         Page::Review => {
                             state.focused_group_input = None;
-                            if state.hits.link_new.contains(mx, my) {
-                                select_bundles(&mut state, "new");
-                                dirty = true;
-                            } else if state.hits.link_all.contains(mx, my) {
-                                select_bundles(&mut state, "all");
-                                dirty = true;
-                            } else if state.hits.link_none.contains(mx, my) {
-                                select_bundles(&mut state, "none");
-                                dirty = true;
-                            } else if state.hits.slider_rect.contains(mx, my) {
-                                state.dragging_slider = true;
-                                update_slider_from_x(&mut state, mx);
-                                state.regroup_at = Some(Instant::now() + DEBOUNCE_REGROUP);
-                                dirty = true;
-                            } else if let Some(th) = state.hits.groups_sb_thumb {
-                                if th.contains(mx, my) {
+                            match review_click_target(&state.hits, mx, my) {
+                                ReviewClick::SelectNew => {
+                                    select_bundles(&mut state, "new");
+                                    dirty = true;
+                                }
+                                ReviewClick::SelectAll => {
+                                    select_bundles(&mut state, "all");
+                                    dirty = true;
+                                }
+                                ReviewClick::SelectNone => {
+                                    select_bundles(&mut state, "none");
+                                    dirty = true;
+                                }
+                                ReviewClick::Slider => {
+                                    state.dragging_slider = true;
+                                    update_slider_from_x(&mut state, mx);
+                                    state.regroup_at = Some(Instant::now() + DEBOUNCE_REGROUP);
+                                    dirty = true;
+                                }
+                                ReviewClick::ScrollThumb => {
                                     state.dragging_sb = Some((my, state.review_scroll));
                                     dirty = true;
-                                } else if state.hits.groups_sb_track.contains(mx, my) {
+                                }
+                                ReviewClick::ScrollTrack => {
                                     let max_s = (state.hits.groups_content_h - state.hits.groups_view.h).max(0);
                                     let frac = ((my - state.hits.groups_sb_track.y) as f64
                                         / state.hits.groups_sb_track.h.max(1) as f64)
@@ -3183,99 +3361,73 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                                     state.review_scroll = (frac * max_s as f64).round() as i32;
                                     dirty = true;
                                 }
-                            } else if state.hits.btn_options.contains(mx, my) {
-                                open_options_modal(
-                                    &conn,
-                                    screen_num,
-                                    zfw.window,
-                                    &mut text,
-                                    &mut clip,
-                                    &mut surf,
-                                    zfw.gc,
-                                    zfw.depth,
-                                    &mut state,
-                                    &thumbs,
-                                );
-                                dirty = true;
-                            } else if state.hits.btn_import.contains(mx, my) {
-                                start_import_action(
-                                    &conn,
-                                    screen_num,
-                                    zfw.window,
-                                    &mut text,
-                                    &mut surf,
-                                    zfw.gc,
-                                    zfw.depth,
-                                    &mut state,
-                                    &thumbs,
-                                    &tx,
-                                    wake_wr,
-                                );
-                                dirty = true;
-                            } else if state.hits.btn_rev_back.contains(mx, my) {
-                                back_to_devices(&mut state, &thumbs, &mut monitor, &tx, wake_wr);
-                                dirty = true;
-                            } else {
-                                // Check clicks inside group cards
-                                let mut clicked_group = None;
-                                for (gi, gh) in state.hits.group_hits.iter().enumerate() {
-                                    if gh.tick_rect.contains(mx, my) {
-                                        clicked_group = Some((gi, 0usize, 0usize));
-                                        break;
-                                    }
-                                    if gh.name_rect.contains(mx, my) {
-                                        clicked_group = Some((gi, 1usize, 0usize));
-                                        break;
-                                    }
-                                    for &(bi, tr, _) in &gh.tiles {
-                                        if tr.contains(mx, my) {
-                                            clicked_group = Some((gi, 2usize, bi));
-                                            break;
-                                        }
-                                    }
-                                    if clicked_group.is_some() {
-                                        break;
-                                    }
+                                ReviewClick::Options => {
+                                    open_options_modal(
+                                        &conn,
+                                        screen_num,
+                                        zfw.window,
+                                        &mut text,
+                                        &mut clip,
+                                        &mut surf,
+                                        zfw.gc,
+                                        zfw.depth,
+                                        &mut state,
+                                        &thumbs,
+                                    );
+                                    dirty = true;
                                 }
-                                if let Some((gi, kind, bi)) = clicked_group {
-                                    match kind {
-                                        0 => {
-                                            // Toggle group checkbox
-                                            if let Some(ref mut p) = state.plan {
-                                                if let Some(g) = p.groups.get_mut(gi) {
-                                                    let new_on = group_check_state(g) == CheckState::Unchecked;
-                                                    for b in &mut g.bundles {
-                                                        b.selected = new_on;
-                                                    }
-                                                }
+                                ReviewClick::Import => {
+                                    start_import_action(
+                                        &conn,
+                                        screen_num,
+                                        zfw.window,
+                                        &mut text,
+                                        &mut surf,
+                                        zfw.gc,
+                                        zfw.depth,
+                                        &mut state,
+                                        &thumbs,
+                                        &tx,
+                                        wake_wr,
+                                    );
+                                    dirty = true;
+                                }
+                                ReviewClick::Back => {
+                                    back_to_devices(&mut state, &thumbs, &mut monitor, &tx, wake_wr);
+                                    dirty = true;
+                                }
+                                ReviewClick::GroupTick(gi) => {
+                                    if let Some(ref mut p) = state.plan {
+                                        if let Some(g) = p.groups.get_mut(gi) {
+                                            let new_on = group_check_state(g) == CheckState::Unchecked;
+                                            for b in &mut g.bundles {
+                                                b.selected = new_on;
                                             }
                                         }
-                                        1 => {
-                                            // Focus group name field
-                                            state.focused_group_input = Some(gi);
-                                            let rel_x = mx - state.hits.group_hits[gi].name_rect.x - widgets::input_pad_x(scale);
-                                            if let Some(gui) = state.group_uis.get_mut(gi) {
-                                                if is_dbl {
-                                                    gui.name_input.select_all = true;
-                                                } else {
-                                                    gui.name_input.place_cursor_at_x(&mut text, rel_x, scale);
-                                                }
-                                            }
-                                        }
-                                        2 => {
-                                            // Toggle tile selection
-                                            if let Some(ref mut p) = state.plan {
-                                                if let Some(g) = p.groups.get_mut(gi) {
-                                                    if let Some(b) = g.bundles.get_mut(bi) {
-                                                        b.selected = !b.selected;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        _ => {}
                                     }
                                     dirty = true;
                                 }
+                                ReviewClick::GroupName(gi) => {
+                                    state.focused_group_input = Some(gi);
+                                    let rel_x = mx - state.hits.group_hits[gi].name_rect.x - widgets::input_pad_x(scale);
+                                    if let Some(gui) = state.group_uis.get_mut(gi) {
+                                        if is_dbl {
+                                            gui.name_input.select_all = true;
+                                        } else {
+                                            gui.name_input.place_cursor_at_x(&mut text, rel_x, scale);
+                                        }
+                                    }
+                                    dirty = true;
+                                }
+                                ReviewClick::Tile(gi, bi) => {
+                                    if let Some(ref mut p) = state.plan {
+                                        if let Some(b) = p.groups.get_mut(gi).and_then(|g| g.bundles.get_mut(bi)) {
+                                            b.selected = !b.selected;
+                                        }
+                                    }
+                                    dirty = true;
+                                }
+                                ReviewClick::Nothing => {}
                             }
                         }
                         Page::Progress => {
@@ -3304,10 +3456,8 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                     }
                 }
                 Event::KeyPress(kp) if kp.event == zfw.window => {
-                    let shift = kp.state.contains(KeyButMask::SHIFT);
                     let ctrl = kp.state.contains(KeyButMask::CONTROL);
                     let ks0 = pkeys.group0_keysym(kp.detail);
-                    let ks = pkeys.shifted_keysym(kp.detail, shift);
 
                     if ctrl && (ks0 == 0x0071 || ks0 == 0x0051) {
                         if try_close(&conn, screen_num, zfw.window, &mut text, &mut surf, zfw.gc, zfw.depth, &mut state) {
@@ -3381,7 +3531,7 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                                             dirty = true;
                                         }
                                         _ => {
-                                            if let Some(ch) = widgets::keysym_to_char(ks) {
+                                            if let Some(ch) = text_keys.typed_char(kp.detail, u16::from(kp.state)) {
                                                 gui.name_input.insert_char(ch);
                                                 edited = true;
                                             }
@@ -3604,6 +3754,13 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                 });
             }
         }
+        if let Some(ref tw) = theme_watch {
+            pfds.push(libc::pollfd {
+                fd: tw.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         if let Some(mfd) = monitor.read_fd {
             pfds.push(libc::pollfd {
                 fd: mfd,
@@ -3611,18 +3768,38 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                 revents: 0,
             });
         }
-        let timeout_ms = if state.page == Page::Scan {
+        let timeout_ms = if state.page == Page::Scan || shot_path.is_some() {
+            // Indeterminate progress animation / screenshot readiness checks.
             24
-        } else if shot_path.is_some()
-            || state.monitor_debounce_at.is_some()
-            || state.regroup_at.is_some()
-        {
-            25
         } else {
-            100
+            let now = Instant::now();
+            let theme_due = theme_watch
+                .is_none()
+                .then(|| last_theme_check + THEME_FALLBACK_CHECK);
+            // A monitor child that died without closing its pipe must still be noticed.
+            let monitor_due = (monitor.child.is_some() && monitor.read_fd.is_none())
+                .then(|| now + Duration::from_secs(5));
+            poll_timeout_ms(
+                now,
+                &[
+                    state.monitor_debounce_at,
+                    state.poll_at,
+                    state.retry_at,
+                    state.regroup_at,
+                    theme_due,
+                    monitor_due,
+                ],
+            )
         };
-        unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+        // Rendering can do round trips that pull events into x11rb's own queue; the socket is
+        // then empty and poll(2) would sleep past them. Take one queued event first.
+        if pending_ev.is_none() {
+            pending_ev = conn.poll_for_event().ok().flatten();
+        }
+        if pending_ev.is_none() {
+            unsafe {
+                libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+            }
         }
     }
 
@@ -3881,4 +4058,134 @@ fn start_import_action(
         tx.clone(),
         wake_wr,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A long Review page: scrollbar present, three groups, footer buttons.
+    fn long_review_hits() -> FrameHits {
+        let mut h = FrameHits {
+            link_new: Rect::new(10, 10, 40, 20),
+            link_all: Rect::new(60, 10, 40, 20),
+            link_none: Rect::new(110, 10, 40, 20),
+            slider_rect: Rect::new(600, 10, 200, 20),
+            groups_view: Rect::new(10, 40, 900, 500),
+            groups_sb_track: Rect::new(920, 40, 12, 500),
+            groups_sb_thumb: Some(Rect::new(920, 40, 12, 120)),
+            groups_content_h: 1400,
+            btn_options: Rect::new(500, 560, 120, 30),
+            btn_import: Rect::new(630, 560, 120, 30),
+            btn_rev_back: Rect::new(760, 560, 120, 30),
+            ..FrameHits::default()
+        };
+        h.group_hits.push(GroupHit {
+            tick_rect: Rect::new(20, 50, 16, 16),
+            name_rect: Rect::new(20, 80, 200, 28),
+            strip_rect: Rect::new(20, 120, 880, 200),
+            max_scroll_x: 0,
+            tiles: vec![(0, Rect::new(20, 120, 100, 200), Rect::new(24, 124, 16, 16))],
+        });
+        h.group_hits.push(GroupHit::default()); // scrolled out of view
+        h
+    }
+
+    #[test]
+    fn scrollbar_does_not_swallow_clicks_on_a_long_list() {
+        let h = long_review_hits();
+        // Regression: with a scrollbar every click below it in the chain was ignored.
+        assert_eq!(review_click_target(&h, 690, 575), ReviewClick::Import);
+        assert_eq!(review_click_target(&h, 560, 575), ReviewClick::Options);
+        assert_eq!(review_click_target(&h, 820, 575), ReviewClick::Back);
+        assert_eq!(review_click_target(&h, 25, 55), ReviewClick::GroupTick(0));
+        assert_eq!(review_click_target(&h, 100, 90), ReviewClick::GroupName(0));
+        assert_eq!(review_click_target(&h, 60, 200), ReviewClick::Tile(0, 0));
+        // The scrollbar still owns its own track.
+        assert_eq!(review_click_target(&h, 925, 60), ReviewClick::ScrollThumb);
+        assert_eq!(review_click_target(&h, 925, 400), ReviewClick::ScrollTrack);
+        assert_eq!(review_click_target(&h, 700, 20), ReviewClick::Slider);
+        assert_eq!(review_click_target(&h, 120, 20), ReviewClick::SelectNone);
+        // Empty card space and an off-screen group (default rects) hit nothing.
+        assert_eq!(review_click_target(&h, 600, 300), ReviewClick::Nothing);
+        assert_eq!(review_click_target(&h, 0, 0), ReviewClick::Nothing);
+    }
+
+    #[test]
+    fn short_list_without_scrollbar_routes_clicks_too() {
+        let mut h = long_review_hits();
+        h.groups_sb_thumb = None;
+        h.groups_sb_track = Rect::new(920, 40, 0, 500);
+        assert_eq!(review_click_target(&h, 690, 575), ReviewClick::Import);
+        assert_eq!(review_click_target(&h, 925, 60), ReviewClick::Nothing);
+    }
+
+    #[test]
+    fn strip_scroll_is_bounded_by_its_tiles() {
+        // 10 tiles of 100 px with 10 px gaps = 1090 px in a 500 px strip.
+        assert_eq!(strip_max_scroll(10, 100, 10, 500), 590);
+        // Everything fits: no scrolling at all.
+        assert_eq!(strip_max_scroll(3, 100, 10, 500), 0);
+        assert_eq!(strip_max_scroll(0, 100, 10, 500), 0);
+        let max = strip_max_scroll(10, 100, 10, 500);
+        let mut x = 0;
+        for _ in 0..50 {
+            x = strip_scroll_step(x, -1, 60, max);
+        }
+        assert_eq!(x, max, "scrolling right stops at the last tile");
+        for _ in 0..50 {
+            x = strip_scroll_step(x, 1, 60, max);
+        }
+        assert_eq!(x, 0, "scrolling left stops at the first tile");
+        assert_eq!(strip_scroll_step(0, -1, 60, 0), 0, "a strip that fits never moves");
+    }
+
+    #[test]
+    fn term_signal_flag_reaches_modal_loops() {
+        assert!(!term_requested());
+        handle_term_signal(libc::SIGTERM);
+        assert!(term_requested());
+        TERM_REQUESTED.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn idle_loop_sleeps_forever_and_deadlines_round_up() {
+        let now = Instant::now();
+        assert_eq!(poll_timeout_ms(now, &[]), -1);
+        assert_eq!(poll_timeout_ms(now, &[None, None]), -1);
+        let t = poll_timeout_ms(now, &[None, Some(now + Duration::from_micros(1500)), Some(now + Duration::from_secs(3))]);
+        assert_eq!(t, 2, "earliest deadline wins, rounded up");
+        // Overdue deadlines poll without sleeping, never a negative (= infinite) timeout.
+        assert_eq!(poll_timeout_ms(now + Duration::from_secs(1), &[Some(now)]), 0);
+        assert_eq!(poll_timeout_ms(now, &[Some(now + Duration::from_secs(86_400 * 365))]), i32::MAX);
+    }
+
+    #[test]
+    fn monitor_pipe_eof_is_reported_so_it_leaves_the_poll_set() {
+        let (rd, wr) = create_nonblock_pipe().expect("pipe");
+        assert_eq!(drain_fd_eof(rd), (false, false), "empty open pipe: no data, no EOF");
+        unsafe {
+            libc::write(wr, b"mount\n".as_ptr().cast(), 6);
+        }
+        assert_eq!(drain_fd_eof(rd), (true, false));
+        unsafe {
+            libc::write(wr, b"x".as_ptr().cast(), 1);
+            libc::close(wr);
+        }
+        assert_eq!(drain_fd_eof(rd), (true, true));
+        assert_eq!(drain_fd_eof(rd), (false, true));
+        unsafe {
+            libc::close(rd);
+        }
+    }
+
+    #[test]
+    fn caret_never_panics_on_a_field_narrower_than_its_padding() {
+        assert_eq!(widgets::caret_x(20, 5, 100), 25);
+        assert_eq!(widgets::caret_x(20, 500, 100), 100);
+        assert_eq!(widgets::caret_x(20, -30, 100), 20);
+        // clip_x left of the text start (tiny window / large right_reserved).
+        assert_eq!(widgets::caret_x(20, 5, 4), 20);
+        assert_eq!(widgets::caret_x(20, i32::MIN / 2, i32::MIN), 20);
+    }
 }

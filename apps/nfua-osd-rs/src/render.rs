@@ -65,6 +65,9 @@ pub struct TextContent {
 pub struct RenderReport {
     pub slot_drawn: &'static str,
     pub icon_loaded: bool,
+    /// Width in px of the PNG the text icon was drawn from (0: none); at 200 % a
+    /// 32 px slot must come from a 64 px source, not an upscaled 32 px one.
+    pub icon_src_px: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,21 +293,38 @@ impl TextRenderer {
         w
     }
 
+    /// The ellipsis used when shortening: `…` when the font has the glyph, else `...`.
+    fn ellipsis(&self) -> &'static str {
+        match self.font_ref() {
+            Some(font) if font.charmap().map('\u{2026}') == 0 => "...",
+            _ => "\u{2026}",
+        }
+    }
+
+    /// Shorten `text` with an ellipsis to fit `max_width`. One pass over the advances
+    /// (linear time), so even a very long title cannot stall the event loop.
     fn elide(&self, text: &str, px_size: f32, max_width: f32) -> String {
         if self.measure_width(text, px_size) <= max_width {
             return text.to_string();
         }
-        let ell = "...";
-        let ell_w = self.measure_width(ell, px_size);
-        let mut out = String::new();
-        for ch in text.chars() {
-            let mut cand = out.clone();
-            cand.push(ch);
-            if self.measure_width(&cand, px_size) + ell_w > max_width {
+        let ell = self.ellipsis();
+        let budget = max_width - self.measure_width(ell, px_size);
+        let font = self.font_ref();
+        let charmap = font.map(|f| f.charmap());
+        let metrics = font.map(|f| f.glyph_metrics(&[]).scale(px_size));
+        let mut used = 0.0f32;
+        let mut cut = 0usize;
+        for (i, ch) in text.char_indices() {
+            used += match (&charmap, &metrics) {
+                (Some(cm), Some(gm)) => gm.advance_width(cm.map(ch)),
+                _ => px_size * 0.6,
+            };
+            if used > budget {
                 break;
             }
-            out.push(ch);
+            cut = i + ch.len_utf8();
         }
+        let mut out = text[..cut].trim_end().to_string();
         out.push_str(ell);
         out
     }
@@ -581,9 +601,10 @@ pub fn render_panel_with_report(
     theme_snap: &ThemeSnapshot,
     text_renderer: &mut TextRenderer,
     backdrop_rgba: Option<&[u8]>,
-) -> (Pixmap, RenderReport) {
+) -> Option<(Pixmap, RenderReport)> {
     let (w, h) = state.panel_size();
-    let mut pixmap = Pixmap::new(w.max(1), h.max(1)).expect("valid pixmap size");
+    let (w, h) = (w.max(1), h.max(1));
+    let mut pixmap = Pixmap::new(w, h)?;
     let mut report = RenderReport::default();
     let c = look_for(theme_snap);
     let smooth = theme_snap.font_smoothing == FontSmoothing::On;
@@ -627,7 +648,7 @@ pub fn render_panel_with_report(
         }
     }
 
-    (pixmap, report)
+    Some((pixmap, report))
 }
 
 #[cfg(test)]
@@ -637,7 +658,9 @@ pub fn render_panel(
     text_renderer: &mut TextRenderer,
     backdrop_rgba: Option<&[u8]>,
 ) -> Pixmap {
-    render_panel_with_report(state, theme_snap, text_renderer, backdrop_rgba).0
+    render_panel_with_report(state, theme_snap, text_renderer, backdrop_rgba)
+        .expect("test panel size is valid")
+        .0
 }
 
 fn render_column(
@@ -744,8 +767,11 @@ fn render_text_panel(
 
     if let Some(slot) = t.slot.as_deref() {
         let a = state.px(TEXT_ICON);
-        if let Some(resolved) = assets::resolve_slot_png(slot, TEXT_ICON as u32, true) {
+        // Ask for the device-pixel size (not the logical 32 px) so HiDPI picks the
+        // matching `_64` source instead of upscaling `_32` into a blurry icon.
+        if let Some(resolved) = assets::resolve_slot_png(slot, a.max(1) as u32, true) {
             if let Some(icon_pm) = load_png_pixmap(&resolved.path) {
+                report.icon_src_px = icon_pm.width();
                 let tint_rgb = if resolved.tint {
                     Some((
                         (c.text.red() * 255.0).round() as u8,
@@ -777,6 +803,7 @@ fn render_text_panel(
         let a = state.px(TEXT_ICON);
         if let Some(path) = assets::resolve_icon_png(&t.icon, a.max(1) as u32) {
             if let Some(icon_pm) = load_png_pixmap(&path) {
+                report.icon_src_px = icon_pm.width();
                 blit_scaled_alpha(pixmap, &icon_pm, x0, (h - a) / 2, a, None);
                 report.icon_loaded = true;
                 x0 += a + state.px(12);
@@ -945,6 +972,24 @@ fn load_png_pixmap(path: &std::path::Path) -> Option<Pixmap> {
                 d[0] = s[0];
                 d[1] = s[1];
                 d[2] = s[2];
+                d[3] = 255;
+            }
+        }
+        // Monochrome icon sets often ship grey / grey+alpha PNGs.
+        png::ColorType::GrayscaleAlpha => {
+            for (d, s) in dst.chunks_exact_mut(4).zip(bytes.chunks_exact(2)) {
+                let v = ((u16::from(s[0]) * u16::from(s[1]) + 127) / 255) as u8;
+                d[0] = v;
+                d[1] = v;
+                d[2] = v;
+                d[3] = s[1];
+            }
+        }
+        png::ColorType::Grayscale => {
+            for (d, &v) in dst.chunks_exact_mut(4).zip(bytes.iter()) {
+                d[0] = v;
+                d[1] = v;
+                d[2] = v;
                 d[3] = 255;
             }
         }
@@ -1162,5 +1207,119 @@ mod tests {
         };
         let pm_wide = render_panel(&wide_state, &snap, &mut tr, None);
         assert_eq!((pm_wide.width(), pm_wide.height()), (710, 280));
+    }
+
+    #[test]
+    fn test_elide_is_linear_fits_and_keeps_char_boundaries() {
+        let tr = TextRenderer::new();
+        let ell = tr.ellipsis();
+        assert_eq!(tr.elide("Short", 30.0, 10_000.0), "Short");
+        // 200k Ukrainian chars: one pass, must finish fast and fit the width.
+        let long = "Пісня про щастя ".repeat(12_500);
+        let t0 = std::time::Instant::now();
+        let out = tr.elide(&long, 30.0, 560.0);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "elide too slow");
+        assert!(out.ends_with(ell));
+        assert!(tr.measure_width(&out, 30.0) <= 560.0 + 0.5, "{out}");
+        assert!(out.chars().count() > ell.chars().count());
+        // Narrower than the ellipsis itself: only the ellipsis, no panic.
+        assert_eq!(tr.elide("Їжак", 30.0, 1.0), ell);
+        assert_eq!(tr.elide("", 30.0, 0.0), "");
+    }
+
+    #[test]
+    fn test_text_panel_with_hostile_text_renders_in_both_themes() {
+        let mut tr = TextRenderer::new();
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for scale in [1.0, 2.0, 4.0] {
+                let state = RenderState {
+                    kind: OsdKind::Text,
+                    level: 0,
+                    muted: false,
+                    player: None,
+                    text: Some(TextContent {
+                        title: "Українська ".repeat(500),
+                        sub: "\u{0}\u{7}\u{202e}\u{fffd}".repeat(50),
+                        icon: "/nonexistent/../../etc/passwd".into(),
+                        slot: Some("../../evil".into()),
+                        ms: None,
+                    }),
+                    hover: HitTarget::None,
+                    pressed: HitTarget::None,
+                    dragging: false,
+                    scale,
+                    alpha: 0.5,
+                };
+                let backdrop_wrong_size = vec![0u8; 16];
+                let (pm, rep) = render_panel_with_report(
+                    &state,
+                    &test_snapshot(mode, FontSmoothing::Off),
+                    &mut tr,
+                    Some(&backdrop_wrong_size),
+                )
+                .unwrap();
+                assert_eq!(pm.width(), (f64::from(TEXT_W) * scale).round() as u32);
+                assert!(!rep.icon_loaded);
+                assert_eq!(rep.slot_drawn, "");
+            }
+        }
+    }
+
+    #[test]
+    fn test_level_and_hit_test_never_panic_out_of_range() {
+        let state = RenderState {
+            kind: OsdKind::Volume,
+            level: i32::MAX,
+            muted: false,
+            player: None,
+            text: None,
+            hover: HitTarget::None,
+            pressed: HitTarget::None,
+            dragging: false,
+            scale: 1.0,
+            alpha: 1.0,
+        };
+        assert_eq!(state.level_at_y(i32::MIN / 2), 100);
+        assert_eq!(state.level_at_y(i32::MAX / 2), 0);
+        assert_eq!(state.hit_test(-5, -5), HitTarget::None);
+        let mut tr = TextRenderer::new();
+        let pm = render_panel(&state, &test_snapshot(ThemeMode::Dark, FontSmoothing::On), &mut tr, None);
+        assert_eq!((pm.width(), pm.height()), (65, 140));
+    }
+
+    fn write_png(path: &std::path::Path, color: png::ColorType, data: &[u8], side: u32) {
+        let f = fs::File::create(path).unwrap();
+        let mut enc = png::Encoder::new(f, side, side);
+        enc.set_color(color);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(data).unwrap();
+    }
+
+    #[test]
+    fn test_png_loader_handles_gray_and_rejects_garbage() {
+        let dir = std::env::temp_dir().join(format!("nfua-osd-png-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let ga = dir.join("ga.png");
+        write_png(&ga, png::ColorType::GrayscaleAlpha, &[200, 255, 100, 0, 50, 128, 0, 255], 2);
+        let pm = load_png_pixmap(&ga).expect("gray+alpha loads");
+        assert_eq!(&pm.data()[0..4], &[200, 200, 200, 255]);
+        assert_eq!(&pm.data()[4..8], &[0, 0, 0, 0]);
+        assert_eq!(pm.data()[11], 128);
+
+        let g = dir.join("g.png");
+        write_png(&g, png::ColorType::Grayscale, &[9, 8, 7, 6], 2);
+        let pm = load_png_pixmap(&g).expect("gray loads");
+        assert_eq!(&pm.data()[12..16], &[6, 6, 6, 255]);
+
+        let junk = dir.join("junk.png");
+        fs::write(&junk, b"\x89PNG\r\n\x1a\nnot really").unwrap();
+        assert!(load_png_pixmap(&junk).is_none());
+        fs::write(&junk, b"").unwrap();
+        assert!(load_png_pixmap(&junk).is_none());
+        assert!(load_png_pixmap(&dir.join("missing.png")).is_none());
+        assert!(load_png_pixmap(&dir).is_none()); // a directory
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

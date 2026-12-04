@@ -209,13 +209,23 @@ fn spawn(tool: Tool, args: &[&str], io: &Io<'_>) -> std::io::Result<Child> {
 }
 
 /// Read to the end on a thread, so a full pipe never blocks the program.
-fn collect(mut s: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+fn collect(mut s: impl Read + Send + 'static) -> Receiver<String> {
+    let (tx, rx) = channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = s.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    })
+        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+    });
+    rx
 }
+
+/// How long the rest of the output may take once the program itself has ended. A process it left
+/// behind (a daemon started by a package script) can hold the pipe open for ever; its text is lost
+/// then, but the request still ends.
+const DRAIN: Duration = Duration::from_secs(5);
+
+/// The longest pause between two looks at a running program.
+const MAX_NAP: Duration = Duration::from_millis(100);
 
 /// Pieces of a stream, split at `\n` and `\r`.
 fn pieces(mut s: impl Read + Send + 'static) -> Receiver<String> {
@@ -243,10 +253,8 @@ impl Runner for SystemRunner {
         let name = tool.path();
         let mut child =
             spawn(tool, args, &io).map_err(|e| format!("{name} could not be started: {e}"))?;
-        if let (Some(text), Some(mut pipe)) = (io.stdin, child.stdin.take()) {
-            // A program that ends early closes the pipe; its exit code tells the story.
-            let _ = pipe.write_all(text.as_bytes());
-        }
+        // The readers start first: a program that writes much before it reads its input would
+        // otherwise fill a pipe nobody empties, and the write below would wait for ever.
         let err = child.stderr.take().map(collect);
         let stdout = child.stdout.take();
         let (out, lines) = match (&io.watch, stdout) {
@@ -254,7 +262,14 @@ impl Runner for SystemRunner {
             (None, Some(s)) => (Some(collect(s)), None),
             _ => (None, None),
         };
+        if let (Some(text), Some(mut pipe)) = (io.stdin, child.stdin.take()) {
+            // A program that ends early closes the pipe; its exit code tells the story.
+            let _ = pipe.write_all(text.as_bytes());
+        }
         let end = Instant::now() + tool.timeout();
+        // Short pauses at first (most tools end at once), then at most `MAX_NAP`: a long copy
+        // does not wake the helper fifty times a second.
+        let mut nap = Duration::from_millis(5);
         let mut tick = Instant::now();
         let mut kill_at: Option<Instant> = None;
         let status = loop {
@@ -263,7 +278,7 @@ impl Runner for SystemRunner {
                 let mut stop = false;
                 if done.is_some() {
                     // Everything the program still wrote (the channel closes at its end).
-                    while let Ok(l) = rx.recv_timeout(Duration::from_secs(5)) {
+                    while let Ok(l) = rx.recv_timeout(DRAIN) {
                         w(Some(&l));
                     }
                 } else {
@@ -294,13 +309,58 @@ impl Runner for SystemRunner {
                 let _ = child.wait();
                 return Err(format!("{name} did not finish in time"));
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(MAX_NAP);
         };
-        Ok(Output {
-            ok: status.success(),
-            code: status.code(),
-            stdout: out.and_then(|t| t.join().ok()).unwrap_or_default(),
-            stderr: err.and_then(|t| t.join().ok()).unwrap_or_default(),
-        })
+        let drained = |rx: Option<Receiver<String>>| rx.and_then(|r| r.recv_timeout(DRAIN).ok()).unwrap_or_default();
+        Ok(Output { ok: status.success(), code: status.code(), stdout: drained(out), stderr: drained(err) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Read-only tools that every test machine has; skipped where one is missing.
+    fn have(tool: Tool) -> bool {
+        Path::new(tool.path()).is_file()
+    }
+
+    #[test]
+    fn a_real_tool_runs_with_its_output_collected() {
+        if !have(Tool::Du) {
+            return;
+        }
+        let dir = std::env::temp_dir();
+        let out = SystemRunner.run(Tool::Du, &["-s", "--", dir.to_str().unwrap_or("/tmp")]).unwrap();
+        assert!(out.code.is_some());
+        let bad = SystemRunner.run(Tool::Du, &["--no-such-option"]).unwrap();
+        assert!(!bad.ok && !bad.why().is_empty());
+    }
+
+    #[test]
+    fn a_watcher_sees_lines_and_can_stop_the_program() {
+        if !have(Tool::Locale) {
+            return;
+        }
+        let mut seen = Vec::new();
+        let mut watch = |l: Option<&str>| {
+            if let Some(l) = l {
+                seen.push(l.to_string());
+            }
+            false
+        };
+        let io = Io { watch: Some(&mut watch), ..Io::default() };
+        let out = SystemRunner.run_io(Tool::Locale, &[], io).unwrap();
+        assert!(out.ok && out.stdout.is_empty());
+        assert!(seen.iter().any(|l| l.starts_with("LANG") || l.starts_with("LC_")));
+    }
+
+    #[test]
+    fn a_missing_program_is_an_error_not_a_panic() {
+        if have(Tool::GpuSmi) {
+            return;
+        }
+        assert!(SystemRunner.run(Tool::GpuSmi, &[]).unwrap_err().contains("could not be started"));
     }
 }

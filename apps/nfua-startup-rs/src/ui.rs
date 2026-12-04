@@ -10,10 +10,12 @@
 
 use crate::catalog::{self, CatalogItem, ItemKind};
 use crate::engine::{Engine, ItemStatus};
+use crate::keytext::TextKeymap;
 use crate::profiles::{self, ProfileStatus};
-use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem};
+use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, AboutInfo, UnsavedChoice};
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::shm_surface::{
     detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_RETURN,
     XK_SPACE, XK_UP,
@@ -27,7 +29,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::Path;
+use std::os::unix::io::AsRawFd;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -260,6 +264,26 @@ impl Palette {
 // ---------------------------------------------------------------------------
 // Formatting & text helpers
 // ---------------------------------------------------------------------------
+
+/// Case-insensitive search match for any script (Latin, Ukrainian Cyrillic, ...):
+/// `to_ascii_lowercase` would leave `МОЇ` and `мої` different.
+fn search_matches(hay: &str, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    q.is_empty() || hay.to_lowercase().contains(&q)
+}
+
+/// Longest suffix of `s` (on a char boundary) that `fits`; the whole string when it fits.
+fn tail_that_fits(s: &str, mut fits: impl FnMut(&str) -> bool) -> &str {
+    if fits(s) {
+        return s;
+    }
+    for (i, _) in s.char_indices().skip(1) {
+        if fits(&s[i..]) {
+            return &s[i..];
+        }
+    }
+    ""
+}
 
 fn fmt_mem(b: u64) -> String {
     if b >= 1024 * 1024 * 1024 {
@@ -1455,7 +1479,7 @@ impl AppState {
                 }
             }
         }
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let q = self.search_query.trim();
         if !q.is_empty() {
             let fname = it
                 .file
@@ -1472,9 +1496,8 @@ impl AppState {
                 it.owner,
                 it.unit.as_deref().unwrap_or(""),
                 fname
-            )
-            .to_ascii_lowercase();
-            if !hay.contains(&q) {
+            );
+            if !search_matches(&hay, q) {
                 return false;
             }
         }
@@ -2077,12 +2100,17 @@ impl AppState {
                 pal.dim2,
             );
         } else {
+            // Keep the caret end visible: a query wider than the box shows its tail.
+            let avail = (search_text_right - search_rc.x - s(8) - s(2)).max(1);
+            let shown = tail_that_fits(&self.search_query, |t| {
+                text.measure_width(t, FONT_BASE, scale, FontRole::UiRegular) <= avail
+            });
             let tw = surf.draw_text(
                 text,
                 search_rc.x + s(8),
                 s_ty,
                 search_text_right,
-                &self.search_query,
+                shown,
                 FONT_BASE,
                 scale,
                 FontRole::UiRegular,
@@ -3026,7 +3054,11 @@ fn open_desktop_file(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if cmd.spawn().is_ok() {
+        if let Ok(mut child) = cmd.spawn() {
+            // Reap the editor when it exits (no zombie while this window stays open).
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
             return;
         }
     }
@@ -3075,6 +3107,51 @@ fn open_desktop_file(
         0,
         on_expose,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Idle wait + quit signals
+// ---------------------------------------------------------------------------
+
+/// Fallback theme re-check period when inotify is unavailable.
+const THEME_POLL_MS: u64 = 250;
+
+static QUIT_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_quit_signal(_sig: libc::c_int) {
+    QUIT_SIGNAL.store(true, Ordering::SeqCst);
+}
+
+/// SIGTERM / SIGINT / SIGHUP end the loop like a close (window geometry saved, X resources
+/// freed). No `SA_RESTART`, so a blocked `poll(2)` returns at once with `EINTR`.
+fn install_quit_signals() {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: a zeroed sigaction with a plain async-signal-safe handler (one atomic store).
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_quit_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+fn quit_requested() -> bool {
+    QUIT_SIGNAL.load(Ordering::SeqCst)
+}
+
+/// Block until the X socket (or the optional extra fd) is readable, a signal arrives, or
+/// `timeout_ms` passes (`-1` = no timeout). Returns `true` when the X socket hung up, so the
+/// caller stops instead of spinning.
+fn wait_readable(xfd: i32, extra: Option<i32>, timeout_ms: i32) -> bool {
+    let mut pfds = [
+        libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: extra.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+    ];
+    // SAFETY: `pfds` is a valid array of 2 pollfd structs; a negative fd is ignored by poll(2).
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+    rc > 0 && pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }
 
 // ---------------------------------------------------------------------------
@@ -3163,7 +3240,9 @@ pub fn run_gui() -> Result<i32, String> {
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, ww as u32, wh as u32);
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
-    let keys = PhysicalKeys::from_connection(&conn);
+    let mut keys = PhysicalKeys::from_connection(&conn);
+    // Typed search text follows the active layout (us + ua), shortcuts stay on group-0 keys.
+    let mut tkeys = TextKeymap::from_connection(&conn);
 
     // Paint initial frame BEFORE mapping (zero flash!)
     app.render(&mut surf, &mut text, app_icon.as_ref(), scale, &pal);
@@ -3187,16 +3266,28 @@ pub fn run_gui() -> Result<i32, String> {
     let mut cur_h = wh;
     let mut running = true;
     let mut last_theme_poll = Instant::now();
+    // Live Dark/Light + font switching: inotify on theme.json / fonts.json (zero idle
+    // wakeups); a timed re-check only when inotify is unavailable.
+    let mut theme_watch =
+        FileWatcher::new(&[nfua_common_rs::theme::theme_file(), nfua_common_rs::theme::fonts_file()]).ok();
+    let xfd = conn.stream().as_raw_fd();
+    install_quit_signals();
 
     while running {
+        if quit_requested() {
+            break;
+        }
         if let Some(deadline) = quit_after {
             if Instant::now() >= deadline {
                 break;
             }
         }
 
-        // Poll shell theme.json / fonts.json every 250ms for live Dark/Light switching
-        if last_theme_poll.elapsed() >= Duration::from_millis(250) {
+        let theme_due = match theme_watch.as_mut() {
+            Some(w) => !w.drain_changes().is_empty(),
+            None => last_theme_poll.elapsed() >= Duration::from_millis(THEME_POLL_MS),
+        };
+        if theme_due {
             last_theme_poll = Instant::now();
             if theme_cache.refresh() {
                 snap = theme_cache.snapshot().clone();
@@ -3211,11 +3302,28 @@ pub fn run_gui() -> Result<i32, String> {
             }
         }
 
-        // Non-blocking poll + brief sleep so live theme polling and quit_after stay responsive
+        // Idle: block in poll(2) until X input, a theme-file change, a quit signal or the
+        // test hook's deadline (0 wakeups/s instead of the old 8 ms sleep loop = 125/s).
         let ev = match conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => {
-                std::thread::sleep(Duration::from_millis(8));
+                let _ = conn.flush();
+                let theme_fd = theme_watch.as_ref().map(FileWatcher::as_raw_fd);
+                let theme_ms = if theme_fd.is_some() {
+                    None
+                } else {
+                    Some(THEME_POLL_MS.saturating_sub(last_theme_poll.elapsed().as_millis() as u64))
+                };
+                let quit_ms = quit_after
+                    .map(|d| d.saturating_duration_since(Instant::now()).as_millis() as u64);
+                let timeout_ms = match (theme_ms, quit_ms) {
+                    (Some(a), Some(b)) => a.min(b) as i32,
+                    (Some(a), None) | (None, Some(a)) => a.min(i32::MAX as u64) as i32,
+                    (None, None) => -1,
+                };
+                if wait_readable(xfd, theme_fd, timeout_ms) {
+                    break;
+                }
                 continue;
             }
             Err(_) => break,
@@ -3467,10 +3575,11 @@ pub fn run_gui() -> Result<i32, String> {
                             app.relayout_list();
                         }
                         HitId::SortBox => {
+                            let mark = |m: SortMode| if app.sort_mode == m { MenuMark::Radio } else { MenuMark::None };
                             let menu = vec![
-                                MenuItem::action("category", "Sort: Category"),
-                                MenuItem::action("ram", "Sort: RAM ↓"),
-                                MenuItem::action("name", "Sort: Name"),
+                                MenuItem::action("category", "Sort: Category").with_mark(mark(SortMode::Category)),
+                                MenuItem::action("ram", "Sort: RAM ↓").with_mark(mark(SortMode::Ram)),
+                                MenuItem::action("name", "Sort: Name").with_mark(mark(SortMode::Name)),
                             ];
                             let (ox, oy) = conn
                                 .translate_coordinates(win.window, win.root, app.sort_rect.x as i16, (app.sort_rect.y + app.sort_rect.h) as i16)
@@ -3580,7 +3689,6 @@ pub fn run_gui() -> Result<i32, String> {
             Event::KeyPress(kp) if kp.event == win.window => {
                 let ctrl = kp.state.contains(KeyButMask::CONTROL);
                 let shift = kp.state.contains(KeyButMask::SHIFT);
-                let sym = keys.shifted_keysym(kp.detail, shift);
                 let base_sym = keys.group0_keysym(kp.detail);
                 let mut repaint = || {
                     let _ = surf.present(&conn, win.window, gc, win.depth);
@@ -3635,7 +3743,9 @@ pub fn run_gui() -> Result<i32, String> {
                     } else if confirm_close(&mut app, &conn, screen_num, win.window, &mut text, &mut cursors, scale, light, &mut repaint) {
                         running = false;
                     }
-                } else if app.search_focused {
+                } else if app.search_focused && base_sym != XK_UP && base_sym != XK_DOWN {
+                    // Up / Down fall through to the list below, so the filtered results can be
+                    // walked straight from the search box.
                     if base_sym == XK_BACKSPACE {
                         if app.search_query.pop().is_some() {
                             app.list_scroll_y = 0;
@@ -3647,11 +3757,13 @@ pub fn run_gui() -> Result<i32, String> {
                         app.list_scroll_y = 0;
                         app.relayout_list();
                         dirty = true;
-                    } else if !ctrl && (0x20..=0x7e).contains(&sym) {
-                        app.search_query.push(sym as u8 as char);
-                        app.list_scroll_y = 0;
-                        app.relayout_list();
-                        dirty = true;
+                    } else if !ctrl {
+                        if let Some(ch) = tkeys.char_for(Some(&conn), kp.detail, kp.state) {
+                            app.search_query.push(ch);
+                            app.list_scroll_y = 0;
+                            app.relayout_list();
+                            dirty = true;
+                        }
                     }
                 } else {
                     let row_ids: Vec<String> = app
@@ -3698,6 +3810,11 @@ pub fn run_gui() -> Result<i32, String> {
                         }
                     }
                 }
+            }
+            Event::MappingNotify(_) => {
+                // Layouts added or changed at runtime (e.g. `us` -> `us,ua`): re-read the keymap.
+                keys = PhysicalKeys::from_connection(&conn);
+                tkeys = TextKeymap::from_connection(&conn);
             }
             Event::ClientMessage(cm) if cm.window == win.window => {
                 if cm.type_ == win.wm_protocols && cm.data.as_data32()[0] == win.wm_delete_window {
@@ -4062,7 +4179,7 @@ fn handle_apply_profile(
         .target_mb
         .map(|t| {
             format!(
-                " (target under {t} MB: {})",
+                "; target under {t} MB: {}",
                 if est.mb < t as i64 { "met" } else { "not met" }
             )
         })
@@ -4071,7 +4188,7 @@ fn handle_apply_profile(
         0,
         ModalLine {
             text: format!(
-                "Switch to {} (~{} MB PSS idle shell{tgt}). The current choices are backed up first; “Undo profile” goes back to exactly them. Takes effect at the next login.",
+                "Switch to {} (idle shell ~{} MB PSS{tgt}). The current choices are backed up first; “Undo profile” goes back to exactly them. Takes effect at the next login.",
                 profiles::title(name),
                 est.mb
             ),
@@ -4266,7 +4383,8 @@ fn confirm_close(
     if pending.is_empty() {
         return true;
     }
-    let desc = format!("{} startup change(s)", pending.len());
+    let n = pending.len();
+    let desc = format!("the startup list ({n} {})", if n == 1 { "change" } else { "changes" });
     match dialogs::show_unsaved_changes_dialog(conn, screen_num, win, text, scale, light, &desc, repaint) {
         UnsavedChoice::Save => {
             handle_save(app, false, None, false, conn, screen_num, win, text, cursors, scale, light, repaint);
@@ -4313,4 +4431,115 @@ fn show_about(
         },
         repaint,
     );
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::search_matches;
+
+    #[test]
+    fn search_folds_ukrainian_case() {
+        // Regression: the filter used `to_ascii_lowercase`, so Cyrillic never case-folded.
+        assert!(search_matches("Мої нотатки /usr/bin/true", "МОЇ"));
+        assert!(search_matches("Мої нотатки", "нот"));
+        assert!(search_matches("ҐАНОК Єдиний", "ґанок єд"));
+        assert!(!search_matches("Мої нотатки", "мой"));
+    }
+
+    #[test]
+    fn long_query_shows_its_tail() {
+        use super::tail_that_fits;
+        // Regression: a long query drew from its start and hid what was being typed.
+        let fits5 = |t: &str| t.chars().count() <= 5;
+        assert_eq!(tail_that_fits("sync", fits5), "sync");
+        assert_eq!(tail_that_fits("averylongquery", fits5), "query");
+        // Multi-byte Cyrillic is cut on char boundaries only.
+        assert_eq!(tail_that_fits("мої нотатки", fits5), "татки");
+        assert_eq!(tail_that_fits("abc", |_| false), "");
+    }
+
+    #[test]
+    fn search_latin_and_empty_query() {
+        assert!(search_matches("Sync Agent third-party-sync.desktop", "SYNC"));
+        assert!(search_matches("anything", "   "));
+        assert!(!search_matches("Sync Agent", "taskbar"));
+    }
+}
+
+#[cfg(test)]
+mod render_chaos_tests {
+    //! Tiny / odd window sizes must never panic the layout (negative widths, `clamp` with
+    //! `min > max`, empty lists). The render runs in a child copy of this test binary so the
+    //! sandbox environment never leaks into the other tests of this process.
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD_FLAG: &str = "NFUA_STARTUP_RENDER_CHAOS_CHILD";
+
+    #[test]
+    fn tiny_windows_render_without_panic() {
+        if env::var_os(CHILD_FLAG).is_some() {
+            return render_all_sizes();
+        }
+        let root = std::env::temp_dir().join(format!("nfua-startup-render-chaos-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dirs = ["home", "cfg", "data", "cache", "run", "fakebin", "projects", "sysroot/proc"];
+        for d in dirs {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let _ = fs::set_permissions(root.join("run"), fs::Permissions::from_mode(0o700));
+        for tool in ["systemctl", "systemd-run"] {
+            let p = root.join("fakebin").join(tool);
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new(exe)
+            .args(["--exact", "ui::render_chaos_tests::tiny_windows_render_without_panic", "--nocapture"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root.join("home"))
+            .env("XDG_CONFIG_HOME", root.join("cfg"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .env("XDG_CURRENT_DESKTOP", "XFCE")
+            .env("NFUA_STARTUP_SANDBOX", "render-chaos")
+            .env("NFUA_STARTUP_FAKE_BIN", root.join("fakebin"))
+            .env("NFUA_STARTUP_PROJECTS", root.join("projects"))
+            .env("NFUA_STARTUP_SYSROOT", root.join("sysroot"))
+            .env(CHILD_FLAG, "1")
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            out.status.success(),
+            "child render failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn render_all_sizes() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return; // no fontconfig on this machine: nothing to draw with
+        };
+        let eng = Engine::new(false).expect("sandbox engine");
+        let mut app = AppState::new(eng);
+        app.selected_id = app.eng.items.first().map(|it| it.id.clone());
+        for &(light, scale) in &[(false, 1.0f32), (true, 2.0), (false, 1.5)] {
+            let pal = Palette::for_mode(light);
+            for &(w, h) in &[(1u32, 1u32), (8, 8), (40, 30), (120, 80), (300, 200), (640, 120), (900, 600)] {
+                for q in ["", "zzz-no-match", "мої нотатки дуже довгий запит для пошуку"] {
+                    app.search_query = q.into();
+                    app.list_scroll_y = i32::MAX / 4;
+                    app.details_scroll_y = i32::MAX / 4;
+                    app.relayout_list();
+                    let mut surf = ShmSurface::new_offscreen(w, h);
+                    app.render(&mut surf, &mut text, None, scale, &pal);
+                    assert!(app.list_scroll_y >= 0 && app.details_scroll_y >= 0);
+                }
+            }
+        }
+    }
 }

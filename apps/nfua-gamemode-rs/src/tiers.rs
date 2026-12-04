@@ -69,7 +69,8 @@ static DESKTOP_CACHE: Mutex<Option<(Vec<PathBuf>, DesktopIndex)>> = Mutex::new(N
 
 pub fn desktop_index_cached() -> DesktopIndex {
     let dirs = app_dirs();
-    let mut guard = DESKTOP_CACHE.lock().unwrap();
+    // A panic during an earlier build only poisons the cache, never this caller.
+    let mut guard = DESKTOP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((ref cached_dirs, ref idx)) = *guard {
         if *cached_dirs == dirs {
             return idx.clone();

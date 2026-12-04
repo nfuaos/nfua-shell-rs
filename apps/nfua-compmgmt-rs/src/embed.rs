@@ -53,7 +53,9 @@ pub enum EmbedEvent {
     Tree { snap: String, tree: Vec<Value> },
     TreeSel { snap: String, path: String },
     Key { key: String },
-    Eof { snap: String },
+    /// The snap-in's stdout closed. `gen` is the [`SnapinHost::start`] run it belongs to, so a
+    /// late EOF of a stopped child never touches a restarted one.
+    Eof { snap: String, gen: u64 },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -151,6 +153,18 @@ impl FocusManager {
     }
 }
 
+/// Whether a window that appeared inside `parent` should be adopted as the snap-in's child:
+/// only while the host is still starting, has no child yet, and the window landed in its slot.
+pub fn should_adopt_plain_child(
+    state: HostState,
+    child_wid: Window,
+    slot_wid: Window,
+    parent: Window,
+    wid: Window,
+) -> bool {
+    state == HostState::Starting && child_wid == 0 && parent == slot_wid && wid != 0 && wid != slot_wid
+}
+
 pub struct SnapinHost {
     pub id: String,
     pub title: String,
@@ -172,6 +186,10 @@ pub struct SnapinHost {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     pending_replies: VecDeque<String>,
+    /// Incremented on every start; tags the reader thread's EOF.
+    gen: u64,
+    /// The current child's stdout closed while the process was still running.
+    stdout_eof: bool,
 }
 
 impl SnapinHost {
@@ -234,6 +252,8 @@ impl SnapinHost {
             child: None,
             stdin: None,
             pending_replies: VecDeque::new(),
+            gen: 0,
+            stdout_eof: false,
         })
     }
 
@@ -306,9 +326,12 @@ impl SnapinHost {
                 self.pending_replies.clear();
                 self.started_at = Some(Instant::now());
                 self.ready_after = None;
+                self.gen += 1;
+                self.stdout_eof = false;
 
                 if let Some(out) = stdout {
                     let snap = self.id.clone();
+                    let gen = self.gen;
                     thread::spawn(move || {
                         let reader = BufReader::new(out);
                         for line in reader.lines() {
@@ -359,9 +382,11 @@ impl SnapinHost {
                                 if tx.send(ev).is_err() {
                                     break;
                                 }
+                                crate::wake::notify();
                             }
                         }
-                        let _ = tx.send(EmbedEvent::Eof { snap });
+                        let _ = tx.send(EmbedEvent::Eof { snap, gen });
+                        crate::wake::notify();
                     });
                 }
             }
@@ -380,24 +405,69 @@ impl SnapinHost {
         stdin.write_all(clean.as_bytes()).is_ok() && stdin.flush().is_ok()
     }
 
-    pub fn ask_sync(&mut self, line: &str, rx: &Receiver<EmbedEvent>, timeout_ms: u64) -> Option<String> {
+    /// Send `line` and wait up to `timeout_ms` for this snap-in's `R` reply. Every other event
+    /// read meanwhile (other snap-ins' EMBED / EOF, menus, keys) goes back to `requeue` in order,
+    /// so a status query never makes a starting snap-in miss its handshake.
+    pub fn ask_sync(
+        &mut self,
+        line: &str,
+        rx: &Receiver<EmbedEvent>,
+        requeue: &Sender<EmbedEvent>,
+        timeout_ms: u64,
+    ) -> Option<String> {
         if !self.send(line) {
             return None;
         }
+        let mut deferred: Vec<EmbedEvent> = Vec::new();
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut answer = None;
         while Instant::now() < deadline {
             if let Some(r) = self.pending_replies.pop_front() {
-                return Some(r);
+                answer = Some(r);
+                break;
             }
             match rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(EmbedEvent::Reply { snap, text }) if snap == self.id => return Some(text),
-                Ok(EmbedEvent::Eof { snap }) if snap == self.id => return None,
-                Ok(_) => {}
+                Ok(EmbedEvent::Reply { snap, text }) if snap == self.id => {
+                    answer = Some(text);
+                    break;
+                }
+                Ok(ev @ EmbedEvent::Eof { .. }) if Self::is_own_eof(&ev, &self.id, self.gen) => {
+                    deferred.push(ev);
+                    break;
+                }
+                Ok(ev) => deferred.push(ev),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        None
+        if !deferred.is_empty() {
+            // Keep the original order: put the deferred events in front of anything newer.
+            while let Ok(ev) = rx.try_recv() {
+                deferred.push(ev);
+            }
+            for ev in deferred {
+                let _ = requeue.send(ev);
+            }
+        }
+        answer
+    }
+
+    fn is_own_eof(ev: &EmbedEvent, id: &str, gen: u64) -> bool {
+        matches!(ev, EmbedEvent::Eof { snap, gen: g } if snap == id && *g == gen)
+    }
+
+    /// How long the main loop may sleep before this host needs a time-based check:
+    /// the ready timeout while starting, a short exit check after stdout closed, and a slow
+    /// safety-net reap while a child runs (its EOF normally wakes the loop first).
+    pub fn next_check_ms(&self) -> Option<u64> {
+        self.child.as_ref()?;
+        if self.state == HostState::Starting {
+            if let Some(started) = self.started_at {
+                let left = self.ready_timeout.saturating_sub(started.elapsed());
+                return Some((left.as_millis() as u64).min(2000));
+            }
+        }
+        Some(if self.stdout_eof { 250 } else { 2000 })
     }
 
     pub fn push_reply(&mut self, text: String) {
@@ -447,6 +517,25 @@ impl SnapinHost {
         }
     }
 
+    /// Plain-XEmbed fallback: some snap-ins only reparent their top-level window into the slot
+    /// and never print the `EMBED {...}` stdout handshake. Adopt such a child as soon as the
+    /// slot reports it (ReparentNotify / CreateNotify), so the snap-in is shown instead of being
+    /// hidden and killed by the ready timeout. A later `EMBED` line still upgrades the host to
+    /// the full protocol (menus, toolbar, tree).
+    pub fn adopt_plain_child(&mut self, conn: &RustConnection, parent: Window, wid: Window) -> bool {
+        if !should_adopt_plain_child(self.state, self.child_wid, self.slot_wid, parent, wid) {
+            return false;
+        }
+        self.child_wid = wid;
+        self.state = HostState::Ready;
+        self.info = json!({ "wid": wid, "proto": 0 });
+        self.ready_after = self.started_at.map(|s| s.elapsed().as_secs_f64());
+        self.fit_child(conn);
+        let _ = conn.map_window(wid);
+        let _ = conn.flush();
+        true
+    }
+
     pub fn check_timeout_and_exit(&mut self) -> Option<String> {
         if self.state == HostState::Starting {
             if let Some(started) = self.started_at {
@@ -489,29 +578,27 @@ impl SnapinHost {
         None
     }
 
-    pub fn handle_eof(&mut self) -> Option<String> {
-        if let Some(reason) = self.check_timeout_and_exit() {
-            return Some(reason);
+    /// The child's stdout closed. Reap it if it exited (with a short grace for the exit that
+    /// normally follows), but never block the UI on `wait()`: a snap-in that closed stdout and
+    /// keeps running is reaped later by [`Self::check_timeout_and_exit`].
+    pub fn handle_eof(&mut self, gen: u64) -> Option<String> {
+        if gen != self.gen {
+            return None;
         }
-        if let Some(mut ch) = self.child.take() {
-            let exit = ch.wait().ok();
-            let was = self.state;
-            self.stdin = None;
-            self.child_wid = 0;
-            if was == HostState::Failed {
-                return None;
-            }
-            self.state = HostState::Ended;
-            self.reason = match exit.and_then(|e| e.code()) {
-                None => format!("{} stopped unexpectedly.", self.title),
-                Some(code) if was == HostState::Starting => {
-                    format!("{} ended before showing its window (exit code {code}).", self.title)
+        if let Some(ref mut ch) = self.child {
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < deadline {
+                if !matches!(ch.try_wait(), Ok(None)) {
+                    break;
                 }
-                Some(_) => format!("{} was closed.", self.title),
-            };
-            return Some(self.reason.clone());
+                thread::sleep(Duration::from_millis(5));
+            }
         }
-        None
+        let reason = self.check_timeout_and_exit();
+        if self.child.is_some() {
+            self.stdout_eof = true;
+        }
+        reason
     }
 
     pub fn stop(&mut self, wait_ms: u64) {
@@ -573,5 +660,120 @@ impl SnapinHost {
 impl Drop for SnapinHost {
     fn drop(&mut self) {
         self.stop(250);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bare(id: &str, child: Option<Child>) -> SnapinHost {
+        SnapinHost {
+            id: id.to_string(),
+            title: "Test Snap-in".to_string(),
+            command: Vec::new(),
+            slot_wid: 0,
+            child_wid: 0,
+            slot_rect: (0, 0, 100, 100),
+            visible: false,
+            state: HostState::Ready,
+            reason: String::new(),
+            info: json!({}),
+            menus: Vec::new(),
+            toolbar: Vec::new(),
+            tree: Vec::new(),
+            tree_seen: false,
+            started_at: Some(Instant::now()),
+            ready_after: None,
+            ready_timeout: Duration::from_secs(15),
+            child,
+            stdin: None,
+            pending_replies: VecDeque::new(),
+            gen: 3,
+            stdout_eof: false,
+        }
+    }
+
+    fn spawn(prog: &str, args: &[&str]) -> Child {
+        Command::new(prog)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn test child")
+    }
+
+    #[test]
+    fn test_eof_of_running_child_never_blocks_ui_and_is_reaped_later() {
+        let mut h = bare("svc", Some(spawn("sleep", &["30"])));
+        let pid = h.pid();
+        // Stale EOF of an earlier run: ignored, child untouched.
+        assert_eq!(h.handle_eof(2), None);
+        assert!(h.child.is_some() && !h.stdout_eof);
+        // Current EOF while the process keeps running: returns at once (no blocking wait()).
+        let t = Instant::now();
+        assert_eq!(h.handle_eof(3), None);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(h.stdout_eof);
+        assert_eq!(h.next_check_ms(), Some(250));
+        // The process ends later: the timed check reaps it (no zombie) and reports it.
+        let mut ch = h.child.take().unwrap();
+        let _ = ch.kill();
+        let _ = ch.wait();
+        assert!(pid > 0);
+        h.child = Some(spawn("true", &[]));
+        let dl = Instant::now() + Duration::from_secs(3);
+        let mut reason = None;
+        while reason.is_none() && Instant::now() < dl {
+            reason = h.check_timeout_and_exit();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(reason.as_deref(), Some("Test Snap-in was closed."));
+        assert!(h.child.is_none());
+        assert_eq!(h.state, HostState::Ended);
+        assert_eq!(h.next_check_ms(), None);
+    }
+
+    #[test]
+    fn test_next_check_ms_bounds() {
+        let mut h = bare("svc", None);
+        assert_eq!(h.next_check_ms(), None, "no child: nothing to wait for");
+        h.child = Some(spawn("sleep", &["30"]));
+        assert_eq!(h.next_check_ms(), Some(2000));
+        h.state = HostState::Starting;
+        h.ready_timeout = Duration::from_millis(300);
+        assert!(h.next_check_ms().unwrap() <= 300);
+        h.started_at = Some(Instant::now() - Duration::from_secs(60));
+        assert_eq!(h.next_check_ms(), Some(0), "overdue timeout never underflows");
+        h.stop(0);
+        assert!(h.child.is_none());
+    }
+
+    #[test]
+    fn test_ask_sync_requeues_other_events_in_order() {
+        let mut child = spawn("cat", &[]);
+        let stdin = child.stdin.take();
+        let mut h = bare("svc", Some(child));
+        h.stdin = stdin;
+        let (tx, rx) = mpsc::channel();
+        tx.send(EmbedEvent::Embed { snap: "disk".into(), info: json!({"wid": 7}) }).unwrap();
+        tx.send(EmbedEvent::Eof { snap: "evt".into(), gen: 1 }).unwrap();
+        tx.send(EmbedEvent::Reply { snap: "svc".into(), text: "42".into() }).unwrap();
+        tx.send(EmbedEvent::Key { key: "f10".into() }).unwrap();
+        assert_eq!(h.ask_sync("Q", &rx, &tx, 2000).as_deref(), Some("42"));
+        let rest: Vec<EmbedEvent> = rx.try_iter().collect();
+        assert!(matches!(&rest[0], EmbedEvent::Embed { snap, .. } if snap == "disk"));
+        assert!(matches!(&rest[1], EmbedEvent::Eof { snap, gen: 1 } if snap == "evt"));
+        assert!(matches!(&rest[2], EmbedEvent::Key { key } if key == "f10"));
+        assert_eq!(rest.len(), 3);
+
+        // Own EOF ends the wait early (no 2 s stall) and stays queued for the main loop.
+        tx.send(EmbedEvent::Eof { snap: "svc".into(), gen: 3 }).unwrap();
+        let t = Instant::now();
+        assert_eq!(h.ask_sync("Q", &rx, &tx, 2000), None);
+        assert!(t.elapsed() < Duration::from_millis(1500));
+        assert!(matches!(rx.try_recv(), Ok(EmbedEvent::Eof { gen: 3, .. })));
+        h.stop(200);
     }
 }

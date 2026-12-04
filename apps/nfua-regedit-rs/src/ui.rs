@@ -3,6 +3,7 @@
 
 use crate::icons;
 use crate::registry::{self, KeyPath, Registry};
+use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode, ThemeSnapshot};
@@ -10,6 +11,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const MENUBAR_ITEMS: &[&str] = &["File", "Edit", "View", "Favorites", "Help"];
 pub const DEFAULT_NAME: &str = "(Default)";
+
+/// Alt+letter opens a menubar menu: File, Edit, View, F(a)vorites, Help (the classic access keys).
+pub fn menubar_mnemonic(base_ks: u32) -> Option<usize> {
+    match base_ks | 0x20 {
+        0x66 => Some(0),
+        0x65 => Some(1),
+        0x76 => Some(2),
+        0x61 => Some(3),
+        0x68 => Some(4),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -388,7 +401,8 @@ pub fn draw_text_input(
 
     // Caret
     if focused && !readonly {
-        let cx = (draw_x + cursor_px).clamp(x + pad_x, x + w - pad_x);
+        // `.max(lo)`: a field narrower than its padding (tiny window) must not panic in clamp.
+        let cx = (draw_x + cursor_px).clamp(x + pad_x, (x + w - pad_x).max(x + pad_x));
         let cy = y + (3.0 * scale).round() as i32;
         let ch = (h - (6.0 * scale).round() as i32).max(2);
         surf.fill_rect(cx, cy, px1, ch, pal.field_text);
@@ -623,7 +637,6 @@ impl UiState {
     }
 
     pub fn select_key(&mut self, reg: &mut Registry, path: KeyPath, select_val: Option<&str>) {
-        reg.open_by_user(&path);
         self.show_key(reg, path, select_val);
     }
 
@@ -639,11 +652,6 @@ impl UiState {
 
     /// `quiet`: restored by the program, not asked for by the user.
     pub fn go(&mut self, reg: &mut Registry, raw_path: &[String], quiet: bool, val: Option<&str>) -> bool {
-        if !quiet {
-            // Names are matched without case, so the typed path may not resolve by itself yet.
-            let (mount, _) = reg.find_path(&raw_path[..raw_path.len().min(3)]);
-            reg.open_by_user(&mount);
-        }
         let (found, missing) = reg.find_path(raw_path);
         self.show_key(reg, found, val);
         if let Some(miss) = missing {
@@ -666,6 +674,27 @@ impl UiState {
             .iter()
             .filter_map(|&idx| self.value_rows.get(idx).and_then(|r| r.name.clone()))
             .collect()
+    }
+
+    /// Collapse `path`. A selection inside the collapsed branch moves up to `path` itself
+    /// (like every tree view), otherwise it would sit on a hidden row with its values still shown.
+    pub fn collapse(&mut self, reg: &mut Registry, path: &[String]) {
+        self.expanded.remove(path);
+        if self.selected_path.len() > path.len() && self.selected_path.starts_with(path) {
+            self.selected_path = path.to_vec();
+            self.fill_values(reg, None);
+        }
+        self.rebuild_tree(reg);
+    }
+
+    /// Scroll both panes so the selected key and the active value are on screen (Find hits).
+    pub fn reveal_selection(&mut self, tree_vh: i32, vals_vh: i32, row_h: i32) {
+        if let Some(idx) = self.selected_tree_idx() {
+            self.ensure_tree_visible(idx, tree_vh, row_h);
+        }
+        if let Some(idx) = self.active_val {
+            self.ensure_val_visible(idx, vals_vh, row_h);
+        }
     }
 
     pub fn ensure_tree_visible(&mut self, idx: usize, viewport_h: i32, row_h: i32) {
@@ -793,6 +822,26 @@ impl MainLayout {
         (self.tree_rect.3 - px1 * 2).max(1)
     }
 
+    /// Rows under the pointer: `(menubar item, tree row, value row)`.
+    pub fn hover_at(&self, state: &UiState, x: i32, y: i32) -> (Option<usize>, Option<usize>, Option<usize>) {
+        let px1 = self.scale.round().max(1.0) as i32;
+        let menu = self.menu_item_rects.iter().position(|&r| pt_in(r, x, y));
+        let tree = if pt_in(self.tree_rect, x, y) {
+            let idx = ((y - (self.tree_rect.1 + px1) + state.tree_scroll_y) / self.row_h) as usize;
+            (idx < state.tree_rows.len()).then_some(idx)
+        } else {
+            None
+        };
+        let body_top = self.vals_rect.1 + px1 + self.vals_header_h;
+        let vals = if pt_in(self.vals_rect, x, y) && y >= body_top {
+            let idx = ((y - body_top + state.vals_scroll_y) / self.row_h) as usize;
+            (idx < state.value_rows.len()).then_some(idx)
+        } else {
+            None
+        };
+        (menu, tree, vals)
+    }
+
     pub fn vals_content_h(&self, row_count: usize) -> i32 {
         row_count as i32 * self.row_h
     }
@@ -819,8 +868,7 @@ impl MainLayout {
         let ty = pane_rect.1 + px1 + top_offset;
         let track = (tx, ty, self.scroll_w, vh);
         let min_thumb = ((24.0 * self.scale).round() as i32).min(vh);
-        let thumb_h = ((vh as f64 * vh as f64 / content_h as f64).round() as i32)
-            .clamp(min_thumb, vh);
+        let thumb_h = clamp_len((vh as f64 * vh as f64 / content_h as f64).round() as i32, min_thumb, vh);
         let max_scroll = (content_h - vh).max(1);
         let ratio = (scroll_y.clamp(0, max_scroll) as f64) / (max_scroll as f64);
         let thumb_y = ty + ((vh - thumb_h) as f64 * ratio).round() as i32;
@@ -1205,5 +1253,104 @@ mod contrast_tests {
                 assert_eq!(p.on_accent, nfua_common_rs::theme::contrast_ink(p.accent), "{acc} light={light}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod qa_tests {
+    use super::*;
+    use crate::registry::parse_path;
+    use crate::registry::tests::{sandbox, Sandbox};
+    use std::fs;
+
+    /// A settings folder with many files (a long tree) and one file with many values.
+    fn long_registry() -> (Registry, Sandbox) {
+        let (reg, sb) = sandbox("long");
+        for i in 0..60 {
+            let d = sb.root.join(format!("chan{i:02}"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("x.json"), format!("{{\"x\": {i}}}")).unwrap();
+        }
+        let vals: Vec<String> = (0..80).map(|i| format!("\"v{i:02}\": {i}")).collect();
+        fs::write(
+            sb.root.join("chan59/deep.json"),
+            format!("{{{}}}", vals.join(", ")),
+        )
+        .unwrap();
+        (reg, sb)
+    }
+
+    #[test]
+    fn collapsing_an_ancestor_moves_the_selection_up_to_it() {
+        // Manual QA 2026-12-03: collapsing "Computer" left the selection (and its values and
+        // address) on a row that was no longer in the tree.
+        let mut reg = Registry::new();
+        let mut ui = UiState::new();
+        ui.select_key(&mut reg, parse_path("HKCU\\Software"), None);
+        assert!(ui.selected_tree_idx().is_some());
+        ui.collapse(&mut reg, &[]);
+        assert!(ui.selected_path.is_empty(), "{:?}", ui.selected_path);
+        assert_eq!(ui.selected_tree_idx(), Some(0));
+        assert_eq!(ui.tree_rows.len(), 1);
+        assert!(ui.value_rows.is_empty(), "Computer has no values");
+        assert_eq!(ui.address_input.text, "Computer");
+
+        // Collapsing the selected key itself or an unrelated key keeps the selection.
+        ui.select_key(&mut reg, parse_path("HKCU\\Software"), None);
+        let sel = ui.selected_path.clone();
+        ui.collapse(&mut reg, &parse_path("HKLM"));
+        assert_eq!(ui.selected_path, sel);
+        ui.collapse(&mut reg, &sel);
+        assert_eq!(ui.selected_path, sel);
+        assert!(ui.selected_tree_idx().is_some());
+    }
+
+    #[test]
+    fn find_hit_reveals_the_key_in_the_tree_and_the_value_in_the_list() {
+        // Manual QA 2026-12-03: a value hit scrolled only the value list; the key stayed off-screen.
+        let (mut reg, _sb) = long_registry();
+        let mut ui = UiState::new();
+        let key = parse_path("HKCU\\Software\\NFUA\\chan59\\deep");
+        ui.select_key(&mut reg, key, Some("v79"));
+        let (row_h, tree_vh, vals_vh) = (38, 38 * 20, 38 * 20);
+        ui.reveal_selection(tree_vh, vals_vh, row_h);
+        let t = ui.selected_tree_idx().unwrap() as i32 * row_h;
+        assert!(t >= ui.tree_scroll_y && t + row_h <= ui.tree_scroll_y + tree_vh, "tree row hidden");
+        let v = ui.active_val.unwrap() as i32 * row_h;
+        assert!(v >= ui.vals_scroll_y && v + row_h <= ui.vals_scroll_y + vals_vh, "value row hidden");
+    }
+
+    #[test]
+    fn hover_follows_the_rows_that_scroll_under_the_pointer() {
+        // Manual QA 2026-12-03: after a wheel scroll the hover bar stayed on the old row.
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let (mut reg, _sb) = long_registry();
+        let mut ui = UiState::new();
+        ui.select_key(&mut reg, parse_path("HKCU\\Software\\NFUA\\chan59\\deep"), None);
+        let lay = MainLayout::compute(1720, 1120, 2.0, &ui, &mut text);
+        let px1 = 2;
+        let x = lay.vals_rect.0 + lay.vals_rect.2 / 2;
+        let y = lay.vals_rect.1 + px1 + lay.vals_header_h + lay.row_h * 3 + lay.row_h / 2;
+        assert_eq!(lay.hover_at(&ui, x, y).2, Some(3));
+        ui.vals_scroll_y = lay.row_h * 5;
+        assert_eq!(lay.hover_at(&ui, x, y).2, Some(8));
+        // Same for the tree pane.
+        let tx = lay.tree_rect.0 + lay.tree_rect.2 / 2;
+        let ty = lay.tree_rect.1 + px1 + lay.row_h / 2;
+        assert_eq!(lay.hover_at(&ui, tx, ty).1, Some(0));
+        ui.tree_scroll_y = lay.row_h * 2;
+        assert_eq!(lay.hover_at(&ui, tx, ty).1, Some(2));
+        // Menubar.
+        let m = lay.menu_item_rects[3];
+        assert_eq!(lay.hover_at(&ui, m.0 + 2, m.1 + 2).0, Some(3));
+    }
+
+    #[test]
+    fn menubar_access_keys() {
+        let keys: Vec<Option<usize>> = "fevahx".bytes().map(|b| menubar_mnemonic(b as u32)).collect();
+        assert_eq!(keys, vec![Some(0), Some(1), Some(2), Some(3), Some(4), None]);
+        assert_eq!(menubar_mnemonic('F' as u32), Some(0));
+        assert_eq!(MENUBAR_ITEMS[3], "Favorites");
+        assert_eq!(menubar_mnemonic(0xffc0), None); // F3 is not a letter
     }
 }

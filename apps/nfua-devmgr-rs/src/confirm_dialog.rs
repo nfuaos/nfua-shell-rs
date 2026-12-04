@@ -1118,18 +1118,15 @@ pub fn show_plan_confirm_dialog(
     let _ = surf.present(conn, zw.window, zw.gc, zw.depth);
     let _ = conn.flush();
 
-    let xfd = conn.stream().as_raw_fd();
     let mut accepted = false;
     'dlg: loop {
-        let mut pfd = libc::pollfd {
-            fd: xfd,
-            events: libc::POLLIN,
-            revents: 0,
+        // Nothing here is time-based: block until the next X event (no idle wakeups),
+        // then handle everything already queued.
+        let Ok(first) = conn.wait_for_event() else {
+            break;
         };
-        unsafe {
-            libc::poll(&mut pfd, 1, 50);
-        }
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        let mut next = Some(first);
+        while let Some(ev) = next.take().or_else(|| conn.poll_for_event().ok().flatten()) {
             match ev {
                 Event::Expose(e) if e.window == zw.window => paint(&mut surf, text, scroll_y, hover),
                 Event::Expose(e) if e.window == parent => on_host_expose(),

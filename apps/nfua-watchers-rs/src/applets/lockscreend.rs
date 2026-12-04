@@ -26,8 +26,9 @@ use nfua_common_rs::lockwatch;
 use nfua_common_rs::paths;
 use crate::{
     app_dir_path, connect_system_safe, format_local_datetime, in_hidden_test, is_live_session,
-    proc_alive, proc_argv_basename_is, proc_cmdline_contains, proc_descends, push_server_fds,
-    send_notification, SignalPipe, XGrabProbe, XssIdleProbe,
+    name_owner_rule, proc_alive, proc_argv_basename_is, proc_cmdline_contains, proc_descends,
+    push_server_fds, send_notification, signal_rule, spawn_signal_fanin, SignalPipe, XGrabProbe,
+    XssIdleProbe,
 };
 use serde_json::{json, Map, Value};
 use std::env;
@@ -536,6 +537,46 @@ fn xset_suppresses_idle_lock(power_cfg_p: &Path) -> bool {
     parse_xset_q_suppresses_idle(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// `poll(2)` timeout for the idle-lock loop. X idle time only grows until input resets it,
+/// so the earliest moment the idle limit can be reached is `limit - idle_now`: sleep exactly
+/// that long instead of waking every 15 s. Once the limit is already reached (locked, or a
+/// suppressed lock), fall back to the slow `fallback_ms` re-check.
+fn idle_poll_timeout_ms(
+    idle_mins: i64,
+    idle_unit_ms: u64,
+    idle_now_ms: Option<u64>,
+    pinned_idle: bool,
+    need_sleep_retry: bool,
+    fallback_ms: libc::c_int,
+) -> libc::c_int {
+    const SLACK_MS: u64 = 50;
+    // Not pinned: the limit follows the power plan, whose D-Bus changes are not watched.
+    const UNPINNED_RECHECK_MS: u64 = 60_000;
+    let fallback = fallback_ms.max(1) as u64;
+    let mut wait: Option<u64> = None;
+    if let Some(idle_now) = idle_now_ms {
+        if idle_mins > 0 {
+            let limit = (idle_mins as u64).saturating_mul(idle_unit_ms);
+            let remaining = limit.saturating_sub(idle_now);
+            wait = Some(if remaining == 0 {
+                fallback
+            } else {
+                remaining.saturating_add(SLACK_MS)
+            });
+        }
+        if !pinned_idle {
+            wait = Some(wait.map_or(UNPINNED_RECHECK_MS, |w| w.min(UNPINNED_RECHECK_MS)));
+        }
+    }
+    if need_sleep_retry {
+        wait = Some(wait.map_or(fallback, |w| w.min(fallback)));
+    }
+    match wait {
+        Some(ms) => ms.min(libc::c_int::MAX as u64) as libc::c_int,
+        None => -1,
+    }
+}
+
 fn is_test_lock_mode() -> bool {
     env::var("NFUA_LOCKSCREEN_TEST_LOCK").ok().as_deref() == Some("1")
 }
@@ -1004,16 +1045,22 @@ fn spawn_logind_listener(coord: Arc<LockCoordinator>) -> Option<Connection> {
     let b_ret = bus.clone();
     // Subscribe to Session.Lock, Session.Unlock, Manager.PrepareForSleep, and NameOwnerChanged
     let b_listen = bus;
+    // Only these four signals: a bare `type='signal'` rule would wake the daemon for every
+    // broadcast on the system bus. Session Lock/Unlock stay filtered to OUR path below too.
+    const SESSION_IFACE: &str = "org.freedesktop.login1.Session";
+    let our_path = session_path.as_ref().map(|p| p.to_string());
+    let rules = vec![
+        name_owner_rule("org.freedesktop.login1"),
+        signal_rule(None, SESSION_IFACE, "Lock", our_path.as_deref(), None),
+        signal_rule(None, SESSION_IFACE, "Unlock", our_path.as_deref(), None),
+        signal_rule(None, "org.freedesktop.login1.Manager", "PrepareForSleep", None, None),
+    ];
+    let Some(signals) = spawn_signal_fanin(&b_listen, rules, "nfua-lockscreend") else {
+        coord.record_error("logind signal subscription failed");
+        return Some(b_ret);
+    };
     thread::spawn(move || {
-        let rule = zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .build();
-        let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &b_listen, None)
-        else {
-            return;
-        };
-        for item in iter {
-            let Ok(msg) = item else { break };
+        for msg in signals {
             let hdr = msg.header();
             let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
             let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
@@ -1100,6 +1147,7 @@ fn run_daemon() -> i32 {
     // Export `io.github.nfuaos.LockScreen` on session bus if reachable
     let _session_dbus = ConnBuilder::session()
         .and_then(|b| b.name(DBUS_NAME))
+        .map(|b| b.allow_name_replacements(false).replace_existing_names(false))
         .and_then(|b| {
             b.serve_at(
                 DBUS_PATH,
@@ -1163,13 +1211,14 @@ fn run_daemon() -> i32 {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_none();
-        let timeout = if (idle_mins > 0 && xss.is_some()) || need_sleep_retry {
-            poll_timeout_ms
-        } else if !pinned_idle && xss.is_some() {
-            60_000
-        } else {
-            -1
-        };
+        let timeout = idle_poll_timeout_ms(
+            idle_mins,
+            idle_unit_ms,
+            xss.as_ref().map(XssIdleProbe::idle_ms),
+            pinned_idle,
+            need_sleep_retry,
+            poll_timeout_ms,
+        );
 
         // SAFETY: Valid `pollfd` array.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
@@ -1548,5 +1597,48 @@ DPMS (Display Power Management Signaling):
   DPMS is Enabled
 ";
         assert!(!parse_xset_q_suppresses_idle(xset_active));
+    }
+
+    #[test]
+    fn test_idle_poll_timeout_sleeps_until_limit() {
+        const MIN: u64 = 60_000;
+        // Pinned 10 min, 3 min idle: sleep exactly the remaining 7 min (+ slack), not 15 s
+        let t = idle_poll_timeout_ms(10, MIN, Some(3 * MIN), true, false, 15_000);
+        assert_eq!(t, (7 * MIN + 50) as libc::c_int);
+        // Limit already reached (locked / suppressed): slow fallback, never a busy loop
+        assert_eq!(idle_poll_timeout_ms(10, MIN, Some(11 * MIN), true, false, 15_000), 15_000);
+        assert_eq!(idle_poll_timeout_ms(10, MIN, Some(10 * MIN), true, false, 0), 1);
+        // Not pinned: capped at the 60 s power-plan re-check
+        assert_eq!(idle_poll_timeout_ms(10, MIN, Some(0), false, false, 15_000), 60_000);
+        assert_eq!(idle_poll_timeout_ms(0, MIN, Some(0), false, false, 15_000), 60_000);
+        // Idle lock off and pinned: block forever (0.00 % idle CPU)
+        assert_eq!(idle_poll_timeout_ms(0, MIN, Some(0), true, false, 15_000), -1);
+        // No X11 idle probe at all: block forever unless the sleep inhibitor needs a retry
+        assert_eq!(idle_poll_timeout_ms(10, MIN, None, true, false, 15_000), -1);
+        assert_eq!(idle_poll_timeout_ms(10, MIN, None, true, true, 15_000), 15_000);
+        assert_eq!(idle_poll_timeout_ms(10, MIN, Some(0), true, true, 15_000), 15_000);
+        // Huge / hostile values saturate instead of overflowing
+        let big = idle_poll_timeout_ms(i64::MAX, u64::MAX, Some(0), true, false, 15_000);
+        assert_eq!(big, libc::c_int::MAX);
+        assert_eq!(idle_poll_timeout_ms(-5, MIN, Some(0), true, false, 15_000), -1);
+    }
+
+    #[test]
+    fn test_power_timeout_parsing_malformed() {
+        assert_eq!(parse_power_timeout(&json!(-3)), Some(0));
+        assert_eq!(parse_power_timeout(&json!(99_999)), Some(1440));
+        assert_eq!(parse_power_timeout(&json!(" Never ")), Some(0));
+        assert_eq!(parse_power_timeout(&json!("12")), Some(12));
+        assert_eq!(parse_power_timeout(&json!("12.5")), None);
+        assert_eq!(parse_power_timeout(&json!(1.5)), None);
+        assert_eq!(parse_power_timeout(&json!(null)), None);
+        assert_eq!(parse_power_timeout(&json!([1])), None);
+        // Wrong-typed power config never suppresses the idle lock by accident
+        let mut p = Map::new();
+        p.insert("plan_timeouts".into(), json!("garbage"));
+        p.insert("display_off".into(), json!({"x": 1}));
+        assert!(!power_suppresses_idle_lock(&p, Some("balanced"), false));
+        assert!(!parse_xset_q_suppresses_idle(""));
+        assert!(!parse_xset_q_suppresses_idle("\u{0}\u{1}garbage\n  timeout:\n"));
     }
 }

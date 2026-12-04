@@ -2,7 +2,7 @@
 //! - Main Run dialog (`397 x 141` logical -> `794 x 282` @ 200% HiDPI)
 //! - MRU History dropdown popup (override-redirect X11 popup, up to 10 visible items + scrollbar)
 //! - Live semantic suggestions popup (up to 6 items: `label  —  detail`)
-//! - Modal Error Box (`'<name>' was not found`, `"Did you mean…?"` buttons, `"Search with Win+S"`, `OK`)
+//! - Modal Error Box (`'<name>' was not found`, `"Did you mean…?"` buttons, `"Search NFUA OS"`, `OK`)
 
 use nfua_common_rs::icon_loader::IconPixmap;
 use nfua_common_rs::modern_ui::{
@@ -1466,7 +1466,7 @@ pub fn render_error_box(
             surf,
             engine,
             sr,
-            "Search with Win+S",
+            "Search NFUA OS",
             None,
             false,
             true,

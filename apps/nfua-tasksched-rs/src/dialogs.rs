@@ -28,7 +28,8 @@ use std::path::Path;
 use std::time::Duration;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, KeyButMask, PropMode, Window,
+    AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, InputFocus, KeyButMask, MapState,
+    PropMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -729,19 +730,89 @@ fn spawn_modal_window(
     Ok((mwin, gc, depth))
 }
 
+fn is_viewable(conn: &RustConnection, win: Window) -> Option<bool> {
+    conn.get_window_attributes(win)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|a| a.map_state == MapState::VIEWABLE)
+}
+
+/// Map a modal dialog and give it the keyboard.
+///
+/// Without this, keys kept going to the (blocked) window that had focus before the dialog
+/// opened whenever the window manager does not focus new transients by itself (or there
+/// is none): Escape / Enter did nothing and typed text never reached the Name field.
+/// Focus can only be set once the window is viewable, so wait briefly for the window
+/// manager to map it.
+fn map_modal(conn: &RustConnection, screen_num: usize, win: Window) {
+    let _ = conn.map_window(win);
+    let _ = conn.flush();
+    let root = conn.setup().roots[screen_num].root;
+    let deadline = std::time::Instant::now() + Duration::from_millis(400);
+    loop {
+        match is_viewable(conn, win) {
+            Some(true) => {
+                window_geom::raise_and_activate(conn, root, win);
+                return;
+            }
+            None => return,
+            Some(false) => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Destroy a modal dialog and hand the keyboard back to the window that opened it
+/// (the main window, or the dialog a sub-dialog was opened from).
+fn close_modal(conn: &RustConnection, win: Window, parent: Window) {
+    let _ = conn.destroy_window(win);
+    if parent != 0 && is_viewable(conn, parent) == Some(true) {
+        let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, parent, x11rb::CURRENT_TIME);
+    }
+    let _ = conn.flush();
+}
+
+/// Block until the next dialog event (no idle timeout: 0 wakeups/s while a dialog
+/// waits for the user). `None` means the dialog must close: the X connection is gone
+/// (otherwise `poll` would return at once forever and spin at 100 % CPU) or
+/// SIGTERM / SIGINT / SIGHUP asked the app to quit (the dialog is cancelled).
 fn wait_dialog_event(conn: &RustConnection) -> Option<Event> {
-    if let Ok(Some(ev)) = conn.poll_for_event() {
-        return Some(ev);
+    loop {
+        if crate::wake::stop_requested() {
+            return None;
+        }
+        match conn.poll_for_event() {
+            Ok(Some(ev)) => return Some(ev),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        let mut pfds = [
+            libc::pollfd {
+                fd: conn.stream().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: crate::wake::read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // Without a wake pipe (fd -1 is ignored by poll) keep a slow tick so a
+        // termination signal is still noticed.
+        let timeout = if crate::wake::read_fd() >= 0 { -1 } else { 500 };
+        unsafe {
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
+        }
+        if pfds[1].revents != 0 {
+            // D-Bus / embed wakes are handled by the main loop after the dialog
+            // (it re-checks its flags every pass), so the pipe can be emptied here.
+            crate::wake::drain();
+        }
     }
-    let mut pfd = libc::pollfd {
-        fd: conn.stream().as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    unsafe {
-        libc::poll(&mut pfd, 1, 50);
-    }
-    conn.poll_for_event().ok().flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -845,13 +916,16 @@ pub fn show_warning_box(
     };
 
     let (mut yes_r, mut no_r) = paint(&mut surf, text, hover_btn, focus_btn);
-    let _ = conn.map_window(mwin.window);
+    map_modal(conn, screen_num, mwin.window);
     let _ = surf.present(conn, mwin.window, gc, depth);
     let _ = conn.flush();
 
     let mut answer = false;
     loop {
-        if let Some(ev) = wait_dialog_event(conn) {
+        let Some(ev) = wait_dialog_event(conn) else {
+            break;
+        };
+        {
             match ev {
                 Event::Expose(e) if e.window == mwin.window => {
                     let _ = surf.present(conn, mwin.window, gc, depth);
@@ -914,7 +988,7 @@ pub fn show_warning_box(
     }
 
     surf.release(conn);
-    let _ = conn.destroy_window(mwin.window);
+    close_modal(conn, mwin.window, parent);
     let _ = conn.flush();
     on_parent_expose();
     answer
@@ -974,12 +1048,15 @@ pub fn show_info_box(
     };
 
     let mut ok_r = paint(&mut surf, text, hovered);
-    let _ = conn.map_window(mwin.window);
+    map_modal(conn, screen_num, mwin.window);
     let _ = surf.present(conn, mwin.window, gc, depth);
     let _ = conn.flush();
 
     loop {
-        if let Some(ev) = wait_dialog_event(conn) {
+        let Some(ev) = wait_dialog_event(conn) else {
+            break;
+        };
+        {
             match ev {
                 Event::Expose(e) if e.window == mwin.window => {
                     let _ = surf.present(conn, mwin.window, gc, depth);
@@ -1013,7 +1090,7 @@ pub fn show_info_box(
     }
 
     surf.release(conn);
-    let _ = conn.destroy_window(mwin.window);
+    close_modal(conn, mwin.window, parent);
     let _ = conn.flush();
     on_parent_expose();
 }
@@ -1065,6 +1142,8 @@ pub struct TaskDialogState {
     pub to_on: bool,
     pub to_idx: usize,
     pub history: Option<Vec<HistoryRow>>,
+    /// First visible row of the History tab table (wheel / keys scroll it).
+    pub history_scroll: usize,
     pub created: Option<f64>,
     pub focus_field: usize, // Properties tab 0: 0=name, 1=desc
     // Streamlined single-page `+ New Task` fields
@@ -1200,6 +1279,7 @@ impl TaskDialogState {
             to_on: sp.settings.timeout > 0.0,
             to_idx,
             history: None,
+            history_scroll: 0,
             created: sp.created,
             focus_field: 0,
             cmd_fld: TextField::new(cmd_s, false),
@@ -1400,6 +1480,9 @@ pub struct TaskDialogHits {
     rnd_combo: Rect,
     to_chk: Rect,
     to_combo: Rect,
+    /// History tab: the table rect and how many rows fit in it.
+    history_list: Rect,
+    history_page: usize,
     // Single-page Create mode hits
     cmd_rect: Rect,
     args_rect: Rect,
@@ -2262,8 +2345,32 @@ fn render_properties_tabbed(
                     cx += cw;
                 }
                 let row_h = theme_ts::px(22, scale);
-                let mut ry = lr.y + hdr_h + bdr;
-                for r in rows {
+                let body_top = lr.y + hdr_h + bdr;
+                let page = (((lr.y + lr.h - body_top) / row_h.max(1)).max(1)) as usize;
+                hits.history_list = lr;
+                hits.history_page = page;
+                let first = clamp_history_scroll(st.history_scroll, rows.len(), page);
+                if rows.len() > page {
+                    // Slim scroll thumb so the user sees there is more history below.
+                    let track_h = lr.y + lr.h - body_top - theme_ts::px(4, scale);
+                    let thumb_h = ((track_h as i64 * page as i64) / rows.len() as i64)
+                        .max(theme_ts::px(18, scale) as i64) as i32;
+                    let max_first = rows.len() - page;
+                    let thumb_y = body_top
+                        + ((track_h - thumb_h) as i64 * first as i64 / max_first.max(1) as i64) as i32;
+                    let tw = theme_ts::px(4, scale).max(2);
+                    theme_ts::fill_rounded_rect(
+                        surf,
+                        lr.x + lr.w - tw - theme_ts::px(3, scale),
+                        thumb_y,
+                        tw,
+                        thumb_h,
+                        tw / 2,
+                        pal.scroll_thumb,
+                    );
+                }
+                let mut ry = body_top;
+                for r in rows.iter().skip(first) {
                     if ry + row_h > lr.y + lr.h {
                         break;
                     }
@@ -2273,6 +2380,8 @@ fn render_properties_tabbed(
                     for (vi, (val, (_, cw))) in vals.iter().zip(cols.iter()).enumerate() {
                         let col = if vi == 0 && r.level.eq_ignore_ascii_case("error") {
                             pal.crimson_fg
+                        } else if vi == 0 && r.level.eq_ignore_ascii_case("warning") {
+                            pal.amber_fg
                         } else if vi == 1 {
                             pal.text_dim
                         } else {
@@ -2343,6 +2452,21 @@ pub enum TaskDialogOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Clamp the History tab's first visible row so the last page stays full.
+pub(crate) fn clamp_history_scroll(first: usize, total: usize, page: usize) -> usize {
+    first.min(total.saturating_sub(page.max(1)))
+}
+
+/// Move the History tab's first visible row by `delta` rows (wheel / keys), clamped.
+pub(crate) fn scroll_history(first: usize, delta: i32, total: usize, page: usize) -> usize {
+    let moved = if delta < 0 {
+        first.saturating_sub(delta.unsigned_abs() as usize)
+    } else {
+        first.saturating_add(delta as usize)
+    };
+    clamp_history_scroll(moved, total, page)
+}
+
 pub fn show_task_dialog(
     conn: &RustConnection,
     screen_num: usize,
@@ -2367,14 +2491,17 @@ pub fn show_task_dialog(
     let mut hover_pt: Option<(i32, i32)> = None;
 
     let mut hits = render_task_dialog_into(&mut surf, text, &st, scale, pal, hover_pt);
-    let _ = conn.map_window(mwin.window);
+    map_modal(conn, screen_num, mwin.window);
     let _ = surf.present(conn, mwin.window, gc, depth);
     let _ = conn.flush();
 
     let mut outcome = TaskDialogOutcome::Cancelled;
 
     loop {
-        if let Some(ev) = wait_dialog_event(conn) {
+        let Some(ev) = wait_dialog_event(conn) else {
+            break;
+        };
+        {
             let mut dirty = false;
             match ev {
                 Event::Expose(e) if e.window == mwin.window => {
@@ -2411,6 +2538,23 @@ pub fn show_task_dialog(
                     };
                     cursors.set(conn, mwin.window, ckind);
                     dirty = true;
+                }
+                Event::ButtonPress(b)
+                    if b.event == mwin.window
+                        && matches!(b.detail, 4 | 5)
+                        && st.active_tab == 5
+                        && hits.history_list.contains(b.event_x as i32, b.event_y as i32) =>
+                {
+                    if let Some(ref rows) = st.history {
+                        let delta = if b.detail == 4 { -3 } else { 3 };
+                        st.history_scroll = scroll_history(
+                            st.history_scroll,
+                            delta,
+                            rows.len(),
+                            hits.history_page,
+                        );
+                        dirty = true;
+                    }
                 }
                 Event::ButtonPress(b) if b.event == mwin.window && b.detail == 1 => {
                     let (mx, my) = (b.event_x as i32, b.event_y as i32);
@@ -2794,7 +2938,7 @@ pub fn show_task_dialog(
 
     cursors.release(conn);
     surf.release(conn);
-    let _ = conn.destroy_window(mwin.window);
+    close_modal(conn, mwin.window, parent);
     let _ = conn.flush();
     on_parent_expose();
     outcome
@@ -3172,13 +3316,16 @@ pub fn show_trigger_dialog(
         repeat_idx,
         &error,
     );
-    let _ = conn.map_window(mwin.window);
+    map_modal(conn, screen_num, mwin.window);
     let _ = surf.present(conn, mwin.window, gc, depth);
     let _ = conn.flush();
 
     let mut result = None;
     loop {
-        if let Some(ev) = wait_dialog_event(conn) {
+        let Some(ev) = wait_dialog_event(conn) else {
+            break;
+        };
+        {
             let mut dirty = false;
             match ev {
                 Event::Expose(e) if e.window == mwin.window => {
@@ -3328,7 +3475,7 @@ pub fn show_trigger_dialog(
     }
 
     surf.release(conn);
-    let _ = conn.destroy_window(mwin.window);
+    close_modal(conn, mwin.window, parent);
     let _ = conn.flush();
     on_parent_expose();
     result
@@ -3431,13 +3578,16 @@ pub fn show_action_dialog(
 
     let (mut r_prog, mut r_browse, mut r_args, mut r_sin, mut ok_r, mut cancel_r) =
         paint(&mut surf, text, &prog, &args, &start_in, focus, &error);
-    let _ = conn.map_window(mwin.window);
+    map_modal(conn, screen_num, mwin.window);
     let _ = surf.present(conn, mwin.window, gc, depth);
     let _ = conn.flush();
 
     let mut result = None;
     loop {
-        if let Some(ev) = wait_dialog_event(conn) {
+        let Some(ev) = wait_dialog_event(conn) else {
+            break;
+        };
+        {
             let mut dirty = false;
             match ev {
                 Event::Expose(e) if e.window == mwin.window => {
@@ -3537,7 +3687,7 @@ pub fn show_action_dialog(
     }
 
     surf.release(conn);
-    let _ = conn.destroy_window(mwin.window);
+    close_modal(conn, mwin.window, parent);
     let _ = conn.flush();
     on_parent_expose();
     result
@@ -3888,13 +4038,16 @@ pub fn show_basic_wizard(
         &mut surf, text, page, &name, &desc, trig_kind, &date_fld, &time_fld, &days, &prog, &args,
         &start_in, open_props, focus, &error,
     );
-    let _ = conn.map_window(mwin.window);
+    map_modal(conn, screen_num, mwin.window);
     let _ = surf.present(conn, mwin.window, gc, depth);
     let _ = conn.flush();
 
     let mut out = None;
     loop {
-        if let Some(ev) = wait_dialog_event(conn) {
+        let Some(ev) = wait_dialog_event(conn) else {
+            break;
+        };
+        {
             let mut dirty = false;
             match ev {
                 Event::Expose(e) if e.window == mwin.window => {
@@ -4024,7 +4177,7 @@ pub fn show_basic_wizard(
     }
 
     surf.release(conn);
-    let _ = conn.destroy_window(mwin.window);
+    close_modal(conn, mwin.window, parent);
     let _ = conn.flush();
     on_parent_expose();
     out
@@ -4193,13 +4346,16 @@ pub fn show_timer_edit_dialog(
 
     let (mut r_sched, mut r_cmd, mut r_pers, mut r_delay, mut ok_r, mut cancel_r) =
         paint(&mut surf, text, &sched_fld, &cmd_fld, persistent, &delay_fld, focus, &error);
-    let _ = conn.map_window(mwin.window);
+    map_modal(conn, screen_num, mwin.window);
     let _ = surf.present(conn, mwin.window, gc, depth);
     let _ = conn.flush();
 
     let mut result = None;
     loop {
-        if let Some(ev) = wait_dialog_event(conn) {
+        let Some(ev) = wait_dialog_event(conn) else {
+            break;
+        };
+        {
             let mut dirty = false;
             match ev {
                 Event::Expose(e) if e.window == mwin.window => {
@@ -4287,7 +4443,7 @@ pub fn show_timer_edit_dialog(
     }
 
     surf.release(conn);
-    let _ = conn.destroy_window(mwin.window);
+    close_modal(conn, mwin.window, parent);
     let _ = conn.flush();
     on_parent_expose();
     result
@@ -4399,13 +4555,16 @@ pub fn show_cron_edit_dialog(
 
     let (mut r_sched, mut r_user, mut r_cmd, mut ok_r, mut cancel_r) =
         paint(&mut surf, text, &sched_fld, &user_fld, &cmd_fld, focus, &error);
-    let _ = conn.map_window(mwin.window);
+    map_modal(conn, screen_num, mwin.window);
     let _ = surf.present(conn, mwin.window, gc, depth);
     let _ = conn.flush();
 
     let mut result = None;
     loop {
-        if let Some(ev) = wait_dialog_event(conn) {
+        let Some(ev) = wait_dialog_event(conn) else {
+            break;
+        };
+        {
             let mut dirty = false;
             match ev {
                 Event::Expose(e) if e.window == mwin.window => {
@@ -4490,7 +4649,7 @@ pub fn show_cron_edit_dialog(
     }
 
     surf.release(conn);
-    let _ = conn.destroy_window(mwin.window);
+    close_modal(conn, mwin.window, parent);
     let _ = conn.flush();
     on_parent_expose();
     result
@@ -4612,13 +4771,16 @@ fn show_path_input_dialog(
     };
 
     let (mut _r_fld, mut ok_r, mut cancel_r) = paint(&mut surf, text, &fld, &error);
-    let _ = conn.map_window(mwin.window);
+    map_modal(conn, screen_num, mwin.window);
     let _ = surf.present(conn, mwin.window, gc, depth);
     let _ = conn.flush();
 
     let mut result = None;
     loop {
-        if let Some(ev) = wait_dialog_event(conn) {
+        let Some(ev) = wait_dialog_event(conn) else {
+            break;
+        };
+        {
             let mut dirty = false;
             match ev {
                 Event::Expose(e) if e.window == mwin.window => {
@@ -4689,7 +4851,7 @@ fn show_path_input_dialog(
     }
 
     surf.release(conn);
-    let _ = conn.destroy_window(mwin.window);
+    close_modal(conn, mwin.window, parent);
     let _ = conn.flush();
     on_parent_expose();
     result
@@ -4930,6 +5092,34 @@ pub fn pick_program_file(
 #[cfg(test)]
 mod picker_tests {
     use super::*;
+
+    #[test]
+    fn history_tab_scroll_reaches_every_row_and_clamps() {
+        // 300 events, 13 rows visible: the last page must start at row 287.
+        assert_eq!(scroll_history(0, 3, 300, 13), 3);
+        assert_eq!(scroll_history(3, -3, 300, 13), 0);
+        assert_eq!(scroll_history(0, -3, 300, 13), 0);
+        assert_eq!(scroll_history(280, 30, 300, 13), 287);
+        assert_eq!(clamp_history_scroll(10_000, 300, 13), 287);
+        // Fewer rows than fit: never scrolls.
+        assert_eq!(scroll_history(0, 3, 5, 13), 0);
+        assert_eq!(clamp_history_scroll(4, 0, 13), 0);
+        assert_eq!(clamp_history_scroll(4, 10, 0), 4);
+    }
+
+    #[test]
+    fn every_modal_dialog_takes_and_returns_keyboard_focus() {
+        // A dialog mapped without asking for focus left Escape / Enter / typing going to
+        // the blocked window underneath. All dialogs must go through map_modal/close_modal.
+        let src = include_str!("dialogs.rs");
+        let bare_map = ["conn.map_window(", "mwin.window)"].concat();
+        let bare_destroy = ["conn.destroy_window(", "mwin.window)"].concat();
+        assert!(!src.contains(&bare_map), "a dialog maps itself without map_modal");
+        assert!(!src.contains(&bare_destroy), "a dialog closes itself without close_modal");
+        let spawned = src.matches(&["spawn_modal_window", "("].concat()).count() - 1;
+        let mapped = src.matches(&["map_modal(conn, ", "screen_num"].concat()).count();
+        assert_eq!(spawned, mapped, "every spawned dialog must be mapped with map_modal");
+    }
     use std::path::PathBuf;
 
     #[test]
@@ -4961,5 +5151,17 @@ mod picker_tests {
         assert_eq!(resolve_picker_start_dir("", &tmp), tmp);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Dialog loops sleep without a timeout and close when the X connection dies or
+    /// a termination signal arrives (the old 50 ms tick woke 20x/s and spun on a dead X).
+    #[test]
+    fn dialog_loops_block_and_exit_on_dead_connection() {
+        let src = include_str!("dialogs.rs");
+        let old = concat!("if let Some(ev) = ", "wait_dialog_event(conn) {");
+        assert!(!src.contains(old));
+        let new = concat!("let Some(ev) = ", "wait_dialog_event(conn) else {");
+        assert_eq!(src.matches(new).count(), 9);
+        assert!(!src.contains(concat!("libc::poll(&mut pfd, 1, ", "50)")));
     }
 }

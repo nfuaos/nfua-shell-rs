@@ -54,6 +54,34 @@ pub enum HitAction {
     Scrollbar,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListRowKind {
+    /// Classic Home pinned app row (0-based index among visible pinned apps)
+    PinnedApp(usize),
+    /// Classic Home recent (unpinned) app row
+    RecentApp,
+    /// Classic All Programs movable category row (0-based index in ordered categories)
+    AllCategory(usize),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClassicDragVisual {
+    /// App id currently being dragged on Classic Home
+    pub dragging_app_id: Option<String>,
+    /// Category name currently being dragged on Classic All Programs
+    pub dragging_category: Option<String>,
+    /// Visible pinned insertion slot `0..=visible_pinned_count` on Classic Home
+    pub pin_insert_before: Option<usize>,
+    /// Ordered category insertion slot `0..=ordered_cats.len()` on Classic All Programs
+    pub cat_insert_before: Option<usize>,
+}
+
+impl ClassicDragVisual {
+    pub fn is_active(&self) -> bool {
+        self.dragging_app_id.is_some() || self.dragging_category.is_some()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HitBox {
     pub x: i32,
@@ -64,6 +92,8 @@ pub struct HitBox {
     pub cursor: HitCursor,
     /// Optional tile index on Modern Pinned Grid for drag-reorder/group
     pub tile_idx: Option<usize>,
+    /// Optional Classic list row classification for drag-reorder / drag-to-pin
+    pub list_row: Option<ListRowKind>,
     /// Optional folder id when inside FolderOverlay
     pub folder_id: Option<String>,
     /// Optional hover tooltip text (Modern tiles, footer icons, recent files)
@@ -80,6 +110,7 @@ impl HitBox {
             action,
             cursor,
             tile_idx: None,
+            list_row: None,
             folder_id: None,
             tooltip: None,
         }
@@ -109,6 +140,7 @@ pub struct ClassicPalette {
     pub left_border: Rgb,
     pub left_sel: Rgb,
     pub left_sel_border: Rgb,
+    pub dragline: Rgb,
     pub hl_top: Rgb,
     pub hl_bottom: Rgb,
     pub hl_border: Rgb,
@@ -165,6 +197,7 @@ pub fn build_classic_palette(mode: ThemeMode, left_setting: &str, accent: Rgb) -
         left_border,
         left_sel,
         left_sel_border,
+        dragline,
         field_bg,
         field_text,
         field_dk,
@@ -185,6 +218,7 @@ pub fn build_classic_palette(mode: ThemeMode, left_setting: &str, accent: Rgb) -
             (0x3a, 0x3a, 0x3a),
             (0xd3, 0xe5, 0xfa),
             (0x7d, 0xa2, 0xce),
+            (0x3a, 0x7b, 0xd5),
             (0xff, 0xff, 0xff),
             (0x14, 0x14, 0x14),
             (0x64, 0x64, 0x64),
@@ -205,6 +239,7 @@ pub fn build_classic_palette(mode: ThemeMode, left_setting: &str, accent: Rgb) -
             (0x4a, 0x4a, 0x4a),
             (0x2b, 0x2b, 0x2b),
             (0x6a, 0x6a, 0x6a),
+            (0xff, 0xff, 0xff),
             (0x00, 0x00, 0x00),
             (0xff, 0xff, 0xff),
             (0x6a, 0x6a, 0x6a),
@@ -227,6 +262,7 @@ pub fn build_classic_palette(mode: ThemeMode, left_setting: &str, accent: Rgb) -
                 (0x46, 0x46, 0x46),
                 blend_rgb(safe_accent, (0x2b, 0x2b, 0x2b), 0.25),
                 blend_rgb(safe_accent, (0x2b, 0x2b, 0x2b), 0.75),
+                blend_rgb((0xff, 0xff, 0xff), safe_accent, 0.30),
                 (0x1f, 0x1f, 0x1f),
                 (0xff, 0xff, 0xff),
                 (0x6b, 0x6b, 0x6b),
@@ -251,6 +287,7 @@ pub fn build_classic_palette(mode: ThemeMode, left_setting: &str, accent: Rgb) -
             left_border,
             left_sel,
             left_sel_border,
+            dragline,
             hl_top: (0xec, 0xf4, 0xfd),
             hl_bottom: (0xd3, 0xe5, 0xfa),
             hl_border: (0x7d, 0xa2, 0xce),
@@ -292,6 +329,7 @@ pub fn build_classic_palette(mode: ThemeMode, left_setting: &str, accent: Rgb) -
             left_border,
             left_sel,
             left_sel_border,
+            dragline,
             hl_top: (0xec, 0xf4, 0xfd),
             hl_bottom: (0xd3, 0xe5, 0xfa),
             hl_border: (0x7d, 0xa2, 0xce),
@@ -337,6 +375,51 @@ fn draw_left_highlight(surface: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32,
     }
 }
 
+fn draw_left_pressed(surface: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, pal: &ClassicPalette, scale: f32) {
+    if pal.is_light_left {
+        let p_top = blend_rgb(pal.hl_top, pal.hl_border, 0.28);
+        let p_bot = blend_rgb(pal.hl_bottom, pal.hl_border, 0.34);
+        let p_bdr = blend_rgb(pal.hl_border, (0x20, 0x45, 0x7a), 0.30);
+        draw_rounded_rect(surface, x, y, w, h, 3.0 * scale, p_bot, Some((p_bdr, 1.0)));
+        draw_vertical_gradient(surface, x + 2, y + 2, (w - 4).max(1), (h - 4).max(1), p_top, p_bot);
+    } else {
+        let fill = blend_rgb(pal.left_sel, pal.left_sel_border, 0.32);
+        surface.fill_rect(x, y, w, h, fill);
+        surface.stroke_rect(x, y, w, h, 1, pal.left_sel_border);
+    }
+}
+
+fn draw_left_drag_source(surface: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, pal: &ClassicPalette, _scale: f32) {
+    let fill = blend_rgb(pal.left_bg, pal.left_sel, 0.55);
+    let bdr = blend_rgb(pal.left_bg, pal.dragline, 0.65);
+    surface.fill_rect(x, y, w, h, fill);
+    surface.stroke_rect(x, y, w, h, 1, bdr);
+}
+
+fn draw_drop_insertion_line(
+    surface: &mut ShmSurface,
+    x: i32,
+    w: i32,
+    y: i32,
+    y_min: i32,
+    y_max: i32,
+    col: Rgb,
+    scale: f32,
+) {
+    let thick = (2.0 * scale).round().max(2.0) as i32;
+    let cy = (y - thick / 2).clamp(y_min, (y_max - thick).max(y_min));
+    let pad = (4.0 * scale).round() as i32;
+    let lx = x + pad;
+    let lw = (w - pad * 2).max(8);
+    surface.fill_rect(lx, cy, lw, thick, col);
+    // Crisp 90-degree vertical end-caps so the insertion slot is unmistakable at 200% HiDPI
+    let cap_h = (thick + (2.0 * scale).round().max(2.0) as i32).min((y_max - y_min).max(thick));
+    let cap_w = (2.0 * scale).round().max(2.0) as i32;
+    let cap_y = (cy - (cap_h - thick) / 2).clamp(y_min, (y_max - cap_h).max(y_min));
+    surface.fill_rect(lx, cap_y, cap_w, cap_h, col);
+    surface.fill_rect(lx + lw - cap_w, cap_y, cap_w, cap_h, col);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_classic(
     surface: &mut ShmSurface,
@@ -358,6 +441,8 @@ pub fn paint_classic(
     scroll_offset: usize,
     selected_idx: Option<usize>,
     hover_idx: Option<usize>,
+    pressed_idx: Option<usize>,
+    drag_vis: &ClassicDragVisual,
     active_flyout: Option<&FlyoutKind>,
     dragging_scrollbar: bool,
     hit_boxes: &mut Vec<HitBox>,
@@ -423,21 +508,29 @@ pub fn paint_classic(
 
     // 4. Left Pane List Content (Home / All Programs / Search)
     let list_bottom = allp_y - 2;
+    let is_dragging = drag_vis.is_active();
 
     match page {
         PageMode::Home => {
             let row_h = p(cfg.row_height);
             let ico = p(cfg.icon_size);
             let mut cy = list_y;
+            let mut pinned_rects: Vec<(i32, i32)> = Vec::new();
 
-            for app in pinned_apps {
+            for (pin_vis_idx, app) in pinned_apps.iter().enumerate() {
                 if cy + row_h > list_bottom {
                     break;
                 }
                 let idx = hit_boxes.len();
+                let is_drag_src = drag_vis.dragging_app_id.as_deref() == Some(app.id.as_str());
+                let is_pressed = !is_dragging && pressed_idx == Some(idx) && hover_idx == Some(idx);
                 let is_fly_owner = active_flyout == Some(&FlyoutKind::AppJumpList(app.id.clone()));
-                let hot = hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner;
-                if hot {
+                let hot = !is_dragging && (hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner);
+                if is_drag_src {
+                    draw_left_drag_source(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
+                } else if is_pressed {
+                    draw_left_pressed(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
+                } else if hot {
                     draw_left_highlight(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
                 }
                 let ix = list_x + p(4);
@@ -445,6 +538,7 @@ pub fn paint_classic(
                 draw_app_icon(surface, icons, engine, &app.icon, &app.name, ix, iy, ico, scale);
                 let has_sub = app_has_sub(app, all_apps);
                 let tx_max = list_x + list_w - p(if has_sub { 18 } else { 6 });
+                let text_col = if is_drag_src { pal.left_dim } else { pal.left_text };
                 draw_text_centered_v(
                     surface,
                     engine,
@@ -456,7 +550,7 @@ pub fn paint_classic(
                     f_lpx,
                     scale,
                     FontRole::UiRegular,
-                    pal.left_text,
+                    text_col,
                 );
                 if has_sub {
                     draw_triangle(
@@ -468,14 +562,17 @@ pub fn paint_classic(
                         pal.left_arrow,
                     );
                 }
-                hit_boxes.push(HitBox::new(
+                let mut hb = HitBox::new(
                     list_x,
                     cy,
                     list_w,
                     row_h,
                     HitAction::LaunchApp(app.id.clone()),
                     HitCursor::Arrow,
-                ));
+                );
+                hb.list_row = Some(ListRowKind::PinnedApp(pin_vis_idx));
+                hit_boxes.push(hb);
+                pinned_rects.push((cy, row_h));
                 cy += row_h;
             }
 
@@ -489,9 +586,15 @@ pub fn paint_classic(
                     break;
                 }
                 let idx = hit_boxes.len();
+                let is_drag_src = drag_vis.dragging_app_id.as_deref() == Some(app.id.as_str());
+                let is_pressed = !is_dragging && pressed_idx == Some(idx) && hover_idx == Some(idx);
                 let is_fly_owner = active_flyout == Some(&FlyoutKind::AppJumpList(app.id.clone()));
-                let hot = hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner;
-                if hot {
+                let hot = !is_dragging && (hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner);
+                if is_drag_src {
+                    draw_left_drag_source(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
+                } else if is_pressed {
+                    draw_left_pressed(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
+                } else if hot {
                     draw_left_highlight(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
                 }
                 let ix = list_x + p(4);
@@ -499,6 +602,7 @@ pub fn paint_classic(
                 draw_app_icon(surface, icons, engine, &app.icon, &app.name, ix, iy, ico, scale);
                 let has_sub = app_has_sub(app, all_apps);
                 let tx_max = list_x + list_w - p(if has_sub { 18 } else { 6 });
+                let text_col = if is_drag_src { pal.left_dim } else { pal.left_text };
                 draw_text_centered_v(
                     surface,
                     engine,
@@ -510,7 +614,7 @@ pub fn paint_classic(
                     f_lpx,
                     scale,
                     FontRole::UiRegular,
-                    pal.left_text,
+                    text_col,
                 );
                 if has_sub {
                     draw_triangle(
@@ -522,15 +626,38 @@ pub fn paint_classic(
                         pal.left_arrow,
                     );
                 }
-                hit_boxes.push(HitBox::new(
+                let mut hb = HitBox::new(
                     list_x,
                     cy,
                     list_w,
                     row_h,
                     HitAction::LaunchApp(app.id.clone()),
                     HitCursor::Arrow,
-                ));
+                );
+                hb.list_row = Some(ListRowKind::RecentApp);
+                hit_boxes.push(hb);
                 cy += row_h;
+            }
+
+            if let Some(slot) = drag_vis.pin_insert_before {
+                let line_y = if pinned_rects.is_empty() {
+                    list_y + 1
+                } else if slot < pinned_rects.len() {
+                    pinned_rects[slot].0
+                } else {
+                    let (ly, lh) = *pinned_rects.last().unwrap();
+                    ly + lh
+                };
+                draw_drop_insertion_line(
+                    surface,
+                    list_x,
+                    list_w,
+                    line_y,
+                    list_y,
+                    list_bottom,
+                    pal.dragline,
+                    scale,
+                );
             }
         }
         PageMode::AllPrograms => {
@@ -542,15 +669,15 @@ pub fn paint_classic(
             let ordered_cats = ordered_all_categories(all_apps, &cfg.all_order);
 
             enum AllRow<'a> {
-                Cat(String),
+                Cat(usize, String),
                 App(&'a DesktopApp),
                 LinksHeader,
                 Link(&'static NfuaOsLink),
             }
 
             let mut rows: Vec<AllRow<'_>> = Vec::new();
-            for cat in &ordered_cats {
-                rows.push(AllRow::Cat(cat.clone()));
+            for (cat_abs_idx, cat) in ordered_cats.iter().enumerate() {
+                rows.push(AllRow::Cat(cat_abs_idx, cat.clone()));
                 if expanded_category == Some(cat.as_str()) {
                     for a in ordered_folder_apps(cat, all_apps, &cfg.folder_order) {
                         rows.push(AllRow::App(a));
@@ -569,23 +696,33 @@ pub fn paint_classic(
             let clamped_off = scroll_offset.min(rows.len().saturating_sub(max_vis));
             let need_sb = rows.len() > max_vis;
             let eff_w = if need_sb { list_w - p(10) } else { list_w };
+            let mut cat_rects: Vec<(usize, i32, i32)> = Vec::new();
 
             let mut cy = list_y;
             for row in rows.iter().skip(clamped_off).take(max_vis) {
                 let idx = hit_boxes.len();
+                let is_drag_src = match row {
+                    AllRow::Cat(_, cat) => drag_vis.dragging_category.as_deref() == Some(cat.as_str()),
+                    _ => false,
+                };
+                let is_pressed = !is_dragging && pressed_idx == Some(idx) && hover_idx == Some(idx);
                 let is_fly_owner = match (row, active_flyout) {
-                    (AllRow::Cat(cat), Some(FlyoutKind::AllProgramsFolder(fc))) => cat == fc,
+                    (AllRow::Cat(_, cat), Some(FlyoutKind::AllProgramsFolder(fc))) => cat == fc,
                     (AllRow::LinksHeader, Some(FlyoutKind::AllProgramsFolder(fc))) => {
                         fc == "NFUA OS Links"
                     }
                     _ => false,
                 };
-                let hot = hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner;
-                if hot {
+                let hot = !is_dragging && (hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner);
+                if is_drag_src {
+                    draw_left_drag_source(surface, list_x + 1, cy, eff_w - 2, row_h, &pal, scale);
+                } else if is_pressed {
+                    draw_left_pressed(surface, list_x + 1, cy, eff_w - 2, row_h, &pal, scale);
+                } else if hot {
                     draw_left_highlight(surface, list_x + 1, cy, eff_w - 2, row_h, &pal, scale);
                 }
                 match row {
-                    AllRow::Cat(cat) => {
+                    AllRow::Cat(cat_abs_idx, cat) => {
                         let ix = list_x + p(4);
                         let iy = cy + (row_h - ico) / 2;
                         draw_category_icon(surface, icons, cat, &cfg.category_icons, ix, iy, ico);
@@ -600,7 +737,7 @@ pub fn paint_classic(
                             f_lpx,
                             scale,
                             FontRole::UiRegular,
-                            pal.left_text,
+                            if is_drag_src { pal.left_dim } else { pal.left_text },
                         );
                         draw_triangle(
                             surface,
@@ -610,14 +747,17 @@ pub fn paint_classic(
                             3.5 * scale,
                             pal.left_arrow,
                         );
-                        hit_boxes.push(HitBox::new(
+                        let mut hb = HitBox::new(
                             list_x,
                             cy,
                             eff_w,
                             row_h,
                             HitAction::ToggleCategory(cat.clone()),
                             HitCursor::Arrow,
-                        ));
+                        );
+                        hb.list_row = Some(ListRowKind::AllCategory(*cat_abs_idx));
+                        hit_boxes.push(hb);
+                        cat_rects.push((*cat_abs_idx, cy, row_h));
                     }
                     AllRow::App(app) => {
                         let ix = list_x + p(20);
@@ -708,6 +848,31 @@ pub fn paint_classic(
                     }
                 }
                 cy += row_h;
+            }
+
+            if let Some(slot) = drag_vis.cat_insert_before {
+                let line_y = cat_rects
+                    .iter()
+                    .find(|(abs_i, _, _)| *abs_i == slot)
+                    .map(|(_, y, _)| *y)
+                    .or_else(|| {
+                        cat_rects
+                            .iter()
+                            .find(|(abs_i, _, _)| *abs_i + 1 == slot)
+                            .map(|(_, y, rh)| *y + *rh)
+                    });
+                if let Some(ly) = line_y {
+                    draw_drop_insertion_line(
+                        surface,
+                        list_x,
+                        eff_w,
+                        ly,
+                        list_y,
+                        list_bottom,
+                        pal.dragline,
+                        scale,
+                    );
+                }
             }
 
             if need_sb {
@@ -830,8 +995,19 @@ pub fn paint_classic(
                                 break;
                             }
                             let idx = hit_boxes.len();
-                            let hot = hover_idx == Some(idx) || selected_idx == Some(idx);
-                            if hot {
+                            let is_pressed = !is_dragging && pressed_idx == Some(idx) && hover_idx == Some(idx);
+                            let hot = !is_dragging && (hover_idx == Some(idx) || selected_idx == Some(idx));
+                            if is_pressed {
+                                draw_left_pressed(
+                                    surface,
+                                    list_x + 1,
+                                    cy,
+                                    eff_w - 2,
+                                    row_h,
+                                    &pal,
+                                    scale,
+                                );
+                            } else if hot {
                                 draw_left_highlight(
                                     surface,
                                     list_x + 1,
@@ -938,8 +1114,11 @@ pub fn paint_classic(
 
     // 5. `▸ All Programs` / `◂ Back` row (exact pad=31, triangle at x=LIST.x + 7, size=5)
     let all_idx = hit_boxes.len();
-    let all_hot = hover_idx == Some(all_idx) || selected_idx == Some(all_idx);
-    if all_hot {
+    let all_pressed = !is_dragging && pressed_idx == Some(all_idx) && hover_idx == Some(all_idx);
+    let all_hot = !is_dragging && (hover_idx == Some(all_idx) || selected_idx == Some(all_idx));
+    if all_pressed {
+        draw_left_pressed(surface, list_x + 1, allp_y, list_w - 2, allp_h, &pal, scale);
+    } else if all_hot {
         draw_left_highlight(surface, list_x + 1, allp_y, list_w - 2, allp_h, &pal, scale);
     }
     let is_home = page == PageMode::Home;
@@ -1073,11 +1252,16 @@ pub fn paint_classic(
                 let ry = p(ry_log);
                 let rh = p(r_row_log);
                 let idx = hit_boxes.len();
+                let is_pressed = !is_dragging && pressed_idx == Some(idx) && hover_idx == Some(idx);
                 let is_fly_owner = active_flyout
                     .map(|fk| fk.matches_hit_action(&act, page))
                     .unwrap_or(false);
-                let hot = hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner;
-                if hot {
+                let hot = !is_dragging && (hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner);
+                if is_pressed {
+                    let p_fill = blend_rgb(pal.right_hot, pal.right_hot_border, 0.30);
+                    surface.fill_rect(rx, ry, rw - 1, rh - 1, p_fill);
+                    surface.stroke_rect(rx, ry, rw - 1, rh - 1, 1, pal.right_hot_border);
+                } else if hot {
                     surface.fill_rect(rx, ry, rw - 1, rh - 1, pal.right_hot);
                     surface.stroke_rect(rx, ry, rw - 1, rh - 1, 1, pal.right_hot_border);
                 }
@@ -1120,8 +1304,9 @@ pub fn paint_classic(
     let p_h = p(29);
 
     let main_idx = hit_boxes.len();
-    let main_hot = hover_idx == Some(main_idx) || selected_idx == Some(main_idx);
-    draw_glass_button(surface, p_x, p_y, main_w, p_h, main_hot, &pal);
+    let main_pressed = !is_dragging && pressed_idx == Some(main_idx) && hover_idx == Some(main_idx);
+    let main_hot = !is_dragging && (hover_idx == Some(main_idx) || selected_idx == Some(main_idx));
+    draw_glass_button(surface, p_x, p_y, main_w, p_h, main_hot, main_pressed, &pal);
     let p_label = match cfg.power_button.as_str() {
         "restart" => "Restart",
         "sleep" => "Sleep",
@@ -1152,9 +1337,10 @@ pub fn paint_classic(
     ));
 
     let arr_idx = hit_boxes.len();
+    let arr_pressed = !is_dragging && pressed_idx == Some(arr_idx) && hover_idx == Some(arr_idx);
     let arr_fly_owner = matches!(active_flyout, Some(FlyoutKind::Power { .. }));
-    let arr_hot = hover_idx == Some(arr_idx) || selected_idx == Some(arr_idx) || arr_fly_owner;
-    draw_glass_button(surface, arr_x, p_y, arr_w, p_h, arr_hot, &pal);
+    let arr_hot = !is_dragging && (hover_idx == Some(arr_idx) || selected_idx == Some(arr_idx) || arr_fly_owner);
+    draw_glass_button(surface, arr_x, p_y, arr_w, p_h, arr_hot, arr_pressed, &pal);
     draw_triangle(
         surface,
         (arr_x + p(9)) as f32,
@@ -1180,16 +1366,35 @@ fn draw_glass_button(
     w: i32,
     h: i32,
     hot: bool,
+    pressed: bool,
     pal: &ClassicPalette,
 ) {
     let x0 = x + 1;
     let y0 = y + 1;
     let bw = (w - 2).max(4);
     let bh = (h - 2).max(4);
-    let stops = if hot { &pal.btn_hot_stops } else { &pal.btn_stops };
+    let pressed_stops: [(f32, u8); 4] = [
+        (pal.btn_stops[0].0, pal.btn_stops[0].1.saturating_sub(18)),
+        (pal.btn_stops[1].0, pal.btn_stops[1].1.saturating_sub(16)),
+        (pal.btn_stops[2].0, pal.btn_stops[2].1.saturating_sub(10)),
+        (pal.btn_stops[3].0, pal.btn_stops[3].1.saturating_sub(8)),
+    ];
+    let stops = if pressed {
+        &pressed_stops
+    } else if hot {
+        &pal.btn_hot_stops
+    } else {
+        &pal.btn_stops
+    };
     draw_stops_vgradient(surface, x0, y0, bw, bh, stops);
-    let side = if hot { pal.btn_side_hot } else { pal.btn_side };
-    let top = if hot { pal.btn_top_hot } else { pal.btn_top };
+    let side = if hot || pressed { pal.btn_side_hot } else { pal.btn_side };
+    let top = if pressed {
+        pal.btn_bottom
+    } else if hot {
+        pal.btn_top_hot
+    } else {
+        pal.btn_top
+    };
     // Inner 1-device-px glass bevel rim
     surface.fill_rect(x0 + 1, y0, 1, bh, side);
     surface.fill_rect(x0 + bw - 2, y0, 1, bh, side);

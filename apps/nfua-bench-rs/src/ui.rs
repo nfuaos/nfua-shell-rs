@@ -12,11 +12,14 @@
 
 use crate::assets::{self, AssetCache};
 use crate::settings::{APP, DISPLAY_NAME, INDEX_VERSION, SEASON};
-use crate::{benchmarks, card, history, privacy, safety, scoring, settings, sysinfo, upload};
+use crate::{
+    benchmarks, card, history, privacy, safety, scoring, settings, sysinfo, textinput, upload,
+};
 use nfua_common_rs::cli;
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{self, MenuItem};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, LineServer};
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, fill_rounded_rect_alpha, mix_rgb, stroke_rounded_rect,
@@ -30,12 +33,13 @@ use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_common_rs::xkb::{self, CoreKeymap};
 use serde_json::{json, Map, Value};
 use std::env;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -60,10 +64,34 @@ const QUICK_ACTIONS: [(&str, &str, &[&str]); 8] = [
 ];
 
 static SIG_STOP: AtomicBool = AtomicBool::new(false);
+/// Write end of the signal self-pipe (-1 until created): wakes the blocking `poll(2)` so
+/// SIGTERM / SIGINT / SIGHUP exit at once even with an infinite idle timeout.
+static SIG_PIPE_W: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_sig_stop(_sig: libc::c_int) {
     SIG_STOP.store(true, Ordering::Relaxed);
+    let fd = SIG_PIPE_W.load(Ordering::Relaxed);
+    if fd >= 0 {
+        // SAFETY: `write(2)` is async-signal-safe; the pipe is non-blocking.
+        unsafe {
+            libc::write(fd, b"x".as_ptr().cast(), 1);
+        }
+    }
 }
+
+/// Non-blocking close-on-exec self-pipe `(read, write)` for signal wakeups.
+fn signal_pipe() -> Option<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1; 2];
+    // SAFETY: `pipe2` fills two new fds on success.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return None;
+    }
+    // SAFETY: both fds are freshly created and owned here.
+    Some(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Fallback re-check period for theme / font changes when inotify is unavailable.
+const THEME_POLL_MS: u64 = 500;
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -724,6 +752,8 @@ struct BenchApp {
     active_delta: Option<Value>,
     selected_hist_row: Option<usize>,
     hist_scroll: usize,
+    /// History rows that fit in the table at the last render (keyboard auto-scroll).
+    hist_vis_rows: usize,
     hist_sb: Option<VScrollbar>,
     modal_sb: Option<VScrollbar>,
     sb_drag: Option<(bool, i32)>,
@@ -780,6 +810,7 @@ impl BenchApp {
             active_delta: None,
             selected_hist_row: None,
             hist_scroll: 0,
+            hist_vis_rows: 1,
             hist_sb: None,
             modal_sb: None,
             sb_drag: None,
@@ -2763,6 +2794,7 @@ impl BenchApp {
         let body_top = tbl_y + hdr_h + px(2.0);
         let body_h = (tbl_h - hdr_h - px(8.0)).max(row_h);
         let max_vis = (body_h / row_h).max(1) as usize;
+        self.hist_vis_rows = max_vis;
         if self.hist_scroll > self.runs.len().saturating_sub(max_vis) {
             self.hist_scroll = self.runs.len().saturating_sub(max_vis);
         }
@@ -3112,6 +3144,11 @@ impl BenchApp {
             }
 
             let ny = iy + icon_sz + px(12.0);
+            // Long names ("SUPERCOMPUTER") shrink to fit the column instead of being elided.
+            let tier_upper = t_def.name.to_ascii_uppercase();
+            let name_sz = textinput::fit_font_size(10.5, 8.0, |sz| {
+                te.measure_width(&tier_upper, sz, s, FontRole::UiBold) <= col_w - px(4.0)
+            });
             draw_text(
                 surf,
                 te,
@@ -3119,8 +3156,8 @@ impl BenchApp {
                 ny,
                 col_w - px(4.0),
                 px(18.0),
-                &t_def.name.to_ascii_uppercase(),
-                10.5,
+                &tier_upper,
+                name_sz,
                 s,
                 FontRole::UiBold,
                 name_col,
@@ -4049,12 +4086,13 @@ impl BenchApp {
             self.dirty = true;
             return;
         };
-        let _ = Command::new(exe_path)
-            .args(extra)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let _ = paths::spawn_reaped(
+            Command::new(exe_path)
+                .args(extra)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        );
     }
 }
 
@@ -4107,12 +4145,13 @@ fn open_url(url: &str) {
     if clean.is_empty() {
         return;
     }
-    let _ = Command::new("xdg-open")
-        .arg(&clean)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let _ = paths::spawn_reaped(
+        Command::new("xdg-open")
+            .arg(&clean)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -4120,7 +4159,11 @@ fn open_url(url: &str) {
 // ---------------------------------------------------------------------------
 
 pub fn run_gui(quick_mode: bool) -> i32 {
-    // Install clean signal handlers
+    // Install clean signal handlers (self-pipe first so no signal is missed while idle)
+    let sig_pipe = signal_pipe();
+    if let Some((_, ref w)) = sig_pipe {
+        SIG_PIPE_W.store(w.as_raw_fd(), Ordering::Relaxed);
+    }
     unsafe {
         let handler = on_sig_stop as *const () as usize;
         libc::signal(libc::SIGTERM, handler);
@@ -4254,7 +4297,15 @@ pub fn run_gui(quick_mode: bool) -> i32 {
 
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut clipboard = ClipboardManager::new(&conn).ok();
-    let keys = PhysicalKeys::from_connection(&conn);
+    // XKB-aware connection: the active layout group arrives in state bits 13-14, and keymap
+    // changes arrive as XKB events (re-read below).
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
+    let mut keys = PhysicalKeys::from_connection(&conn);
+    let mut text_keys = CoreKeymap::from_connection(&conn);
+    let mut l3_mask = xkb::level3_mask(&conn, &text_keys);
+    // Live theme / font changes: inotify-driven (zero idle wakeups); a timed re-check only
+    // when inotify is unavailable.
+    let mut theme_watch = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
     let mut last_theme_poll = Instant::now();
 
     if quick_mode {
@@ -4330,8 +4381,12 @@ pub fn run_gui(quick_mode: bool) -> i32 {
             app.dirty = true;
         }
 
-        // Periodic shell theme/font reload (~500 ms)
-        if last_theme_poll.elapsed() >= Duration::from_millis(500) {
+        // Shell theme/font reload (inotify, or every THEME_POLL_MS without it)
+        let theme_due = match theme_watch.as_mut() {
+            Some(w) => !w.drain_changes().is_empty(),
+            None => last_theme_poll.elapsed() >= Duration::from_millis(THEME_POLL_MS),
+        };
+        if theme_due {
             last_theme_poll = Instant::now();
             app.reload_theme();
             text.reload_smoothing();
@@ -4366,6 +4421,18 @@ pub fn run_gui(quick_mode: bool) -> i32 {
                     if let Some(ref clip) = clipboard {
                         clip.handle_selection_request(&conn, &req);
                     }
+                }
+                Event::Unknown(ref raw)
+                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
+                {
+                    keys = PhysicalKeys::from_connection(&conn);
+                    text_keys = CoreKeymap::from_connection(&conn);
+                    l3_mask = xkb::level3_mask(&conn, &text_keys);
+                }
+                Event::MappingNotify(_) => {
+                    keys = PhysicalKeys::from_connection(&conn);
+                    text_keys = CoreKeymap::from_connection(&conn);
+                    l3_mask = xkb::level3_mask(&conn, &text_keys);
                 }
                 Event::SelectionClear(ev) => {
                     if let Some(ref mut clip) = clipboard {
@@ -4502,7 +4569,14 @@ pub fn run_gui(quick_mode: bool) -> i32 {
                 Event::KeyPress(kp) => {
                     let sym = keys.shifted_keysym(kp.detail, kp.state.contains(ModMask::SHIFT));
                     let ctrl = kp.state.contains(ModMask::CONTROL);
-                    if handle_keypress(&mut app, sym, ctrl) {
+                    // Text fields need the character of the active layout (e.g. Ukrainian),
+                    // decoded from the cached multi-group keymap (no round trip per key).
+                    let typed = if matches!(app.modal, ModalState::SavePath { .. } | ModalState::Submit { .. }) {
+                        textinput::typed_char(&text_keys, kp.detail, u16::from(kp.state), l3_mask)
+                    } else {
+                        None
+                    };
+                    if handle_keypress(&mut app, sym, ctrl, typed) {
                         should_quit = true;
                         break;
                     }
@@ -4556,13 +4630,26 @@ pub fn run_gui(quick_mode: bool) -> i32 {
             let _ = surf.present(&conn, win, gc, depth);
         }
 
-        // 4. Wait efficiently via poll(2) (zero busy spin!)
-        let mut fds = Vec::with_capacity(4);
+        // 4. Wait efficiently via poll(2) (zero busy spin, zero idle wakeups)
+        let mut fds = Vec::with_capacity(6);
         fds.push(libc::pollfd {
             fd: x_fd,
             events: libc::POLLIN,
             revents: 0,
         });
+        for fd in [
+            theme_watch.as_ref().map(FileWatcher::as_raw_fd),
+            sig_pipe.as_ref().map(|(r, _)| r.as_raw_fd()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         if let Some(ref srv) = server {
             fds.push(libc::pollfd {
                 fd: srv.listener_fd(),
@@ -4583,13 +4670,19 @@ pub fn run_gui(quick_mode: bool) -> i32 {
             || app.export_ack_until.is_some()
         {
             33
+        } else if theme_watch.is_some() && sig_pipe.is_some() {
+            -1
         } else {
-            250
+            THEME_POLL_MS.saturating_sub(last_theme_poll.elapsed().as_millis() as u64).max(1) as i32
         };
-        unsafe {
-            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
+        // SAFETY: `fds` is a live, correctly sized pollfd array.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if rc > 0 && fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            eprintln!("{APP}: X11 connection closed");
+            break;
         }
     }
+    SIG_PIPE_W.store(-1, Ordering::Relaxed);
 
     app.cancel_active();
     if let Some(ref st) = store {
@@ -4953,7 +5046,7 @@ fn confirm_modal(app: &mut BenchApp) {
     }
 }
 
-fn handle_keypress(app: &mut BenchApp, sym: u32, ctrl: bool) -> bool {
+fn handle_keypress(app: &mut BenchApp, sym: u32, ctrl: bool, typed: Option<char>) -> bool {
     const XK_ESCAPE: u32 = 0xff1b;
     const XK_RETURN: u32 = 0xff0d;
     const XK_BACKSPACE: u32 = 0xff08;
@@ -4987,6 +5080,8 @@ fn handle_keypress(app: &mut BenchApp, sym: u32, ctrl: bool) -> bool {
                 if let Some(sel) = app.selected_hist_row {
                     if sel > 0 {
                         app.selected_hist_row = Some(sel - 1);
+                        app.hist_scroll =
+                            textinput::scroll_to_show(app.hist_scroll, sel - 1, app.hist_vis_rows);
                         app.dirty = true;
                     }
                 }
@@ -4995,6 +5090,8 @@ fn handle_keypress(app: &mut BenchApp, sym: u32, ctrl: bool) -> bool {
                 if let Some(sel) = app.selected_hist_row {
                     if sel + 1 < app.runs.len() {
                         app.selected_hist_row = Some(sel + 1);
+                        app.hist_scroll =
+                            textinput::scroll_to_show(app.hist_scroll, sel + 1, app.hist_vis_rows);
                         app.dirty = true;
                     }
                 }
@@ -5016,8 +5113,8 @@ fn handle_keypress(app: &mut BenchApp, sym: u32, ctrl: bool) -> bool {
             } else if sym == XK_BACKSPACE {
                 path.pop();
                 app.dirty = true;
-            } else if (0x20..=0x7e).contains(&sym) {
-                path.push(sym as u8 as char);
+            } else if let Some(ch) = typed.filter(|_| !ctrl) {
+                path.push(ch);
                 app.dirty = true;
             }
         }
@@ -5041,8 +5138,8 @@ fn handle_keypress(app: &mut BenchApp, sym: u32, ctrl: bool) -> bool {
                 handle.pop();
                 app.refresh_submit_preview();
                 app.dirty = true;
-            } else if (0x20..=0x7e).contains(&sym) && handle.chars().count() < 32 {
-                handle.push(sym as u8 as char);
+            } else if let Some(ch) = typed.filter(|_| !ctrl && handle.chars().count() < 32) {
+                handle.push(ch);
                 app.refresh_submit_preview();
                 app.dirty = true;
             }

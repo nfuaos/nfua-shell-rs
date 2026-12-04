@@ -37,6 +37,14 @@ enum HelperCmd {
     Cancel,
 }
 
+/// Everything the worker waits for arrives on ONE channel (UI commands and helper output
+/// lines), so it can block until the next event instead of polling two sources.
+enum WorkerMsg {
+    Cmd(HelperCmd),
+    /// One helper output line; `None` = EOF / read error.
+    Line(Option<String>),
+}
+
 fn is_executable_file(p: &Path) -> bool {
     let Ok(md) = std::fs::metadata(p) else {
         return false;
@@ -189,7 +197,7 @@ impl Transport {
 
 /// Asynchronous Polkit helper session communicating over Unix socket or child process.
 pub struct HelperSession {
-    cmd_tx: Option<mpsc::Sender<HelperCmd>>,
+    cmd_tx: Option<mpsc::Sender<WorkerMsg>>,
     ev_rx: Option<mpsc::Receiver<HelperEvent>>,
     cancelled: Arc<AtomicBool>,
     child_ref: Arc<Mutex<Option<Child>>>,
@@ -216,7 +224,8 @@ impl HelperSession {
         self.cancel();
 
         let (ev_tx, ev_rx) = mpsc::channel::<HelperEvent>();
-        let (cmd_tx, cmd_rx) = mpsc::channel::<HelperCmd>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerMsg>();
+        let line_tx = cmd_tx.clone();
         self.ev_rx = Some(ev_rx);
         self.cmd_tx = Some(cmd_tx);
         self.cancelled = Arc::new(AtomicBool::new(false));
@@ -290,6 +299,7 @@ impl HelperSession {
                 timeout,
                 ev_tx,
                 cmd_rx,
+                line_tx,
                 cancelled,
                 child_ref,
                 sock_ref,
@@ -300,7 +310,7 @@ impl HelperSession {
 
     pub fn submit_response(&mut self, mut response: SecretBuf) {
         if let Some(ref tx) = self.cmd_tx {
-            if tx.send(HelperCmd::SubmitResponse(response)).is_err() {
+            if tx.send(WorkerMsg::Cmd(HelperCmd::SubmitResponse(response))).is_err() {
                 // Worker already exited; SecretBuf dropped & zeroized inside Err.
             }
         } else {
@@ -321,7 +331,7 @@ impl HelperSession {
     pub fn cancel(&mut self) {
         self.cancelled.store(true, Ordering::SeqCst);
         if let Some(tx) = self.cmd_tx.take() {
-            let _ = tx.send(HelperCmd::Cancel);
+            let _ = tx.send(WorkerMsg::Cmd(HelperCmd::Cancel));
         }
         if let Ok(mut g) = self.sock_ref.lock() {
             if let Some(s) = g.take() {
@@ -353,7 +363,8 @@ fn run_helper_worker(
     mut initial_secret: Option<SecretBuf>,
     timeout: Duration,
     ev_tx: mpsc::Sender<HelperEvent>,
-    cmd_rx: mpsc::Receiver<HelperCmd>,
+    cmd_rx: mpsc::Receiver<WorkerMsg>,
+    line_tx: mpsc::Sender<WorkerMsg>,
     cancelled: Arc<AtomicBool>,
     child_ref: Arc<Mutex<Option<Child>>>,
     sock_ref: Arc<Mutex<Option<UnixStream>>>,
@@ -365,6 +376,8 @@ fn run_helper_worker(
     };
 
     // 1. Try systemd socket first, else helper binary.
+    // Filled by the stderr drain thread of the helper binary with a user-facing hint.
+    let stderr_hint = Arc::new(Mutex::new(String::new()));
     let started: Result<(Transport, Box<dyn Read + Send>), String> = (|| {
         if let Some(sock_path) = find_helper_socket() {
             if let Ok(mut s) = UnixStream::connect(&sock_path) {
@@ -413,7 +426,7 @@ fn run_helper_worker(
         }
 
         // Drain stderr asynchronously so helper never blocks on pipe buffer.
-        let stderr_err = Arc::new(Mutex::new(String::new()));
+        let stderr_err = Arc::clone(&stderr_hint);
         if let Some(mut se) = stderr {
             let err_slot = Arc::clone(&stderr_err);
             thread::spawn(move || {
@@ -458,7 +471,6 @@ fn run_helper_worker(
     };
 
     // Spawn line reader thread so main worker can multiplex lines, commands, and timeout cleanly.
-    let (line_tx, line_rx) = mpsc::channel::<Option<String>>();
     let reader_handle = thread::spawn(move || {
         let mut br = BufReader::new(reader);
         let mut line = String::new();
@@ -466,17 +478,17 @@ fn run_helper_worker(
             line.clear();
             match br.read_line(&mut line) {
                 Ok(0) => {
-                    let _ = line_tx.send(None);
+                    let _ = line_tx.send(WorkerMsg::Line(None));
                     break;
                 }
                 Ok(_) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
-                    if line_tx.send(Some(trimmed)).is_err() {
+                    if line_tx.send(WorkerMsg::Line(Some(trimmed))).is_err() {
                         break;
                     }
                 }
                 Err(_) => {
-                    let _ = line_tx.send(None);
+                    let _ = line_tx.send(WorkerMsg::Line(None));
                     break;
                 }
             }
@@ -488,37 +500,51 @@ fn run_helper_worker(
     let mut last_error = String::new();
     let mut final_res: Option<(bool, String)> = None;
 
+    let generic_error = |last_error: &str| -> String {
+        if !last_error.is_empty() {
+            return last_error.to_string();
+        }
+        let hint = stderr_hint.lock().map(|g| g.clone()).unwrap_or_default();
+        if hint.is_empty() {
+            "Authentication failed.".to_string()
+        } else {
+            hint
+        }
+    };
+
     while !cancelled.load(Ordering::Relaxed) {
-        // Check pending commands from UI
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                HelperCmd::Cancel => {
-                    cancelled.store(true, Ordering::SeqCst);
+        // Block until the next command / helper line. While the user is typing at a PAM prompt
+        // there is no deadline at all; otherwise wake exactly when the verification times out.
+        let msg = if waiting_user {
+            cmd_rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                final_res = Some((false, "Authentication helper timed out.".into()));
+                break;
+            }
+            cmd_rx.recv_timeout(left)
+        };
+        let line = match msg {
+            Ok(WorkerMsg::Cmd(HelperCmd::Cancel)) => {
+                cancelled.store(true, Ordering::SeqCst);
+                break;
+            }
+            Ok(WorkerMsg::Cmd(HelperCmd::SubmitResponse(mut sec))) => {
+                waiting_user = false;
+                let wres = transport.write_secret_line(&sec);
+                sec.clear();
+                if let Err(err) = wres {
+                    final_res = Some((false, err));
                     break;
                 }
-                HelperCmd::SubmitResponse(mut sec) => {
-                    waiting_user = false;
-                    let wres = transport.write_secret_line(&sec);
-                    sec.clear();
-                    if let Err(err) = wres {
-                        final_res = Some((false, err));
-                        break;
-                    }
-                    deadline = Instant::now() + timeout;
-                }
+                deadline = Instant::now() + timeout;
+                continue;
             }
-        }
-        if cancelled.load(Ordering::Relaxed) || final_res.is_some() {
-            break;
-        }
-
-        // Check timeout when helper is actively verifying (not waiting for user input)
-        if !waiting_user && Instant::now() >= deadline {
-            final_res = Some((false, "Authentication helper timed out.".into()));
-            break;
-        }
-
-        match line_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(WorkerMsg::Line(l)) => Ok(l),
+            Err(e) => Err(e),
+        };
+        match line {
             Ok(Some(line)) => {
                 if line.is_empty() {
                     continue;
@@ -528,10 +554,13 @@ fn run_helper_worker(
                     break;
                 }
                 if line == "FAILURE" {
-                    let err = if last_error.is_empty() {
-                        "Incorrect password. Please try again.".to_string()
-                    } else {
+                    let hint = stderr_hint.lock().map(|g| g.clone()).unwrap_or_default();
+                    let err = if !last_error.is_empty() {
                         last_error.clone()
+                    } else if !hint.is_empty() {
+                        hint
+                    } else {
+                        "Incorrect password. Please try again.".to_string()
                     };
                     final_res = Some((false, err));
                     break;
@@ -582,25 +611,11 @@ fn run_helper_worker(
                     continue;
                 }
             }
-            Ok(None) => {
-                let err = if last_error.is_empty() {
-                    "Authentication failed.".to_string()
-                } else {
-                    last_error.clone()
-                };
-                final_res = Some((false, err));
+            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                final_res = Some((false, generic_error(&last_error)));
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let err = if last_error.is_empty() {
-                    "Authentication failed.".to_string()
-                } else {
-                    last_error.clone()
-                };
-                final_res = Some((false, err));
-                break;
-            }
         }
     }
 

@@ -301,6 +301,7 @@ pub fn show_password_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w as u32, h as u32);
     let pkeys = PhysicalKeys::from_connection(conn);
+    let tkeys = crate::keytext::TextKeymap::from_connection(conn);
     let pal = Palette::for_mode(light);
     let pad = sc(16.0, scale);
     let inp_r = Rect::new(pad, sc(58.0, scale), w - pad * 2, sc(28.0, scale));
@@ -393,7 +394,7 @@ pub fn show_password_dialog(
                     result = Some(field.text.clone());
                     break;
                 }
-                let ch = decode_key_char(&pkeys, kp.detail, kp.state);
+                let ch = decode_key_char(conn, &tkeys, kp.detail, kp.state);
                 if field.handle_key(ks, ch, ctrl, alt) {
                     render(&mut surf, text, &field, hover);
                     let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -451,6 +452,7 @@ pub fn show_multi_rename_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w as u32, h as u32);
     let pkeys = PhysicalKeys::from_connection(conn);
+    let tkeys = crate::keytext::TextKeymap::from_connection(conn);
     let pal = Palette::for_mode(light);
 
     let mut items = initial_items;
@@ -619,7 +621,7 @@ pub fn show_multi_rename_dialog(
         surf.fill_rect(mid_x, tbl_r.y, 1, tbl_r.h, pal.mid);
 
         let end = (scroll + vis_rows).min(plan.rows.len());
-        for (i, row) in plan.rows[scroll..end].iter().enumerate() {
+        for (i, row) in plan.rows[scroll.min(end)..end].iter().enumerate() {
             let ry = tbl_r.y + tbl_hdr_h + 1 + i as i32 * tbl_row_h;
             if i % 2 == 1 {
                 surf.fill_rect(tbl_r.x + 1, ry, tbl_r.w - 2, tbl_row_h, pal.alternate_base);
@@ -867,7 +869,7 @@ pub fn show_multi_rename_dialog(
                         recompute = true;
                     }
                 } else {
-                    let ch = decode_key_char(&pkeys, kp.detail, kp.state);
+                    let ch = decode_key_char(conn, &tkeys, kp.detail, kp.state);
                     let fld = match focus_field {
                         0 => &mut f_name,
                         1 => &mut f_ext,
@@ -1060,7 +1062,7 @@ pub fn show_compare_dialog(
             let mid = w / 2;
             let num_w = sc(46.0, scale);
             let end = (scroll + vis_lines).min(report.side_by_side.len());
-            for (idx, row) in report.side_by_side[scroll..end].iter().enumerate() {
+            for (idx, row) in report.side_by_side[scroll.min(end)..end].iter().enumerate() {
                 let ry = vp_y + idx as i32 * line_h;
                 let (lbg, rbg) = match row.kind {
                     DiffKind::Equal => (pal.base, pal.base),
@@ -1088,7 +1090,7 @@ pub fn show_compare_dialog(
             surf.fill_rect(mid, vp_y, 1, vp_h, pal.mid);
         } else {
             let end = (scroll + vis_lines).min(report.unified.len());
-            for (idx, row) in report.unified[scroll..end].iter().enumerate() {
+            for (idx, row) in report.unified[scroll.min(end)..end].iter().enumerate() {
                 let ry = vp_y + idx as i32 * line_h;
                 let (bg, fg) = match row.kind {
                     DiffKind::Equal => (pal.base, pal.text),
@@ -1949,6 +1951,7 @@ pub fn show_open_with_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w as u32, h as u32);
     let pkeys = PhysicalKeys::from_connection(conn);
+    let tkeys = crate::keytext::TextKeymap::from_connection(conn);
     let pal = Palette::for_mode(light);
 
     let pad = sc(14.0, scale);
@@ -1982,7 +1985,7 @@ pub fn show_open_with_dialog(
 
         surf.fill_rect(list_r.x, list_r.y, list_r.w, list_r.h, pal.base);
         let end = (scroll + vis_rows).min(apps.len());
-        for (i, app) in apps[scroll..end].iter().enumerate() {
+        for (i, app) in apps[scroll.min(end)..end].iter().enumerate() {
             let idx = scroll + i;
             let ry = list_r.y + i as i32 * row_h;
             let is_sel = !custom_focused && idx == sel;
@@ -2092,7 +2095,7 @@ pub fn show_open_with_dialog(
                     custom_focused = !custom_focused;
                     need_draw = true;
                 } else if custom_focused {
-                    let ch = decode_key_char(&pkeys, kp.detail, kp.state);
+                    let ch = decode_key_char(conn, &tkeys, kp.detail, kp.state);
                     if custom.handle_key(ks, ch, ctrl, alt) {
                         need_draw = true;
                     }

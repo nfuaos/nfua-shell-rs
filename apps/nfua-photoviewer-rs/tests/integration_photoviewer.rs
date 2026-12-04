@@ -1279,3 +1279,73 @@ time.sleep(0.1)
     let _ = env.base_cmd(bin).arg("--quit").output();
     let _ = child.wait();
 }
+
+#[test]
+fn test_vanished_file_message_delete_skips_it_and_keypad_zoom() {
+    // Manual-QA regressions (2026-12-03): a picture deleted by another program while its
+    // folder is open is reported as missing (not "damaged"); Delete on it drops it from the
+    // list and shows the next picture instead of failing; keypad +/- zoom like +/-.
+    let env = XvfbEnv::start("vanish");
+    let bin = env!("CARGO_BIN_EXE_nfua-photoviewer-rs");
+    let pics = env.tmp.join("pics");
+    let (p1, p2, p3) = make_test_images(&pics);
+
+    let ready = env.tmp.join("ready_vanish.txt");
+    let mut child = env
+        .base_cmd(bin)
+        .env("NFUA_PHOTOVIEWER_READY_FILE", &ready)
+        .args(["--geometry", "900x600+40+40"])
+        .arg(&p1)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn viewer");
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl && !ready.exists() {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(ready.exists());
+    std::thread::sleep(Duration::from_millis(80));
+
+    // Keypad + zooms in from fit, keypad - goes back.
+    let st0 = env.query_status(bin);
+    assert_eq!(st0["is_fit"], true);
+    let fit = st0["zoom"].as_f64().unwrap();
+    send_xtest_script(&env.display, "move(500, 500)\nkey(0xffab) # KP_Add\ntime.sleep(0.08)\n");
+    let st_in = env.query_status(bin);
+    assert!(
+        st_in["zoom"].as_f64().unwrap() > fit + 0.01,
+        "keypad + must zoom in: {st_in}"
+    );
+    send_xtest_script(&env.display, "key(0xffad) # KP_Subtract\ntime.sleep(0.08)\n");
+    let st_out = env.query_status(bin);
+    assert!(st_out["zoom"].as_f64().unwrap() < st_in["zoom"].as_f64().unwrap());
+    send_xtest_script(&env.display, "key(0x0030) # 0 = fit\ntime.sleep(0.05)\n");
+
+    // Another program deletes p2; navigate onto it.
+    fs::remove_file(&p2).unwrap();
+    send_xtest_script(&env.display, "key(0xff53) # Right\ntime.sleep(0.25)\n");
+    let st_gone = env.query_status(bin);
+    assert_eq!(st_gone["file"], p2.to_string_lossy().as_ref());
+    assert!(st_gone["image_size"].is_null());
+    assert_eq!(st_gone["total"], 3);
+
+    // Delete -> Return on the vanished file drops it and shows p3.
+    send_xtest_script(
+        &env.display,
+        r#"
+key(0xffff) # Delete
+time.sleep(0.05)
+key(0xff0d) # Return -> confirm
+time.sleep(0.25)
+"#,
+    );
+    let st_after = env.query_status(bin);
+    assert_eq!(st_after["modal"], "none");
+    assert_eq!(st_after["total"], 2, "vanished file must leave the list: {st_after}");
+    assert_eq!(st_after["file"], p3.to_string_lossy().as_ref());
+    assert!(p1.exists() && p3.exists());
+
+    let _ = env.base_cmd(bin).arg("--quit").output();
+    let _ = child.wait();
+}

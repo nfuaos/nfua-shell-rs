@@ -22,8 +22,8 @@ use nfua_common_rs::paths;
 use nfua_common_rs::theme;
 use crate::{
     app_dir_path, connect_session, ensure_parent, format_local_iso8601, format_local_stem_ts,
-    in_hidden_test, now_epoch_secs, now_epoch_us, proc_alive, proc_cmdline_contains,
-    send_notification_on, which_exe, SignalPipe,
+    in_hidden_test, name_owner_rule, now_epoch_secs, now_epoch_us, proc_alive,
+    proc_cmdline_contains, send_notification_on, spawn_signal_fanin, which_exe, SignalPipe,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -837,7 +837,7 @@ struct Dedup {
 impl Dedup {
     fn new(minutes: u64, initial: HashMap<String, u64>) -> Self {
         Self {
-            window_us: minutes * 60 * 1_000_000,
+            window_us: minutes.saturating_mul(60_000_000),
             last: initial,
             suppressed: HashMap::new(),
         }
@@ -1415,8 +1415,7 @@ impl Engine {
             .get("dedup_minutes")
             .and_then(Value::as_u64)
             .unwrap_or(10)
-            * 60
-            * 1_000_000;
+            .saturating_mul(60_000_000);
         self.inbox_rate.per_hour = self
             .cfg
             .get("inbox_per_hour")
@@ -1497,9 +1496,10 @@ impl Engine {
         let tmp = inbox_dir.join(format!(".{stem}.tmp"));
         let dst = inbox_dir.join(format!("{stem}.json"));
         if let Ok(text) = serde_json::to_string_pretty(&doc) {
-            if fs::write(&tmp, text).is_ok() {
-                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            if write_private_file(&tmp, text.as_bytes()).is_ok() {
                 let _ = fs::rename(&tmp, &dst);
+            } else {
+                let _ = fs::remove_file(&tmp);
             }
         }
     }
@@ -1660,6 +1660,22 @@ impl Engine {
         );
         let _ = config::atomic_write_json(&state_path(), &st);
     }
+}
+
+/// Write `bytes` to a fresh `0o600` file: the event text is never readable by other users,
+/// not even for the moment between create and chmod.
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = fs::remove_file(path);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    // `mode` is filtered by the umask; tighten (never loosen) to exactly 0o600.
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 fn read_new_test_events(
@@ -2321,11 +2337,21 @@ fn register_sni_item(conn: &Connection, service_name: &str) -> bool {
     .is_ok()
 }
 
+/// Wake reasons for the tray worker thread (guarded by one mutex + condvar: no lost wakeups).
+#[derive(Debug, Default)]
+struct TrayWake {
+    stop: bool,
+    changed: bool,
+    host_changed: bool,
+}
+
+const TRAY_HOST_FALLBACK: Duration = Duration::from_secs(30);
+
 struct EventTray {
     rx: mpsc::Receiver<TrayAction>,
     snap: Arc<Mutex<TraySnapshot>>,
     revision: Arc<Mutex<u32>>,
-    dirty: Arc<(Mutex<(bool, bool)>, Condvar)>, // (stop, changed)
+    dirty: Arc<(Mutex<TrayWake>, Condvar)>,
     wake_rx: RawFd,
     wake_tx: RawFd,
     worker: Option<JoinHandle<()>>,
@@ -2346,7 +2372,7 @@ impl EventTray {
         let (tx, rx) = mpsc::channel();
         let snap = Arc::new(Mutex::new(initial));
         let revision = Arc::new(Mutex::new(1u32));
-        let dirty = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let dirty = Arc::new((Mutex::new(TrayWake::default()), Condvar::new()));
 
         let snap_t = Arc::clone(&snap);
         let rev_t = Arc::clone(&revision);
@@ -2372,6 +2398,7 @@ impl EventTray {
                 let Ok(builder) = builder.name(service_name.as_str()) else {
                     return;
                 };
+                let builder = builder.allow_name_replacements(false).replace_existing_names(false);
                 let Ok(builder) = builder.serve_at("/StatusNotifierItem", sni) else {
                     return;
                 };
@@ -2381,6 +2408,31 @@ impl EventTray {
                 let Ok(conn) = builder.build() else {
                     return;
                 };
+
+                // Re-register only when the tray host (StatusNotifierWatcher) changes owner,
+                // instead of asking the bus every 2 s (idle wakeups).
+                let watcher_events = spawn_signal_fanin(
+                    &conn,
+                    vec![name_owner_rule("org.kde.StatusNotifierWatcher")],
+                    "nfua-evtwatch-tray",
+                );
+                let watch_ok = watcher_events.is_some();
+                if let Some(events) = watcher_events {
+                    let dirty_w = Arc::clone(&dirty_t);
+                    let _ = thread::Builder::new()
+                        .name("nfua-evtwatch-host".into())
+                        .spawn(move || {
+                            for _ in events {
+                                let (lock, cv) = &*dirty_w;
+                                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.stop {
+                                    break;
+                                }
+                                g.host_changed = true;
+                                cv.notify_all();
+                            }
+                        });
+                }
 
                 let mut registered_owner: Option<String> = None;
                 loop {
@@ -2402,19 +2454,25 @@ impl EventTray {
                         Ok(g) => g,
                         Err(e) => e.into_inner(),
                     };
-                    if guard.0 {
+                    if guard.stop {
                         break;
                     }
-                    if !guard.1 {
-                        let res = cv.wait_timeout(guard, Duration::from_secs(2));
-                        guard = match res {
-                            Ok((g, _)) => g,
-                            Err(e) => e.into_inner().0,
-                        };
+                    if !guard.changed && !guard.host_changed {
+                        if watch_ok {
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        } else {
+                            // No NameOwnerChanged subscription: slow fallback re-check only.
+                            let res = cv.wait_timeout(guard, TRAY_HOST_FALLBACK);
+                            guard = match res {
+                                Ok((g, _)) => g,
+                                Err(e) => e.into_inner().0,
+                            };
+                        }
                     }
-                    let stopped = guard.0;
-                    let changed = guard.1;
-                    guard.1 = false;
+                    let stopped = guard.stop;
+                    let changed = guard.changed;
+                    guard.changed = false;
+                    guard.host_changed = false;
                     drop(guard);
                     if stopped {
                         break;
@@ -2493,7 +2551,7 @@ impl EventTray {
             }
             let (lock, cv) = &*self.dirty;
             if let Ok(mut g) = lock.lock() {
-                g.1 = true;
+                g.changed = true;
                 cv.notify_all();
             }
         }
@@ -2516,8 +2574,9 @@ impl EventTray {
 impl Drop for EventTray {
     fn drop(&mut self) {
         let (lock, cv) = &*self.dirty;
-        if let Ok(mut g) = lock.lock() {
-            g.0 = true;
+        {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.stop = true;
             cv.notify_all();
         }
         if let Some(h) = self.worker.take() {
@@ -3093,5 +3152,67 @@ mod tests {
         .unwrap();
         assert!(opts.levels.unwrap().contains("critical"));
         assert!(opts.since_us.is_some());
+    }
+
+    #[test]
+    fn test_private_inbox_file_mode() {
+        let dir = PathBuf::from(format!("/tmp/nfua-rust-lab-evt-priv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(".stem.tmp");
+        // A stale, world-readable leftover is replaced, never reused
+        fs::write(&p, "old").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&p, b"{}").unwrap();
+        let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "{}");
+        // Missing folder: clean error, no panic
+        assert!(write_private_file(&dir.join("nope/x.tmp"), b"x").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_redaction_multibyte_and_truncated_inputs() {
+        // Secrets next to multi-byte text and cut-off patterns never panic on char boundaries
+        let inputs = [
+            "гасло=ї€😀 token=😀😀😀",
+            "Bearer ",
+            "Bearer 😀😀😀😀😀😀😀😀😀",
+            "-----BEGIN ",
+            "-----BEGIN PRIVATE KEY-----",
+            "eyJ",
+            "https://",
+            "https://user:@host",
+            "?key=",
+            "&token",
+            "password",
+            "'password'",
+            "\"",
+            "ghp_",
+            "AKIA",
+            "xoxb-",
+            "sk-",
+        ];
+        for inp in inputs {
+            let _ = redact_text(inp, &[]);
+            let _ = redact_first_line(inp, 3, &["😀".to_string()]);
+        }
+        assert_eq!(redact_text("ok ü token=abc", &[]), "ok ü token=[REDACTED]");
+        assert!(slug("../../etc/passwd").starts_with(".."));
+        assert!(!slug("../../etc/passwd").contains('/'));
+        assert_eq!(slug("😀😀"), "event");
+        assert!(slug(&"x".repeat(500)).len() <= 40);
+    }
+
+    #[test]
+    fn test_dedup_window_huge_minutes_saturates() {
+        let mut d = Dedup::new(u64::MAX, HashMap::new());
+        assert_eq!(d.window_us, u64::MAX);
+        d.record_fresh("src", 1, 5);
+        assert!(d.is_dup("src", 1, u64::MAX));
+        assert!(!d.is_dup("src", 2, 5));
+        assert_eq!(d.take_suppressed("src", 1), 1);
+        assert_eq!(d.take_suppressed("src", 1), 0);
     }
 }

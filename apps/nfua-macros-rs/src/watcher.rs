@@ -177,20 +177,13 @@ fn is_nav_keysym(ks: u32) -> bool {
     )
 }
 
-fn keysym_to_char(ks: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&ks) || (0x00a0..=0x00ff).contains(&ks) {
-        return char::from_u32(ks);
-    }
-    if (0x0100_0000..=0x0110_ffff).contains(&ks) {
-        return char::from_u32(ks & 0x00ff_ffff);
-    }
-    None
-}
-
 struct KeymapCache {
     min_kc: u8,
     per_kc: usize,
     syms: Vec<u32>,
+    /// Layout-aware decoding (XKB group, AltGr, Caps) shared with every NFUA text field.
+    text: nfua_common_rs::xkb::CoreKeymap,
+    level3_mask: u16,
 }
 
 impl KeymapCache {
@@ -200,17 +193,21 @@ impl KeymapCache {
         let count = max_kc.saturating_sub(min_kc).saturating_add(1);
         if let Ok(cookie) = conn.get_keyboard_mapping(min_kc, count) {
             if let Ok(reply) = cookie.reply() {
-                return Self {
-                    min_kc,
-                    per_kc: reply.keysyms_per_keycode as usize,
-                    syms: reply.keysyms,
-                };
+                let mut km = Self::from_parts(min_kc, reply.keysyms_per_keycode as usize, reply.keysyms);
+                km.level3_mask = nfua_common_rs::xkb::level3_mask(conn, &km.text);
+                return km;
             }
         }
+        Self::from_parts(min_kc, 0, Vec::new())
+    }
+
+    fn from_parts(min_kc: u8, per_kc: usize, syms: Vec<u32>) -> Self {
         Self {
             min_kc,
-            per_kc: 0,
-            syms: Vec::new(),
+            per_kc,
+            text: nfua_common_rs::xkb::CoreKeymap::from_parts(min_kc, per_kc, syms.clone()),
+            syms,
+            level3_mask: nfua_common_rs::xkb::DEFAULT_LEVEL3_MASK,
         }
     }
 
@@ -241,23 +238,15 @@ impl KeymapCache {
         None
     }
 
-    fn lookup_char(&self, kc: u8, shift: bool, caps: bool) -> Option<char> {
-        let base = self.keysym_at(kc, 0);
-        let shifted = if self.per_kc > 1 {
-            let s = self.keysym_at(kc, 1);
-            if s != 0 { s } else { base }
-        } else {
-            base
-        };
-        let is_ascii_alpha = (b'a' as u32..=b'z' as u32).contains(&base)
-            || (b'A' as u32..=b'Z' as u32).contains(&base);
-        let effective_shift = if is_ascii_alpha { shift ^ caps } else { shift };
-        let ks = if effective_shift { shifted } else { base };
+    /// Typed character for `kc` under the core modifier `state` (Shift, Lock, AltGr and the
+    /// XKB group bits 13-14), so triggers typed in the Ukrainian layout match too.
+    fn lookup_char(&self, kc: u8, state: u16) -> Option<char> {
+        let ks = self.text.lookup_with_level3(kc, state, self.level3_mask);
         if ks == 0 || is_modifier_keysym(ks) || is_nav_keysym(ks) {
             return None;
         }
-        let ch = keysym_to_char(ks)?;
-        if (ch as u32) < 0x20 || (ch as u32) == 0x7f {
+        let ch = nfua_common_rs::xkb::keysym_to_char(ks)?;
+        if ch.is_control() {
             return None;
         }
         Some(ch)
@@ -283,6 +272,9 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
         .map_err(|e| format!("cannot open X display: {e}"))?;
     let root = conn.setup().roots[screen_num].root;
     let atoms = GuardAtoms::intern(&conn)?;
+    // XKB-aware connection: core states carry the active layout group (Ukrainian triggers).
+    // Keymap changes then arrive as XKB events instead of core MappingNotify.
+    let xkb_event = nfua_common_rs::xkb::enable_xkb_text_input(&conn);
     let mut keymap = KeymapCache::load(&conn);
 
     // XInput2 raw keyboard & mouse press selection on root
@@ -469,9 +461,24 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
     while running {
         // Drain any already-buffered X11 events first.
         let mut prop_needed = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(_) => {
+                    // X server gone: poll(2) would report POLLHUP forever (100% CPU spin).
+                    running = false;
+                    break;
+                }
+            };
             match ev {
                 Event::MappingNotify(_) => {
+                    keymap = KeymapCache::load(&conn);
+                }
+                Event::Unknown(ref raw)
+                    if xkb_event
+                        .is_some_and(|code| nfua_common_rs::xkb::is_xkb_keymap_change(raw, code)) =>
+                {
                     keymap = KeymapCache::load(&conn);
                 }
                 Event::PropertyNotify(_) => {
@@ -521,9 +528,9 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
                     } else if base_ks == 0xff09 {
                         Some('\t')
                     } else {
-                        let shift = (mods_bits & KeyButMask::SHIFT.bits()) != 0;
-                        let caps = (mods_bits & KeyButMask::LOCK.bits()) != 0;
-                        keymap.lookup_char(kc, shift, caps)
+                        // The query_pointer mask carries the XKB group bits on this XKB-aware
+                        // connection, so the active layout picks the character.
+                        keymap.lookup_char(kc, mods_bits)
                     };
                     if let Some(ch) = ch_opt {
                         if let Some(mut hit) =
@@ -576,6 +583,9 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
                 }
                 _ => {}
             }
+        }
+        if !running {
+            break;
         }
         if prop_needed
             && !refresh_state(
@@ -639,6 +649,12 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
         if rc < 0 {
             continue;
+        }
+        if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+            && pfds[0].revents & libc::POLLIN == 0
+        {
+            // Lost the X connection: exit instead of spinning on POLLHUP.
+            break;
         }
 
         // Check signal self-pipe
@@ -767,5 +783,51 @@ fn cleanup_signal_pipe(sig_r: i32, sig_w: i32) {
         libc::signal(libc::SIGHUP, libc::SIG_DFL);
         libc::close(sig_r);
         libc::close(sig_w);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // keycode 10: a A ф Ф ; keycode 11: Tab ; keycode 12: Shift_L.
+    fn us_ua() -> KeymapCache {
+        KeymapCache::from_parts(
+            10,
+            4,
+            vec![
+                0x61, 0x41, 0x06c6, 0x06e6, //
+                0xff09, 0, 0, 0, //
+                0xffe1, 0, 0, 0,
+            ],
+        )
+    }
+
+    #[test]
+    fn triggers_typed_in_the_ukrainian_layout_decode_as_cyrillic() {
+        // Regression: the daemon read group 0 only, so `;підп` triggers never matched.
+        let km = us_ua();
+        let g1: u16 = 1 << 13;
+        assert_eq!(km.lookup_char(10, 0), Some('a'));
+        assert_eq!(km.lookup_char(10, 1), Some('A'));
+        assert_eq!(km.lookup_char(10, g1), Some('ф'));
+        assert_eq!(km.lookup_char(10, g1 | 1), Some('Ф'));
+        assert_eq!(km.lookup_char(10, g1 | 2), Some('Ф'), "Caps Lock");
+        // Modifiers, function keys and unknown keycodes never become text.
+        assert_eq!(km.lookup_char(11, 0), None);
+        assert_eq!(km.lookup_char(12, 0), None);
+        assert_eq!(km.lookup_char(3, 0), None);
+        assert_eq!(km.lookup_char(250, g1), None);
+    }
+
+    #[test]
+    fn empty_keymap_never_panics() {
+        let km = KeymapCache::from_parts(8, 0, Vec::new());
+        assert_eq!(km.lookup_char(10, 0), None);
+        assert_eq!(km.keysym_at(10, 0), 0);
+        assert_eq!(km.resolve_hotkey_keycode("a"), None);
+        let km = us_ua();
+        assert_eq!(km.resolve_hotkey_keycode("a"), Some(10));
+        assert_eq!(km.resolve_hotkey_keycode("F13"), None);
     }
 }

@@ -237,7 +237,13 @@ pub fn rect_cut(a: Rect, b: Rect) -> Option<Rect> {
 }
 
 /// Apply one dock's 12-cardinal `_NET_WM_STRUT_PARTIAL` to every monitor's workarea.
+///
+/// Every strut value is clamped to `0..=0xFFFF` first, so garbage `_NET_WM_STRUT_PARTIAL`
+/// values (e.g. `0xFFFFFFFF` cast to `-1`) can never overflow the `i32` rectangle math.
 pub fn apply_strut_to_monitors(mon_wa: &mut [Rect], screen_w: i32, screen_h: i32, s: [i32; 12]) {
+    let s = s.map(|v| v.clamp(0, 0xFFFF));
+    let screen_w = screen_w.clamp(0, 0xFFFF);
+    let screen_h = screen_h.clamp(0, 0xFFFF);
     let cuts = [
         Rect::new(0, s[4], s[0], s[5] - s[4] + 1),
         Rect::new(screen_w - s[1], s[6], s[1], s[7] - s[6] + 1),
@@ -296,7 +302,7 @@ pub fn pick_monitor_workarea(
             best = i;
         }
     }
-    mon_wa[best]
+    mon_wa.get(best).copied().unwrap_or(net_wa)
 }
 
 /// Tile areas matching xfwm4's `clientNewTileSize`.
@@ -473,6 +479,53 @@ mod tests {
             tile_area_in_workarea(Rect::new(0, 0, 1280, 2068), wa_a),
             Some(TileArea::Left)
         );
+    }
+
+    #[test]
+    fn test_hostile_struts_never_overflow() {
+        let mons = [Rect::new(0, 0, 2560, 2160), Rect::new(2560, 0, 1280, 1024)];
+        let mut mon_wa = mons;
+        // u32::MAX cast to i32 = -1, plus i32 extremes: must not panic (debug overflow checks).
+        let strut = [-1, i32::MAX, i32::MIN, -1, i32::MIN, i32::MAX, -1, -1, i32::MAX, i32::MIN, 0, -1];
+        apply_strut_to_monitors(&mut mon_wa, 3840, 2160, strut);
+        for wa in mon_wa {
+            assert!(wa.w >= 0 && wa.h >= 0, "{wa:?}");
+        }
+        // Empty strut changes nothing.
+        let mut mon_wa = mons;
+        apply_strut_to_monitors(&mut mon_wa, 3840, 2160, [0; 12]);
+        assert_eq!(mon_wa, mons);
+    }
+
+    #[test]
+    fn test_pick_monitor_workarea_mismatched_lists_fall_back() {
+        let mons = [Rect::new(0, 0, 100, 100), Rect::new(100, 0, 100, 100)];
+        let net = Rect::new(0, 0, 200, 90);
+        // Workarea list shorter than monitor list (stale cache): no index panic.
+        assert_eq!(pick_monitor_workarea(150, 50, &mons, &[], net), net);
+        assert_eq!(pick_monitor_workarea(150, 50, &mons[..1], &[], net), net);
+    }
+
+    #[test]
+    fn test_zone_at_tiny_and_degenerate_frames() {
+        let sz = ZoneSizes::from_scale(2.0);
+        for (w, h) in [(1, 1), (1, 600), (600, 1), (2, 2), (0, 0)] {
+            let f = Frame::with_extents(1, 2, Rect::new(100, 100, w, h), [0; 4], [0; 4]);
+            for px in 80..130 {
+                for py in 80..130 {
+                    let _ = zone_at(&f, px, py, &sz);
+                }
+            }
+        }
+        // Oversized GTK extents fall back to the full frame instead of negative sizes.
+        let f = Frame::with_extents(1, 2, Rect::new(0, 0, 50, 50), [0; 4], [0xFFFF; 4]);
+        assert_eq!((f.vw, f.vh), (50, 50));
+    }
+
+    #[test]
+    fn test_tile_area_zero_workarea() {
+        assert_eq!(tile_area_in_workarea(Rect::new(0, 0, 0, 0), Rect::new(0, 0, 0, 0)), Some(TileArea::Left));
+        assert_eq!(tile_area_in_workarea(Rect::new(5, 5, 10, 10), Rect::new(0, 0, 0, 0)), None);
     }
 
     #[test]

@@ -27,6 +27,43 @@ pub struct Palette {
     pub warning_border: Rgb,
     pub danger_bg: Rgb,
     pub danger_border: Rgb,
+    /// Status text on the matching `*_bg` tint, darkened / lightened until it reaches WCAG AA
+    /// (4.5:1). The raw tokens are icon / dot colours: amber text on the light warning tint
+    /// was only 2.7:1.
+    pub success_text: Rgb,
+    pub warning_text: Rgb,
+    pub danger_text: Rgb,
+}
+
+/// WCAG 2.x relative luminance.
+fn luminance(c: Rgb) -> f32 {
+    let f = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.039_28 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * f(c.0) + 0.7152 * f(c.1) + 0.0722 * f(c.2)
+}
+
+pub fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// `fg` moved toward black (light theme) or white (dark theme) in small steps until it
+/// reads at >= 4.5:1 on `bg`; keeps the hue as long as possible.
+fn readable_on(fg: Rgb, bg: Rgb, light: bool) -> Rgb {
+    let target = if light { (0, 0, 0) } else { (255, 255, 255) };
+    let mut t = 0.0f32;
+    let mut c = fg;
+    while contrast(c, bg) < 4.5 && t < 1.0 {
+        t += 0.05;
+        c = mix_rgb(fg, target, t.min(1.0));
+    }
+    c
 }
 
 impl Palette {
@@ -59,6 +96,10 @@ impl Palette {
         let danger_bg = mix_rgb(tok.card, tok.danger, if light { 0.12 } else { 0.20 });
         let danger_border = mix_rgb(tok.border, tok.danger, if light { 0.42 } else { 0.52 });
 
+        let success_text = readable_on(tok.success, success_bg, light);
+        let warning_text = readable_on(tok.warning, warning_bg, light);
+        let danger_text = readable_on(tok.danger, danger_bg, light);
+
         Self {
             light,
             tok,
@@ -76,6 +117,9 @@ impl Palette {
             warning_border,
             danger_bg,
             danger_border,
+            success_text,
+            warning_text,
+            danger_text,
         }
     }
 
@@ -118,5 +162,30 @@ mod tests {
         assert_eq!(light.tok.border_strong, (0xc3, 0xca, 0xd8));
         assert_eq!(light.tok.text, (0x17, 0x19, 0x23));
         assert_eq!(light.tok.muted, (0x60, 0x67, 0x7a));
+    }
+
+    /// Regression: the light-theme warning banner / badges used the raw amber token for text
+    /// (2.7:1 on the warning tint). Every status text colour must reach WCAG AA on its tint
+    /// in both themes, for any accent.
+    #[test]
+    fn status_text_is_readable_on_its_tint() {
+        for light in [false, true] {
+            for accent in ["#0078d7", "#3898ff", "#ffd700", "#00ff00", "", "garbage"] {
+                let p = Palette::from_mode(light, accent);
+                for (fg, bg, what) in [
+                    (p.success_text, p.success_bg, "success"),
+                    (p.warning_text, p.warning_bg, "warning"),
+                    (p.danger_text, p.danger_bg, "danger"),
+                ] {
+                    let c = contrast(fg, bg);
+                    assert!(c >= 4.5, "{what} light={light} accent={accent:?}: {c:.2}");
+                }
+            }
+        }
+        // Dark theme keeps the original token colours when they already pass.
+        let dark = Palette::from_mode(false, "#3898ff");
+        if contrast(dark.tok.warning, dark.warning_bg) >= 4.5 {
+            assert_eq!(dark.warning_text, dark.tok.warning);
+        }
     }
 }

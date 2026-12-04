@@ -2,7 +2,10 @@
 
 use std::env;
 use std::path::Path;
+use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -30,20 +33,59 @@ fn which(cmd: &str) -> Option<String> {
     None
 }
 
+/// Longest the firewall program may take before it is stopped (a hung helper must never
+/// leave a stuck reader thread and a child process behind).
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest answer accepted from the firewall program.
+const READ_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
 pub fn read() -> Value {
     let Some(cmd) = find_firewall_command() else {
         return json!({"error": "the firewall program is not installed"});
     };
-    let out = Command::new(&cmd)
+    read_with(&cmd, READ_TIMEOUT)
+}
+
+/// Run `cmd --list --json` with a deadline. The child is always reaped: on timeout it is
+/// killed (by its own pid through `Child::kill`) and waited for, so no zombie is left.
+fn read_with(cmd: &str, timeout: Duration) -> Value {
+    let child = Command::new(cmd)
         .args(["--list", "--json"])
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output();
-    match out {
-        Ok(o) => serde_json::from_slice::<Value>(&o.stdout)
-            .unwrap_or_else(|_| json!({"error": "the firewall did not answer (JSON)"})),
-        Err(_) => json!({"error": "the firewall did not answer (OSError)"}),
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(_) => return json!({"error": "the firewall did not answer (OSError)"}),
+    };
+    // Read stdout on a helper thread so a large answer cannot fill the pipe and stall the
+    // child while we wait for it.
+    let (tx, rx) = mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.take(READ_MAX_BYTES).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+    } else {
+        drop(tx);
     }
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return json!({"error": "the firewall did not answer (timeout)"});
+            }
+        }
+    }
+    let stdout = rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+    serde_json::from_slice::<Value>(&stdout)
+        .unwrap_or_else(|_| json!({"error": "the firewall did not answer (JSON)"}))
 }
 
 fn port_in(spec: &str, port: u16) -> bool {
@@ -166,5 +208,45 @@ mod tests {
         assert_eq!(status_of(Some(&on), 443, "TCP"), "Blocked");
         assert_eq!(status_of(Some(&on), 22, "TCP"), "Not allowed");
         assert_eq!(status_of(None, 22, "TCP"), "Unknown");
+    }
+
+    fn script(name: &str, body: &str) -> (std::path::PathBuf, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("nfua-resmon-fw-{}-{name}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("fw");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (dir, path.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn test_read_with_good_bad_missing_and_hung_helper() {
+        let (d1, ok) = script("ok", r#"echo '{"enabled": true, "inbound": []}'"#);
+        assert_eq!(read_with(&ok, Duration::from_secs(5))["enabled"], json!(true));
+
+        let (d2, junk) = script("junk", "echo 'not json'; exit 3");
+        assert!(read_with(&junk, Duration::from_secs(5))["error"].as_str().unwrap().contains("JSON"));
+
+        let missing = read_with("/nonexistent/nfua-firewall-standin", Duration::from_secs(1));
+        assert!(missing["error"].as_str().unwrap().contains("OSError"));
+
+        // A hung helper is stopped at the deadline instead of blocking forever.
+        let (d3, hung) = script("hung", "exec sleep 30");
+        let t0 = Instant::now();
+        let v = read_with(&hung, Duration::from_millis(300));
+        assert!(v["error"].as_str().unwrap().contains("timeout"));
+        assert!(t0.elapsed() < Duration::from_secs(5));
+
+        // Malformed rule shapes never panic and read as "Unknown" / default.
+        assert_eq!(status_of(Some(&json!([])), 80, "TCP"), "Unknown");
+        assert_eq!(status_of(Some(&json!({"error": "x"})), 80, "TCP"), "Unknown");
+        let odd = json!({"enabled": true, "inbound": [1, null, {"local_port": 99999}], "defaults": 5});
+        assert_eq!(status_of(Some(&odd), 80, "UDP"), "Not allowed");
+        assert!(port_in("70-90", 80) && !port_in("90-70", 80) && !port_in("a-b,", 80));
+
+        for d in [d1, d2, d3] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

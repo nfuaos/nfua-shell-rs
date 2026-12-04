@@ -786,6 +786,13 @@ impl PopupLayout {
         None
     }
 
+    /// Card index showing the store item with this id, if it passes the current filter.
+    pub fn card_for_item_id(&self, store: &ClipStore, id: &str) -> Option<usize> {
+        self.cards
+            .iter()
+            .position(|c| store.items.get(c.item_idx).is_some_and(|it| it.id == id))
+    }
+
     pub fn ensure_visible_scroll(&self, card_idx: usize, cur_scroll: i32) -> i32 {
         let Some(c) = self.cards.get(card_idx) else {
             return cur_scroll;
@@ -1070,6 +1077,15 @@ fn draw_more_glyph(surface: &mut ShmSurface, cx: f32, cy: f32, scale: f32, rgb: 
 }
 
 /// Upright outline pushpin matching `act-pin.svg` in `py_dark.png`/`py_light.png`.
+/// Vertical centre of the pin mark under the "..." button.  Tall cards keep it 14 logical px
+/// below the button; one-line cards (40 logical px) have no room there, so the mark sits at
+/// the bottom of the card instead of spilling into the gap and under the next card.
+pub fn pin_mark_cy(rc: IRect, mr: IRect, scale: f32) -> f32 {
+    let below_button = mr.bottom() as f32 + 14.0 * scale;
+    let inside_card = rc.bottom() as f32 - 10.0 * scale;
+    below_button.min(inside_card)
+}
+
 fn draw_pin_glyph(surface: &mut ShmSurface, cx: f32, cy: f32, scale: f32, rgb: (u8, u8, u8), clip: IRect) {
     let t = (0.85 * scale).max(0.9);
     let top_y = cy - 4.8 * scale;
@@ -1579,14 +1595,7 @@ pub fn render_popup(
 
             // Pin icon below "..." when pinned
             if it.pinned {
-                draw_pin_glyph(
-                    surface,
-                    mcx,
-                    mr.bottom() as f32 + 14.0 * scale,
-                    scale,
-                    pal.dim,
-                    vp,
-                );
+                draw_pin_glyph(surface, mcx, pin_mark_cy(rc, mr, scale), scale, pal.dim, vp);
             }
 
             // Quick-paste number hint (1..9) in bottom-right corner
@@ -2687,6 +2696,59 @@ mod tests {
         let m0 = lay.more_rect(c0);
         assert_eq!(lay.hit_test(m0.x + 5, m0.y + 5, 0), Some(HitTarget::More(0)));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pin_mark_stays_inside_one_line_and_tall_cards() {
+        let dir = env::temp_dir().join(format!("nfua-rust-lab-pin-mark-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = ClipStore::open(dir.clone(), 10, 10, 16);
+        let mut te = TextEngine::new(None);
+        st.add_text("fn main() {\n    let x = 42;\n    run(x);\n}");
+        st.add_text("short");
+        assert!(st.pin_index(0, true).is_ok());
+        assert!(st.pin_index(1, true).is_ok());
+        let lay = PopupLayout::build(&st, "", FilterTab::All, &mut te, 2.0, 2160, false);
+        assert_eq!(lay.cards.len(), 2);
+        let glyph_half = 5.2 * 2.0; // draw_pin_glyph reaches 5.2 logical px below its centre
+        for ci in 0..2 {
+            let rc = lay.card_rect(ci, 0).expect("card");
+            let mr = lay.more_rect(rc);
+            let cy = pin_mark_cy(rc, mr, 2.0);
+            assert!(cy + glyph_half <= rc.bottom() as f32, "card {ci}: pin mark leaves the card");
+            assert!(cy - glyph_half > mr.y as f32 + mr.h as f32 * 0.5, "card {ci}: pin mark over the dots");
+        }
+        // The tall card keeps the original spot 14 logical px under the button.
+        let tall = (0..2)
+            .map(|ci| lay.card_rect(ci, 0).expect("card"))
+            .max_by_key(|r| r.h)
+            .expect("tall card");
+        let tm = lay.more_rect(tall);
+        assert_eq!(pin_mark_cy(tall, tm, 2.0), tm.bottom() as f32 + 28.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_card_for_item_id_follows_pinned_card() {
+        let dir = env::temp_dir().join(format!("nfua-rust-lab-follow-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = ClipStore::open(dir.clone(), 10, 10, 16);
+        let mut te = TextEngine::new(None);
+        for t in ["alpha", "beta", "gamma", "delta"] {
+            st.add_text(t);
+        }
+        let lay = PopupLayout::build(&st, "", FilterTab::All, &mut te, 2.0, 2160, false);
+        // Newest first: delta, gamma, beta, alpha.  Pin "beta" (card 2).
+        let idx = lay.cards[2].item_idx;
+        let id = st.items[idx].id.clone();
+        assert_eq!(st.items[idx].preview, "beta");
+        assert!(st.pin_index(idx, true).is_ok());
+        let lay = PopupLayout::build(&st, "", FilterTab::All, &mut te, 2.0, 2160, false);
+        assert_eq!(lay.card_for_item_id(&st, &id), Some(0));
+        // Filtered out -> no card to follow.
+        let lay = PopupLayout::build(&st, "gam", FilterTab::All, &mut te, 2.0, 2160, false);
+        assert_eq!(lay.card_for_item_id(&st, &id), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -440,6 +440,9 @@ pub fn draw_account_picture(
     }
 }
 
+/// Avatars smaller than this (logical px) show a single initial.
+const MINI_AVATAR_LPX: f32 = 30.0;
+
 fn avatar_initials(name: &str) -> String {
     let mut parts = name.split_whitespace().filter(|s| !s.is_empty());
     let first = parts.next().and_then(|w| w.chars().next());
@@ -486,6 +489,14 @@ fn blit_icon_circle(
     disabled: bool,
 ) {
     if size <= 0 || pic.w == 0 || pic.h == 0 {
+        return;
+    }
+    // A pixmap whose buffer is shorter than w*h*4 (truncated / corrupt cache) would index out
+    // of bounds below: draw nothing instead of panicking.
+    let need = (pic.w as usize)
+        .checked_mul(pic.h as usize)
+        .and_then(|n| n.checked_mul(4));
+    if need.is_none_or(|n| pic.rgba.len() < n) {
         return;
     }
     let sw = surf.width() as i32;
@@ -590,7 +601,9 @@ pub fn draw_circular_avatar(
 
     if !blitted {
         let bg = if disabled {
-            pal.tok.card2
+            // Plain card2 vanished on Light list rows (same colour as the row): tint it toward
+            // the muted text colour so a disabled account's circle stays visible.
+            mix_rgb(pal.tok.card2, pal.tok.muted, if pal.light { 0.22 } else { 0.08 })
         } else {
             avatar_tint(display_name, pal)
         };
@@ -600,7 +613,11 @@ pub fn draw_circular_avatar(
             pal.tok.text
         };
         fill_rounded_rect(surf, ix, iy, inner_sz, inner_sz, inner_sz / 2, bg);
-        let init = avatar_initials(display_name);
+        // Mini avatars (lists, ~22 lpx) only fit one letter beside the status dot.
+        let mut init = avatar_initials(display_name);
+        if (inner_sz as f32) / scale < MINI_AVATAR_LPX {
+            init = init.chars().take(1).collect();
+        }
         let font_lpx = ((inner_sz as f32 / scale) * 0.36).clamp(9.5, 24.0);
         let tw = text.measure_width(&init, font_lpx, scale, FontRole::UiBold);
         let (asc, desc, _) = text.line_metrics(font_lpx, scale, FontRole::UiBold);
@@ -1061,6 +1078,34 @@ mod tests {
         assert!(prepare_into(&bad, "alice", &cache, &recent).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn avatar_initials_handle_ukrainian_empty_and_odd_names() {
+        assert_eq!(avatar_initials("Олена Петренко"), "ОП");
+        assert_eq!(avatar_initials("ґанна"), "Ґ");
+        assert_eq!(avatar_initials(""), "?");
+        assert_eq!(avatar_initials("   \t "), "?");
+        assert_eq!(avatar_initials("a b c d"), "AB");
+        // German sharp s upper-cases to two letters; still no panic.
+        assert_eq!(avatar_initials("ß"), "SS");
+    }
+
+    #[test]
+    fn blit_icon_circle_survives_corrupt_pixmaps_and_off_surface_targets() {
+        let mut surf = ShmSurface::new_offscreen(40, 40);
+        // Buffer far shorter than w*h*4 (corrupt / truncated cache entry).
+        let short = IconPixmap { w: 64, h: 64, rgba: vec![255; 16] };
+        blit_icon_circle(&mut surf, &short, 0, 0, 32, false);
+        // Absurd dimensions whose byte count overflows usize.
+        let huge = IconPixmap { w: u32::MAX, h: u32::MAX, rgba: Vec::new() };
+        blit_icon_circle(&mut surf, &huge, 0, 0, 32, true);
+        let ok = IconPixmap { w: 2, h: 2, rgba: [200, 200, 200, 255].repeat(4) };
+        for (x, y, size) in [(-100, -100, 32), (39, 39, 32), (0, 0, 0), (0, 0, -5), (-1, -1, 1)] {
+            blit_icon_circle(&mut surf, &ok, x, y, size, false);
+        }
+        blit_icon_circle(&mut surf, &ok, 4, 4, 32, false);
+        assert!(surf.pixels().iter().any(|&b| b == 200));
     }
 }
 

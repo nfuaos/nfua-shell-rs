@@ -149,7 +149,8 @@ impl Palette {
                 header_top: (0x3f, 0x3f, 0x3f),
                 header_bot: (0x30, 0x30, 0x30),
                 header_div: (0x56, 0x56, 0x56),
-                selected: (0x77, 0x77, 0x77),
+                // #747474, not #777777: white text on the selection stays above 4.5:1 (AA).
+                selected: (0x74, 0x74, 0x74),
                 hover_list: (0x4d, 0x4d, 0x4d),
                 button: (0x33, 0x33, 0x33),
                 button_hover: (0x45, 0x45, 0x45),
@@ -736,7 +737,7 @@ pub fn draw_line_edit(
 
     if focused && caret_visible && !select_all {
         let cx = (rect.x + pad_x + caret_x_rel - scroll_x)
-            .clamp(rect.x + pad_x, rect.x + rect.w - pad_x);
+            .clamp(rect.x + pad_x, (rect.x + rect.w - pad_x).max(rect.x + pad_x));
         surf.fill_rect(
             cx,
             rect.y + spx(4, scale),
@@ -946,6 +947,41 @@ mod contrast_tests {
                 let r = nfua_common_rs::theme::contrast_ratio_rgb(p.accent, p.dialog);
                 assert!(r >= 3.5, "{acc} light={light}: {r:.2}");
                 assert_eq!(p.accent_ink, nfua_common_rs::theme::contrast_ink(p.accent), "{acc} light={light}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nfua_common_rs::theme::{contrast_ratio_rgb, ThemeCache};
+
+    #[test]
+    fn test_both_palettes_keep_text_legible() {
+        let mut snap = ThemeCache::new().snapshot().clone();
+        for accent in ["#0078d7", "#ffb900", "#101010", "#ffffff", "not-a-colour"] {
+            snap.accent = accent.into();
+            for light in [false, true] {
+                let p = Palette::from_snapshot(&snap, Some(light));
+                let pairs = [
+                    ("text on dialog", p.text, p.dialog, 7.0),
+                    ("text on list", p.text, p.list, 7.0),
+                    ("dim text", p.text_dim, p.dialog, 4.5),
+                    ("warning", p.warn_text, p.dialog, 4.5),
+                    ("field text", p.field_text, p.field, 7.0),
+                    ("text on selection", p.text, p.selected, 4.5),
+                    ("text on hover", p.text, p.hover_list, 4.5),
+                    ("text on button", p.text, p.button, 7.0),
+                    ("disabled text", p.text_disabled, p.dialog, 3.0),
+                    ("accent on dialog", p.accent, p.dialog, 3.0),
+                    // Shared `theme::contrast_ink` lands at 4.499 on the default accent.
+                    ("ink on accent", p.accent_ink, p.accent, 4.4),
+                ];
+                for (what, fg, bg, min) in pairs {
+                    let r = contrast_ratio_rgb(fg, bg);
+                    assert!(r >= min, "{what} ({}, accent {accent}): {r:.2} < {min}", if light { "light" } else { "dark" });
+                }
             }
         }
     }

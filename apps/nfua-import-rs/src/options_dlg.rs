@@ -1,5 +1,6 @@
 //! Native 200% HiDPI modal Import Options dialog (**C6 — Titanium Neon** / Code C plush shapes).
 
+use crate::keytext::{self, TextKeymap};
 use crate::plan;
 use crate::settings::{self, Settings, PATTERNS};
 use crate::widgets::{self, Palette, Rect, TextInput};
@@ -538,7 +539,8 @@ pub fn show_options_dialog(
     surf.ensure_size(conn, cw, ch);
     let mut cursors = CursorManager::new(conn, screen_num, eff_scale);
     let mut wheel = WheelCoalescer::new();
-    let pkeys = PhysicalKeys::from_connection(conn);
+    let mut pkeys = PhysicalKeys::from_connection(conn);
+    let mut text_keys = TextKeymap::from_connection(conn);
 
     let mut pic = TextInput::new(
         &current.pictures,
@@ -589,15 +591,26 @@ pub fn show_options_dialog(
     );
     let _ = conn.map_window(zfw.window);
     let _ = surf.present(conn, zfw.window, zfw.gc, zfw.depth);
-    let _ = conn.flush();
+    // Take the keyboard: the text fields are useless while the main window keeps the focus.
+    window_geom::raise_and_activate(conn, zfw.root, zfw.window);
 
     let mut result: Option<OptionsResult> = None;
     let mut open = true;
 
+    let mut pending_ev: Option<Event> = None;
     while open {
+        if crate::ui::term_requested() {
+            // Asked to quit (session end, kill): close like Cancel, the main loop then exits.
+            break;
+        }
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        while let Some(ev) = pending_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
             match ev {
+                ref ev if keytext::is_keymap_change(ev) => {
+                    // Layouts were added / switched sets: re-read both key tables.
+                    pkeys = PhysicalKeys::from_connection(conn);
+                    text_keys = TextKeymap::from_connection(conn);
+                }
                 Event::Expose(e) if e.window == zfw.window && e.count == 0 => {
                     dirty = true;
                 }
@@ -773,7 +786,6 @@ pub fn show_options_dialog(
                     let shift = kp.state.contains(KeyButMask::SHIFT);
                     let ctrl = kp.state.contains(KeyButMask::CONTROL);
                     let ks0 = pkeys.group0_keysym(kp.detail);
-                    let ks = pkeys.shifted_keysym(kp.detail, shift);
 
                     if ks0 == XK_ESCAPE {
                         if pat_open {
@@ -912,7 +924,7 @@ pub fn show_options_dialog(
                                     dirty = true;
                                 }
                                 _ => {
-                                    if let Some(ch) = widgets::keysym_to_char(ks) {
+                                    if let Some(ch) = text_keys.typed_char(kp.detail, u16::from(kp.state)) {
                                         inp.insert_char(ch);
                                         dirty = true;
                                     }
@@ -952,13 +964,33 @@ pub fn show_options_dialog(
             let _ = surf.present(conn, zfw.window, zfw.gc, zfw.depth);
             let _ = conn.flush();
         }
-        let mut pfd = libc::pollfd {
-            fd: conn.stream().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        unsafe {
-            libc::poll(&mut pfd, 1, 16);
+        // Sleep until an X event or a termination signal (the main loop's self-pipe; it is
+        // not drained here, the main loop does that after this dialog returns). Nothing in
+        // this dialog animates, so an idle dialog costs zero wakeups.
+        let sig_rd = crate::ui::signal_pipe_rd();
+        let mut pfds = [
+            libc::pollfd {
+                fd: conn.stream().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: sig_rd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // Without the self-pipe a signal is only seen through the flag: re-check it 4x/s.
+        let (nfds, timeout) = if sig_rd >= 0 { (2, -1) } else { (1, 250) };
+        // Rendering can do round trips that pull events into x11rb's own queue; the socket is
+        // then empty and poll(2) would sleep past them. Take one queued event first.
+        if pending_ev.is_none() {
+            pending_ev = conn.poll_for_event().ok().flatten();
+        }
+        if pending_ev.is_none() {
+            unsafe {
+                libc::poll(pfds.as_mut_ptr(), nfds, timeout);
+            }
         }
     }
 
@@ -967,6 +999,10 @@ pub fn show_options_dialog(
     surf.release(conn);
     let _ = conn.free_gc(zfw.gc);
     let _ = conn.destroy_window(zfw.window);
+    if parent != 0 && parent != zfw.root {
+        // Hand the keyboard back to the import window.
+        window_geom::raise_and_activate(conn, zfw.root, parent);
+    }
     let _ = conn.sync();
     on_parent_expose();
     shm_surface::trim_heap();

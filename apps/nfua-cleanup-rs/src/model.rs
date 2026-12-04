@@ -165,49 +165,90 @@ pub fn default_run(argv: &[String], timeout_secs: u64) -> (i32, String, String) 
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .env("DEBIAN_FRONTEND", "noninteractive");
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    match run_captured(&mut cmd, timeout_secs) {
+        Ok(Captured::Done(rc, stdout, stderr)) => (rc, stdout, stderr),
+        Ok(Captured::TimedOut) => (
+            124,
+            String::new(),
+            format!("{}: no answer in {} s", argv[0], timeout_secs),
+        ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return (127, String::new(), format!("{}: not installed", argv[0]));
+            (127, String::new(), format!("{}: not installed", argv[0]))
         }
-        Err(e) => {
-            return (1, String::new(), format!("{}: {e}", argv[0]));
-        }
+        Err(e) => (1, String::new(), format!("{}: {e}", argv[0])),
+    }
+}
+
+/// Outcome of [`run_captured`].
+#[derive(Debug)]
+pub enum Captured {
+    /// Child exited: `(exit_code, stdout, stderr)` (lossy UTF-8; signal death = 1).
+    Done(i32, String, String),
+    /// Child exceeded the timeout; it was killed and reaped.
+    TimedOut,
+}
+
+/// Spawn `cmd` with piped stdout/stderr and wait up to `timeout_secs`.
+///
+/// Both pipes are drained on their own threads while the child runs, so a
+/// child writing more than the pipe buffer (64 KiB) can never block forever
+/// (the old "poll `try_wait`, read after exit" loop deadlocked until the
+/// timeout on large `dpkg-query` / `snap list` / restore-point listings).
+/// The child is always reaped, also on timeout.
+pub fn run_captured(cmd: &mut Command, timeout_secs: u64) -> std::io::Result<Captured> {
+    use std::io::Read;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
     };
+    let out_t = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_t = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
 
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
-    loop {
+    let mut nap = Duration::from_millis(5);
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_status)) => match child.wait_with_output() {
-                Ok(out) => {
-                    let rc = out.status.code().unwrap_or(1);
-                    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-                    return (rc, stdout, stderr);
-                }
-                Err(e) => return (1, String::new(), e.to_string()),
-            },
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return (
-                        124,
-                        String::new(),
-                        format!("{}: no answer in {} s", argv[0], timeout_secs),
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(15));
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
             }
-            Err(e) => return (1, String::new(), e.to_string()),
+            Ok(None) => {
+                std::thread::sleep(nap);
+                // Back off to 200 ms: long jobs (hours-long deletes) don't spin.
+                nap = (nap * 2).min(Duration::from_millis(200));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
         }
-    }
+    };
+    // A grandchild may keep the pipe open after a timeout; only join readers
+    // when the child itself exited normally.
+    let Some(status) = status else {
+        return Ok(Captured::TimedOut);
+    };
+    let stdout = out_t.join().unwrap_or_default();
+    let stderr = err_t.join().unwrap_or_default();
+    Ok(Captured::Done(
+        status.code().unwrap_or(1),
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

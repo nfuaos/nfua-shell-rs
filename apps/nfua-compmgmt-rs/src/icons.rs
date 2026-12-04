@@ -677,16 +677,16 @@ pub fn render_icon(name: &str, size: u32, p: &MmcPalette) -> IconPixmap {
         "back" => {
             c.fill_polygon(
                 &[(3.0 * u, 8.0 * u), (9.0 * u, 3.0 * u), (9.0 * u, 13.0 * u)],
-                p.glyph_dim,
+                p.glyph,
             );
-            c.fill_rect(8.0 * u, 6.5 * u, 5.0 * u, 3.0 * u, p.glyph_dim);
+            c.fill_rect(8.0 * u, 6.5 * u, 5.0 * u, 3.0 * u, p.glyph);
         }
         "forward" => {
             c.fill_polygon(
                 &[(13.0 * u, 8.0 * u), (7.0 * u, 3.0 * u), (7.0 * u, 13.0 * u)],
-                p.glyph_dim,
+                p.glyph,
             );
-            c.fill_rect(3.0 * u, 6.5 * u, 5.0 * u, 3.0 * u, p.glyph_dim);
+            c.fill_rect(3.0 * u, 6.5 * u, 5.0 * u, 3.0 * u, p.glyph);
         }
         "up" => {
             let lw = (0.7 * u).max(1.0);

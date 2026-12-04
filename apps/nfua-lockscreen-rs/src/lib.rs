@@ -450,7 +450,7 @@ mod tests {
         assert_eq!(settings::layout_label("us", None), "ENG");
         assert_eq!(settings::layout_label("gb", None), "ENG");
         assert_eq!(settings::layout_label("ua", None), "УКР");
-        assert_eq!(settings::layout_label("ru", None), "РУС");
+        assert_eq!(settings::layout_label("ru", None), "RUS");
         assert_eq!(settings::layout_label("de", None), "DEU");
         assert_eq!(settings::layout_label("fr", None), "FRA");
         assert_eq!(settings::layout_label("pl", None), "POL");
@@ -970,5 +970,210 @@ DPMS (Display Power Management Signaling):
         std::env::set_var("NFUA_COMMON_TEST", "1");
         let rc = cmd_restart();
         assert_eq!(rc, cli::REFUSED);
+    }
+
+    // --- Batch-2 manual QA regressions (2026-12-04) ---
+
+    #[test]
+    fn test_preview_counts_ukrainian_keysyms_as_typing() {
+        use crate::ui_app::keysym_is_printable;
+        // Latin + space
+        assert!(keysym_is_printable(0x61));
+        assert!(keysym_is_printable(0x20));
+        // Cyrillic legacy keysyms: Cyrillic_ef, Cyrillic_ghe, Ukrainian_yi, Ukrainian_ie, Ukrainian_GHE_WITH_UPTURN
+        for ks in [0x6c6u32, 0x6c7, 0x6a7, 0x6a4, 0x6bd] {
+            assert!(keysym_is_printable(ks), "Cyrillic keysym {ks:#x} must type a dot");
+        }
+        // Unicode keysym (U+0457 ї) and Latin-1 (é)
+        assert!(keysym_is_printable(0x0100_0457));
+        assert!(keysym_is_printable(0xe9));
+        // Non-printables: Return, Escape, Shift_L, Caps_Lock, ISO_Next_Group, F1, unicode C1 control
+        for ks in [0xff0du32, 0xff1b, 0xffe1, 0xffe5, 0xfe08, 0xffbe, 0x0100_0085, 0] {
+            assert!(!keysym_is_printable(ks), "keysym {ks:#x} must not type");
+        }
+    }
+
+    #[test]
+    fn test_preview_clear_chord_on_both_layouts() {
+        use crate::ui_app::keysym_is_clear_chord;
+        for ks in [0x61u32, 0x41, 0x75, 0x55, 0x6c6, 0x6e6, 0x6c7, 0x6e7] {
+            assert!(keysym_is_clear_chord(ks));
+        }
+        assert!(!keysym_is_clear_chord(0x62));
+        assert!(!keysym_is_clear_chord(0x6c1));
+    }
+
+    #[test]
+    fn test_password_buf_never_keeps_half_a_utf8_char_at_limit() {
+        let mut pw = LockedPasswordBuf::new().expect("mlock buf");
+        for _ in 0..(auth::PWMAX - 1) {
+            assert!(pw.push_byte(b'x'));
+        }
+        // "ї" = d1 97: 2 bytes, only 1 byte of room left -> both bytes rejected.
+        assert!(!pw.push_byte(0xd1));
+        assert!(!pw.push_byte(0x97));
+        assert_eq!(pw.len(), auth::PWMAX - 1);
+        assert!(std::str::from_utf8(pw.as_bytes()).is_ok());
+        // A 1-byte char still fits in the last slot.
+        assert!(pw.push_byte(b'y'));
+        assert_eq!(pw.len(), auth::PWMAX);
+        assert_eq!(pw.char_count(), auth::PWMAX);
+        // After a backspace a 2-byte char still does not fit (1 slot), but ASCII does.
+        pw.backspace();
+        assert!(!pw.push_byte(0xd0));
+        assert!(!pw.push_byte(0xb0));
+        assert!(pw.push_byte(b'z'));
+        assert!(std::str::from_utf8(pw.as_bytes()).is_ok());
+        // Wipe resets the skip state: a full Cyrillic char is accepted again.
+        pw.wipe();
+        assert!(pw.push_byte(0xd1));
+        assert!(pw.push_byte(0x97));
+        assert_eq!(pw.char_count(), 1);
+    }
+
+    #[test]
+    fn test_long_user_name_is_elided_to_fit() {
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let long = "Олександра Костянтинівна Шевченко-Григоренко-Довгоназвенко";
+        let s = 2.0f32;
+        let max_w = 212.0 * s; // the user tile's text room at 200%
+        let fitted = crate::view::fit_label(&mut text, long, max_w, 15.0, s);
+        assert!(fitted.ends_with('…'), "got {fitted:?}");
+        assert!(fitted.starts_with("Олександра"));
+        let w = text.measure_width(&fitted, 15.0, s, nfua_common_rs::text::FontRole::UiRegular);
+        assert!(w as f32 <= max_w, "elided width {w} > {max_w}");
+        // A short name is untouched.
+        assert_eq!(crate::view::fit_label(&mut text, "Alex", max_w, 15.0, s), "Alex");
+    }
+
+    // ---- Wave 2 Diamond regression tests ----
+
+    #[test]
+    fn test_daemon_poll_timeout_sleeps_until_near_deadline() {
+        use crate::daemon::daemon_poll_timeout_ms as t;
+        let unit = 60_000u64;
+        // Pinned 10 min, just active: sleep 5 min (cap), not 15 s.
+        assert_eq!(t(10, true, Some(0), unit, 15_000, false), 300_000);
+        // 8 min idle of 10: wake at 9 min (60 s fine window before the deadline).
+        assert_eq!(t(10, true, Some(8 * 60_000), unit, 15_000, false), 60_000);
+        // Inside the fine window / past the deadline / while locked: the 15 s base.
+        assert_eq!(t(10, true, Some(9 * 60_000 + 30_000), unit, 15_000, false), 15_000);
+        assert_eq!(t(10, true, Some(u64::MAX), unit, 15_000, false), 15_000);
+        // Not pinned (Power Options may change over D-Bus): capped at 60 s.
+        assert_eq!(t(10, false, Some(0), unit, 15_000, false), 60_000);
+        // Idle lock off: pinned -> sleep until an event; unpinned -> 60 s.
+        assert_eq!(t(0, true, Some(0), unit, 15_000, false), -1);
+        assert_eq!(t(0, false, Some(0), unit, 15_000, false), 60_000);
+        // No XScreenSaver: event-driven unless the sleep inhibitor needs a retry.
+        assert_eq!(t(10, true, None, unit, 15_000, false), -1);
+        assert_eq!(t(10, true, None, unit, 15_000, true), 15_000);
+        assert_eq!(t(10, true, Some(0), unit, 15_000, true), 15_000);
+        // Test mode (1 s units, 1 s base) keeps the fine cadence.
+        assert_eq!(t(5, true, Some(0), 1_000, 1_000, false), 1_000);
+        // Absurd values never overflow or go negative.
+        assert_eq!(t(i64::MAX, true, Some(0), u64::MAX, 15_000, false), 300_000);
+        assert_eq!(t(-5, true, Some(0), unit, 15_000, false), -1);
+        assert_eq!(t(10, true, Some(0), unit, 0, true), 1);
+    }
+
+    #[test]
+    fn test_preview_idle_has_zero_wakeups_and_x_hangup_detected() {
+        use crate::ui_app::{preview_poll_timeout_ms, x_fd_hung_up};
+        assert_eq!(preview_poll_timeout_ms(false, true), -1);
+        assert_eq!(preview_poll_timeout_ms(false, false), 1000);
+        assert_eq!(preview_poll_timeout_ms(true, true), 8);
+        assert!(!x_fd_hung_up(0));
+        assert!(!x_fd_hung_up(libc::POLLIN));
+        assert!(x_fd_hung_up(libc::POLLHUP));
+        assert!(x_fd_hung_up(libc::POLLERR | libc::POLLIN));
+        assert!(x_fd_hung_up(libc::POLLNVAL));
+    }
+
+    #[test]
+    fn test_graphics_helpers_never_panic_on_degenerate_input() {
+        use crate::graphics::{acrylic_blur, box_blur_bgra, point_in_poly, BgraImage};
+        let mut empty = BgraImage { w: 0, h: 0, data: Vec::new() };
+        box_blur_bgra(&mut empty, 3);
+        let mut zero_w = BgraImage { w: 0, h: 5, data: Vec::new() };
+        box_blur_bgra(&mut zero_w, 3);
+        // Header claims 4x4 but the buffer is short: untouched, no panic.
+        let mut short = BgraImage { w: 4, h: 4, data: vec![7u8; 8] };
+        box_blur_bgra(&mut short, 2);
+        assert_eq!(short.data, vec![7u8; 8]);
+        // 1x1 image with a radius far larger than the image.
+        let mut one = BgraImage { w: 1, h: 1, data: vec![10, 20, 30, 255] };
+        box_blur_bgra(&mut one, 50);
+        assert_eq!(one.data, vec![10, 20, 30, 255]);
+        let tiny = BgraImage { w: 1, h: 1, data: vec![0, 0, 0, 255] };
+        let out = acrylic_blur(&tiny, 64.0);
+        assert_eq!((out.w, out.h), (1, 1));
+        assert!(!point_in_poly(0.0, 0.0, &[]));
+        assert!(!point_in_poly(0.0, 0.0, &[(0.0, 0.0)]));
+        assert!(!point_in_poly(0.0, 0.0, &[(0.0, 0.0), (1.0, 1.0)]));
+        let sq = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        assert!(point_in_poly(0.0, 0.0, &sq));
+        assert!(!point_in_poly(2.0, 0.0, &sq));
+    }
+
+    #[test]
+    fn test_chaos_configs_fall_back_to_safe_defaults() {
+        let dir = PathBuf::from(format!("/tmp/nfua-rust-lab-ls-chaos-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let power = dir.join("power.json");
+        let def = settings::LockConfig::default();
+        // Binary garbage / invalid UTF-8, truncated JSON, wrong root type, a directory
+        // in place of the file, a dangling symlink and a missing file.
+        let garbage = dir.join("garbage.json");
+        fs::write(&garbage, [0xff, 0xfe, 0x00, b'{', 0xc3]).unwrap();
+        let trunc = dir.join("trunc.json");
+        fs::write(&trunc, r#"{"idle_minutes": 5, "clock_24h": tr"#).unwrap();
+        let arr = dir.join("array.json");
+        fs::write(&arr, "[1, 2, 3]").unwrap();
+        let as_dir = dir.join("dir.json");
+        fs::create_dir_all(&as_dir).unwrap();
+        let dangling = dir.join("dangling.json");
+        let _ = std::os::unix::fs::symlink(dir.join("nowhere/x.json"), &dangling);
+        let missing = dir.join("missing.json");
+        for p in [&garbage, &trunc, &arr, &as_dir, &dangling, &missing] {
+            let cfg = settings::load_config_from(p);
+            assert_eq!(cfg.background, def.background, "{}", p.display());
+            assert_eq!(
+                settings::effective_idle_minutes_with(p, &power, None, false, false),
+                10,
+                "{}",
+                p.display()
+            );
+        }
+        // Wrong types / out-of-range values are clamped or replaced, never trusted.
+        let bad = dir.join("bad.json");
+        fs::write(&bad, r#"{"idle_minutes": "lots", "background": 42}"#).unwrap();
+        assert_eq!(settings::load_config_from(&bad).background, def.background);
+        let huge = dir.join("huge.json");
+        fs::write(&huge, r#"{"idle_minutes": 99999999}"#).unwrap();
+        let m = settings::effective_idle_minutes_with(&huge, &power, None, false, false);
+        assert!((0..=720).contains(&m), "idle minutes {m} out of range");
+        let neg = dir.join("neg.json");
+        fs::write(&neg, r#"{"idle_minutes": -3}"#).unwrap();
+        let m = settings::effective_idle_minutes_with(&neg, &power, None, false, false);
+        assert!((0..=720).contains(&m), "idle minutes {m} out of range");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_layout_labels_have_no_russian_text() {
+        // The indicator labels come from code, so a Russian-language label could ship
+        // without anyone noticing: only Latin or Ukrainian letters are allowed.
+        for code in ["us", "gb", "ua", "ru", "de", "fr", "pl", "by", "kz", "xx"] {
+            let lbl = settings::layout_label(code, None);
+            assert!(!lbl.is_empty());
+            assert!(
+                !lbl.chars().any(|c| matches!(c, 'Ы' | 'Э' | 'Ъ' | 'Ё' | 'ы' | 'э' | 'ъ' | 'ё')),
+                "{code}: {lbl}"
+            );
+            if code != "ua" {
+                assert!(lbl.is_ascii(), "{code}: {lbl} must be Latin");
+            }
+        }
     }
 }

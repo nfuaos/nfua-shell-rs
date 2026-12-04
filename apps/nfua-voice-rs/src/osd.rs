@@ -14,7 +14,7 @@ use nfua_common_rs::theme;
 use nfua_common_rs::x11::{self, Rect};
 use std::io::{self, BufRead};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
@@ -411,6 +411,10 @@ pub fn paint_pill_at(
 enum StdinMsg {
     Line(String),
     Eof,
+    /// The pill needs a repaint (X `Expose`).
+    Expose,
+    /// The X server went away: nothing left to show.
+    XGone,
 }
 
 /// Run the live X11 status pill reading state commands from stdin (exact match to `osd.py`).
@@ -420,7 +424,10 @@ pub fn run_osd() -> i32 {
         eprintln!("nfua-voice --osd: cannot connect to X11 display");
         return 1;
     };
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    // Shared with the X event thread (RustConnection is thread-safe).
+    let conn_arc = Arc::new(conn);
+    let conn: &RustConnection = &conn_arc;
+    let scale = shm_surface::detect_scale_strict(Some(conn), screen_num);
     let snap = theme::current_theme();
     let font_override = wire::env_var("FONT");
     let mut text_eng = match TextEngine::new(font_override.as_deref()) {
@@ -443,7 +450,7 @@ pub fn run_osd() -> i32 {
     };
 
     let Ok((win, gc)) = shm_surface::create_popup_window(
-        &conn,
+        conn,
         screen_num,
         0,
         0,
@@ -453,14 +460,16 @@ pub fn run_osd() -> i32 {
     ) else {
         return 1;
     };
-    let has_shape = shape::query_version(&conn)
+    let has_shape = shape::query_version(conn)
         .ok()
         .and_then(|c| c.reply().ok())
         .is_some();
 
-    let mut surf = ShmSurface::new(&conn);
+    let mut surf = ShmSurface::new(conn);
     let (tx, rx) = mpsc::channel::<StdinMsg>();
+    let stdin_tx = tx.clone();
     thread::spawn(move || {
+        let tx = stdin_tx;
         let stdin = io::stdin();
         for line in stdin.lock().lines() {
             match line {
@@ -480,33 +489,57 @@ pub fn run_osd() -> i32 {
     let mut hide_at: Option<Instant> = None;
     let mut stdin_eof = false;
 
+    // X events arrive on their own thread, so the main loop can block until the next
+    // message or the hide deadline: zero wakeups while the pill is idle.
+    {
+        let xc = Arc::clone(&conn_arc);
+        let xtx = tx.clone();
+        thread::spawn(move || loop {
+            match xc.wait_for_event() {
+                Ok(x11rb::protocol::Event::Expose(_)) => {
+                    if xtx.send(StdinMsg::Expose).is_err() {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = xtx.send(StdinMsg::XGone);
+                    return;
+                }
+            }
+        });
+    }
+    drop(tx);
+
     loop {
-        // 1. Drain X11 expose events
-        while let Ok(Some(ev)) = conn.poll_for_event() {
-            if let x11rb::protocol::Event::Expose(_) = ev {
+        // 1. Hide timer, then sleep until the next message or the hide deadline.
+        let msg = match hide_at {
+            Some(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    hide_at = None;
+                    visible = false;
+                    let _ = conn.unmap_window(win);
+                    let _ = conn.flush();
+                    surf.release(conn);
+                    shm_surface::trim_heap();
+                    if stdin_eof {
+                        break;
+                    }
+                    continue;
+                }
+                rx.recv_timeout(deadline - now)
+            }
+            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+
+        match msg {
+            Ok(StdinMsg::XGone) => break,
+            Ok(StdinMsg::Expose) => {
                 if visible {
-                    let _ = surf.present(&conn, win, gc, depth);
+                    let _ = surf.present(conn, win, gc, depth);
                 }
             }
-        }
-
-        // 2. Check hide timer
-        if let Some(deadline) = hide_at {
-            if Instant::now() >= deadline {
-                hide_at = None;
-                visible = false;
-                let _ = conn.unmap_window(win);
-                let _ = conn.flush();
-                surf.release(&conn);
-                shm_surface::trim_heap();
-                if stdin_eof {
-                    break;
-                }
-            }
-        }
-
-        // 3. Receive stdin messages with short poll timeout
-        match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(StdinMsg::Eof) => {
                 stdin_eof = true;
                 if !(visible && hide_at.is_some()) {
@@ -528,7 +561,7 @@ pub fn run_osd() -> i32 {
                         visible = false;
                         let _ = conn.unmap_window(win);
                         let _ = conn.flush();
-                        surf.release(&conn);
+                        surf.release(conn);
                     }
                     continue;
                 };
@@ -538,7 +571,7 @@ pub fn run_osd() -> i32 {
                     truncate_pill_text(rest)
                 };
                 let (pw, ph) = measure_pill(&mut text_eng, &label, scale);
-                let wa = x11::workarea(&conn, root, full_rect);
+                let wa = x11::workarea(conn, root, full_rect);
                 let px = wa.x + (wa.width - pw as i32) / 2;
                 let py = wa.y + (14.0 * scale).round() as i32;
 
@@ -552,16 +585,16 @@ pub fn run_osd() -> i32 {
                         .stack_mode(StackMode::ABOVE),
                 );
                 if has_shape {
-                    apply_rounded_shape(&conn, win, pw, ph, (6.0 * scale).round() as i32);
+                    apply_rounded_shape(conn, win, pw, ph, (6.0 * scale).round() as i32);
                 }
-                surf.ensure_size(&conn, pw, ph);
+                surf.ensure_size(conn, pw, ph);
                 surf.clear(PILL_BG);
                 paint_pill_at(&mut surf, &mut text_eng, state, &label, 0, 0, pw, ph, scale);
                 if !visible {
                     let _ = conn.map_window(win);
                     visible = true;
                 }
-                let _ = surf.present(&conn, win, gc, depth);
+                let _ = surf.present(conn, win, gc, depth);
                 cur_state = Some((state, label));
                 let ms = state.hide_ms();
                 if ms > 0 {
@@ -579,7 +612,7 @@ pub fn run_osd() -> i32 {
     }
 
     let _ = cur_state;
-    surf.release(&conn);
+    surf.release(conn);
     let _ = conn.destroy_window(win);
     let _ = conn.flush();
     0
@@ -598,8 +631,8 @@ pub fn render_pill_proof_sheet(out_path: &Path) -> Result<(), String> {
     let samples: &[(PillState, &str)] = &[
         (PillState::Listening, ""),
         (PillState::Working, ""),
-        (PillState::Ok, "\"Open Dota\"  Opening Dota 2"),
-        (PillState::Fail, "\"Close Steam\"  Steam isn't open"),
+        (PillState::Ok, "\"Open Paint\"  Opening Paint"),
+        (PillState::Fail, "\"Close Notepad\"  Notepad isn't open"),
         (
             PillState::Ask,
             "\"Next trek\"  Did you mean \"Next track\"? Press Menu to run it",

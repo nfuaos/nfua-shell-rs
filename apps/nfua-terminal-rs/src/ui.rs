@@ -17,7 +17,8 @@ use nfua_common_rs::theme;
 use crate::pty::PtyPane;
 use crate::suggest::{LocalSuggester, PasteCheck, SuggestionPopup};
 use crate::vt::{
-    SearchMatch, ATTR_DIM, ATTR_INVERSE, ATTR_STRIKE, ATTR_UNDERLINE, DARK_TERM_BG, LIGHT_TERM_BG,
+    SearchMatch, ATTR_BOLD, ATTR_DIM, ATTR_INVERSE, ATTR_STRIKE, ATTR_UNDERLINE, DARK_TERM_BG,
+    LIGHT_TERM_BG, WIDE_SPACER,
 };
 
 pub const PT_TO_PX: f32 = 96.0 / 72.0;
@@ -1052,7 +1053,7 @@ fn render_pane(
                 surf.fill_rect(gx0 + (c as i32) * cell_w, ry, cell_w, cell_h, bg);
             }
             let deco_h = s(1).max(1);
-            if cell.ch == ' ' {
+            if cell.ch == ' ' || cell.ch == WIDE_SPACER {
                 if (cell.attr & ATTR_UNDERLINE) != 0 {
                     surf.fill_rect(
                         gx0 + (c as i32) * cell_w,
@@ -1109,14 +1110,27 @@ fn render_pane(
                 if efg != fg || cc.attr != attr || sel_c != is_sel || ss_c != search_state {
                     break;
                 }
+                // Glyphs outside ASCII may come from fallback fonts with other
+                // advances: draw each at its own cell so later columns stay aligned.
+                if !run_cell_batchable(cc.ch) && c > start_c {
+                    break;
+                }
                 if ebg != def_bg && c > start_c {
                     surf.fill_rect(gx0 + (c as i32) * cell_w, ry, cell_w, cell_h, ebg);
                 }
                 run_buf.push(cc.ch);
                 c += 1;
+                if !run_cell_batchable(cc.ch) {
+                    break;
+                }
+            }
+            // A double-width character also covers the spacer cell after it.
+            let mut span_end = c;
+            while span_end < row.len() && row[span_end].ch == WIDE_SPACER {
+                span_end += 1;
             }
             let rx = gx0 + (start_c as i32) * cell_w;
-            let rw = ((c - start_c) as i32) * cell_w;
+            let rw = ((span_end - start_c) as i32) * cell_w;
             surf.draw_text(
                 text,
                 rx,
@@ -1128,6 +1142,20 @@ fn render_pane(
                 FontRole::Mono,
                 fg,
             );
+            if (attr & ATTR_BOLD) != 0 {
+                // No bold monospace face is loaded: overstrike one pixel to the right.
+                surf.draw_text(
+                    text,
+                    rx + 1,
+                    ry + ascent,
+                    max_x,
+                    run_buf,
+                    mono_px,
+                    scale,
+                    FontRole::Mono,
+                    fg,
+                );
+            }
             if (attr & ATTR_UNDERLINE) != 0 {
                 surf.fill_rect(rx, ry + cell_h - deco_h - 1, rw, deco_h, fg);
             }
@@ -1261,13 +1289,7 @@ fn render_pane(
     let sb_max = pane.grid.scrollback.len();
     let pad = s(2).max(2);
     let inner_h = (sb_h - pad * 2).max(16);
-    let thumb_h = if sb_max == 0 {
-        inner_h
-    } else {
-        (((vis_rows as f32) / (total_lines as f32)) * (inner_h as f32))
-            .round()
-            .clamp(s(24) as f32, inner_h as f32) as i32
-    };
+    let thumb_h = scrollbar_thumb_h(sb_max, vis_rows, total_lines, inner_h, s(24));
     let thumb_y = if sb_max == 0 {
         sb_y + pad
     } else {
@@ -1293,6 +1315,12 @@ fn render_pane(
         w: sb_w,
         h: sb_h,
     });
+}
+
+/// Characters that can share one `draw_text` run with their neighbours: printable
+/// ASCII, whose advance in the monospace face equals the cell width.
+fn run_cell_batchable(ch: char) -> bool {
+    ch.is_ascii() && ch != WIDE_SPACER
 }
 
 fn render_search_overlay(
@@ -2255,4 +2283,43 @@ fn render_term_modal(
         w: pw,
         h: ph,
     });
+}
+
+/// Scrollbar thumb length: proportional to the visible share, at least `min_h` but never
+/// longer than the track. Uses `clamp_len` so a tiny split pane (track shorter than the
+/// 48 px minimum at 200 %) cannot hit `clamp(min > max)` and panic.
+fn scrollbar_thumb_h(sb_max: usize, vis_rows: usize, total_lines: usize, inner_h: i32, min_h: i32) -> i32 {
+    if sb_max == 0 {
+        return inner_h;
+    }
+    let prop = ((vis_rows as f32) / (total_lines.max(1) as f32)) * (inner_h as f32);
+    nfua_common_rs::scrollbar::clamp_len(prop.round() as i32, min_h, inner_h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scrollbar_thumb_never_panics_on_tiny_panes() {
+        // 16 px track (tiny split pane) with a 48 px minimum at 200 %: capped, no panic.
+        assert_eq!(scrollbar_thumb_h(500, 4, 504, 16, 48), 16);
+        assert_eq!(scrollbar_thumb_h(0, 4, 4, 16, 48), 16);
+        assert_eq!(scrollbar_thumb_h(10, 20, 30, 300, 48), 200);
+        assert_eq!(scrollbar_thumb_h(100_000, 20, 100_020, 300, 48), 48);
+        assert!(scrollbar_thumb_h(5, 0, 0, 0, 48) >= 0);
+    }
+
+    #[test]
+    fn test_only_ascii_glyphs_share_a_text_run() {
+        assert!(run_cell_batchable('a'));
+        assert!(run_cell_batchable(' '));
+        assert!(run_cell_batchable('~'));
+        // Box drawing, Cyrillic, symbols and wide glyphs are placed cell by cell so a
+        // fallback font with another advance can never push later columns off the grid.
+        for ch in ['─', '┌', 'ї', '✓', '日', '😀'] {
+            assert!(!run_cell_batchable(ch), "{ch} must be drawn at its own cell");
+        }
+        assert!(!run_cell_batchable(WIDE_SPACER));
+    }
 }

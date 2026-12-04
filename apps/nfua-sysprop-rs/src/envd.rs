@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const OWN_FILE: &str = "99-nfua-sysprop.conf";
@@ -1127,6 +1127,8 @@ fn timestamp_slug() -> String {
 pub fn backup_user_file(path: &Path) -> Result<PathBuf, String> {
     let d = backups_dir();
     fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    // Backups can hold tokens / passwords stored as variables: owner-only.
+    let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
     let base = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1139,6 +1141,7 @@ pub fn backup_user_file(path: &Path) -> Result<PathBuf, String> {
         dest = d.join(format!("{base}.{stamp}-{n}"));
     }
     fs::copy(path, &dest).map_err(|e| e.to_string())?;
+    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
 
     let prefix = format!("{base}.");
     if let Ok(rd) = fs::read_dir(&d) {
@@ -1186,24 +1189,36 @@ pub fn write_user(changes: &BTreeMap<PathBuf, String>) -> Result<Vec<(PathBuf, O
             done.push((path.clone(), bk));
             continue;
         }
-        let mode = fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o777)
-            .unwrap_or(0o644);
-        {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp)
-                .map_err(|e| e.to_string())?;
-            f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
-        }
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
-        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        write_atomic(path, &tmp, text)?;
         done.push((path.clone(), bk));
     }
     Ok(done)
+}
+
+/// Replace `path` with `text` through `tmp` + rename. New files are owner-only (they may hold
+/// tokens or passwords); an existing file keeps its mode. The temp file is created fresh with
+/// `O_NOFOLLOW`, so a planted symlink at the temp path is never written through.
+fn write_atomic(path: &Path, tmp: &Path, text: &str) -> Result<(), String> {
+    let mode = fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o600);
+    {
+        // Never follow a planted symlink at the temp path, and never expose the text
+        // through a wider mode while it is being written.
+        let _ = fs::remove_file(tmp);
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(tmp)
+            .map_err(|e| e.to_string())?;
+        f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    let _ = fs::set_permissions(tmp, fs::Permissions::from_mode(mode));
+    fs::rename(tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1396,5 +1411,55 @@ mod tests {
         );
         assert_eq!(imp.skipped.get("DISPLAY").map(String::as_str), Some("session"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn user_files_are_written_owner_only_and_never_through_a_symlink() {
+        let tmp = env::temp_dir().join(format!("nfua-sysprop-envd-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("50-test.conf");
+        let staging = tmp.join("50-test.conf.nfua-sysprop-tmp");
+        // A planted symlink at the temp path must not redirect the write.
+        let victim = tmp.join("victim");
+        fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, &staging).unwrap();
+        write_atomic(&target, &staging, "API_TOKEN=abc\n").unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "API_TOKEN=abc\n");
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        // An existing file keeps the mode its owner chose.
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        write_atomic(&target, &staging, "A=1\n").unwrap();
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o640);
+        assert!(!staging.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hostile_env_files_parse_without_panics() {
+        let long = "X".repeat(200_000);
+        let cases = [
+            String::new(),
+            "=\n".into(),
+            "A\n".into(),
+            "A=\"unterminated\n".into(),
+            "A=${\n".into(),
+            "A=$\n".into(),
+            "A=${B:-${C\n".into(),
+            "A=\\\n".into(),
+            "\u{0}\u{1}=\u{7f}\n".into(),
+            format!("{long}={long}\n"),
+            "A='x\nB=2\n".into(),
+            "ПРИВІТ=ґ\n".into(),
+        ];
+        for text in &cases {
+            let parsed = parse(text);
+            for a in &parsed {
+                let _ = set_in_text(text, &a.key, "v");
+                let _ = remove_in_text(text, &a.key);
+            }
+            let _ = set_in_text(text, "NEW", "value with spaces $HOME");
+        }
     }
 }

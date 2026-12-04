@@ -373,6 +373,256 @@ impl CopyDialogPrefs {
     }
 }
 
+/// Blend a single pixel in `ShmSurface`'s BGRA buffer with alpha `0..=255`.
+#[inline]
+fn blend_px_bgra(surf: &mut ShmSurface, x: i32, y: i32, col: Rgb, alpha: u8) {
+    if alpha == 0 || x < 0 || y < 0 {
+        return;
+    }
+    let w = surf.width() as i32;
+    let h = surf.height() as i32;
+    if x >= w || y >= h {
+        return;
+    }
+    let idx = ((y * w + x) * 4) as usize;
+    let pix = surf.pixels_mut();
+    if idx + 3 >= pix.len() {
+        return;
+    }
+    if alpha == 255 {
+        pix[idx] = col.2;
+        pix[idx + 1] = col.1;
+        pix[idx + 2] = col.0;
+        pix[idx + 3] = 255;
+        return;
+    }
+    let a = alpha as u32;
+    let inv = 255 - a;
+    pix[idx] = ((col.2 as u32 * a + pix[idx] as u32 * inv + 127) / 255) as u8;
+    pix[idx + 1] = ((col.1 as u32 * a + pix[idx + 1] as u32 * inv + 127) / 255) as u8;
+    pix[idx + 2] = ((col.0 as u32 * a + pix[idx + 2] as u32 * inv + 127) / 255) as u8;
+    pix[idx + 3] = 255;
+}
+
+/// Draw a crisp anti-aliased line segment between `(x0, y0)` and `(x1, y1)` with radius `half_w`.
+fn draw_aa_segment(
+    surf: &mut ShmSurface,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    thickness: f32,
+    col: Rgb,
+) {
+    let half = (thickness * 0.5).max(0.5);
+    let pad = (half + 1.5).ceil() as i32;
+    let min_x = x0.min(x1).floor() as i32 - pad;
+    let max_x = x0.max(x1).ceil() as i32 + pad;
+    let min_y = y0.min(y1).floor() as i32 - pad;
+    let max_y = y0.max(y1).ceil() as i32 + pad;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len2 = dx * dx + dy * dy;
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let t = if len2 > 1e-6 {
+                (((fx - x0) * dx + (fy - y0) * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cx = x0 + dx * t;
+            let cy = y0 + dy * t;
+            let d = (fx - cx).hypot(fy - cy);
+            let cov = (half + 0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.01 {
+                blend_px_bgra(surf, px, py, col, (cov * 255.0).round() as u8);
+            }
+        }
+    }
+}
+
+/// Draw a crisp anti-aliased circle outline centered at `(cx, cy)` with radius `r`.
+fn draw_aa_circle_ring(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    stroke: f32,
+    col: Rgb,
+) {
+    let half = (stroke * 0.5).max(0.5);
+    let bound = (r + half + 2.0).ceil() as i32;
+    let x0 = cx.floor() as i32 - bound;
+    let x1 = cx.ceil() as i32 + bound;
+    let y0 = cy.floor() as i32 - bound;
+    let y1 = cy.ceil() as i32 + bound;
+    for py in y0..=y1 {
+        for px in x0..=x1 {
+            let d = ((px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy) - r).abs();
+            let cov = (half + 0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.01 {
+                blend_px_bgra(surf, px, py, col, (cov * 255.0).round() as u8);
+            }
+        }
+    }
+}
+
+/// Draw a sleek hoverable vector icon button for Copy Progress Dialog actions
+/// (`kind`: `0` = Pause bars, `1` = Resume/Play triangle, `2` = Cancel `×`).
+#[allow(clippy::too_many_arguments)]
+fn draw_copy_icon_btn(
+    surf: &mut ShmSurface,
+    pal: &ExplorerPalette,
+    rect: (i32, i32, i32, i32),
+    kind: u8,
+    hovered: bool,
+    scale: f32,
+) {
+    let (x, y, w, h) = rect;
+    let t1 = sp(1, scale).max(1);
+    let is_cancel = kind == 2;
+    if hovered {
+        let bg = if is_cancel { pal.close_hover } else { pal.button_hover };
+        let bdr = if is_cancel { pal.close_hover } else { pal.button_border_hover };
+        surf.fill_rect(x, y, w, h, bg);
+        surf.stroke_rect(x, y, w, h, t1, bdr);
+    } else {
+        // Ultra-clean hairline outline on idle (flat minimal aesthetic)
+        surf.stroke_rect(x, y, w, h, t1, pal.rule);
+    }
+    let fg = if hovered && is_cancel {
+        (0xff, 0xff, 0xff)
+    } else {
+        pal.text
+    };
+    let cx = x as f32 + w as f32 * 0.5;
+    let cy = y as f32 + h as f32 * 0.5;
+    match kind {
+        0 => {
+            // Pause: two sleek centered vertical bars
+            let bar_w = sp(2, scale).max(2);
+            let bar_h = sp(11, scale).max(6);
+            let gap = sp(4, scale).max(2);
+            let top = y + (h - bar_h) / 2;
+            let lx = x + (w - bar_w * 2 - gap) / 2;
+            surf.fill_rect(lx, top, bar_w, bar_h, fg);
+            surf.fill_rect(lx + bar_w + gap, top, bar_w, bar_h, fg);
+        }
+        1 => {
+            // Resume / Play: crisp filled right-pointing triangle
+            let tri_h = (11.0 * scale).max(6.0);
+            let tri_w = (9.0 * scale).max(5.0);
+            let x_left = cx - tri_w * 0.42;
+            let x_right = x_left + tri_w;
+            let y_top = cy - tri_h * 0.5;
+            let y_bot = cy + tri_h * 0.5;
+            let py0 = y_top.floor() as i32 - 1;
+            let py1 = y_bot.ceil() as i32 + 1;
+            let px0 = x_left.floor() as i32 - 1;
+            let px1 = x_right.ceil() as i32 + 1;
+            for py in py0..=py1 {
+                let fy = py as f32 + 0.5;
+                if fy < y_top - 0.5 || fy > y_bot + 0.5 {
+                    continue;
+                }
+                let t = ((fy - cy).abs() / (tri_h * 0.5)).clamp(0.0, 1.0);
+                let edge_r = x_left + tri_w * (1.0 - t);
+                let cov_y = ((tri_h * 0.5 + 0.5) - (fy - cy).abs()).clamp(0.0, 1.0);
+                for px in px0..=px1 {
+                    let fx = px as f32 + 0.5;
+                    let cov_l = (fx - x_left + 0.5).clamp(0.0, 1.0);
+                    let cov_r = (edge_r - fx + 0.5).clamp(0.0, 1.0);
+                    let cov = cov_y * cov_l.min(cov_r);
+                    if cov > 0.01 {
+                        blend_px_bgra(surf, px, py, fg, (cov * 255.0).round() as u8);
+                    }
+                }
+            }
+        }
+        _ => {
+            // Cancel: crisp anti-aliased diagonal X
+            let r = 4.6 * scale;
+            let stroke = (1.5 * scale).max(1.2);
+            draw_aa_segment(surf, cx - r, cy - r, cx + r, cy + r, stroke, fg);
+            draw_aa_segment(surf, cx + r, cy - r, cx - r, cy + r, stroke, fg);
+        }
+    }
+}
+
+/// Draw the flat circular chevron + text toggle (`More details` / `Fewer details`).
+#[allow(clippy::too_many_arguments)]
+fn draw_copy_details_toggle(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    pal: &ExplorerPalette,
+    rect: (i32, i32, i32, i32),
+    expanded: bool,
+    hovered: bool,
+    scale: f32,
+) {
+    let (x, y, w, h) = rect;
+    let t1 = sp(1, scale).max(1);
+    if hovered {
+        surf.fill_rect(x, y, w, h, pal.button_hover);
+        surf.stroke_rect(x, y, w, h, t1, pal.rule);
+    }
+    let rad = 8.0 * scale;
+    let ccx = x as f32 + sp(12, scale) as f32;
+    let ccy = y as f32 + h as f32 * 0.5;
+    let ring_col = if hovered { pal.text } else { pal.dim };
+    draw_aa_circle_ring(surf, ccx, ccy, rad, (1.15 * scale).max(1.0), ring_col);
+
+    // Drawn up or down chevron centered inside the circle
+    let cw = 3.6 * scale;
+    let ch = 2.0 * scale;
+    let stroke = (1.35 * scale).max(1.1);
+    let chev_col = pal.text;
+    if expanded {
+        // Up chevron (^)
+        draw_aa_segment(surf, ccx - cw, ccy + ch * 0.65, ccx, ccy - ch * 1.05, stroke, chev_col);
+        draw_aa_segment(surf, ccx, ccy - ch * 1.05, ccx + cw, ccy + ch * 0.65, stroke, chev_col);
+    } else {
+        // Down chevron (v)
+        draw_aa_segment(surf, ccx - cw, ccy - ch * 0.65, ccx, ccy + ch * 1.05, stroke, chev_col);
+        draw_aa_segment(surf, ccx, ccy + ch * 1.05, ccx + cw, ccy - ch * 0.65, stroke, chev_col);
+    }
+
+    let lbl = if expanded { "Fewer details" } else { "More details" };
+    let (asc, desc, _) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+    let by = y + (h + asc - desc) / 2;
+    let tx = x + sp(26, scale);
+    surf.draw_text(
+        text,
+        tx,
+        by,
+        x + w - sp(4, scale),
+        lbl,
+        11.5,
+        scale,
+        FontRole::UiRegular,
+        if hovered { pal.text } else { pal.dim },
+    );
+}
+
+/// Smoothly sample a speed history deque at normalized position `u in 0.0..=1.0`
+/// using cosine interpolation so curves are silky smooth even with few samples.
+fn sample_speed_smooth(samples: &[f64], u: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    if samples.len() == 1 {
+        return samples[0].max(0.0);
+    }
+    let pos = u.clamp(0.0, 1.0) * (samples.len() - 1) as f64;
+    let i0 = (pos.floor() as usize).min(samples.len() - 1);
+    let i1 = (i0 + 1).min(samples.len() - 1);
+    let frac = pos - i0 as f64;
+    let smooth = (1.0 - (frac * std::f64::consts::PI).cos()) * 0.5;
+    (samples[i0] * (1.0 - smooth) + samples[i1] * smooth).max(0.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_copy_progress_dialog(
     conn: &RustConnection,
@@ -386,9 +636,9 @@ fn run_copy_progress_dialog(
     job: &Arc<FileJobHandle>,
     repaint_parent: &mut dyn FnMut(),
 ) {
-    const W_LOG: i32 = 430;
-    const H_COMPACT: i32 = 218;
-    const H_DETAILS: i32 = 296;
+    const W_LOG: i32 = 436;
+    const H_COMPACT: i32 = 212;
+    const H_DETAILS: i32 = 304;
 
     let prefs = CopyDialogPrefs::load();
     let mut more_details = prefs.more_details && !prefs.classic;
@@ -412,8 +662,18 @@ fn run_copy_progress_dialog(
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     let mut last_title = init_title;
 
+    let action_rects = |w: i32, h: i32| {
+        let pad = sp(18, scale);
+        let btn_sz = sp(30, scale);
+        let btn_y = sp(40, scale);
+        let r_cancel = (w - pad - btn_sz, btn_y, btn_sz, btn_sz);
+        let r_pause = (r_cancel.0 - sp(6, scale) - btn_sz, btn_y, btn_sz, btn_sz);
+        let r_more = (pad - sp(4, scale), h - sp(34, scale), sp(124, scale), sp(24, scale));
+        (r_pause, r_cancel, r_more)
+    };
+
     while job.active.load(Ordering::SeqCst) {
-        let mut need_draw = last_draw.elapsed() >= Duration::from_millis(80);
+        let mut need_draw = last_draw.elapsed() >= Duration::from_millis(60);
         let mut need_parent = false;
         while let Ok(Some(ev)) = conn.poll_for_event() {
             match ev {
@@ -439,9 +699,7 @@ fn run_copy_progress_dialog(
                 Event::MotionNotify(m) if m.event == dlg.win => {
                     let mx = m.event_x as i32;
                     let my = m.event_y as i32;
-                    let r_pause = (dlg.w - sp(82, scale), sp(46, scale), sp(32, scale), sp(32, scale));
-                    let r_cancel = (dlg.w - sp(46, scale), sp(46, scale), sp(32, scale), sp(32, scale));
-                    let r_more = (sp(16, scale), dlg.h - sp(36, scale), sp(132, scale), sp(24, scale));
+                    let (r_pause, r_cancel, r_more) = action_rects(dlg.w, dlg.h);
                     let nh = if hit_rect(mx, my, r_pause) {
                         1
                     } else if hit_rect(mx, my, r_cancel) {
@@ -459,9 +717,7 @@ fn run_copy_progress_dialog(
                 Event::ButtonPress(bp) if bp.event == dlg.win && bp.detail == 1 => {
                     let mx = bp.event_x as i32;
                     let my = bp.event_y as i32;
-                    let r_pause = (dlg.w - sp(82, scale), sp(46, scale), sp(32, scale), sp(32, scale));
-                    let r_cancel = (dlg.w - sp(46, scale), sp(46, scale), sp(32, scale), sp(32, scale));
-                    let r_more = (sp(16, scale), dlg.h - sp(36, scale), sp(132, scale), sp(24, scale));
+                    let (r_pause, r_cancel, r_more) = action_rects(dlg.w, dlg.h);
                     if hit_rect(mx, my, r_pause) {
                         let prev = job.paused.load(Ordering::Relaxed);
                         job.paused.store(!prev, Ordering::SeqCst);
@@ -504,12 +760,15 @@ fn run_copy_progress_dialog(
 
             let (w, h) = (dlg.w, dlg.h);
             dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
-            let pad = sp(16, scale);
+            let pad = sp(18, scale);
             let t1 = sp(1, scale).max(1);
+            let (r_pause, r_cancel, r_more) = action_rects(w, h);
 
-            let head = text.elide_right(&job.headline(), w - pad * 2, 12.0, scale, FontRole::UiRegular);
-            draw_text_top(&mut dlg.surf, text, &head, pad, sp(14, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
+            // Top caption (dimmer hierarchy above bold percentage)
+            let head = text.elide_right(&job.headline(), w - pad * 2, 11.5, scale, FontRole::UiRegular);
+            draw_text_top(&mut dlg.surf, text, &head, pad, sp(14, scale), w - pad, 11.5, scale, FontRole::UiRegular, pal.dim);
 
+            // Bold percentage headline + sleek vector Pause/Play & Cancel buttons
             let pct_txt = if paused {
                 format!("{pct}% complete (Paused)")
             } else if scanning && tb == 0 && db == 0 {
@@ -517,48 +776,136 @@ fn run_copy_progress_dialog(
             } else {
                 format!("{pct}% complete")
             };
-            draw_text_top(&mut dlg.surf, text, &pct_txt, pad, sp(46, scale), w - sp(92, scale), 16.0, scale, FontRole::UiBold, pal.text);
+            draw_text_top(
+                &mut dlg.surf,
+                text,
+                &pct_txt,
+                pad,
+                sp(41, scale),
+                r_pause.0 - sp(10, scale),
+                16.0,
+                scale,
+                FontRole::UiBold,
+                pal.text,
+            );
 
-            let r_pause = (w - sp(82, scale), sp(46, scale), sp(32, scale), sp(32, scale));
-            let r_cancel = (w - sp(46, scale), sp(46, scale), sp(32, scale), sp(32, scale));
-            draw_button(&mut dlg.surf, text, pal, r_pause.0, r_pause.1, r_pause.2, r_pause.3, if paused { ">" } else { "||" }, hover_btn == 1, false, true, scale);
-            draw_button(&mut dlg.surf, text, pal, r_cancel.0, r_cancel.1, r_cancel.2, r_cancel.3, "X", hover_btn == 2, false, true, scale);
+            draw_copy_icon_btn(&mut dlg.surf, pal, r_pause, if paused { 1 } else { 0 }, hover_btn == 1, scale);
+            draw_copy_icon_btn(&mut dlg.surf, pal, r_cancel, 2, hover_btn == 2, scale);
 
-            let bar_y = sp(88, scale);
+            let bar_y = sp(84, scale);
             let bar_w = w - pad * 2;
-            let bar_h = if more_details { sp(76, scale) } else { sp(16, scale) };
+            let bar_h = if more_details { sp(86, scale) } else { sp(14, scale) };
+            let gx = pad + t1;
+            let gy = bar_y + t1;
+            let gw = (bar_w - t1 * 2).max(1);
+            let gh = (bar_h - t1 * 2).max(1);
             dlg.surf.fill_rect(pad, bar_y, bar_w, bar_h, if more_details { pal.graph_bg } else { pal.copy_track });
-            dlg.surf.stroke_rect(pad, bar_y, bar_w, bar_h, t1, pal.copy_frame);
             let chunk_col = if paused { pal.copy_paused } else { pal.progress_chunk };
-            let fill_w = ((bar_w - t1 * 2) as f64 * frac).round() as i32;
+            let fill_w = (gw as f64 * frac).round() as i32;
             let spd = job.speed_bps.load(Ordering::Relaxed);
 
             if !more_details {
                 if scanning && tb == 0 && db == 0 {
                     // Animated indeterminate pulse while scanning remote SMB directory trees
-                    let inner_w = (bar_w - t1 * 2).max(1);
-                    let pulse_w = (inner_w / 4).max(sp(24, scale));
-                    let phase = ((job.started.elapsed().as_millis() / 16) as i32) % (inner_w + pulse_w);
-                    let px0 = (pad + t1 + phase - pulse_w).max(pad + t1);
-                    let px1 = (pad + t1 + phase).min(pad + bar_w - t1);
+                    let pulse_w = (gw / 4).max(sp(28, scale));
+                    let phase = ((job.started.elapsed().as_millis() / 16) as i32) % (gw + pulse_w);
+                    let px0 = (gx + phase - pulse_w).max(gx);
+                    let px1 = (gx + phase).min(gx + gw);
                     if px1 > px0 {
-                        dlg.surf.fill_rect(px0, bar_y + t1, px1 - px0, bar_h - t1 * 2, chunk_col);
+                        dlg.surf.fill_rect(px0, gy, px1 - px0, gh, chunk_col);
                     }
                 } else if fill_w > 0 {
-                    dlg.surf.fill_rect(pad + t1, bar_y + t1, fill_w, bar_h - t1 * 2, chunk_col);
+                    dlg.surf.fill_rect(gx, gy, fill_w.min(gw), gh, chunk_col);
                 }
             } else {
-                if let Ok(samples) = job.speed_samples.lock() {
-                    let max_s = samples.iter().copied().fold(1.0_f64, f64::max);
-                    let n = samples.len().max(1);
-                    let col_w = ((bar_w - t1 * 2) as f64 / n as f64).max(1.0);
-                    for (i, &s) in samples.iter().enumerate() {
-                        let s_frac = (s / max_s).clamp(0.05, 1.0);
-                        let bh = ((bar_h - sp(22, scale)) as f64 * s_frac).round() as i32;
-                        let sx = pad + t1 + (i as f64 * col_w) as i32;
-                        dlg.surf.fill_rect(sx, bar_y + bar_h - t1 - bh, col_w.ceil() as i32, bh, chunk_col);
+                // 1. Subtle reference gridlines inside graph box (3 horizontal + 5 vertical)
+                let grid_alpha = if pal.light { 24 } else { 28 };
+                for i in 1..4 {
+                    let ly = gy + gh * i / 4;
+                    dlg.surf.blend_rect(gx, ly, gw, t1, pal.dim, grid_alpha);
+                }
+                for i in 1..6 {
+                    let lx = gx + gw * i / 6;
+                    dlg.surf.blend_rect(lx, gy, t1, gh, pal.dim, grid_alpha);
+                }
+
+                // 2. Progress sweep background tint + frontier hairline + 3px bottom progress strip
+                let prog_h = sp(3, scale).max(2);
+                let prog_y = gy + gh - prog_h;
+                dlg.surf.blend_rect(gx, prog_y, gw, prog_h, pal.copy_track, 160);
+                if scanning && tb == 0 && db == 0 {
+                    let pulse_w = (gw / 4).max(sp(28, scale));
+                    let phase = ((job.started.elapsed().as_millis() / 16) as i32) % (gw + pulse_w);
+                    let px0 = (gx + phase - pulse_w).max(gx);
+                    let px1 = (gx + phase).min(gx + gw);
+                    if px1 > px0 {
+                        dlg.surf.fill_rect(px0, prog_y, px1 - px0, prog_h, chunk_col);
+                    }
+                } else if fill_w > 0 {
+                    let fw = fill_w.min(gw);
+                    dlg.surf.blend_rect(gx, gy, fw, (gh - prog_h).max(0), chunk_col, 22);
+                    dlg.surf.fill_rect(gx, prog_y, fw, prog_h, chunk_col);
+                    if fw < gw {
+                        dlg.surf.blend_rect(gx + fw - t1, gy, t1, (gh - prog_h).max(0), chunk_col, 120);
                     }
                 }
+
+                // 3. Smooth interpolated speed area fill + crisp 2px continuous top polyline
+                let samples_vec: Vec<f64> = job
+                    .speed_samples
+                    .lock()
+                    .map(|g| g.iter().copied().collect())
+                    .unwrap_or_default();
+                let active_samples: Vec<f64> = if !samples_vec.is_empty() {
+                    samples_vec
+                } else if spd > 0 {
+                    vec![spd as f64]
+                } else {
+                    Vec::new()
+                };
+                if !active_samples.is_empty() && gw > 2 {
+                    let peak = active_samples.iter().copied().fold(1.0_f64, f64::max);
+                    let max_s = (peak * 1.25).max(1.0);
+                    let curve_top = gy + sp(22, scale);
+                    let curve_bot = prog_y;
+                    let curve_span = (curve_bot - curve_top).max(4) as f64;
+                    let line_thick = sp(2, scale).max(2);
+                    let mut prev_cy: Option<i32> = None;
+
+                    for dx in 0..gw {
+                        let u = dx as f64 / (gw - 1).max(1) as f64;
+                        let s = sample_speed_smooth(&active_samples, u);
+                        let s_frac = (s / max_s).clamp(0.03, 1.0);
+                        let cy = (curve_bot as f64 - curve_span * s_frac).round() as i32;
+                        let cy = cy.clamp(curve_top, curve_bot - 1);
+                        let col_h = (curve_bot - cy).max(0);
+                        if col_h > 0 {
+                            dlg.surf.blend_rect(gx + dx, cy, 1, col_h, chunk_col, 68);
+                        }
+                        if let Some(py) = prev_cy {
+                            let y_lo = py.min(cy);
+                            let y_hi = py.max(cy);
+                            dlg.surf.fill_rect(
+                                gx + dx,
+                                y_lo,
+                                1,
+                                (y_hi - y_lo + line_thick).min(curve_bot - y_lo).max(1),
+                                chunk_col,
+                            );
+                        } else {
+                            dlg.surf.fill_rect(
+                                gx + dx,
+                                cy,
+                                1,
+                                line_thick.min(curve_bot - cy).max(1),
+                                chunk_col,
+                            );
+                        }
+                        prev_cy = Some(cy);
+                    }
+                }
+
+                // 4. Clean Speed caption at top-left of graph
                 let spd_txt = if spd > 0 {
                     format!("Speed: {}/s", fs_ops::fmt_size(spd))
                 } else if paused {
@@ -566,15 +913,28 @@ fn run_copy_progress_dialog(
                 } else {
                     "Speed: Calculating...".to_string()
                 };
-                draw_text_top(&mut dlg.surf, text, &spd_txt, pad + sp(6, scale), bar_y + sp(6, scale), pad + bar_w - sp(6, scale), 11.0, scale, FontRole::UiRegular, pal.graph_line);
+                draw_text_top(
+                    &mut dlg.surf,
+                    text,
+                    &spd_txt,
+                    gx + sp(8, scale),
+                    gy + sp(5, scale),
+                    gx + gw - sp(8, scale),
+                    11.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.graph_line,
+                );
             }
+            // Crisp hairline border drawn last over the graph/bar so edges stay razor-sharp
+            dlg.surf.stroke_rect(pad, bar_y, bar_w, bar_h, t1, pal.copy_frame);
 
             let cur_name = job.current_file.lock().map(|s| s.clone()).unwrap_or_default();
             let done_f = job.done_files.load(Ordering::Relaxed);
             let tot_f = job.total_files.load(Ordering::Relaxed);
             let rem_f = tot_f.saturating_sub(done_f);
 
-            let mut detail_y = bar_y + bar_h + sp(12, scale);
+            let mut detail_y = bar_y + bar_h + sp(14, scale);
             let name_line = text.elide_right(
                 &format!("Name: {cur_name}"),
                 w - pad * 2,
@@ -612,7 +972,7 @@ fn run_copy_progress_dialog(
                 draw_text_top(&mut dlg.surf, text, &items_elided, pad, detail_y, w - pad, 11.0, scale, FontRole::UiRegular, pal.dim);
             } else {
                 let summary_line = if spd > 0 {
-                    format!("{}/s  -  {eta_str}  ({done_f}/{tot_f})", fs_ops::fmt_size(spd))
+                    format!("{}/s  \u{00b7}  {eta_str}  ({done_f}/{tot_f})", fs_ops::fmt_size(spd))
                 } else {
                     format!("{eta_str}  ({done_f}/{tot_f})")
                 };
@@ -620,10 +980,10 @@ fn run_copy_progress_dialog(
                 draw_text_top(&mut dlg.surf, text, &sum_elided, pad, detail_y, w - pad, 11.0, scale, FontRole::UiRegular, pal.dim);
             }
 
-            let more_lbl = if more_details { "^ Fewer details" } else { "v More details" };
-            let r_more = (pad, h - sp(36, scale), sp(132, scale), sp(24, scale));
             if !prefs.classic {
-                draw_button(&mut dlg.surf, text, pal, r_more.0, r_more.1, r_more.2, r_more.3, more_lbl, hover_btn == 3, false, true, scale);
+                let foot_rule_y = h - sp(42, scale);
+                dlg.surf.fill_rect(pad, foot_rule_y, bar_w, t1, pal.rule);
+                draw_copy_details_toggle(&mut dlg.surf, text, pal, r_more, more_details, hover_btn == 3, scale);
             }
 
             if !mapped {
@@ -6209,6 +6569,25 @@ pub fn show_conflict_dialog(
     remaining_conflicts: usize,
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<(fs_ops::ConflictAction, bool)> {
+    show_conflict_dialog_ext(conn, screen_num, parent, text, pal, scale, src, dest, None, remaining_conflicts, repaint_parent)
+}
+
+/// As [`show_conflict_dialog`]; `existing` describes an item that is not a file on the disk
+/// (a member of an archive), as `"Existing: ..."`.
+#[allow(clippy::too_many_arguments)]
+pub fn show_conflict_dialog_ext(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    pal: &ExplorerPalette,
+    scale: f32,
+    src: &Path,
+    dest: &Path,
+    existing: Option<String>,
+    remaining_conflicts: usize,
+    repaint_parent: &mut dyn FnMut(),
+) -> Option<(fs_ops::ConflictAction, bool)> {
     let fname = src
         .file_name()
         .and_then(|s| s.to_str())
@@ -6235,6 +6614,7 @@ pub fn show_conflict_dialog(
             )
         })
         .unwrap_or_else(|| "Existing: (unknown)".into());
+    let dst_info = existing.unwrap_or(dst_info);
 
     let Ok(mut dlg) = ModalWin::open(
         conn,
@@ -6991,5 +7371,29 @@ mod tests {
         assert!(!edit_text_key(&mut buf, Some('x'), 0, true, false), "Ctrl+key types nothing");
         assert!(edit_text_key(&mut buf, None, XK_BACKSPACE, false, false));
         assert_eq!(buf, "/tmp/Звіт ї");
+    }
+
+    #[test]
+    fn copy_progress_smooth_curve_and_vector_controls_render() {
+        assert_eq!(sample_speed_smooth(&[], 0.5), 0.0);
+        assert_eq!(sample_speed_smooth(&[100.0], 0.5), 100.0);
+        // Cosine interpolation between 100 and 200 hits endpoints and exact midpoint 150
+        assert!((sample_speed_smooth(&[100.0, 200.0], 0.0) - 100.0).abs() < 1e-6);
+        assert!((sample_speed_smooth(&[100.0, 200.0], 0.5) - 150.0).abs() < 1e-6);
+        assert!((sample_speed_smooth(&[100.0, 200.0], 1.0) - 200.0).abs() < 1e-6);
+
+        let pal = ExplorerPalette::for_mode(false, "#0078d7");
+        let mut surf = ShmSurface::new_offscreen(240, 120);
+        surf.clear(pal.dialog);
+        let mut text = TextEngine::new(None).unwrap();
+        draw_copy_icon_btn(&mut surf, &pal, (10, 10, 60, 60), 0, false, 2.0);
+        draw_copy_icon_btn(&mut surf, &pal, (80, 10, 60, 60), 1, true, 2.0);
+        draw_copy_icon_btn(&mut surf, &pal, (150, 10, 60, 60), 2, true, 2.0);
+        draw_copy_details_toggle(&mut surf, &mut text, &pal, (10, 76, 200, 40), true, false, 2.0);
+        draw_copy_details_toggle(&mut surf, &mut text, &pal, (10, 76, 200, 40), false, true, 2.0);
+        // Verify vector glyphs painted non-background pixels inside Cancel hover button
+        let idx = ((40 * 240 + 180) * 4) as usize;
+        let pix = surf.pixels();
+        assert_ne!((pix[idx + 2], pix[idx + 1], pix[idx]), pal.dialog);
     }
 }

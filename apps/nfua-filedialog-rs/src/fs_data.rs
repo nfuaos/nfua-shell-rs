@@ -842,8 +842,9 @@ pub fn build_breadcrumbs(loc: &Location, drives: &[DriveInfo]) -> Vec<(String, L
                 if let Ok(rel) = norm.strip_prefix(&drv.mount_point) {
                     let mut acc = drv.mount_point.clone();
                     for comp in rel.components() {
+                        // Join the raw name: a lossy label must not become the crumb's path.
+                        acc = acc.join(comp.as_os_str());
                         let s = comp.as_os_str().to_string_lossy().into_owned();
-                        acc = acc.join(&s);
                         crumbs.push((s, Location::Dir(acc.clone())));
                     }
                 }
@@ -853,7 +854,7 @@ pub fn build_breadcrumbs(loc: &Location, drives: &[DriveInfo]) -> Vec<(String, L
                 for comp in norm.components() {
                     if let std::path::Component::Normal(os) = comp {
                         let s = os.to_string_lossy().into_owned();
-                        acc = acc.join(&s);
+                        acc = acc.join(os);
                         crumbs.push((s, Location::Dir(acc.clone())));
                     }
                 }
@@ -911,6 +912,8 @@ pub struct AssetIcons {
     thumbs: HashMap<(PathBuf, u32), Option<IconPixmap>>,
     thumb_pending: HashSet<(PathBuf, u32)>,
     thumb_tx: mpsc::Sender<(PathBuf, u32)>,
+    /// Notified after every decoded thumbnail so the dialog loop can block in poll().
+    thumb_wake: crate::wake::Wake,
     thumb_rx: mpsc::Receiver<((PathBuf, u32), Option<IconPixmap>)>,
 }
 
@@ -952,6 +955,8 @@ impl AssetIcons {
 
         let (req_tx, req_rx) = mpsc::channel::<(PathBuf, u32)>();
         let (res_tx, res_rx) = mpsc::channel::<((PathBuf, u32), Option<IconPixmap>)>();
+        let thumb_wake = crate::wake::Wake::new();
+        let thread_wake = thumb_wake.clone();
         let _ = thread::Builder::new()
             .name("fd-thumbs".into())
             .spawn(move || {
@@ -960,6 +965,7 @@ impl AssetIcons {
                     if res_tx.send(((path, max_px), pix)).is_err() {
                         break;
                     }
+                    thread_wake.notify();
                 }
             });
 
@@ -969,6 +975,7 @@ impl AssetIcons {
             thumbs: HashMap::new(),
             thumb_pending: HashSet::new(),
             thumb_tx: req_tx,
+            thumb_wake,
             thumb_rx: res_rx,
         }
     }
@@ -983,7 +990,13 @@ impl AssetIcons {
         )
     }
 
+    /// Readable when a thumbnail finished decoding.
+    pub fn thumb_wake(&self) -> &crate::wake::Wake {
+        &self.thumb_wake
+    }
+
     pub fn poll_thumbs(&mut self) -> bool {
+        self.thumb_wake.drain();
         let mut got = false;
         while let Ok((key, pix)) = self.thumb_rx.try_recv() {
             self.thumb_pending.remove(&key);
@@ -1159,4 +1172,57 @@ fn percent_encode_path(path: &Path) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn breadcrumbs_keep_raw_non_utf8_names_in_their_paths() {
+        // A folder named with invalid UTF-8 shows a lossy label, but clicking the crumb must
+        // navigate to the real folder, not to a path containing U+FFFD.
+        let raw = OsStr::from_bytes(b"bad\xffname");
+        let dir = PathBuf::from("/srv").join(raw).join("inner");
+        let drives = vec![DriveInfo {
+            label: "Data".into(),
+            letter: None,
+            mount_point: PathBuf::from("/srv"),
+            is_network: false,
+            is_os: false,
+            total_bytes: 0,
+            avail_bytes: 0,
+        }];
+        let crumbs = build_breadcrumbs(&Location::Dir(dir.clone()), &drives);
+        let labels: Vec<&str> = crumbs.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, ["My PC", "Data", "bad\u{fffd}name", "inner"]);
+        assert_eq!(crumbs[2].1, Location::Dir(PathBuf::from("/srv").join(raw)));
+        assert_eq!(crumbs[3].1, Location::Dir(dir.clone()));
+        // Same without a matching drive (falls back to "/")
+        let crumbs = build_breadcrumbs(&Location::Dir(dir.clone()), &[]);
+        assert_eq!(crumbs.last().map(|c| &c.1), Some(&Location::Dir(dir)));
+        assert!(!crumbs.is_empty());
+    }
+
+    #[test]
+    fn size_formatting_and_natural_sort_survive_extremes() {
+        assert_eq!(format_with_commas(0), "0");
+        assert_eq!(format_with_commas(1_234_567), "1,234,567");
+        assert_eq!(format_with_commas(u64::MAX), "18,446,744,073,709,551,615");
+        assert_eq!(format_size_kb(0, false), "0 KB");
+        assert_eq!(format_size_kb(1, false), "1 KB");
+        assert!(!format_size_kb(u64::MAX, false).is_empty());
+        assert_eq!(format_size_kb(5, true), "");
+        assert!(format_bytes_compact(u64::MAX).ends_with(" TB"));
+        use std::cmp::Ordering::*;
+        assert_eq!(natural_cmp("file2", "file10"), Less);
+        assert_eq!(natural_cmp("", ""), Equal);
+        assert_eq!(natural_cmp("", "a"), Less);
+        // 60-digit runs saturate instead of overflowing
+        let big = "9".repeat(60);
+        assert_eq!(natural_cmp(&big, &big), Equal);
+        assert_eq!(natural_cmp(&format!("{big}0"), &big), Greater);
+        assert_eq!(natural_cmp("Ünïcode", "ünïcode"), Equal);
+    }
 }

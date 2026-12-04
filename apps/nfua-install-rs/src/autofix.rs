@@ -1,4 +1,5 @@
-//! Post-install 1-click auto-fixes (Epic Games Store GPU rendering, Discord lockout prevention)
+//! Post-install 1-click auto-fixes (Epic Games Store GPU rendering + NVIDIA launcher profile,
+//! Discord lockout prevention)
 //! and safe orphaned desktop shortcut cleanup after package removal.
 
 use std::collections::HashSet;
@@ -69,6 +70,165 @@ pub fn configure_epic_gpu_rendering(home: &Path, has_hw_gpu: bool) -> Result<boo
         .join("settings")
         .join("app-settings.json");
     merge_json_bool(&path, "cpuRendering", false)
+}
+
+/// Debian package name of the official native Epic Games Launcher.
+pub const EPIC_PKG: &str = "epic-games-launcher";
+
+/// Marker line that identifies the NVIDIA launcher override as written by the App Installer.
+/// A user's own `epic-games-launcher.desktop` (without it) is never overwritten or removed.
+pub const EPIC_OVERRIDE_MARKER: &str = "X-NFUA-Epic-Profile=nvidia";
+
+/// `Exec=` of the NVIDIA override: Epic's GL picks the GPU and GTK draws through EGL/GLES, which
+/// keeps the launcher window from flickering or falling back to software on the NVIDIA driver.
+pub const EPIC_NVIDIA_EXEC: &str = "env EGL_LINUX_GL=gpu GDK_GL=gles /usr/bin/EpicGamesLauncher %u";
+
+/// Returns true when the NVIDIA kernel driver is loaded under `root` (`/` live, a temp dir in tests).
+pub fn nvidia_driver_loaded(root: &Path) -> bool {
+    root.join("proc/driver/nvidia/version").exists() || root.join("sys/module/nvidia").is_dir()
+}
+
+/// Per-user override path that shadows `/usr/share/applications/epic-games-launcher.desktop`.
+pub fn epic_override_path(home: &Path) -> std::path::PathBuf {
+    home.join(".local/share/applications/epic-games-launcher.desktop")
+}
+
+/// Build the override text. `system` is the packaged desktop entry (when readable): every key is
+/// kept (name, icon, `MimeType` for `com.epicgames.launcher://` links) and only `Exec=` lines in
+/// `[Desktop Entry]` are replaced. Without it a complete minimal entry is written.
+pub fn epic_override_text(system: Option<&str>) -> String {
+    let mut out = String::new();
+    let mut in_main = false;
+    let mut wrote_exec = false;
+    let mut wrote_marker = false;
+    if let Some(src) = system.filter(|t| t.contains("[Desktop Entry]")) {
+        for line in src.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                if in_main && !wrote_marker {
+                    out.push_str(EPIC_OVERRIDE_MARKER);
+                    out.push('\n');
+                    wrote_marker = true;
+                }
+                in_main = t == "[Desktop Entry]";
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            if in_main && t.starts_with("X-NFUA-Epic-Profile=") {
+                continue;
+            }
+            if in_main && t.split_once('=').map(|(k, _)| k.trim_end()) == Some("Exec") {
+                if !wrote_exec {
+                    out.push_str("Exec=");
+                    out.push_str(EPIC_NVIDIA_EXEC);
+                    out.push('\n');
+                    wrote_exec = true;
+                }
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        if in_main && !wrote_marker {
+            out.push_str(EPIC_OVERRIDE_MARKER);
+            out.push('\n');
+        }
+        if wrote_exec {
+            return out;
+        }
+    }
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Epic Games Launcher\nComment=Epic Games Launcher\n\
+         Exec={EPIC_NVIDIA_EXEC}\nIcon=EpicGamesLauncher\nTerminal=false\nCategories=Game;\n\
+         StartupWMClass=EpicGamesLauncher\nMimeType=x-scheme-handler/com.epicgames.launcher;\n\
+         {EPIC_OVERRIDE_MARKER}\n"
+    )
+}
+
+/// Write the NVIDIA launcher override when `nvidia` is true. Returns `Ok(true)` when written or
+/// updated, `Ok(false)` when not NVIDIA, already current, or the user has an own override there.
+pub fn apply_epic_nvidia_override(home: &Path, system: Option<&str>, nvidia: bool) -> Result<bool, String> {
+    if !nvidia {
+        return Ok(false);
+    }
+    let path = epic_override_path(home);
+    let want = epic_override_text(system);
+    if let Ok(cur) = fs::read_to_string(&path) {
+        if !cur.contains(EPIC_OVERRIDE_MARKER) {
+            return Ok(false);
+        }
+        if cur == want {
+            return Ok(false);
+        }
+    }
+    config::atomic_write_text(&path, &want)
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+/// Undo of [`apply_epic_nvidia_override`]: removes the override only when it carries
+/// [`EPIC_OVERRIDE_MARKER`]. Returns true when a file was removed.
+pub fn remove_epic_nvidia_override(home: &Path) -> bool {
+    let path = epic_override_path(home);
+    match fs::read_to_string(&path) {
+        Ok(cur) if cur.contains(EPIC_OVERRIDE_MARKER) => fs::remove_file(&path).is_ok(),
+        _ => false,
+    }
+}
+
+/// What [`epic_post_install`] changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EpicFixReport {
+    /// `cpuRendering` was set to `false`.
+    pub gpu_rendering: bool,
+    /// The NVIDIA launcher override was written.
+    pub nvidia_override: bool,
+}
+
+impl EpicFixReport {
+    /// Short note for status lines, empty when nothing changed.
+    pub fn note(self) -> &'static str {
+        match (self.gpu_rendering, self.nvidia_override) {
+            (true, true) => " (GPU rendering and NVIDIA profile enabled)",
+            (true, false) => " (GPU rendering enabled)",
+            (false, true) => " (NVIDIA profile enabled)",
+            (false, false) => "",
+        }
+    }
+}
+
+/// The shared Epic Games Store post-install step, run by the GUI install, the multi-item / bundle
+/// jobs and `nfua-install --packages`: hardware GPU rendering in Epic's settings plus the NVIDIA
+/// launcher override. `home` is the target home (a temp dir in tests), the GPU facts are passed in.
+pub fn epic_post_install(home: &Path, has_hw_gpu: bool, nvidia: bool, system_desktop: Option<&str>) -> EpicFixReport {
+    EpicFixReport {
+        gpu_rendering: configure_epic_gpu_rendering(home, has_hw_gpu).unwrap_or(false),
+        nvidia_override: apply_epic_nvidia_override(home, system_desktop, nvidia).unwrap_or(false),
+    }
+}
+
+/// [`epic_post_install`] for the live system: real GPU probes and the packaged desktop entry.
+pub fn epic_post_install_live(home: &Path) -> EpicFixReport {
+    let system = fs::read_to_string("/usr/share/applications/epic-games-launcher.desktop").ok();
+    epic_post_install(home, has_hardware_gpu(), nvidia_driver_loaded(Path::new("/")), system.as_deref())
+}
+
+/// The Epic package changed state between two installed-package snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpicTransition {
+    Installed,
+    Removed,
+    Unchanged,
+}
+
+/// Compare "was the Epic launcher installed" before and after a job.
+pub fn epic_transition(before: bool, after: bool) -> EpicTransition {
+    match (before, after) {
+        (false, true) => EpicTransition::Installed,
+        (true, false) => EpicTransition::Removed,
+        _ => EpicTransition::Unchanged,
+    }
 }
 
 /// Prevent Discord's mandatory `.deb` host-update lockout screen by setting
@@ -318,6 +478,87 @@ mod tests {
         assert_eq!(merged["cpuRendering"], Value::Bool(false));
         assert_eq!(merged["language"], Value::String("en".into()));
         assert_eq!(merged["nested"]["fps"], serde_json::json!(160));
+    }
+
+    const SYSTEM_EPIC: &str = "[Desktop Entry]\nCategories=Game;\nComment=Epic Games Launcher\nExec=EpicGamesLauncher %u\nIcon=EpicGamesLauncher\nName=Epic Games Launcher\nTerminal=false\nType=Application\nStartupWMClass=EpicGamesLauncher\nMimeType=x-scheme-handler/com.epicgames.launcher;\n";
+
+    #[test]
+    fn test_epic_nvidia_override_created_only_on_nvidia() {
+        let tmp = TempDir::new("epic-nv");
+        let path = epic_override_path(&tmp.0);
+        assert!(path.starts_with(&tmp.0), "never the real home");
+
+        // Non-NVIDIA: nothing written.
+        assert_eq!(apply_epic_nvidia_override(&tmp.0, Some(SYSTEM_EPIC), false).unwrap(), false);
+        assert!(!path.exists());
+
+        // NVIDIA: the packaged entry with only Exec replaced and the marker added.
+        assert_eq!(apply_epic_nvidia_override(&tmp.0, Some(SYSTEM_EPIC), true).unwrap(), true);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("Exec=env EGL_LINUX_GL=gpu GDK_GL=gles /usr/bin/EpicGamesLauncher %u\n"));
+        assert_eq!(text.matches("Exec=").count(), 1);
+        assert!(text.contains("MimeType=x-scheme-handler/com.epicgames.launcher;"));
+        assert!(text.contains("StartupWMClass=EpicGamesLauncher"));
+        assert!(text.contains(EPIC_OVERRIDE_MARKER));
+        assert_eq!(parse_desktop_exec_if_app(&text).unwrap()[..3], ["env", "EGL_LINUX_GL=gpu", "GDK_GL=gles"]);
+
+        // Idempotent.
+        assert_eq!(apply_epic_nvidia_override(&tmp.0, Some(SYSTEM_EPIC), true).unwrap(), false);
+
+        // Without a packaged entry a complete minimal one is written.
+        let minimal = epic_override_text(None);
+        assert!(minimal.contains("Type=Application") && minimal.contains(EPIC_NVIDIA_EXEC));
+        assert!(minimal.contains(EPIC_OVERRIDE_MARKER));
+    }
+
+    #[test]
+    fn test_epic_override_never_replaces_or_removes_a_user_file() {
+        let tmp = TempDir::new("epic-own");
+        let path = epic_override_path(&tmp.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let own = "[Desktop Entry]\nType=Application\nExec=/opt/own/EpicGamesLauncher %u\n";
+        fs::write(&path, own).unwrap();
+        assert_eq!(apply_epic_nvidia_override(&tmp.0, Some(SYSTEM_EPIC), true).unwrap(), false);
+        assert!(!remove_epic_nvidia_override(&tmp.0));
+        assert_eq!(fs::read_to_string(&path).unwrap(), own);
+    }
+
+    #[test]
+    fn test_epic_uninstall_cleanup_removes_only_own_override() {
+        let tmp = TempDir::new("epic-undo");
+        let path = epic_override_path(&tmp.0);
+        assert!(!remove_epic_nvidia_override(&tmp.0), "nothing there");
+        let rep = epic_post_install(&tmp.0, true, true, Some(SYSTEM_EPIC));
+        assert_eq!(rep, EpicFixReport { gpu_rendering: true, nvidia_override: true });
+        assert!(path.exists());
+        assert!(remove_epic_nvidia_override(&tmp.0));
+        assert!(!path.exists());
+        // Epic's own settings stay: they belong to the user's Epic profile.
+        assert!(tmp.0.join(".local/share/com.epicgames.eglv2/settings/app-settings.json").exists());
+    }
+
+    #[test]
+    fn test_epic_post_install_non_nvidia_sets_gpu_rendering_only() {
+        let tmp = TempDir::new("epic-amd");
+        let rep = epic_post_install(&tmp.0, true, false, Some(SYSTEM_EPIC));
+        assert_eq!(rep, EpicFixReport { gpu_rendering: true, nvidia_override: false });
+        assert_eq!(rep.note(), " (GPU rendering enabled)");
+        assert!(!epic_override_path(&tmp.0).exists());
+        let none = epic_post_install(&TempDir::new("epic-sw").0, false, false, None);
+        assert_eq!(none, EpicFixReport::default());
+        assert_eq!(none.note(), "");
+    }
+
+    #[test]
+    fn test_nvidia_driver_probe_and_epic_transition() {
+        let tmp = TempDir::new("epic-probe");
+        assert!(!nvidia_driver_loaded(&tmp.0));
+        fs::create_dir_all(tmp.0.join("sys/module/nvidia")).unwrap();
+        assert!(nvidia_driver_loaded(&tmp.0));
+        assert_eq!(epic_transition(false, true), EpicTransition::Installed);
+        assert_eq!(epic_transition(true, false), EpicTransition::Removed);
+        assert_eq!(epic_transition(true, true), EpicTransition::Unchanged);
+        assert_eq!(epic_transition(false, false), EpicTransition::Unchanged);
     }
 
     #[test]

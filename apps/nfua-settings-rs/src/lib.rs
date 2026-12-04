@@ -10,6 +10,7 @@ mod catalog;
 mod default_lock;
 mod display_layout;
 mod framepace;
+pub mod mouseprops;
 mod render;
 mod render_live;
 mod sys_backends;
@@ -39,10 +40,11 @@ use nfua_common_rs::theme::{self, FontSmoothing, ThemeMode, UiStyle};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_common_rs::xkb;
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{self, Connection as RandrConnection};
-use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, Window};
+use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, Mapping, Window};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
@@ -112,6 +114,34 @@ impl Drop for WakePipe {
             libc::close(self.write_fd);
         }
     }
+}
+
+/// Rare heartbeat while idle: only a guard against a SIGTERM landing between the stop check and
+/// `poll(2)` (a signal otherwise interrupts the poll at once). Everything else wakes the loop
+/// through a file descriptor (X11, IPC, the async wake pipe, inotify).
+pub(crate) const IDLE_HEARTBEAT_MS: i32 = 5_000;
+
+/// `poll(2)` timeout of the main loop: a fast tick only while the "Keep these display settings?"
+/// countdown runs, a stat() fallback while a watched config folder does not exist yet (or the
+/// wake pipe is missing), otherwise the rare heartbeat, so an idle Settings window stays at 0 % CPU.
+pub(crate) fn idle_poll_timeout_ms(display_countdown: bool, wake_pipe: bool, watcher_covers_all: bool) -> i32 {
+    if display_countdown || !wake_pipe {
+        500
+    } else if !watcher_covers_all {
+        2_000
+    } else {
+        IDLE_HEARTBEAT_MS
+    }
+}
+
+/// Printable character a key press types into a text field: the active XKB group (Ukrainian),
+/// AltGr levels and Caps Lock through the shared keymap. Ctrl / Alt chords and function keys
+/// type nothing.
+pub(crate) fn typed_text_char(keys: &xkb::CoreKeymap, level3_mask: u16, keycode: u8, state: u16, chord: bool) -> Option<char> {
+    if chord {
+        return None;
+    }
+    xkb::keysym_to_char(keys.lookup_with_level3(keycode, state, level3_mask)).filter(|c| !c.is_control())
 }
 
 fn wake_fd(fd: i32) {
@@ -206,6 +236,10 @@ struct AppState {
     dragging_sidebar_scrollbar: Option<i32>,
     focused_text_key: Option<String>,
     focused_text_buf: String,
+    /// Ctrl+A in a text field: the next typed character replaces the whole value.
+    focused_text_all: bool,
+    /// Ctrl+A in the search box: the next typed character replaces the query.
+    search_all: bool,
     hw: HardwareInfo,
     hw_loaded: bool,
     bench: sysdata::BenchElo,
@@ -308,6 +342,8 @@ impl AppState {
             dragging_sidebar_scrollbar: None,
             focused_text_key: None,
             focused_text_buf: String::new(),
+            focused_text_all: false,
+            search_all: false,
             hw,
             hw_loaded,
             bench,
@@ -638,6 +674,8 @@ impl AppState {
         self.search_text.clear();
         self.search_hits.clear();
         self.search_focused = false;
+        self.search_all = false;
+        self.focused_text_all = false;
         self.status_banner.clear();
         if next != ViewMode::Home {
             self.ensure_hw();
@@ -994,6 +1032,7 @@ impl AppState {
             ViewMode::Home => "home",
             ViewMode::Page(p) => p,
             ViewMode::ClassicSystem => "system-classic",
+            ViewMode::MouseProperties(_) => "mouse-properties",
         }
     }
 }
@@ -1112,6 +1151,13 @@ impl PageWatcher {
         for p in &self.paths {
             self.sigs.insert(p.clone(), config::signature(p));
         }
+    }
+
+    /// True when inotify sees every watched file (all parent folders exist and the watcher is up),
+    /// so the stat() fallback in [`Self::poll_changed`] has nothing to catch between events.
+    pub fn fully_covered(&self) -> bool {
+        self.paths.is_empty()
+            || (self.watcher.is_some() && self.paths.iter().all(|p| p.parent().is_some_and(Path::is_dir)))
     }
 
     /// Drain inotify events and check file signatures; returns `true` if any watched file changed on disk.
@@ -1275,6 +1321,8 @@ fn paint_state(
         open_dropdown: st.open_dropdown.as_ref(),
         focused_text_key: st.focused_text_key.as_deref(),
         focused_text_buf: &st.focused_text_buf,
+        focused_text_all: st.focused_text_all,
+        search_all: st.search_all,
         hw: &st.hw,
         bench: &st.bench,
         drives: &snap.drives,
@@ -1323,18 +1371,76 @@ fn paint_state(
     layout
 }
 
+/// Type `ins` into a one-line edit box; a Ctrl+A selection (`all`) is replaced.
+pub fn text_edit_insert(buf: &mut String, all: &mut bool, ins: &str) {
+    if std::mem::take(all) {
+        buf.clear();
+    }
+    buf.push_str(ins);
+}
+
+/// Backspace in a one-line edit box: removes the Ctrl+A selection, else the last character.
+pub fn text_edit_backspace(buf: &mut String, all: &mut bool) {
+    if std::mem::take(all) {
+        buf.clear();
+    } else {
+        buf.pop();
+    }
+}
+
+/// Normalise a 24-hour clock value (`H:MM`, `HH:MM`, `HHMM`) to `HH:MM`; `None` when invalid.
+pub fn normalize_clock_hhmm(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let (h, m) = match t.split_once(':') {
+        Some((h, m)) => (h, m),
+        None if t.len() == 4 => t.split_at(2),
+        None => return None,
+    };
+    let ok = |p: &str, max_len: usize| !p.is_empty() && p.len() <= max_len && p.bytes().all(|b| b.is_ascii_digit());
+    if !ok(h, 2) || !ok(m, 2) || m.len() != 2 {
+        return None;
+    }
+    let (hv, mv): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (hv < 24 && mv < 60).then(|| format!("{hv:02}:{mv:02}"))
+}
+
+/// Validate a text field's value before it is stored. Fields whose placeholder is a clock
+/// time (`21:00`) only accept a valid 24-hour time; everything else is stored as typed.
+pub fn validate_text_value(placeholder: &str, raw: &str) -> Result<String, String> {
+    let val = raw.trim();
+    if normalize_clock_hhmm(placeholder).is_some() {
+        return normalize_clock_hhmm(val)
+            .ok_or_else(|| format!("Not saved: \"{val}\" is not a valid time. Use 24-hour HH:MM, for example {placeholder}."));
+    }
+    Ok(val.to_string())
+}
+
 fn commit_focused_text(st: &mut AppState) {
     let Some(key) = st.focused_text_key.take() else {
         return;
     };
-    let val = st.focused_text_buf.trim().to_string();
+    st.focused_text_all = false;
+    let mut banner = None;
     for item in &st.page_items {
         if item.key == key {
-            if let ItemKind::Text { binding, .. } = &item.kind {
-                let _ = binding.write(json!(val));
+            if let ItemKind::Text { binding, placeholder } = &item.kind {
+                match validate_text_value(placeholder, &st.focused_text_buf) {
+                    Ok(val) => {
+                        if val != binding.read_str() {
+                            banner = Some(match binding.write(json!(val)) {
+                                Ok(()) => String::new(),
+                                Err(e) => format!("Could not save {}: {e}", item.label),
+                            });
+                        }
+                    }
+                    Err(msg) => banner = Some(msg),
+                }
             }
             break;
         }
+    }
+    if let Some(b) = banner {
+        st.status_banner = b;
     }
 }
 
@@ -1461,6 +1567,7 @@ fn handle_click(
         return true;
     }
     commit_focused_text(st);
+    st.search_all = false;
 
     // Search hits take top priority if visible
     let hit = layout.hits.iter().rev().find(|h| h.contains(mx, my)).cloned();
@@ -1482,6 +1589,10 @@ fn handle_click(
     st.search_focused = id == "search";
 
     if id == "search" {
+        return true;
+    }
+    if id == "toast:dismiss" {
+        st.status_banner.clear();
         return true;
     }
     if id == "scrollbar:thumb" || id == "scrollbar:track" {
@@ -2149,6 +2260,7 @@ fn handle_click(
                 if let ItemKind::Text { binding, .. } = &item.kind {
                     st.focused_text_key = Some(key.to_string());
                     st.focused_text_buf = binding.read_str();
+                    st.focused_text_all = false;
                     return true;
                 }
             }
@@ -3000,7 +3112,7 @@ fn handle_live_action(st: &mut AppState, act: &str) -> bool {
             let gpu_opt = st.async_data.lock().ok().and_then(|g| g.gpu_power.clone());
             if let Some(gpu) = gpu_opt {
                 let lo = gpu.min_w.ceil() as u32;
-                let hi = gpu.max_w.floor() as u32;
+                let hi = (gpu.max_w.floor() as u32).max(lo);
                 let cur = st.gpu_pl_draft.unwrap_or(gpu.current_w.round() as u32);
                 match act {
                     "gpu_pl_dec" => st.gpu_pl_draft = Some(cur.saturating_sub(10).max(lo)),
@@ -3223,6 +3335,7 @@ fn run_gui(
                     ViewMode::ClassicSystem => "SHOW".to_string(),
                     ViewMode::Home => "PAGE\t".to_string(),
                     ViewMode::Page(p) => format!("PAGE\t{p}"),
+                    ViewMode::MouseProperties(tab) => format!("SHOW\t{}", tab.id()),
                 };
                 if let AskResult::Reply(r) = ipc::ask(&sock_path, &req, Duration::from_secs(3)) {
                     return if r.starts_with("NOPAGE") { 2 } else { 0 };
@@ -3248,7 +3361,12 @@ fn run_gui(
         }
     };
     let scale = detect_scale_strict(Some(&conn), screen_num);
-    let pkeys = PhysicalKeys::from_connection(&conn);
+    let mut pkeys = PhysicalKeys::from_connection(&conn);
+    // Layout-aware text input (Ukrainian group, AltGr, Caps Lock) for the search box and text
+    // fields; shortcuts keep using the physical group-0 keys above.
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
+    let mut text_keys = xkb::CoreKeymap::from_connection(&conn);
+    let mut level3 = xkb::level3_mask(&conn, &text_keys);
 
     let (def_w, def_h, min_w, min_h, geom_key) = if is_classic {
         (CLASSIC_W, CLASSIC_H, 720, 420, "classic-system")
@@ -3356,7 +3474,10 @@ fn run_gui(
         FontSmoothing::Off => TextMode::HardPixel,
         FontSmoothing::On => TextMode::Smooth,
     };
-    let mut text = TextEngine::new(None).expect("TextEngine");
+    let Some(mut text) = TextEngine::new(None) else {
+        eprintln!("nfua-settings-rs: no usable font engine (FreeType / fontconfig missing)");
+        return 1;
+    };
     text.set_mode(font_mode);
     let mut assets = SettingsAssets::new();
     let mut surface = ShmSurface::new(&conn);
@@ -3400,7 +3521,13 @@ fn run_gui(
     }
 
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
-    let mut clip = ClipboardManager::new(&conn).expect("ClipboardManager");
+    let mut clip = match ClipboardManager::new(&conn) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("nfua-settings-rs: clipboard setup failed: {e}");
+            return 1;
+        }
+    };
     let mut page_watcher = PageWatcher::new(state.mode, &state.page_items);
     let mut cur_smoothing = theme::font_smoothing();
 
@@ -3504,6 +3631,21 @@ fn run_gui(
         let mut last_motion: Option<(i32, i32)> = None;
         while let Some(ev) = queued_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
             match ev {
+                Event::MappingNotify(m) if m.request != Mapping::POINTER => {
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    text_keys = xkb::CoreKeymap::from_connection(&conn);
+                    level3 = xkb::level3_mask(&conn, &text_keys);
+                }
+                Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    text_keys = xkb::CoreKeymap::from_connection(&conn);
+                    level3 = xkb::level3_mask(&conn, &text_keys);
+                }
+                Event::Unknown(ref raw) if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) => {
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    text_keys = xkb::CoreKeymap::from_connection(&conn);
+                    level3 = xkb::level3_mask(&conn, &text_keys);
+                }
                 Event::Expose(_) => need_repaint = true,
                 Event::ConfigureNotify(e) if e.window == win => {
                     let nw = (e.width as u32).max(min_pw);
@@ -3603,9 +3745,8 @@ fn run_gui(
                 Event::KeyPress(e) => {
                     let ctrl = e.state.contains(KeyButMask::CONTROL);
                     let alt = e.state.contains(KeyButMask::MOD1);
-                    let shift = e.state.contains(KeyButMask::SHIFT);
                     let ks = pkeys.group0_keysym(e.detail);
-                    let ch_ks = pkeys.shifted_keysym(e.detail, shift);
+                    let typed = typed_text_char(&text_keys, level3, e.detail, u16::from(e.state), ctrl || alt);
 
                     if state.display_pending.is_some() {
                         if ks == XK_ESCAPE {
@@ -3671,8 +3812,11 @@ fn run_gui(
                             STOP.store(true, Ordering::SeqCst);
                         }
                     } else if state.search_focused {
-                        if ks == XK_BACKSPACE {
-                            state.search_text.pop();
+                        if ctrl && (ks == b'a' as u32 || ks == b'A' as u32) {
+                            state.search_all = !state.search_text.is_empty();
+                            need_repaint = true;
+                        } else if ks == XK_BACKSPACE {
+                            text_edit_backspace(&mut state.search_text, &mut state.search_all);
                             state.update_search();
                             need_repaint = true;
                         } else if ks == XK_DOWN && !state.search_hits.is_empty() {
@@ -3695,29 +3839,36 @@ fn run_gui(
                                 clip.read_text(&conn, win, false, Duration::from_millis(150))
                             {
                                 let clean: String = pasted.chars().filter(|c| *c >= ' ').take(80).collect();
-                                state.search_text.push_str(&clean);
+                                text_edit_insert(&mut state.search_text, &mut state.search_all, &clean);
                                 state.update_search();
                                 need_repaint = true;
                             }
-                        } else if !ctrl && !alt && (0x20..=0x7e).contains(&ch_ks) {
-                            if let Some(ch) = char::from_u32(ch_ks) {
-                                state.search_text.push(ch);
-                                state.update_search();
-                                need_repaint = true;
-                            }
+                        } else if let Some(ch) = typed {
+                            text_edit_insert(&mut state.search_text, &mut state.search_all, ch.encode_utf8(&mut [0; 4]));
+                            state.update_search();
+                            need_repaint = true;
                         }
                     } else if state.focused_text_key.is_some() {
-                        if ks == XK_BACKSPACE {
-                            state.focused_text_buf.pop();
+                        if ctrl && (ks == b'a' as u32 || ks == b'A' as u32) {
+                            state.focused_text_all = !state.focused_text_buf.is_empty();
+                            need_repaint = true;
+                        } else if ks == XK_BACKSPACE {
+                            text_edit_backspace(&mut state.focused_text_buf, &mut state.focused_text_all);
                             need_repaint = true;
                         } else if ks == XK_RETURN || ks == XK_KP_ENTER {
                             commit_focused_text(&mut state);
                             need_repaint = true;
-                        } else if !ctrl && !alt && (0x20..=0x7e).contains(&ch_ks) {
-                            if let Some(ch) = char::from_u32(ch_ks) {
-                                state.focused_text_buf.push(ch);
+                        } else if ctrl && (ks == b'v' as u32 || ks == b'V' as u32) {
+                            if let Some(pasted) =
+                                clip.read_text(&conn, win, false, Duration::from_millis(150))
+                            {
+                                let clean: String = pasted.chars().filter(|c| *c >= ' ').take(200).collect();
+                                text_edit_insert(&mut state.focused_text_buf, &mut state.focused_text_all, &clean);
                                 need_repaint = true;
                             }
+                        } else if let Some(ch) = typed {
+                            text_edit_insert(&mut state.focused_text_buf, &mut state.focused_text_all, ch.encode_utf8(&mut [0; 4]));
+                            need_repaint = true;
                         }
                     } else if ks == XK_BACKSPACE {
                         state.go_back();
@@ -3819,7 +3970,12 @@ fn run_gui(
                 revents: 0,
             });
         }
-        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 500) };
+        let timeout = idle_poll_timeout_ms(
+            state.display_pending.is_some(),
+            wake_r >= 0,
+            page_watcher.fully_covered(),
+        );
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
         let mut async_or_ext_changed = false;
         if n > 0 {
             if let Some(ref wp) = wake {
@@ -4169,7 +4325,33 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
 /// Parse CLI launch arguments into an initial `ViewMode` (or error exit code 2).
 pub fn resolve_initial_mode(args: &[String]) -> Result<ViewMode, String> {
     if args.iter().any(|a| a == "--mouse") {
-        return Ok(ViewMode::Page("mouse"));
+        let mut tab = mouseprops::MouseTab::Buttons;
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--tab" {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(
+                        "nfua-settings: --tab needs a tab name (buttons, pointers, options, wheel, hardware)"
+                            .into(),
+                    );
+                };
+                tab = mouseprops::MouseTab::parse(val).ok_or_else(|| {
+                    format!(
+                        "nfua-settings: unknown mouse tab {val:?} (expected: buttons, pointers, options, wheel, hardware)"
+                    )
+                })?;
+                i += 2;
+                continue;
+            } else if let Some(val) = args[i].strip_prefix("--tab=") {
+                tab = mouseprops::MouseTab::parse(val).ok_or_else(|| {
+                    format!(
+                        "nfua-settings: unknown mouse tab {val:?} (expected: buttons, pointers, options, wheel, hardware)"
+                    )
+                })?;
+            }
+            i += 1;
+        }
+        return Ok(ViewMode::MouseProperties(tab));
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--control") {
@@ -4198,14 +4380,14 @@ pub fn resolve_initial_mode(args: &[String]) -> Result<ViewMode, String> {
             return Err("nfua-settings: --page needs a name (see --list-pages)".into());
         }
     } else {
-        // Positional [PAGE] argument (ignoring values belonging to --shot / --page / --control)
+        // Positional [PAGE] argument (ignoring values belonging to --shot / --page / --control / --tab)
         let mut skip_next = false;
         for a in args {
             if skip_next {
                 skip_next = false;
                 continue;
             }
-            if a == "--shot" || a == "--page" || a == "--control" {
+            if a == "--shot" || a == "--page" || a == "--control" || a == "--tab" {
                 skip_next = true;
                 continue;
             }
@@ -4219,6 +4401,8 @@ pub fn resolve_initial_mode(args: &[String]) -> Result<ViewMode, String> {
     if let Some(ref pa) = page_arg {
         if pa.eq_ignore_ascii_case("home") || pa.eq_ignore_ascii_case("ms-settings:home") {
             Ok(ViewMode::Home)
+        } else if pa.eq_ignore_ascii_case("main.cpl") {
+            Ok(ViewMode::MouseProperties(mouseprops::MouseTab::Buttons))
         } else if catalog::is_classic_system_arg(pa) {
             Ok(ViewMode::ClassicSystem)
         } else if let Some(p) = catalog::find_page(pa) {
@@ -4246,8 +4430,8 @@ fn __nfua_orig_main() {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "Usage: nfua-settings-rs [PAGE | --page NAME | --classic-system | --system | \
-             --control [SUB] | --control-panel | --mouse | --project | \
-             --list-pages [--json] | --status | --get KEY | --set KEY=VAL | --keys [--json] | \
+             --control [SUB] | --control-panel | --mouse [--tab buttons|pointers|options|wheel|hardware] | \
+             --project | --list-pages [--json] | --status | --get KEY | --set KEY=VAL | --keys [--json] | \
              --quit | --standalone | --bench-update | --shot PATH | --version | --help]"
         );
         return;
@@ -4295,6 +4479,7 @@ fn __nfua_orig_main() {
         return;
     }
 
+    let is_mouse_flag = args.iter().any(|a| a == "--mouse");
     let is_classic_flag = args.iter().any(|a| {
         matches!(
             a.as_str(),
@@ -4304,7 +4489,11 @@ fn __nfua_orig_main() {
     let standalone = args.iter().any(|a| a == "--standalone");
 
     if !standalone {
-        if let Some(rc) = handle_cli_hooks(&args, is_classic_flag) {
+        if is_mouse_flag {
+            if let Some(rc) = mouseprops::handle_mouse_cli_hooks(&args) {
+                std::process::exit(rc);
+            }
+        } else if let Some(rc) = handle_cli_hooks(&args, is_classic_flag) {
             std::process::exit(rc);
         }
     }
@@ -4324,6 +4513,9 @@ fn __nfua_orig_main() {
     };
 
     let _ = paths::home_dir();
+    if let ViewMode::MouseProperties(tab) = initial_mode {
+        std::process::exit(mouseprops::run_mouseprops_gui(tab, standalone, shot));
+    }
     std::process::exit(run_gui(initial_mode, standalone, shot));
 }
 
@@ -4410,7 +4602,32 @@ mod audit_tests {
         assert_eq!(resolve_initial_mode(&s(&["--page", "control"])).unwrap(), ViewMode::ClassicSystem);
         assert_eq!(resolve_initial_mode(&s(&["--classic-system"])).unwrap(), ViewMode::ClassicSystem);
         assert_eq!(resolve_initial_mode(&s(&["--system"])).unwrap(), ViewMode::ClassicSystem);
-        assert_eq!(resolve_initial_mode(&s(&["--mouse"])).unwrap(), ViewMode::Page("mouse"));
+        assert_eq!(
+            resolve_initial_mode(&s(&["--mouse"])).unwrap(),
+            ViewMode::MouseProperties(mouseprops::MouseTab::Buttons)
+        );
+        assert_eq!(
+            resolve_initial_mode(&s(&["--mouse", "--tab", "pointers"])).unwrap(),
+            ViewMode::MouseProperties(mouseprops::MouseTab::Pointers)
+        );
+        assert_eq!(
+            resolve_initial_mode(&s(&["--mouse", "--tab=wheel"])).unwrap(),
+            ViewMode::MouseProperties(mouseprops::MouseTab::Wheel)
+        );
+        assert_eq!(
+            resolve_initial_mode(&s(&["--mouse", "--tab", "options"])).unwrap(),
+            ViewMode::MouseProperties(mouseprops::MouseTab::Options)
+        );
+        assert_eq!(
+            resolve_initial_mode(&s(&["--mouse", "--tab", "hardware"])).unwrap(),
+            ViewMode::MouseProperties(mouseprops::MouseTab::Hardware)
+        );
+        assert_eq!(
+            resolve_initial_mode(&s(&["--page", "main.cpl"])).unwrap(),
+            ViewMode::MouseProperties(mouseprops::MouseTab::Buttons)
+        );
+        assert!(resolve_initial_mode(&s(&["--mouse", "--tab"])).is_err());
+        assert!(resolve_initial_mode(&s(&["--mouse", "--tab", "bogus"])).is_err());
         assert_eq!(resolve_initial_mode(&s(&["--page", "nusrmgr.cpl"])).unwrap(), ViewMode::Page("yourinfo"));
         assert_eq!(resolve_initial_mode(&s(&["--page", "netplwiz"])).unwrap(), ViewMode::Page("otherusers"));
         assert_eq!(resolve_initial_mode(&s(&["--page", "ncpa.cpl"])).unwrap(), ViewMode::Page("network"));
@@ -4857,6 +5074,94 @@ mod audit_tests {
         );
     }
 
+
+    fn test_bench() -> sysdata::BenchElo {
+        sysdata::BenchElo {
+            rated: false,
+            elo: 0,
+            points: 0,
+            is_v3: false,
+            tier: sysdata::tier_for_elo(0),
+            world_percentile: 99.0,
+            top_pct_label: String::new(),
+            date: String::new(),
+        }
+    }
+
+    /// A dark, idle `RenderView` for `mode` with `'static` fixtures (leaked; tests only).
+    fn test_view(mode: ViewMode, page_items: &'static [PageItem]) -> RenderView<'static> {
+        RenderView {
+            mode,
+            shell_light: false,
+            apps_light: false,
+            custom_colour_mode: false,
+            ui_style: theme::UiStyle::Classic,
+            modern_palette: ModernPaletteId::from_str_opt("obsidian").unwrap(),
+            accent_hex: "#0078d7",
+            palette_target: "accent",
+            icon_style: "line",
+            home_layout: "stacked",
+            show_details: false,
+            search_text: "",
+            search_focused: false,
+            search_hits: &[],
+            search_sel: 0,
+            hover_id: None,
+            scroll_y: 0,
+            sidebar_scroll_y: 0,
+            ensure_sidebar_active_visible: false,
+            dragging_scrollbar: false,
+            dragging_sidebar_scrollbar: false,
+            open_expanders: Box::leak(Box::new(HashSet::new())),
+            show_update_history: false,
+            show_font_details: false,
+            status_banner: "",
+            open_dropdown: None,
+            focused_text_key: None,
+            focused_text_buf: "",
+            focused_text_all: false,
+            search_all: false,
+            hw: Box::leak(Box::new(HardwareInfo::default())),
+            bench: Box::leak(Box::new(test_bench())),
+            drives: &[],
+            randr_displays: &[],
+            adv_display: None,
+            adv_loading: false,
+            adv_sel_output: None,
+            adv_sel_res: None,
+            adv_sel_rate: None,
+            adv_mode_msg: "",
+            adv_sel_scales: Box::leak(Box::new(HashMap::new())),
+            monitors: &[],
+            display_secs: None,
+            updates: None,
+            update_auto: None,
+            apps_cache: None,
+            mouse_state: None,
+            brightness: None,
+            gpu_power: None,
+            gpu_pl_draft: None,
+            sound_state: None,
+            vfx_state: None,
+            a11y_kb_state: None,
+            battery_state: None,
+            mitigations: None,
+            mit_draft: None,
+            mem_zram: None,
+            accounts_state: None,
+            timelang_state: None,
+            default_apps: None,
+            network_state: None,
+            steam_shader: None,
+            gaming_status: None,
+            framepace: None,
+            touchpad_state: None,
+            bluetooth_state: None,
+            notif_senders: None,
+            page_items,
+        }
+    }
+
     #[test]
     fn test_classic_system_top_bar_hit_rects() {
         let Some(mut text) = TextEngine::new(None) else {
@@ -4903,6 +5208,8 @@ mod audit_tests {
             open_dropdown: None,
             focused_text_key: None,
             focused_text_buf: "",
+            focused_text_all: false,
+            search_all: false,
             hw: &hw,
             bench: &bench,
             drives: &[],
@@ -4987,5 +5294,192 @@ mod audit_tests {
                 assert!(b.x >= 0 && b.y >= 0 && b.x + b.w <= w as i32 && b.y + b.h <= h as i32);
             }
         }
+    }
+
+    #[test]
+    fn test_clock_text_fields_validate_and_normalise() {
+        // Regression: "21:0025:99" was stored as the Night light start time.
+        assert_eq!(normalize_clock_hhmm("21:00").as_deref(), Some("21:00"));
+        assert_eq!(normalize_clock_hhmm("6:30").as_deref(), Some("06:30"));
+        assert_eq!(normalize_clock_hhmm(" 0730 ").as_deref(), Some("07:30"));
+        assert_eq!(normalize_clock_hhmm("23:59").as_deref(), Some("23:59"));
+        for bad in ["25:99", "21:0025:99", "24:00", "12:60", "7:5", "abc", "", "1:2:3", "-1:00", "123:00"] {
+            assert!(normalize_clock_hhmm(bad).is_none(), "{bad:?} must be refused");
+        }
+        assert_eq!(validate_text_value("21:00", " 6:30 "), Ok("06:30".to_string()));
+        let err = validate_text_value("21:00", "21:0025:99").unwrap_err();
+        assert!(render::status_is_error(&err), "{err}");
+        // Fields without a clock placeholder keep the trimmed text.
+        assert_eq!(validate_text_value("", "  any text "), Ok("any text".to_string()));
+
+        // Both Night light schedule fields are clock fields.
+        let items = catalog::build_page_items("nightlight", &HardwareInfo::default());
+        for key in ["nightlight.from", "nightlight.to"] {
+            let item = items.iter().find(|i| i.key == key).expect(key);
+            let ItemKind::Text { placeholder, .. } = &item.kind else {
+                panic!("{key} is not a text field");
+            };
+            assert!(normalize_clock_hhmm(placeholder).is_some(), "{key}: {placeholder}");
+        }
+    }
+
+    #[test]
+    fn test_text_edit_select_all_replaces_and_clears() {
+        // Regression: Ctrl+A did nothing, so typing appended to the old value.
+        let mut buf = String::from("21:00");
+        let mut all = true;
+        text_edit_insert(&mut buf, &mut all, "0");
+        assert_eq!((buf.as_str(), all), ("0", false));
+        text_edit_insert(&mut buf, &mut all, "6:30");
+        assert_eq!(buf, "06:30");
+        text_edit_backspace(&mut buf, &mut all);
+        assert_eq!(buf, "06:3");
+        all = true;
+        text_edit_backspace(&mut buf, &mut all);
+        assert_eq!((buf.as_str(), all), ("", false));
+        text_edit_backspace(&mut buf, &mut all);
+        assert_eq!(buf, "");
+    }
+
+    #[test]
+    fn test_status_message_is_a_toast_inside_the_viewport_on_long_pages() {
+        // Regression: the message was drawn under the last row, off-screen on long pages.
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("about", &HardwareInfo::default()).into_boxed_slice());
+        let (w, h) = (1090u32, 600u32);
+        let plain = test_view(ViewMode::Page("about"), items);
+        let mut surf = ShmSurface::new_offscreen(w, h);
+        let base = render::render_frame(&mut surf, &mut text, &mut assets, &plain, 1.0);
+        assert!(base.max_scroll > 0, "About must be taller than the window for this test");
+        assert!(!base.hits.iter().any(|h| h.id == "toast:dismiss"));
+
+        let msg = "Dry-run: would open nfua-settings --mouse";
+        for scroll_y in [0, base.max_scroll] {
+            let view = RenderView { status_banner: msg, scroll_y, ..test_view(ViewMode::Page("about"), items) };
+            let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+            let t = lay.hits.iter().find(|h| h.id == "toast:dismiss").expect("toast hit");
+            assert!(t.y >= 0 && t.y + t.h <= h as i32, "toast off-screen at scroll {scroll_y}: {t:?}");
+            assert!(t.x >= lay.sidebar_nav_w && t.x + t.w <= w as i32, "toast outside the content pane: {t:?}");
+            // Room is reserved so the last rows can scroll clear of the toast.
+            assert!(lay.max_scroll > base.max_scroll);
+        }
+        assert!(!render::status_is_error(msg));
+        assert!(render::status_is_error("Could not start nfua-network: No such file"));
+        assert!(render::status_is_error("Display settings not saved: busy"));
+    }
+
+    #[test]
+    fn test_dropdown_grows_to_fit_its_longest_option() {
+        // Regression: "Automatic (Compact on a small screen, else Full)" was cut to "...small s…".
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("search-index", &HardwareInfo::default()).into_boxed_slice());
+        let view = test_view(ViewMode::Page("search-index"), items);
+        let scale = 2.0;
+        let mut surf = ShmSurface::new_offscreen(2260, 1600);
+        let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
+        let hit = lay.hits.iter().find(|h| h.id == "choice:search.flyout_layout").expect("combo");
+        let longest = text.measure_width("Automatic (Compact on a small screen, else Full)", 14.0, scale, nfua_common_rs::text::FontRole::UiRegular);
+        assert!(hit.w >= longest + (38.0 * scale) as i32, "combo {} px < label {} px + padding", hit.w, longest);
+        assert!(hit.x + hit.w <= 2260);
+        // Short option lists keep the standard 260 px width.
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("mouse", &HardwareInfo::default()).into_boxed_slice());
+        let view = test_view(ViewMode::Page("mouse"), items);
+        let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
+        if let Some(h) = lay.hits.iter().find(|h| h.id.starts_with("choice:")) {
+            assert_eq!(h.w, 520, "{}", h.id);
+        }
+    }
+
+    #[test]
+    fn test_nav_pane_gives_way_in_narrow_windows() {
+        // Regression: at the 500 px minimum width the 320 px nav pane pushed page text past
+        // the right edge.
+        assert_eq!(render::responsive_nav_w(2260, 2.0), 640);
+        assert_eq!(render::responsive_nav_w(628, 1.0), 320);
+        for (pw, scale) in [(1000, 2.0), (500, 1.0), (560, 1.0)] {
+            let nav = render::responsive_nav_w(pw, scale);
+            assert!(nav < (320.0 * scale) as i32 && nav >= (180.0 * scale) as i32);
+            assert!(pw - nav >= (308.0 * scale) as i32, "content gets its minimum at {pw}");
+        }
+        assert_eq!(render::responsive_nav_w(300, 1.0), 180, "never thinner than 180 px");
+
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("about", &HardwareInfo::default()).into_boxed_slice());
+        let view = test_view(ViewMode::Page("about"), items);
+        let mut surf = ShmSurface::new_offscreen(500, 400);
+        let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+        assert_eq!(lay.sidebar_nav_w, 192);
+    }
+
+    #[test]
+    fn idle_loop_sleeps_instead_of_polling_twice_a_second() {
+        // Idle with inotify covering everything: only the rare heartbeat.
+        assert_eq!(idle_poll_timeout_ms(false, true, true), IDLE_HEARTBEAT_MS);
+        assert!(IDLE_HEARTBEAT_MS >= 5_000);
+        // The display "Keep changes?" countdown needs its tick.
+        assert_eq!(idle_poll_timeout_ms(true, true, true), 500);
+        // No wake pipe: async results are only seen by polling.
+        assert_eq!(idle_poll_timeout_ms(false, false, true), 500);
+        // A watched config folder does not exist yet: slow stat() fallback.
+        assert_eq!(idle_poll_timeout_ms(false, true, false), 2_000);
+    }
+
+    #[test]
+    fn text_fields_type_ukrainian_altgr_and_caps_through_the_shared_keymap() {
+        const G2: u16 = 1 << 13;
+        // keycode 10: a A ф Ф ; keycode 11: g G г Г with AltGr ґ Ґ in the second group.
+        let keys = xkb::CoreKeymap::from_parts(
+            10,
+            8,
+            vec![
+                0x61, 0x41, 0x06c6, 0x06e6, 0, 0, 0, 0, //
+                0x67, 0x47, 0x06c7, 0x06e7, 0, 0, 0x06ad, 0x06bd,
+            ],
+        );
+        let l3 = xkb::DEFAULT_LEVEL3_MASK;
+        assert_eq!(typed_text_char(&keys, l3, 10, 0, false), Some('a'));
+        assert_eq!(typed_text_char(&keys, l3, 10, 1, false), Some('A'));
+        assert_eq!(typed_text_char(&keys, l3, 10, G2, false), Some('ф'));
+        assert_eq!(typed_text_char(&keys, l3, 10, G2 | 2, false), Some('Ф'), "Caps Lock");
+        assert_eq!(typed_text_char(&keys, l3, 11, G2 | l3, false), Some('ґ'), "AltGr");
+        // Ctrl / Alt chords and unknown keys type nothing.
+        assert_eq!(typed_text_char(&keys, l3, 10, 0, true), None);
+        assert_eq!(typed_text_char(&keys, l3, 200, 0, false), None);
+        assert_eq!(typed_text_char(&xkb::CoreKeymap::default(), l3, 10, 0, false), None);
+    }
+
+    #[test]
+    fn page_watcher_reports_full_inotify_coverage_only_when_folders_exist() {
+        let tmp = env::temp_dir().join(format!("nfua-settings-pw-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut pw = PageWatcher {
+            mode: ViewMode::Home,
+            paths: Vec::new(),
+            sigs: HashMap::new(),
+            watcher: None,
+        };
+        assert!(pw.fully_covered(), "nothing to watch");
+        // Like `PageWatcher::new`: only existing folders get an inotify watch.
+        pw.watcher = FileWatcher::new(&[tmp.join("other.json")]).ok();
+        pw.paths = vec![tmp.join("other.json"), tmp.join("missing-dir").join("config.json")];
+        assert!(!pw.fully_covered(), "parent folder missing: keep the stat() fallback");
+        pw.paths = vec![tmp.join("config.json")];
+        pw.watcher = FileWatcher::new(&pw.paths).ok();
+        assert_eq!(pw.fully_covered(), pw.watcher.is_some());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

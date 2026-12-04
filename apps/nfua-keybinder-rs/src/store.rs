@@ -254,6 +254,20 @@ pub fn symbols_dir() -> PathBuf {
     folder().join("xkb")
 }
 
+/// A remap entry is safe to write into an XKB symbols file: the key is an XKB key name
+/// (`AC01`, `CAPS`, `LWIN` ...) and the value a plain keysym name (`Menu`, `XF86AudioMute`,
+/// `U0444`, `0x1008ff13`). Anything else (braces, quotes, `;`, spaces) could rewrite other keys
+/// of the keymap, so it is dropped (corrupt `remaps.json`) or refused (imported profile).
+pub fn valid_remap(key: &str, sym: &str) -> bool {
+    let key_ok = !key.is_empty()
+        && key.len() <= 16
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'));
+    let sym_ok = !sym.is_empty()
+        && sym.len() <= 64
+        && sym.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    key_ok && sym_ok
+}
+
 pub fn read_remaps() -> BTreeMap<String, String> {
     let Ok(raw) = fs::read_to_string(remaps_file()) else {
         return BTreeMap::new();
@@ -264,7 +278,7 @@ pub fn read_remaps() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     if let Some(obj) = v.get("remaps").and_then(Value::as_object) {
         for (k, val) in obj {
-            if let Some(s) = val.as_str() {
+            if let Some(s) = val.as_str().filter(|s| valid_remap(k, s)) {
                 out.insert(k.clone(), s.to_string());
             }
         }
@@ -289,12 +303,14 @@ pub fn symbols_text(remaps: &BTreeMap<String, String>) -> String {
         "default partial alphanumeric_keys modifier_keys".to_string(),
         "xkb_symbols \"remaps\" {".to_string(),
     ];
-    for (key, sym) in remaps {
+    let remaps: BTreeMap<&String, &String> =
+        remaps.iter().filter(|(k, v)| valid_remap(k, v)).collect();
+    for (key, sym) in &remaps {
         lines.push(format!(
             "    key <{key}> {{ type= \"ONE_LEVEL\", symbols[Group1]= [ {sym} ] }};"
         ));
     }
-    for (key, sym) in remaps {
+    for (key, sym) in &remaps {
         if let Some(m) = mod_map_of(sym) {
             lines.push(format!("    modifier_map {m} {{ <{key}> }};"));
         }

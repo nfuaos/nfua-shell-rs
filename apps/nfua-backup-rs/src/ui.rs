@@ -168,6 +168,56 @@ pub struct HitTarget {
     pub enabled: bool,
 }
 
+/// Most rows a restore-filter search returns, and most entries it looks at.
+pub const FILTER_MAX_HITS: usize = 2000;
+pub const FILTER_MAX_VISITED: usize = 200_000;
+
+/// Case-insensitive (Unicode, so Cyrillic names match too) restore-filter test on a tree
+/// entry's display label or its path inside the snapshot. `needle` is already lower-case.
+pub fn filter_matches(label: &str, rel: &str, needle: &str) -> bool {
+    label.to_lowercase().contains(needle) || rel.to_lowercase().contains(needle)
+}
+
+/// Breadth-first search of a whole snapshot for the restore filter. `children(rel)` lists one
+/// folder; `keep_going()` turning false aborts (newer text typed). Returns the matching rows
+/// (paths shown flat) or `None` when aborted.
+pub fn search_snapshot(
+    needle: &str,
+    children: &mut dyn FnMut(&str) -> Vec<ChildEntry>,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Vec<FlatTreeRow>> {
+    let mut out = Vec::new();
+    let mut queue = std::collections::VecDeque::from([String::new()]);
+    let mut visited = 0usize;
+    while let Some(dir) = queue.pop_front() {
+        if !keep_going() {
+            return None;
+        }
+        let kids = children(&dir);
+        for n in AppState::build_tree_children(&dir, 0, &kids) {
+            visited += 1;
+            if filter_matches(&n.label, &n.rel, needle) && out.len() < FILTER_MAX_HITS {
+                out.push(FlatTreeRow {
+                    rel: n.rel.clone(),
+                    label: n.label.clone(),
+                    depth: 0,
+                    is_dir: n.is_dir,
+                    expanded: false,
+                    size: n.size,
+                    mtime: n.mtime,
+                });
+            }
+            if n.is_dir {
+                queue.push_back(n.rel);
+            }
+        }
+        if out.len() >= FILTER_MAX_HITS || visited >= FILTER_MAX_VISITED {
+            break;
+        }
+    }
+    Some(out)
+}
+
 #[derive(Debug, Clone)]
 pub struct TreeNode {
     pub rel: String,
@@ -248,6 +298,10 @@ pub struct AppState {
     pub restore_status: String,
     pub restore_filter: String,
     pub restore_filter_focused: bool,
+    /// Whole-snapshot search result for the restore filter: (version name, needle, rows).
+    pub filter_hits: Option<(String, String, Vec<FlatTreeRow>)>,
+    /// A background search for the current filter text is still running.
+    pub filter_searching: bool,
 
     // Older versions page
     pub table_selected: Option<usize>,
@@ -318,6 +372,8 @@ impl AppState {
             restore_status: String::new(),
             restore_filter: String::new(),
             restore_filter_focused: false,
+            filter_hits: None,
+            filter_searching: false,
             table_selected: None,
             table_scroll: 0,
             versions_filter: String::new(),
@@ -388,18 +444,30 @@ impl AppState {
         out
     }
 
+    /// Normalized needle of the restore filter (trimmed, Unicode lower-case), empty when off.
+    pub fn restore_needle(&self) -> String {
+        self.restore_filter.trim().to_lowercase()
+    }
+
     /// Return tree rows visible in the Restore browser, applying `restore_filter` when active.
+    ///
+    /// With a filter, the whole-snapshot search result is used once it arrived for this
+    /// version and text; until then the folders already opened are searched, so typing gives
+    /// instant feedback.
     pub fn visible_tree_rows(&self) -> Vec<FlatTreeRow> {
-        let needle = self.restore_filter.trim().to_ascii_lowercase();
+        let needle = self.restore_needle();
         if needle.is_empty() {
             return self.flatten_tree();
+        }
+        if let (Some((ver, hit_needle, rows)), Some(cur)) = (&self.filter_hits, self.current_version()) {
+            if *ver == cur.name && *hit_needle == needle {
+                return rows.clone();
+            }
         }
         let mut out = Vec::new();
         fn rec_filter(nodes: &[TreeNode], needle: &str, out: &mut Vec<FlatTreeRow>) {
             for n in nodes {
-                let matched = n.label.to_ascii_lowercase().contains(needle)
-                    || n.rel.to_ascii_lowercase().contains(needle);
-                if matched {
+                if filter_matches(&n.label, &n.rel, needle) {
                     out.push(FlatTreeRow {
                         rel: n.rel.clone(),
                         label: n.label.clone(),
@@ -417,6 +485,17 @@ impl AppState {
         }
         rec_filter(&self.tree_roots, &needle, &mut out);
         out
+    }
+
+    /// Selected row of the version history, only while the versions filter still shows it:
+    /// Delete / Browse never act on a version the user cannot see.
+    pub fn table_selected_index(&self) -> Option<usize> {
+        let idx = self.table_selected?;
+        self.visible_versions().contains(&idx).then_some(idx)
+    }
+
+    pub fn table_selected_version(&self) -> Option<&VersionRow> {
+        self.table_selected_index().and_then(|i| self.versions.get(i))
     }
 
     /// Return original indices into `self.versions` filtered by `versions_filter`.
@@ -530,6 +609,10 @@ fn px1(scale: f32) -> i32 {
 }
 
 /// Word-wrap text into lines that fit within `max_w` physical pixels.
+///
+/// A word wider than the whole line (a long path such as the "Goes back to:" target in the
+/// restore preview) is broken between characters wherever it lands, not only when it starts
+/// a paragraph; otherwise it overflowed the panel and was cut off at the window edge.
 pub fn wrap_lines(
     text: &mut TextEngine,
     s: &str,
@@ -539,6 +622,12 @@ pub fn wrap_lines(
     max_w: i32,
 ) -> Vec<String> {
     let max_w = max_w.max(20);
+    let mut measure = |t: &str| text.measure_width(t, logical_px, scale, role);
+    wrap_lines_with(s, max_w, &mut measure)
+}
+
+/// Width-agnostic core of [`wrap_lines`]: `measure` returns the pixel width of a string.
+pub fn wrap_lines_with(s: &str, max_w: i32, measure: &mut dyn FnMut(&str) -> i32) -> Vec<String> {
     let mut lines = Vec::new();
     for para in s.split('\n') {
         if para.is_empty() {
@@ -552,27 +641,29 @@ pub fn wrap_lines(
             } else {
                 format!("{cur} {word}")
             };
-            if text.measure_width(&cand, logical_px, scale, role) <= max_w {
+            if measure(&cand) <= max_w {
                 cur = cand;
-            } else if cur.is_empty() {
-                let mut part = String::new();
-                for ch in word.chars() {
-                    let mut test = part.clone();
-                    test.push(ch);
-                    if text.measure_width(&test, logical_px, scale, role) > max_w
-                        && !part.is_empty()
-                    {
-                        lines.push(part);
-                        part = ch.to_string();
-                    } else {
-                        part = test;
-                    }
-                }
-                cur = part;
-            } else {
-                lines.push(cur);
-                cur = word.to_string();
+                continue;
             }
+            if !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+            }
+            if measure(word) <= max_w {
+                cur = word.to_string();
+                continue;
+            }
+            let mut part = String::new();
+            for ch in word.chars() {
+                let mut test = part.clone();
+                test.push(ch);
+                if measure(&test) > max_w && !part.is_empty() {
+                    lines.push(part);
+                    part = ch.to_string();
+                } else {
+                    part = test;
+                }
+            }
+            cur = part;
         }
         lines.push(cur);
     }
@@ -3013,9 +3104,10 @@ fn render_page_restore(
 
                 let tx = dot_cx + dot_r + px(7.0, scale);
                 let avail_w = (rr.x + rr.w - tx - px(6.0, scale)).max(20);
+                let with_secs = snapshot_needs_seconds(&state.versions, idx);
                 let date_lbl = sn
                     .time
-                    .map(|t| format!("{}  {}", fmt_date(t), fmt_time(t, false)))
+                    .map(|t| format!("{}  {}", fmt_date(t), fmt_time(t, with_secs)))
                     .unwrap_or_else(|| sn.name.clone());
                 let shown_d = text.elide_right(&date_lbl, avail_w, 11.5, scale, FontRole::UiBold);
                 draw_text_top(surf, text, &shown_d, tx, rr.y + px(7.0, scale), 11.5, scale, FontRole::UiBold, pal.text);
@@ -3061,7 +3153,9 @@ fn render_page_restore(
     state.tree_scroll = state.tree_scroll.clamp(0, max_t_scroll);
 
     if flat.is_empty() {
-        let msg = if !state.restore_filter.trim().is_empty() {
+        let msg = if !state.restore_filter.trim().is_empty() && state.filter_searching {
+            "Searching this snapshot..."
+        } else if !state.restore_filter.trim().is_empty() {
             "No files match your filter"
         } else if state.versions.is_empty() {
             "Pick a snapshot to browse files"
@@ -3175,8 +3269,7 @@ fn render_page_restore(
             ty += row_h;
         }
     }
-    let breadcrumb = if state.tree_selected.len() == 1 {
-        let rel = state.tree_selected.iter().next().unwrap();
+    let breadcrumb = if let (1, Some(rel)) = (state.tree_selected.len(), state.tree_selected.iter().next()) {
         rel.replace("home", "Home").replace('/', " › ")
     } else if state.tree_selected.len() > 1 {
         format!("{} items selected", state.tree_selected.len())
@@ -3655,7 +3748,7 @@ fn render_page_versions(
     let foot_y = tbl_card.y + tbl_card.h - footer_h;
     surf.fill_rect(tbl_card.x + b1, foot_y, tbl_card.w - b1 * 2, b1, pal.line);
 
-    let inspect_en = state.table_selected.is_some();
+    let inspect_en = state.table_selected_index().is_some();
     let insp_w = px(130.0, scale);
     let insp_r = Rect::new(tx, foot_y + (footer_h - btn_h) / 2, insp_w, btn_h);
     draw_button_sized(
@@ -3686,7 +3779,9 @@ fn render_page_versions(
         del_w,
         btn_h,
     );
-    let can_del = state.can_mutate();
+    // Greyed like "Browse files..." while no visible row is picked (it used to stay red and
+    // enabled, then answered "Pick one version in the list first").
+    let can_del = state.can_mutate() && state.table_selected_index().is_some();
     draw_danger_button(
         surf,
         text,
@@ -3705,6 +3800,19 @@ fn render_page_versions(
         cursor: CursorKind::Pointer,
         enabled: can_del,
     });
+}
+
+/// True when another snapshot falls in the same local minute as `versions[idx]`: the Restore
+/// list then shows seconds, otherwise two such snapshots looked identical ("12:31 AM" twice).
+pub fn snapshot_needs_seconds(versions: &[VersionRow], idx: usize) -> bool {
+    let minute = |v: &VersionRow| v.time.filter(|t| t.is_finite() && *t > 0.0).map(|t| (t / 60.0).floor() as i64);
+    let Some(m) = versions.get(idx).and_then(minute) else {
+        return false;
+    };
+    versions
+        .iter()
+        .enumerate()
+        .any(|(i, v)| i != idx && minute(v) == Some(m))
 }
 
 // =========================================================================

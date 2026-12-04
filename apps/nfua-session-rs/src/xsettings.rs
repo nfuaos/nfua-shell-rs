@@ -338,7 +338,13 @@ pub fn desired(src: &Sources, cfg: &SessionConfig) -> Desired {
 /// Picture sizes listed in an Xcursor file's table of contents.
 fn xcursor_sizes(path: &Path) -> Vec<u32> {
     const IMAGE: u32 = 0xfffd_0002;
-    let Ok(data) = fs::read(path) else { return Vec::new() };
+    // Header and table of contents only: a theme link to a huge file or a device never loads whole.
+    const MOST: u64 = 64 * 1024;
+    let mut data = Vec::new();
+    let Ok(file) = fs::File::open(path) else { return Vec::new() };
+    if io::Read::read_to_end(&mut io::Read::take(file, MOST), &mut data).is_err() {
+        return Vec::new();
+    }
     let word = |pos: usize| {
         data.get(pos..pos + 4)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -792,6 +798,32 @@ mod tests {
         assert_eq!(merge_resources(&merged, &ours), merged);
         let bytes: Vec<u8> = (1..=255).collect();
         assert_eq!(to_latin1(&latin1(&bytes)), bytes);
+    }
+
+    #[test]
+    fn hostile_cursor_files_and_properties() {
+        let dir = std::env::temp_dir().join(format!("nfua-session-xcur-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("c");
+        let mut good = b"Xcur".to_vec();
+        for w in [16u32, 0x10000, 2, 0xfffd_0002, 24, 0, 0xfffd_0002, 0, 0] {
+            good.extend_from_slice(&w.to_le_bytes());
+        }
+        fs::write(&f, &good).unwrap();
+        assert_eq!(xcursor_sizes(&f), [24], "size 0 is dropped");
+        for bad in [&b""[..], b"Xcur", b"Xcur\xff\xff\xff\xff\0\0\0\0\xff\xff\xff\xff", b"nope0000000000000000"] {
+            fs::write(&f, bad).unwrap();
+            assert!(xcursor_sizes(&f).is_empty());
+        }
+        assert!(xcursor_sizes(Path::new("/dev/zero")).is_empty(), "bounded read");
+        assert!(xcursor_sizes(&dir).is_empty(), "a folder");
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(nearest_cursor_size("../x", 32), 32);
+        // Hostile property data never panics.
+        for raw in [&[][..], &[2, 0, 0, 0][..], &[0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff][..], &[0; 13][..]] {
+            let _ = decode(raw);
+        }
+        assert_eq!(decode(&[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]), Some((1, vec![])));
     }
 
     #[test]

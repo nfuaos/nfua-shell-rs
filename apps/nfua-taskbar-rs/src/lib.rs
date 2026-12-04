@@ -48,6 +48,7 @@ mod routing;
 mod sni;
 mod solar;
 mod sysinfo;
+mod task_drag;
 mod wall;
 mod xdnd;
 
@@ -85,7 +86,7 @@ use x11rb::protocol::randr::{self, NotifyMask};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
     ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, GrabMode,
-    GrabStatus, Gravity, PropMode, StackMode, Window, WindowClass,
+    GrabStatus, Gravity, InputFocus, NotifyMode, PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -142,6 +143,10 @@ use crate::sni::{
 use crate::solar::{draw_compact_solar_sky, resolve_location, SolarState};
 use crate::sysinfo::{
     format_clock_now, layout_label, read_xkb_layouts, AudioState, NetworkState, XkbHandle,
+};
+use crate::task_drag::{
+    apply_order_by_id, canonical_pin_id, compute_drag_slot_and_pos, drag_threshold_exceeded,
+    extract_pinned_order, is_pulled_off_bar, reconcile_button_order, reorder_vec, TaskDragState,
 };
 use crate::wall::{WallActionResult, WallEntry, WALL_TOOLTIP};
 use crate::xdnd::{
@@ -411,6 +416,30 @@ struct TrackedWindow {
     urgent: bool,
     minimized: bool,
     icon: Option<IconRgba>,
+}
+
+/// What a plain click on a single-window taskbar button does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskClickAction {
+    Activate,
+    Minimize,
+}
+
+/// Minimize only when the window is really the active, non-minimized one at click time.
+/// `live_active` / `live_minimized` are the EWMH values read right now (`None` = unreadable:
+/// fall back to the cached snapshot).
+fn single_window_click_action(
+    tw: &TrackedWindow,
+    live_active: Option<Window>,
+    live_minimized: Option<bool>,
+) -> TaskClickAction {
+    let active = live_active.map_or(tw.active, |a| a != 0 && a == tw.win);
+    let minimized = live_minimized.unwrap_or(tw.minimized);
+    if active && !minimized {
+        TaskClickAction::Minimize
+    } else {
+        TaskClickAction::Activate
+    }
 }
 
 #[derive(Clone)]
@@ -826,6 +855,53 @@ fn build_volume_menu(muted: bool) -> Vec<MenuItem> {
     ]
 }
 
+/// A tray icon released neither over a bar slot nor over the overflow (chevron / panel) was
+/// pulled off the taskbar: that cancels the drag (nothing moves, nothing is saved) instead of
+/// moving the icon to the end of the tray.
+fn tray_drop_is_cancel(over_overflow: bool, drop_bar_idx: Option<usize>) -> bool {
+    !over_overflow && drop_bar_idx.is_none()
+}
+
+/// True when root point `(x, y)` lies inside `r = [x, y, w, h]`.
+fn point_in_rect(r: [i32; 4], x: i32, y: i32) -> bool {
+    x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]
+}
+
+// ---------------------------------------------------------------------------
+// Flyout keyboard focus (Escape closes, focus moving to another app closes)
+// ---------------------------------------------------------------------------
+
+/// X11 `PointerRoot` focus value.
+const FOCUS_POINTER_ROOT: Window = 1;
+
+/// True when the keyboard focus now sits in another program's window: `chain` is the focus
+/// window followed by its ancestors up to the root, `clients` the window manager's
+/// `_NET_CLIENT_LIST`. Only a managed app window (or a child of one) counts; the window
+/// manager's own fallback window, the root and the taskbar's windows never do, so a flyout
+/// switching to another one (focus falls back for a moment) is not closed by mistake.
+fn focus_moved_to_other_app(chain: &[Window], ours: &[Window], clients: &[Window]) -> bool {
+    match chain.first() {
+        None => false,
+        Some(&now) if now == x11rb::NONE || now == FOCUS_POINTER_ROOT => false,
+        Some(_) => {
+            !chain.iter().any(|w| ours.contains(w)) && chain.iter().any(|w| clients.contains(w))
+        }
+    }
+}
+
+/// Where the keyboard focus goes back after a flyout that took it was closed with Escape or by
+/// its own taskbar icon: the window that had it before the flyout opened, or `PointerRoot` when
+/// that was none, the root or one of our own windows. Any other close by a click restores
+/// nothing: the window manager focuses what was clicked (an app, or the window a task button
+/// activates), and a later restore with a newer timestamp would override that choice.
+fn focus_to_restore(prev: Window, root: Window, ours: &[Window]) -> Window {
+    if prev == x11rb::NONE || prev == root || ours.contains(&prev) {
+        FOCUS_POINTER_ROOT
+    } else {
+        prev
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RAII Drag Grab Guard (owned Rc<RustConnection> so leaked grabs are impossible)
 // ---------------------------------------------------------------------------
@@ -919,12 +995,15 @@ struct TaskbarDaemon {
     hard_edge: Option<HardEdgeGuard>,
     bar_drag: Option<BarDragState>,
     tray_drag: Option<TrayDragState>,
+    task_drag: Option<TaskDragState>,
     xdnd_state: XdndHoverState,
     tracked_windows: HashMap<Window, TrackedWindow>,
     window_order: Vec<Window>,
     wall_entries: HashMap<Window, WallEntry>,
     last_wall_action: Option<WallActionResult>,
     buttons: Vec<TaskButton>,
+    task_order: Vec<String>,
+    last_pinned_canon: Vec<String>,
     icon_loader: IconLoader,
     app_icon_cache: HashMap<(String, u32), Option<IconRgba>>,
     sni: SniWatcher,
@@ -985,6 +1064,11 @@ struct TaskbarDaemon {
     last_redraw_ms: f64,
     watcher: Option<FileWatcher>,
     last_spawned: Option<String>,
+    /// Keyboard focus taken by an open click-opened flyout: `(flyout window, focus before)`.
+    flyout_focus: Option<(Window, Window)>,
+    /// The open flyout was closed with Escape or its own icon: hand the keyboard focus back to
+    /// `flyout_focus.1`.
+    flyout_restore_focus: bool,
 }
 
 impl TaskbarDaemon {
@@ -1127,6 +1211,9 @@ impl TaskbarDaemon {
             calendar.maybe_refresh(false);
         }
 
+        let last_pinned_canon: Vec<String> =
+            cfg.pinned.iter().map(|s| canonical_pin_id(s)).collect();
+
         let mut daemon = Self {
             conn,
             screen_num,
@@ -1157,12 +1244,15 @@ impl TaskbarDaemon {
             hard_edge,
             bar_drag: None,
             tray_drag: None,
+            task_drag: None,
             xdnd_state,
             tracked_windows: HashMap::new(),
             window_order: Vec::new(),
             wall_entries: HashMap::new(),
             last_wall_action: None,
             buttons: Vec::new(),
+            task_order: Vec::new(),
+            last_pinned_canon,
             icon_loader: IconLoader::new(),
             app_icon_cache: HashMap::new(),
             sni,
@@ -1223,6 +1313,8 @@ impl TaskbarDaemon {
             last_redraw_ms: 0.0,
             watcher,
             last_spawned: None,
+            flyout_focus: None,
+            flyout_restore_focus: false,
         };
 
         daemon.apply_dock_properties(true);
@@ -1648,6 +1740,7 @@ impl TaskbarDaemon {
             || self.preview_popup.visible()
             || self.bar_drag.is_some()
             || self.tray_drag.is_some()
+            || self.task_drag.is_some()
             || self.buttons.iter().any(|b| b.urgent)
     }
 
@@ -1699,6 +1792,10 @@ impl TaskbarDaemon {
         if self.tray_drag.is_some() {
             self.finish_tray_drag(false, 0, 0);
             closed.push("tray-drag".into());
+        }
+        if self.task_drag.is_some() {
+            self.finish_task_drag(false, 0, 0);
+            closed.push("task-drag".into());
         }
 
         let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
@@ -2083,22 +2180,18 @@ impl TaskbarDaemon {
                 }
             }
         }
-        let mut active = 0u32;
-        if let Ok(cookie) = self.conn.get_property(
-            false,
-            self.root,
-            self.atoms.active_window,
-            AtomEnum::WINDOW,
-            0,
-            1,
-        ) {
-            if let Ok(reply) = cookie.reply() {
-                if let Some(mut iter) = reply.value32() {
-                    active = iter.next().unwrap_or(0);
-                }
-            }
-        }
-        (wins, active)
+        (wins, self.query_active_window().unwrap_or(0))
+    }
+
+    /// Live `_NET_ACTIVE_WINDOW` (`None` when the property cannot be read).
+    fn query_active_window(&self) -> Option<Window> {
+        let reply = self
+            .conn
+            .get_property(false, self.root, self.atoms.active_window, AtomEnum::WINDOW, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        Some(reply.value32().and_then(|mut it| it.next()).unwrap_or(0))
     }
 
     fn is_wanted_window(&self, w: Window) -> bool {
@@ -2639,6 +2732,8 @@ impl TaskbarDaemon {
             }
         }
 
+        let mut pinned_canon: Vec<String> = Vec::with_capacity(pin_keys.len());
+        let mut by_id: HashMap<String, TaskButton> = HashMap::new();
         for (idx, (pin_l, _)) in pin_keys.into_iter().enumerate() {
             let matched = std::mem::take(&mut pin_wins[idx]);
             let matched_wall = pin_walls[idx].take();
@@ -2655,7 +2750,8 @@ impl TaskbarDaemon {
                 .cached_app_icon(&pin_l, ico_px)
                 .or_else(|| matched.first().and_then(|m| m.icon.clone()))
                 .or_else(|| matched_wall.as_ref().and_then(|w| w.icon.clone()));
-            buttons.push(TaskButton {
+            pinned_canon.push(pin_l.clone());
+            by_id.entry(pin_l.clone()).or_insert_with(|| TaskButton {
                 id: pin_l,
                 title,
                 pinned: true,
@@ -2698,6 +2794,7 @@ impl TaskbarDaemon {
             }
         }
 
+        let mut unpinned_canon: Vec<String> = Vec::with_capacity(unpinned_order.len());
         for app_id in unpinned_order {
             let list = unpinned_wins.remove(&app_id).unwrap_or_default();
             let wall_ent = if list.is_empty() {
@@ -2720,7 +2817,8 @@ impl TaskbarDaemon {
                 .or_else(|| list.first().and_then(|m| m.icon.clone()))
                 .or_else(|| wall_ent.as_ref().and_then(|w| w.icon.clone()))
                 .or_else(|| self.cached_app_icon(&app_id, ico_px));
-            buttons.push(TaskButton {
+            unpinned_canon.push(app_id.clone());
+            by_id.entry(app_id.clone()).or_insert_with(|| TaskButton {
                 id: app_id,
                 title,
                 pinned: false,
@@ -2733,8 +2831,29 @@ impl TaskbarDaemon {
             });
         }
 
+        let pinned_config_changed = pinned_canon != self.last_pinned_canon;
+        self.last_pinned_canon = pinned_canon.clone();
+        let final_order = reconcile_button_order(
+            &mut self.task_order,
+            &pinned_canon,
+            &unpinned_canon,
+            pinned_config_changed,
+        );
+        for id in final_order {
+            if let Some(btn) = by_id.remove(&id) {
+                buttons.push(btn);
+            }
+        }
+
         let had_urgent = self.buttons.iter().any(|b| b.urgent);
         self.buttons = buttons;
+        if let Some(ref mut td) = self.task_drag {
+            if let Some(new_idx) = self.buttons.iter().position(|b| b.id == td.id) {
+                td.current_idx = new_idx;
+            } else {
+                self.task_drag = None;
+            }
+        }
         let has_urgent = self.buttons.iter().any(|b| b.urgent);
         if has_urgent && !had_urgent && self.cfg.autohide {
             self.autohide.reveal("urgent", false, Instant::now());
@@ -2754,6 +2873,9 @@ impl TaskbarDaemon {
         // otherwise xfwm4 clamps/rejects the move & resize against the OLD min/max hints!
         self.apply_dock_properties(update_struts);
         if geom_changed {
+            // Flyouts are anchored to the old bar: a new edge, size or style would leave them
+            // hanging over (or away from) the moved bar, so close them.
+            self.hide_click_flyouts();
             let _ = self.conn.sync();
             self.surface.ensure_size(
                 &self.conn,
@@ -3123,16 +3245,14 @@ impl TaskbarDaemon {
             // CRITICAL: When Start glow is active, NEVER paint an opaque hover box behind the logo!
             if start_hot && !hover_glow_on {
                 if modern {
+                    // NFUA 3x3 logo rule #1: strict 90° corners, never a rounded wrapper.
                     let tsz = tile_px.min(sw).min(sh);
-                    draw_rounded_tile(
-                        &mut self.surface,
+                    self.surface.fill_rect(
                         sx + (sw - tsz) / 2,
                         sy + (sh - tsz) / 2,
                         tsz,
                         tsz,
-                        p(4) as f32,
                         pal.hover_bg,
-                        None,
                     );
                 } else {
                     self.paint_part_hover(lay.start, false, edge_inset, pal.hover_bg);
@@ -3285,23 +3405,56 @@ impl TaskbarDaemon {
         let buttons_clone = self.buttons.clone();
         let vert = self.cfg.edge.is_vertical();
 
-        for (idx, (btn, rect)) in buttons_clone
-            .iter()
-            .zip(lay.task_rects.iter())
-            .enumerate()
-        {
-            let [tx, ty, tw, th] = *rect;
+        // During an active task drag, draw neighbors in their shifted slots first, then draw
+        // the dragged button LAST on top at its live sliding position (or dimmed if pulled off).
+        let visible_n = buttons_clone.len().min(lay.task_rects.len());
+        let drag_lifted = self
+            .task_drag
+            .as_ref()
+            .filter(|d| d.active && !d.pulled_off)
+            .and_then(|d| {
+                lay.task_rects.get(d.current_idx).map(|r| {
+                    (d.current_idx, [d.visual_pos.0, d.visual_pos.1, r[2], r[3]])
+                })
+            });
+        let drag_cancel_idx = self
+            .task_drag
+            .as_ref()
+            .filter(|d| d.active && d.pulled_off)
+            .map(|d| d.current_idx);
+
+        let mut draw_order: Vec<(usize, [i32; 4], bool, bool)> = Vec::with_capacity(visible_n);
+        for idx in 0..visible_n {
+            if drag_lifted.is_some_and(|(di, _)| di == idx) {
+                continue;
+            }
+            let cancel_ghost = drag_cancel_idx == Some(idx);
+            draw_order.push((idx, lay.task_rects[idx], false, cancel_ghost));
+        }
+        if let Some((di, dr)) = drag_lifted {
+            if di < visible_n {
+                draw_order.push((di, dr, true, false));
+            }
+        }
+
+        for (idx, rect, is_drag_lifted, is_cancel_ghost) in draw_order {
+            let btn = &buttons_clone[idx];
+            let [tx, ty, tw, th] = rect;
             let running = btn.is_running();
             let multi = btn.windows.len() > 1;
             let withdrawn = btn.is_withdrawn();
             let xdnd_hot = self.xdnd_state.target == XdndTarget::TaskButton(idx);
-            let hot = self.hover_task == Some(idx) || xdnd_hot;
+            let hot = is_drag_lifted
+                || (self.task_drag.as_ref().is_none_or(|d| !d.active)
+                    && (self.hover_task == Some(idx) || xdnd_hot));
 
             if modern {
                 let tsz = tile_px.min(tw).min(th);
                 let tile_x = tx + (tw - tsz) / 2;
                 let tile_y = ty + (th - tsz) / 2;
-                let tile_bg: Option<Rgb> = if btn.urgent {
+                let tile_bg: Option<Rgb> = if is_drag_lifted {
+                    Some(pal.active_hover)
+                } else if btn.urgent {
                     Some(blend_over(pal.bar_bg, pal.alert_line, 0.25))
                 } else if btn.active && hot {
                     Some(pal.active_hover)
@@ -3312,6 +3465,7 @@ impl TaskbarDaemon {
                 } else {
                     None
                 };
+                let drag_bdr = is_drag_lifted.then(|| blend_over(pal.bar_bg, pal.veil, 0.35));
                 if let Some(bg) = tile_bg {
                     draw_rounded_tile(
                         &mut self.surface,
@@ -3321,7 +3475,7 @@ impl TaskbarDaemon {
                         tsz,
                         p(4) as f32,
                         bg,
-                        None,
+                        drag_bdr,
                     );
                 }
                 // Modern multi-window stacked edge bar (style.css lines 419-422)
@@ -3357,7 +3511,9 @@ impl TaskbarDaemon {
                 }
             } else {
                 // Classic full-height rectangular highlight (ZERO rounding!)
-                let base_bg: Option<Rgb> = if btn.urgent {
+                let base_bg: Option<Rgb> = if is_drag_lifted {
+                    Some(pal.active_hover)
+                } else if btn.urgent {
                     Some(pal.alert_bg)
                 } else if btn.active && hot {
                     Some(pal.active_hover)
@@ -3381,6 +3537,11 @@ impl TaskbarDaemon {
                 if let Some(bg) = base_bg {
                     self.surface.fill_rect(rx, ry, rw.max(1), rh.max(1), bg);
                 }
+                if is_drag_lifted {
+                    let bdr_col = blend_over(pal.bar_bg, pal.veil, 0.35);
+                    self.surface
+                        .stroke_rect(rx, ry, rw.max(1), rh.max(1), edge_px, bdr_col);
+                }
                 // Classic stacked multi-window card edge (style.css lines 250-273!)
                 if multi {
                     let cur = base_bg.unwrap_or(pal.bar_bg);
@@ -3402,10 +3563,10 @@ impl TaskbarDaemon {
                 }
             }
 
-            // App icon (55% opacity dimmed when R25 withdrawn!)
+            // App icon (55% opacity dimmed when R25 withdrawn or pulled-off drag cancel!)
             let ix = tx + (tw - ico_px) / 2;
             let iy = ty + (th - ico_px) / 2;
-            let icon_alpha = if withdrawn { 0.55 } else { 1.0 };
+            let icon_alpha = if withdrawn || is_cancel_ghost { 0.55 } else { 1.0 };
             if let Some(ref img) = btn.icon {
                 let scaled = if img.w == ico_px as u32 && img.h == ico_px as u32 {
                     img.clone()
@@ -3524,7 +3685,7 @@ impl TaskbarDaemon {
 
             // SIGNATURE R25 HIDDEN-PROCESS WALL: Crisp orange/amber dot badge at top-right!
             if withdrawn {
-                let dot_rect = draw_wall_dot(&mut self.surface, *rect, scale, pal.wall_amber, pal.bar_bg);
+                let dot_rect = draw_wall_dot(&mut self.surface, rect, scale, pal.wall_amber, pal.bar_bg);
                 dot_rects[idx] = Some(dot_rect);
             }
         }
@@ -3808,14 +3969,15 @@ impl TaskbarDaemon {
                         pal.text_col,
                     );
                 } else {
-                    let half_h = ch / 2;
+                    let line_h = p(14).min(ch / 2);
+                    let mid_y = cy + ch / 2;
                     draw_text_centered_hv(
                         &mut self.surface,
                         &mut self.text_engine,
                         cx,
-                        cy + p(3),
+                        mid_y - line_h,
                         cw,
-                        half_h - p(2),
+                        line_h,
                         &time_s,
                         12.0,
                         scale,
@@ -3826,9 +3988,9 @@ impl TaskbarDaemon {
                         &mut self.surface,
                         &mut self.text_engine,
                         cx,
-                        cy + half_h - p(1),
+                        mid_y,
                         cw,
-                        half_h - p(2),
+                        line_h,
                         &date_s,
                         12.0,
                         scale,
@@ -4153,6 +4315,126 @@ impl TaskbarDaemon {
         let (prog, args) = resolve_app_command(app_id);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         self.spawn_cmd(&prog, &arg_refs);
+    }
+
+    /// Drop the hover highlight / tooltip when the pointer is no longer over the bar. A modal
+    /// context menu runs its own event loop, so the bar never sees the LeaveNotify of a pointer
+    /// that moved off it while the menu was open: without this the last hovered part (e.g. the
+    /// clock) stays highlighted until the pointer crosses the bar again.
+    fn clear_stale_hover(&mut self) {
+        if self.hover_part.is_none() && self.hover_task.is_none() && self.hover_tray_idx.is_none() {
+            return;
+        }
+        let Some(p) = self.conn.query_pointer(self.root).ok().and_then(|c| c.reply().ok()) else {
+            return;
+        };
+        if point_in_rect(self.bar_rect, p.root_x as i32, p.root_y as i32) {
+            return;
+        }
+        self.hover_part = None;
+        self.hover_task = None;
+        self.hover_tray_idx = None;
+        self.hover_since = None;
+        self.tooltip_popup.hide(&self.conn);
+        self.paint();
+    }
+
+    /// The taskbar's own windows that may hold the keyboard focus (bar and flyouts).
+    fn own_focus_windows(&self) -> Vec<Window> {
+        let mut v = vec![self.win];
+        v.extend(
+            [
+                self.overflow_popup.window(),
+                self.clock_popup.window(),
+                self.volume_popup.window(),
+                self.battery_popup.window(),
+                self.drives_popup.window(),
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        v
+    }
+
+    /// The open click-opened flyout that owns the keyboard focus while it is shown.
+    fn open_flyout_window(&self) -> Option<Window> {
+        [
+            (self.clock_popup.visible(), self.clock_popup.window()),
+            (self.volume_popup.visible(), self.volume_popup.window()),
+            (self.battery_popup.visible(), self.battery_popup.window()),
+            (self.drives_popup.visible(), self.drives_popup.window()),
+            (self.overflow_popup.visible(), self.overflow_popup.window()),
+        ]
+        .into_iter()
+        .find_map(|(vis, w)| if vis { w } else { None })
+    }
+
+    fn current_input_focus(&self) -> Window {
+        self.conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.focus)
+            .unwrap_or(x11rb::NONE)
+    }
+
+    /// The focus window followed by its ancestors up to (without) the root.
+    fn focus_ancestry(&self) -> Vec<Window> {
+        let mut chain = Vec::new();
+        let mut w = self.current_input_focus();
+        if w == x11rb::NONE || w == FOCUS_POINTER_ROOT {
+            return vec![w];
+        }
+        while w != x11rb::NONE && w != self.root && chain.len() < 32 {
+            chain.push(w);
+            w = match self.conn.query_tree(w).ok().and_then(|c| c.reply().ok()) {
+                Some(t) => t.parent,
+                None => break,
+            };
+        }
+        chain
+    }
+
+    /// Give the open flyout the keyboard focus (so Escape closes it) and, when Escape or its own
+    /// icon closed it, hand the focus back to the window that had it.
+    fn sync_flyout_focus(&mut self) {
+        let want = self.open_flyout_window();
+        match (want, self.flyout_focus) {
+            (Some(w), Some((cur, _))) if w == cur => {}
+            (Some(w), cur) => {
+                let prev = match cur {
+                    Some((_, p)) => p,
+                    None => self.current_input_focus(),
+                };
+                let _ = self
+                    .conn
+                    .set_input_focus(InputFocus::PARENT, w, x11rb::CURRENT_TIME);
+                let _ = self.conn.flush();
+                self.flyout_focus = Some((w, prev));
+            }
+            (None, Some((_, prev))) => {
+                self.flyout_focus = None;
+                if !std::mem::take(&mut self.flyout_restore_focus) {
+                    return;
+                }
+                let ours = self.own_focus_windows();
+                let back = focus_to_restore(prev, self.root, &ours);
+                let _ = self
+                    .conn
+                    .set_input_focus(InputFocus::POINTER_ROOT, back, x11rb::CURRENT_TIME);
+                let _ = self.conn.flush();
+            }
+            (None, None) => self.flyout_restore_focus = false,
+        }
+    }
+
+    /// Close the click-opened flyouts (clock, volume, battery, drives, tray overflow).
+    fn hide_click_flyouts(&mut self) {
+        self.overflow_popup.hide(&self.conn);
+        self.clock_popup.hide(&self.conn);
+        self.volume_popup.hide(&self.conn);
+        self.battery_popup.hide(&self.conn);
+        self.drives_popup.hide(&self.conn);
     }
 
     fn dismiss_popups(&mut self) {
@@ -4558,6 +4840,8 @@ impl TaskbarDaemon {
             Some(light),
             Some(&mut repaint),
         );
+        // The menu's own event loop swallowed the bar's LeaveNotify.
+        self.clear_stale_hover();
         if let Some(act) = chosen {
             self.dispatch_menu_action(&act, None);
         }
@@ -4720,8 +5004,14 @@ impl TaskbarDaemon {
             "pin" => {
                 if let Some(idx) = task_idx {
                     if let Some(id) = self.buttons.get(idx).map(|b| b.id.clone()) {
-                        if !self.cfg.pinned.contains(&id) {
+                        let canon = canonical_pin_id(&id);
+                        if !self.cfg.pinned.iter().any(|p| canonical_pin_id(p) == canon) {
                             self.cfg.pinned.push(id);
+                            let order: Vec<String> =
+                                self.buttons.iter().map(|b| b.id.clone()).collect();
+                            self.cfg.pinned = extract_pinned_order(&order, &self.cfg.pinned);
+                            self.last_pinned_canon =
+                                self.cfg.pinned.iter().map(|s| canonical_pin_id(s)).collect();
                             let _ = write_nested_config(
                                 &config_path(),
                                 "tasks.pinned",
@@ -4736,7 +5026,10 @@ impl TaskbarDaemon {
             "unpin" => {
                 if let Some(idx) = task_idx {
                     if let Some(id) = self.buttons.get(idx).map(|b| b.id.clone()) {
-                        self.cfg.pinned.retain(|p| p != &id);
+                        let canon = canonical_pin_id(&id);
+                        self.cfg.pinned.retain(|p| canonical_pin_id(p) != canon);
+                        self.last_pinned_canon =
+                            self.cfg.pinned.iter().map(|s| canonical_pin_id(s)).collect();
                         let _ = write_nested_config(
                             &config_path(),
                             "tasks.pinned",
@@ -4936,6 +5229,8 @@ impl TaskbarDaemon {
             Some(light),
             Some(&mut repaint),
         );
+        // The menu's own event loop swallowed the bar's LeaveNotify.
+        self.clear_stale_hover();
         if let Some(act) = chosen {
             if let Some(id_str) = act.strip_prefix("dbusmenu:") {
                 if let Ok(id) = id_str.parse::<i32>() {
@@ -5005,6 +5300,9 @@ impl TaskbarDaemon {
     }
 
     fn handle_right_click(&mut self, mx: i32, my: i32, rx: i32, ry: i32) {
+        if self.task_drag.as_ref().is_some_and(|d| d.active) {
+            return;
+        }
         self.dismiss_popups();
         let hit = |r: [i32; 4]| mx >= r[0] && mx < r[0] + r[2] && my >= r[1] && my < r[1] + r[3];
 
@@ -5106,6 +5404,8 @@ impl TaskbarDaemon {
             Some(light),
             Some(&mut repaint),
         );
+        // The menu's own event loop swallowed the bar's LeaveNotify.
+        self.clear_stale_hover();
         if let Some(act) = chosen {
             self.dispatch_menu_action(&act, task_idx);
         }
@@ -5176,6 +5476,7 @@ impl TaskbarDaemon {
         if let Some(cr) = self.layout.chevron {
             if hit(cr) && button == 1 {
                 if self.overflow_popup.visible() {
+                    self.flyout_restore_focus = true; // its own icon toggled it shut
                     self.overflow_popup.hide(&self.conn);
                 } else {
                     self.preview_popup.hide(&self.conn);
@@ -5220,6 +5521,7 @@ impl TaskbarDaemon {
         if let Some(dr) = self.layout.drives {
             if hit(dr) && button == 1 {
                 if self.drives_popup.visible() {
+                    self.flyout_restore_focus = true; // its own icon toggled it shut
                     self.drives_popup.hide(&self.conn);
                 } else {
                     self.dismiss_popups();
@@ -5233,6 +5535,7 @@ impl TaskbarDaemon {
         if let Some(br) = self.layout.battery {
             if hit(br) && button == 1 {
                 if self.battery_popup.visible() {
+                    self.flyout_restore_focus = true; // its own icon toggled it shut
                     self.battery_popup.hide(&self.conn);
                 } else {
                     self.dismiss_popups();
@@ -5261,6 +5564,7 @@ impl TaskbarDaemon {
                     self.paint();
                 } else if button == 1 {
                     if self.volume_popup.visible() {
+                        self.flyout_restore_focus = true; // its own icon toggled it shut
                         self.volume_popup.hide(&self.conn);
                     } else {
                         self.dismiss_popups();
@@ -5281,6 +5585,7 @@ impl TaskbarDaemon {
         if let Some(cr) = self.layout.clock {
             if hit(cr) && button == 1 {
                 if self.clock_popup.visible() {
+                    self.flyout_restore_focus = true; // its own icon toggled it shut
                     self.clock_popup.hide(&self.conn);
                 } else {
                     self.dismiss_popups();
@@ -5316,29 +5621,29 @@ impl TaskbarDaemon {
                 if button != 1 {
                     return;
                 }
-                if let Some(we) = btn.wall_entry {
-                    if btn.windows.is_empty() {
-                        let res = self.bring_wall_entry_back(we.xid, we.pid);
-                        self.last_wall_action = Some(res);
-                        return;
-                    }
-                }
-                if btn.windows.is_empty() {
-                    self.dismiss_popups();
-                    self.launch_app_id(&btn.id);
-                } else if btn.windows.len() == 1 {
+                // Record drag candidate on press; a plain click without crossing the drag
+                // threshold activates/minimizes/launches normally on ButtonRelease.
+                self.hover_since = None;
+                // A task button never shares the screen with an open clock / volume / tray
+                // flyout (the preview list would stack on top of it).
+                self.hide_click_flyouts();
+                if self.preview_popup.visible() && self.preview_popup.group_id != btn.id {
                     self.preview_popup.hide(&self.conn);
-                    let tw = &btn.windows[0];
-                    if tw.active && !tw.minimized {
-                        self.minimize_window(tw.win);
-                    } else {
-                        self.activate_window(tw.win);
-                    }
-                } else if self.preview_popup.visible() && self.preview_popup.group_id == btn.id {
-                    self.preview_popup.hide(&self.conn);
-                } else {
-                    self.show_preview_for_task(idx);
                 }
+                let origin_order: Vec<String> =
+                    self.buttons.iter().map(|b| b.id.clone()).collect();
+                self.task_drag = Some(TaskDragState {
+                    id: btn.id,
+                    origin_idx: idx,
+                    origin_order,
+                    current_idx: idx,
+                    start_root: (rx, ry),
+                    cur_root: (rx, ry),
+                    grab_offset: (mx - rect[0], my - rect[1]),
+                    visual_pos: (rect[0], rect[1]),
+                    active: false,
+                    pulled_off: false,
+                });
                 return;
             }
         }
@@ -5602,7 +5907,7 @@ impl TaskbarDaemon {
             return;
         }
 
-        if keep {
+        if keep && !tray_drop_is_cancel(td.over_overflow, td.drop_bar_idx) {
             let all_ids: Vec<String> = self.sni_items.iter().map(|i| i.id.clone()).collect();
             let bar_ids: Vec<String> = self.bar_tray_items.iter().map(|i| i.id.clone()).collect();
             let ov_ids: Vec<String> = self
@@ -5634,10 +5939,194 @@ impl TaskbarDaemon {
             self.sync_sni();
         }
 
+        // Lay the bar out first: the moved icon shifts the chevron, and the overflow panel must
+        // anchor to where the chevron is now, not where it was during the drag.
+        self.relayout_and_paint();
         if self.overflow_tray_items.is_empty() || !td.over_overflow {
             self.overflow_popup.hide(&self.conn);
         } else {
             self.open_overflow_popup(false);
+        }
+        self.write_geometry_atomic();
+    }
+
+    fn activate_task_button(&mut self, idx: usize) {
+        let Some(btn) = self.buttons.get(idx).cloned() else {
+            return;
+        };
+        if let Some(we) = btn.wall_entry {
+            if btn.windows.is_empty() {
+                let res = self.bring_wall_entry_back(we.xid, we.pid);
+                self.last_wall_action = Some(res);
+                return;
+            }
+        }
+        if btn.windows.is_empty() {
+            self.dismiss_popups();
+            self.launch_app_id(&btn.id);
+        } else if btn.windows.len() == 1 {
+            self.preview_popup.hide(&self.conn);
+            let tw = &btn.windows[0];
+            // Decide from the LIVE EWMH state: the cached `tw.active` is only refreshed after the
+            // whole X event batch, so a quick 2nd click (< ~1 s after activating) that lands in
+            // the same batch as the `_NET_ACTIVE_WINDOW` change would read it stale and
+            // re-activate instead of minimizing.
+            let live_active = self.query_active_window();
+            let live_minimized = live_active.map(|_| self.read_window_states(tw.win).2);
+            match single_window_click_action(tw, live_active, live_minimized) {
+                TaskClickAction::Minimize => self.minimize_window(tw.win),
+                TaskClickAction::Activate => self.activate_window(tw.win),
+            }
+        } else if self.preview_popup.visible() && self.preview_popup.group_id == btn.id {
+            self.preview_popup.hide(&self.conn);
+        } else {
+            self.show_preview_for_task(idx);
+        }
+    }
+
+    fn handle_task_drag_motion(&mut self, rx: i32, ry: i32) {
+        let vert = self.cfg.edge.is_vertical();
+        let multi_row = !vert && self.cfg.rows > 1;
+        let threshold = (self.cfg.drag_threshold as f32 * self.scale)
+            .round()
+            .max(1.0) as i32;
+
+        let just_activated = if let Some(ref mut td) = self.task_drag {
+            td.cur_root = (rx, ry);
+            if !td.active {
+                if !drag_threshold_exceeded(td.start_root, (rx, ry), threshold, vert, multi_row) {
+                    return;
+                }
+                td.active = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            return;
+        };
+
+        if just_activated {
+            self.tooltip_popup.hide(&self.conn);
+            self.preview_popup.hide(&self.conn);
+            self.hover_since = None;
+            self.hover_task = None;
+        }
+
+        let lx = rx - self.bar_rect[0];
+        let ly = ry - self.bar_rect[1];
+        let cancel_dist = (120.0 * self.scale).round().max(60.0) as i32;
+        let pulled_off = is_pulled_off_bar(
+            (lx, ly),
+            (self.bar_rect[2], self.bar_rect[3]),
+            vert,
+            cancel_dist,
+        );
+
+        if pulled_off {
+            let need_restore = self
+                .task_drag
+                .as_ref()
+                .is_some_and(|td| !td.pulled_off || just_activated);
+            if need_restore {
+                let (origin_order, drag_id, origin_idx) = match self.task_drag.as_ref() {
+                    Some(td) => (td.origin_order.clone(), td.id.clone(), td.origin_idx),
+                    None => return,
+                };
+                apply_order_by_id(&mut self.buttons, &origin_order, |b| b.id.as_str());
+                self.task_order = self.buttons.iter().map(|b| b.id.clone()).collect();
+                let restored_idx = self
+                    .buttons
+                    .iter()
+                    .position(|b| b.id == drag_id)
+                    .unwrap_or(origin_idx);
+                if let Some(ref mut td) = self.task_drag {
+                    td.pulled_off = true;
+                    td.current_idx = restored_idx;
+                }
+                self.paint();
+            }
+            return;
+        }
+
+        let visible_n = self.layout.task_rects.len().min(self.buttons.len());
+        let (grab_offset, cur_idx, prev_pos, was_pulled_off) = match self.task_drag.as_ref() {
+            Some(td) => (td.grab_offset, td.current_idx, td.visual_pos, td.pulled_off),
+            None => return,
+        };
+
+        let Some((target_idx, vis_pos)) = compute_drag_slot_and_pos(
+            &self.layout.task_rects[..visible_n],
+            (lx, ly),
+            grab_offset,
+            vert,
+            multi_row,
+        ) else {
+            return;
+        };
+
+        let swapped = if target_idx != cur_idx && cur_idx < visible_n && target_idx < visible_n {
+            reorder_vec(&mut self.buttons, cur_idx, target_idx)
+        } else {
+            false
+        };
+        if swapped {
+            self.task_order = self.buttons.iter().map(|b| b.id.clone()).collect();
+        }
+        if let Some(ref mut td) = self.task_drag {
+            td.pulled_off = false;
+            td.visual_pos = vis_pos;
+            if swapped {
+                td.current_idx = target_idx;
+            }
+        }
+        if swapped || vis_pos != prev_pos || was_pulled_off || just_activated {
+            self.paint();
+        }
+    }
+
+    fn finish_task_drag(&mut self, keep: bool, rx: i32, ry: i32) {
+        let Some(td) = self.task_drag.take() else {
+            return;
+        };
+
+        if !td.active {
+            // Plain click (< drag_threshold): activate only if released on the button and not cancelled.
+            if keep {
+                let lx = rx - self.bar_rect[0];
+                let ly = ry - self.bar_rect[1];
+                if let Some(cur_idx) = self.buttons.iter().position(|b| b.id == td.id) {
+                    if let Some(&r) = self.layout.task_rects.get(cur_idx) {
+                        if lx >= r[0] && lx < r[0] + r[2] && ly >= r[1] && ly < r[1] + r[3] {
+                            self.activate_task_button(cur_idx);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if !keep || td.pulled_off {
+            // Cancelled (Escape, lockscreen, ReleaseGrabs, or released far off taskbar).
+            apply_order_by_id(&mut self.buttons, &td.origin_order, |b| b.id.as_str());
+            self.task_order = self.buttons.iter().map(|b| b.id.clone()).collect();
+            self.relayout_and_paint();
+            self.write_geometry_atomic();
+            return;
+        }
+
+        // Completed drag: settle order (no accidental click/minimize/launch!) and persist pinned order.
+        self.task_order = self.buttons.iter().map(|b| b.id.clone()).collect();
+        let new_pinned = extract_pinned_order(&self.task_order, &self.cfg.pinned);
+        if new_pinned != self.cfg.pinned {
+            self.cfg.pinned = new_pinned;
+            self.last_pinned_canon = self
+                .cfg
+                .pinned
+                .iter()
+                .map(|s| canonical_pin_id(s))
+                .collect();
+            let _ = write_nested_config(&config_path(), "tasks.pinned", json!(self.cfg.pinned));
         }
         self.relayout_and_paint();
         self.write_geometry_atomic();
@@ -5763,6 +6252,7 @@ impl TaskbarDaemon {
         // Never show hover tooltips or previews while dragging OR while a click-opened flyout is visible!
         if self.bar_drag.is_some()
             || self.tray_drag.is_some()
+            || self.task_drag.is_some()
             || self.overflow_popup.visible()
             || self.clock_popup.visible()
             || self.volume_popup.visible()
@@ -6456,9 +6946,10 @@ impl TaskbarDaemon {
         let mut flyout_saw_release = false;
 
         while !STOP_REQUESTED.load(Ordering::SeqCst) {
-            // Sync RAII grabs with active drag state (bar move/resize or tray drag)
+            // Sync RAII grabs with active drag state (bar move/resize, tray drag, or task drag)
             let want_grab = self.bar_drag.is_some()
-                || self.tray_drag.as_ref().is_some_and(|d| d.active);
+                || self.tray_drag.as_ref().is_some_and(|d| d.active)
+                || self.task_drag.as_ref().is_some_and(|d| d.active);
             if want_grab && active_drag_grab.is_none() {
                 active_drag_grab = Some(DragGrabGuard::acquire(Rc::clone(&self.conn), self.win));
             } else if !want_grab && active_drag_grab.is_some() {
@@ -6761,6 +7252,7 @@ impl TaskbarDaemon {
                     active_drag_grab = None;
                     self.finish_bar_drag(false);
                     self.finish_tray_drag(false, 0, 0);
+                    self.finish_task_drag(false, 0, 0);
                     self.dismiss_popups();
                 }
             }
@@ -6770,6 +7262,7 @@ impl TaskbarDaemon {
             let mut need_relocate = false;
             let mut need_hard_edge = false;
             let mut latest_bar_motion: Option<(i32, i32, i32, i32)> = None;
+            let mut latest_task_drag_motion: Option<(i32, i32)> = None;
 
             if hard_edge_active {
                 if let Some(ref mut he) = self.hard_edge {
@@ -6810,7 +7303,26 @@ impl TaskbarDaemon {
                             self.handle_xdnd_selection_notify(sn.property);
                         }
                     }
+                    Event::FocusOut(fo) => {
+                        // A click into another program took the focus from the open flyout:
+                        // close it like a click outside (catches taps too quick for the poll).
+                        if self.flyout_focus.is_some_and(|(w, _)| w == fo.event)
+                            && fo.mode == NotifyMode::NORMAL
+                        {
+                            let chain = self.focus_ancestry();
+                            let ours = self.own_focus_windows();
+                            let (clients, _) = self.query_ewmh_window_list();
+                            if focus_moved_to_other_app(&chain, &ours, &clients) {
+                                self.flyout_focus = None;
+                                self.hide_click_flyouts();
+                                need_paint = true;
+                            }
+                        }
+                    }
                     Event::KeyPress(kp) => {
+                        if let Some((dx, dy)) = latest_task_drag_motion.take() {
+                            self.handle_task_drag_motion(dx, dy);
+                        }
                         if self.pkeys.is_keycode(kp.detail, XK_ESCAPE) {
                             if self.bar_drag.is_some() {
                                 active_drag_grab = None;
@@ -6818,7 +7330,11 @@ impl TaskbarDaemon {
                             } else if self.tray_drag.is_some() {
                                 active_drag_grab = None;
                                 self.finish_tray_drag(false, 0, 0);
+                            } else if self.task_drag.is_some() {
+                                active_drag_grab = None;
+                                self.finish_task_drag(false, 0, 0);
                             } else {
+                                self.flyout_restore_focus = self.flyout_focus.is_some();
                                 self.dismiss_popups();
                                 need_paint = true;
                             }
@@ -7300,6 +7816,9 @@ impl TaskbarDaemon {
                         }
                     }
                     Event::ButtonRelease(br) => {
+                        if let Some((dx, dy)) = latest_task_drag_motion.take() {
+                            self.handle_task_drag_motion(dx, dy);
+                        }
                         if br.detail == 1 {
                             if self.bar_drag.is_some() {
                                 active_drag_grab = None;
@@ -7307,6 +7826,9 @@ impl TaskbarDaemon {
                             } else if self.tray_drag.is_some() {
                                 active_drag_grab = None;
                                 self.finish_tray_drag(true, br.root_x as i32, br.root_y as i32);
+                            } else if self.task_drag.is_some() {
+                                active_drag_grab = None;
+                                self.finish_task_drag(true, br.root_x as i32, br.root_y as i32);
                             } else if self.volume_popup.dragging_slider
                                 || self.volume_popup.dragging_stream.is_some()
                             {
@@ -7340,6 +7862,8 @@ impl TaskbarDaemon {
                             self.handle_bar_drag_motion(mn.root_x as i32, mn.root_y as i32);
                         } else if self.tray_drag.is_some() {
                             self.handle_tray_drag_motion(mn.root_x as i32, mn.root_y as i32);
+                        } else if self.task_drag.is_some() {
+                            latest_task_drag_motion = Some((mn.root_x as i32, mn.root_y as i32));
                         } else if mn.event == self.win {
                             latest_bar_motion = Some((
                                 mn.event_x as i32,
@@ -7458,7 +7982,10 @@ impl TaskbarDaemon {
                         }
                     }
                     Event::LeaveNotify(ln) => {
-                        if self.bar_drag.is_some() || self.tray_drag.is_some() {
+                        if self.bar_drag.is_some()
+                            || self.tray_drag.is_some()
+                            || self.task_drag.is_some()
+                        {
                             continue;
                         }
                         if ln.event == self.win {
@@ -7498,6 +8025,14 @@ impl TaskbarDaemon {
                 }
             }
 
+            if let Some((dx, dy)) = latest_task_drag_motion.take() {
+                self.handle_task_drag_motion(dx, dy);
+                if self.task_drag.as_ref().is_some_and(|d| d.active) && active_drag_grab.is_none() {
+                    active_drag_grab =
+                        Some(DragGrabGuard::acquire(Rc::clone(&self.conn), self.win));
+                }
+            }
+
             // Close click-opened flyouts cleanly on click outside (never on simple mouse leave!)
             let any_flyout_now = self.overflow_popup.visible()
                 || self.clock_popup.visible()
@@ -7510,8 +8045,9 @@ impl TaskbarDaemon {
                 && self.volume_popup.dragging_stream.is_none()
                 && !self.battery_popup.dragging_bright
             {
-                if let Ok(c) = self.conn.query_pointer(self.root) {
-                    if let Ok(p) = c.reply() {
+                let pointer = self.conn.query_pointer(self.root).ok().and_then(|c| c.reply().ok());
+                {
+                    if let Some(p) = pointer {
                         let btn_down = (p.mask.bits() & 0x0700) != 0;
                         if !btn_down {
                             flyout_saw_release = true;
@@ -7532,11 +8068,7 @@ impl TaskbarDaemon {
                                 || (self.drives_popup.visible()
                                     && in_rect(self.drives_popup.rect));
                             if !inside {
-                                self.overflow_popup.hide(&self.conn);
-                                self.clock_popup.hide(&self.conn);
-                                self.volume_popup.hide(&self.conn);
-                                self.battery_popup.hide(&self.conn);
-                                self.drives_popup.hide(&self.conn);
+                                self.hide_click_flyouts();
                                 flyout_saw_release = false;
                                 need_paint = true;
                             }
@@ -7544,6 +8076,8 @@ impl TaskbarDaemon {
                     }
                 }
             }
+
+            self.sync_flyout_focus();
 
             // Autohide slide animation & hide delay tick
             if self.cfg.autohide {
@@ -8715,6 +9249,45 @@ fn compute_search_pill_root_rect(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn quick_second_click_minimizes_with_live_active_state() {
+        let tw = |active: bool, minimized: bool| TrackedWindow {
+            win: 0x400_0001,
+            app_id: "demo".into(),
+            title: "Demo".into(),
+            pid: 42,
+            active,
+            urgent: false,
+            minimized,
+            icon: None,
+        };
+        // Cached snapshot still says "inactive" (refresh pending), but the WM already made it
+        // active: the quick 2nd click must minimize.
+        assert_eq!(
+            single_window_click_action(&tw(false, false), Some(0x400_0001), Some(false)),
+            TaskClickAction::Minimize
+        );
+        // Cached says active, but another window is active now: never minimize it.
+        assert_eq!(
+            single_window_click_action(&tw(true, false), Some(0x500_0002), Some(false)),
+            TaskClickAction::Activate
+        );
+        // No active window at all.
+        assert_eq!(
+            single_window_click_action(&tw(true, false), Some(0), Some(false)),
+            TaskClickAction::Activate
+        );
+        // Active but minimized (iconified keeps focus on some WMs): restore, not minimize.
+        assert_eq!(
+            single_window_click_action(&tw(false, false), Some(0x400_0001), Some(true)),
+            TaskClickAction::Activate
+        );
+        // Live query failed: fall back to the cached snapshot.
+        assert_eq!(single_window_click_action(&tw(true, false), None, None), TaskClickAction::Minimize);
+        assert_eq!(single_window_click_action(&tw(false, false), None, None), TaskClickAction::Activate);
+    }
+
     use super::*;
     use crate::battery::read_battery_in;
     use crate::config::{compute_bar_rect, compute_horizontal_layout, compute_layout};
@@ -9222,6 +9795,39 @@ mod tests {
         let (t24s, d_iso) = format_clock_tm(&tm, "%H:%M", "%Y-%m-%d", true);
         assert_eq!(t24s, "14:05:09");
         assert_eq!(d_iso, "2026-12-02");
+    }
+
+    #[test]
+    fn test_layout_never_panics_on_tiny_bars_or_odd_sizes() {
+        let mut cfg = TaskbarConfig::from_raw(&Map::new());
+        // Icon bigger than the button: the shrink clamp's min > max must not panic.
+        cfg.task_icon_size = cfg.task_btn_w + 40;
+        for (w, h, n) in [(1, 1, 50), (0, 0, 3), (40, 80, 200), (3840, 80, 500), (200, 30, 7)] {
+            for scale in [0.5_f32, 1.0, 2.0] {
+                let _ = compute_layout(&cfg, w, h, scale, n, 9, true, true);
+            }
+        }
+        for edge in ["left", "right", "top"] {
+            let mut raw = Map::new();
+            raw.insert("edge".into(), json!(edge));
+            let c = TaskbarConfig::from_raw(&raw);
+            let _ = compute_layout(&c, 1, 1, 2.0, 40, 9, true, true);
+        }
+    }
+
+    #[test]
+    fn test_corrupt_config_values_fall_back_safely() {
+        let raw: Map<String, Value> = serde_json::from_str(
+            r#"{"height": -99999, "rows": 1e300, "tasks": {"drag_threshold": "x", "hover_delay_ms": -5},
+                "start": {"glow_strength": 1e9}, "clock": {"week_start": 99}, "edge": 7,
+                "items": [1, null, {}], "tray": {"pitch": 9999999999999}}"#,
+        )
+        .unwrap();
+        let cfg = TaskbarConfig::from_raw(&raw);
+        assert!(cfg.rows >= 1 && cfg.rows <= 4);
+        assert!((0..=6).contains(&cfg.clock_week_start));
+        let bar = compute_bar_rect(&cfg, 3840, 2160, 2.0);
+        assert!(bar[2] > 0 && bar[3] > 0);
     }
 
     #[test]
@@ -9840,5 +10446,65 @@ Exec=/usr/bin/code-editor --empty
         assert!(!pin_matches_rdns_fallback("google-chrome-beta", "google-chrome"));
         assert!(pin_matches_rdns_fallback("firefox", "org.mozilla.firefox"));
         assert!(pin_matches_rdns_fallback("org.mozilla.firefox", "firefox"));
+    }
+
+    #[test]
+    fn test_flyout_focus_moves_only_to_real_app_windows() {
+        let ours = [0x200000, 0x200003];
+        let clients = [0x600010, 0x600020];
+        // Focus in a managed app window, or in a child of one: another app took it.
+        assert!(focus_moved_to_other_app(&[0x600010], &ours, &clients));
+        assert!(focus_moved_to_other_app(&[0x600099, 0x600020], &ours, &clients));
+        // None / PointerRoot / root / the WM's own fallback window / our windows: not an app.
+        assert!(!focus_moved_to_other_app(&[x11rb::NONE], &ours, &clients));
+        assert!(!focus_moved_to_other_app(&[FOCUS_POINTER_ROOT], &ours, &clients));
+        assert!(!focus_moved_to_other_app(&[], &ours, &clients));
+        assert!(!focus_moved_to_other_app(&[0x600033], &ours, &clients));
+        assert!(!focus_moved_to_other_app(&[0x200003], &ours, &clients));
+        // Without a window manager (no client list) only clicks close a flyout.
+        assert!(!focus_moved_to_other_app(&[0x600010], &ours, &[]));
+    }
+
+    #[test]
+    fn test_flyout_focus_restore_target() {
+        let root = 0x100;
+        let ours = [0x200000, 0x200003];
+        // The app that had the focus gets it back.
+        assert_eq!(focus_to_restore(0x600010, root, &ours), 0x600010);
+        // Nothing usable before: PointerRoot (never our own, now closed, flyout).
+        assert_eq!(focus_to_restore(x11rb::NONE, root, &ours), FOCUS_POINTER_ROOT);
+        assert_eq!(focus_to_restore(root, root, &ours), FOCUS_POINTER_ROOT);
+        assert_eq!(focus_to_restore(0x200003, root, &ours), FOCUS_POINTER_ROOT);
+        assert_eq!(focus_to_restore(FOCUS_POINTER_ROOT, root, &ours), FOCUS_POINTER_ROOT);
+    }
+
+    #[test]
+    fn test_flyouts_listen_for_keys_and_focus() {
+        let m = crate::popup::flyout_key_events();
+        assert!(m.contains(EventMask::KEY_PRESS));
+        assert!(m.contains(EventMask::FOCUS_CHANGE));
+        // Every click-opened flyout (overflow, clock, volume, battery, drives) selects them.
+        let src = include_str!("popup.rs");
+        assert_eq!(src.matches("| flyout_key_events(),").count(), 5);
+    }
+
+    #[test]
+    fn test_tray_icon_pulled_off_the_bar_cancels() {
+        // Released over neither a bar slot nor the overflow: cancel, nothing moves.
+        assert!(tray_drop_is_cancel(false, None));
+        // A bar slot or the overflow (chevron / panel) is a real drop.
+        assert!(!tray_drop_is_cancel(false, Some(0)));
+        assert!(!tray_drop_is_cancel(false, Some(3)));
+        assert!(!tray_drop_is_cancel(true, None));
+    }
+
+    #[test]
+    fn test_point_in_rect_edges() {
+        let r = [10, 20, 30, 40];
+        assert!(point_in_rect(r, 10, 20));
+        assert!(point_in_rect(r, 39, 59));
+        assert!(!point_in_rect(r, 40, 30));
+        assert!(!point_in_rect(r, 20, 60));
+        assert!(!point_in_rect(r, 9, 30));
     }
 }

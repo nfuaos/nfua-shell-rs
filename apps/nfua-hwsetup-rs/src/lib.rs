@@ -357,7 +357,8 @@ fn __nfua_orig_main() {
         .and_then(|s| Path::new(s).file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    let args = &raw_args[1..];
+    // An empty argv (execve with argv[0] = NULL) must not panic.
+    let args = raw_args.get(1..).unwrap_or(&[]);
     let env = automation::current_env();
 
     let code = match bin_name {

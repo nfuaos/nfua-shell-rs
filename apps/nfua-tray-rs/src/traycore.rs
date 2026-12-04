@@ -260,11 +260,18 @@ pub fn save_config_to(path: &Path, cfg: &TrayConfig) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let body = serde_json::to_string_pretty(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let mut f = fs::File::create(&tmp)?;
-    std::io::Write::write_all(&mut f, body.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, path)
+    let res = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, body.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        // Never leave a half-written `config.json.<pid>.tmp` behind on a full disk / EACCES.
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn now_unix() -> u64 {
@@ -651,13 +658,6 @@ pub fn split_entry(entry: &str) -> (&str, String) {
     }
 }
 
-pub fn registered_items() -> Vec<String> {
-    let Ok(conn) = session_conn(3000) else {
-        return Vec::new();
-    };
-    registered_items_on(&conn)
-}
-
 pub fn registered_items_on(conn: &Connection) -> Vec<String> {
     let Ok(reply) = conn.call_method(
         Some("org.kde.StatusNotifierWatcher"),
@@ -677,18 +677,22 @@ pub fn registered_items_on(conn: &Connection) -> Vec<String> {
     Vec::<String>::try_from(val).unwrap_or_default()
 }
 
+/// Largest SNI pixmap side we accept from an (untrusted) tray item; anything bigger is skipped
+/// so a hostile item cannot make us convert / cache a multi-hundred-MB RGBA buffer.
+pub const MAX_SNI_PIXMAP_SIDE: i32 = 1024;
+
 /// Convert SNI ARGB32 big-endian pixmap list into the single `IconPixmap` closest to `want` px.
 pub fn best_sni_pixmap(pixmaps: &[(i32, i32, Vec<u8>)], want: i32) -> Option<IconPixmap> {
-    let mut best: Option<(i32, u32, u32, &[u8])> = None;
+    let mut best: Option<(i64, u32, u32, &[u8])> = None;
     for (w, h, data) in pixmaps {
-        if *w <= 0 || *h <= 0 {
+        if *w <= 0 || *h <= 0 || *w > MAX_SNI_PIXMAP_SIDE || *h > MAX_SNI_PIXMAP_SIDE {
             continue;
         }
         let need = (*w as usize).saturating_mul(*h as usize).saturating_mul(4);
         if data.len() < need {
             continue;
         }
-        let score = (w - want).abs() + if *w >= want { 0 } else { 1000 };
+        let score = (i64::from(*w) - i64::from(want)).abs() + if *w >= want { 0 } else { 1000 };
         if best.map(|b| score < b.0).unwrap_or(true) {
             best = Some((score, *w as u32, *h as u32, &data[..need]));
         }
@@ -703,11 +707,6 @@ pub fn best_sni_pixmap(pixmaps: &[(i32, i32, Vec<u8>)], want: i32) -> Option<Ico
         d[3] = s[0]; // A
     }
     Some(IconPixmap { w, h, rgba })
-}
-
-pub fn sni_props(entry: &str, timeout_ms: u64) -> Option<SniProps> {
-    let conn = session_conn(timeout_ms).ok()?;
-    sni_props_on(&conn, entry)
 }
 
 pub fn sni_props_on(conn: &Connection, entry: &str) -> Option<SniProps> {
@@ -1041,8 +1040,10 @@ fn value_as_i32(v: &OwnedValue) -> Option<i32> {
 }
 
 fn value_as_string_list(v: &OwnedValue) -> Vec<String> {
-    if let Ok(list) = Vec::<String>::try_from(v.try_clone().unwrap_or_else(|_| Value::from("").try_to_owned().unwrap())) {
-        return list;
+    if let Ok(owned) = v.try_clone() {
+        if let Ok(list) = Vec::<String>::try_from(owned) {
+            return list;
+        }
     }
     if let Value::Array(arr) = &**v {
         return arr
@@ -1058,8 +1059,10 @@ fn value_as_string_list(v: &OwnedValue) -> Vec<String> {
 }
 
 fn value_as_i32_list(v: &OwnedValue) -> Vec<i32> {
-    if let Ok(list) = Vec::<i32>::try_from(v.try_clone().unwrap_or_else(|_| Value::from(0i32).try_to_owned().unwrap())) {
-        return list;
+    if let Ok(owned) = v.try_clone() {
+        if let Ok(list) = Vec::<i32>::try_from(owned) {
+            return list;
+        }
     }
     if let Value::Array(arr) = &**v {
         return arr
@@ -1303,7 +1306,9 @@ fn xfce_write(conn: &Connection, st: &TrayState, req: &TrayWriteReq) -> Result<b
             .collect();
         for &t in XFCE_ORDER {
             if wanted.contains(t) && !present.contains(t) {
-                let nid = plugins.keys().copied().max().unwrap_or(0) + 1;
+                let Some(nid) = next_plugin_id(&plugins) else {
+                    return Err("no free xfce4-panel plugin id".to_string());
+                };
                 plugins.insert(nid, t.to_string());
                 let ptype = if t == "actioncenter" || t == "solarclock" {
                     "genmon"
@@ -1340,6 +1345,12 @@ fn xfce_write(conn: &Connection, st: &TrayState, req: &TrayWriteReq) -> Result<b
     Ok(false)
 }
 
+/// Next free xfce4-panel plugin id (`max + 1`), `None` instead of an i32 overflow panic when a
+/// corrupt xfconf channel already holds `plugin-2147483647`.
+pub fn next_plugin_id(plugins: &HashMap<i32, String>) -> Option<i32> {
+    plugins.keys().copied().max().unwrap_or(0).max(0).checked_add(1)
+}
+
 pub fn reload_xfce_panel() {
     let extra = env::var("NFUA_TRAY_PANEL_ARGS").unwrap_or_default();
     let mut cmd = Command::new("xfce4-panel");
@@ -1364,10 +1375,14 @@ pub fn system_icons_for(st: Option<&TrayState>) -> &'static [(&'static str, &'st
 
 pub fn tray_state() -> Option<TrayState> {
     let conn = session_conn(10000).ok()?;
-    if let Ok(st) = taskbar_state(&conn) {
+    tray_state_on(&conn)
+}
+
+pub fn tray_state_on(conn: &Connection) -> Option<TrayState> {
+    if let Ok(st) = taskbar_state(conn) {
         return Some(st);
     }
-    xfce_state(&conn).ok()
+    xfce_state(conn).ok()
 }
 
 pub fn tray_write(st: &TrayState, req: &TrayWriteReq) -> Result<bool, String> {
@@ -1677,12 +1692,58 @@ pub enum LoaderEvent {
 
 type WriteJob = Box<dyn FnOnce() -> Result<(), String> + Send + 'static>;
 
+/// One session-bus connection shared by every loader thread. Opening a fresh connection per
+/// 2.5 s tick (state + entries + one per tray item) cost a SASL handshake, a `Hello` and a new
+/// zbus executor thread each time; the shared one is cloned (cheap `Arc`) and only rebuilt
+/// after the bus stops answering.
+type SharedBus = Arc<Mutex<Option<Connection>>>;
+
+/// Clone the shared connection, opening it on first use (or after `drop_shared_bus`).
+fn shared_bus(bus: &SharedBus) -> Option<Connection> {
+    let mut slot = bus.lock().ok()?;
+    if let Some(c) = slot.as_ref() {
+        return Some(c.clone());
+    }
+    let c = session_conn(10000).ok()?;
+    *slot = Some(c.clone());
+    Some(c)
+}
+
+fn drop_shared_bus(bus: &SharedBus) {
+    if let Ok(mut slot) = bus.lock() {
+        *slot = None;
+    }
+}
+
+/// `org.freedesktop.DBus.Peer.Ping` on the bus daemon: `false` once the socket is gone.
+fn bus_alive(conn: &Connection) -> bool {
+    conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus.Peer"),
+        "Ping",
+        &(),
+    )
+    .is_ok()
+}
+
+/// Shared connection verified alive; a dead one (bus restarted) is replaced once.
+fn live_shared_bus(bus: &SharedBus) -> Option<Connection> {
+    let c = shared_bus(bus)?;
+    if bus_alive(&c) {
+        return Some(c);
+    }
+    drop_shared_bus(bus);
+    shared_bus(bus)
+}
+
 /// Background D-Bus loader mirroring `app.py:Loader`.
 /// Every SNI item runs on its own thread with a 5 s timeout so slow items never block the UI.
 pub struct Loader {
     tx: Sender<LoaderEvent>,
     rx: Receiver<LoaderEvent>,
     busy: Arc<Mutex<HashSet<String>>>,
+    bus: SharedBus,
     writer_tx: Sender<WriteJob>,
     wake_fd: OwnedFd,
 }
@@ -1713,6 +1774,7 @@ impl Loader {
             tx,
             rx,
             busy: Arc::new(Mutex::new(HashSet::new())),
+            bus: Arc::new(Mutex::new(None)),
             writer_tx,
             wake_fd,
         })
@@ -1758,28 +1820,46 @@ impl Loader {
 
         let tx = self.tx.clone();
         let wake_raw = self.wake_fd.as_raw_fd();
-        let tname = format!("tray-{}", &key[..key.len().min(10)]);
-        let _ = thread::Builder::new().name(tname).spawn(move || {
-            work(tx);
-            signal_eventfd(wake_raw);
-        });
+        let spawned = thread::Builder::new()
+            .name(thread_name_for(key))
+            .spawn(move || {
+                work(tx);
+                signal_eventfd(wake_raw);
+            });
+        if spawned.is_err() {
+            // Out of threads: drop the busy mark so the next refresh tick can retry.
+            self.clear_busy(key);
+        }
     }
 
     pub fn refresh(&self) {
-        self.spawn_once("state", |tx| {
-            let st = tray_state();
+        let bus = Arc::clone(&self.bus);
+        self.spawn_once("state", move |tx| {
+            let st = live_shared_bus(&bus).and_then(|c| tray_state_on(&c));
             let _ = tx.send(LoaderEvent::State(st));
         });
-        self.spawn_once("entries", |tx| {
-            let list = registered_items();
+        let bus = Arc::clone(&self.bus);
+        let busy = Arc::clone(&self.busy);
+        self.spawn_once("entries", move |tx| {
+            // No bus at all: skip the tick instead of reporting "zero items", which would
+            // wipe every live icon from the list until the bus is back. No event reaches the
+            // UI then, so release the busy mark here or the next ticks would never retry.
+            let Some(c) = live_shared_bus(&bus) else {
+                if let Ok(mut b) = busy.lock() {
+                    b.remove("entries");
+                }
+                return;
+            };
+            let list = registered_items_on(&c);
             let _ = tx.send(LoaderEvent::Entries(list));
         });
     }
 
     pub fn ask_item(&self, entry: String) {
         let key = entry.clone();
+        let bus = Arc::clone(&self.bus);
         self.spawn_once(&key, move |tx| {
-            let props = sni_props(&entry, 5000);
+            let props = shared_bus(&bus).and_then(|c| sni_props_on(&c, &entry));
             let _ = tx.send(LoaderEvent::Item(entry, props));
         });
     }
@@ -1787,6 +1867,18 @@ impl Loader {
     pub fn write(&self, job: WriteJob) {
         let _ = self.writer_tx.send(job);
     }
+}
+
+/// Short ASCII thread name for a loader key. Keys can be arbitrary watcher-supplied strings
+/// (non-ASCII, NUL bytes): a raw byte slice could split a UTF-8 char and panic, and a NUL would
+/// make `thread::Builder::spawn` panic.
+pub fn thread_name_for(key: &str) -> String {
+    let short: String = key
+        .chars()
+        .filter(|c| c.is_ascii_graphic())
+        .take(10)
+        .collect();
+    format!("tray-{short}")
 }
 
 fn signal_eventfd(fd: RawFd) {
@@ -1907,6 +1999,198 @@ mod tests {
         assert_eq!((best.w, best.h), (64, 64));
         // ARGB -> RGBA
         assert_eq!(&best.rgba[0..4], &[10, 20, 30, 255]);
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let d = env::temp_dir().join(format!("nfua-tray-test-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn test_chaos_config_corrupt_truncated_empty_wrong_types() {
+        let d = scratch_dir("cfg");
+        let p = d.join("config.json");
+        // Missing file
+        assert!(load_config_from(&p).apps.is_empty());
+        for body in [
+            "",
+            "{",
+            "{\"apps\": {\"a\": {\"first_seen\": 1",
+            "null",
+            "[]",
+            "{\"apps\": 5}",
+            "{\"apps\": {\"a\": {\"first_seen\": -3}}}",
+            "{\"apps\": {\"a\": {\"title\": 7}}}",
+        ] {
+            fs::write(&p, body).unwrap();
+            assert!(load_config_from(&p).apps.is_empty(), "body {body:?}");
+        }
+        // Invalid UTF-8 bytes
+        fs::write(&p, [0xff, 0xfe, b'{', 0x80]).unwrap();
+        assert!(load_config_from(&p).apps.is_empty());
+        // Unknown keys are ignored, known ones survive
+        fs::write(&p, "{\"apps\": {\"x\": {\"title\": \"X\", \"bogus\": [1]}}, \"more\": 1}").unwrap();
+        assert_eq!(load_config_from(&p).apps["x"].title.as_deref(), Some("X"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_save_config_creates_dirs_round_trips_and_cleans_tmp_on_failure() {
+        let d = scratch_dir("save");
+        let p = d.join("deep").join("nested").join("config.json");
+        let mut cfg = TrayConfig::default();
+        cfg.apps.insert(
+            "\u{0456}d-\u{0457}".into(),
+            AppRecord {
+                title: Some("\u{0422}\u{0435}\u{0441}\u{0442} \"q\"".into()),
+                ..Default::default()
+            },
+        );
+        save_config_to(&p, &cfg).unwrap();
+        let back = load_config_from(&p);
+        assert_eq!(back.apps.len(), 1);
+        // Target path is a directory -> rename fails -> no tmp file may be left behind
+        let blocked = d.join("blocked.json");
+        fs::create_dir_all(&blocked).unwrap();
+        assert!(save_config_to(&blocked, &cfg).is_err());
+        let leftovers: Vec<_> = fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "tmp file left: {leftovers:?}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_chaos_taskbar_status_malformed_json() {
+        assert!(parse_taskbar_status_json(&json!(null)).is_err());
+        assert!(parse_taskbar_status_json(&json!({"tray": 3})).is_err());
+        assert!(parse_taskbar_status_json(&json!({"tray": {}})).is_err());
+        // Wrong element types are skipped, never panic
+        let st = parse_taskbar_status_json(&json!({
+            "items": [1, null, "clock", {"x": 1}],
+            "available": "nope",
+            "tray": {
+                "cfg_order": [1, "a", null],
+                "cfg_shown": "a",
+                "shown": {"a": 1},
+                "hidden": [true],
+                "new_icons": 5,
+                "xembed": {"icons": [{"title": "no id"}, {"id": 3}, {"id": "ok"}]}
+            }
+        }))
+        .unwrap();
+        assert_eq!(st.known, vec!["a"]);
+        assert!(st.shown.is_empty());
+        assert_eq!(st.hidden, vec!["a"]);
+        assert!(!st.hide_new);
+        assert_eq!(st.extra, vec!["bar:clock"]);
+        assert_eq!(st.xembed.get("ok").map(String::as_str), Some("ok"));
+        assert_eq!(st.available.len(), TASKBAR_ORDER.len());
+        // collect() on this half-broken state with an empty config stays well-formed
+        let (apps, sysi) = collect(Some(&st), &HashMap::new(), &TrayConfig::default());
+        assert!(apps.iter().any(|a| a.id == "a"));
+        assert_eq!(sysi.len(), TASKBAR_SYSTEM_ICONS.len());
+        let (apps0, sysi0) = collect(None, &HashMap::new(), &TrayConfig::default());
+        assert!(apps0.is_empty());
+        assert!(sysi0.iter().all(|s| s.choice == Choice::Auto));
+    }
+
+    #[test]
+    fn test_hostile_sni_pixmaps_rejected() {
+        // Negative / zero / oversized / truncated buffers -> None, never panic or huge allocs
+        assert!(best_sni_pixmap(&[], 64).is_none());
+        assert!(best_sni_pixmap(&[(-1, 4, vec![0; 64])], 64).is_none());
+        assert!(best_sni_pixmap(&[(0, 0, vec![])], 64).is_none());
+        assert!(best_sni_pixmap(&[(4, 4, vec![0; 10])], 64).is_none());
+        assert!(best_sni_pixmap(&[(i32::MAX, i32::MAX, vec![0; 16])], 64).is_none());
+        assert!(best_sni_pixmap(&[(MAX_SNI_PIXMAP_SIDE + 1, 1, vec![0; 8 * 1024])], 64).is_none());
+        // Extreme `want` must not overflow the score
+        let ok = best_sni_pixmap(&[(2, 2, vec![255; 16])], i32::MIN).unwrap();
+        assert_eq!((ok.w, ok.h), (2, 2));
+        // Longer-than-needed buffer is trimmed to w*h*4
+        let ok2 = best_sni_pixmap(&[(1, 1, vec![9; 40])], 1).unwrap();
+        assert_eq!(ok2.rgba.len(), 4);
+    }
+
+    #[test]
+    fn test_thread_name_never_panics_on_hostile_keys() {
+        assert_eq!(thread_name_for("state"), "tray-state");
+        assert_eq!(thread_name_for(":1.42/StatusNotifierItem"), "tray-:1.42/Stat");
+        // Multi-byte char straddling the old 10-byte cut + interior NUL
+        let hostile = "\u{0491}\u{0491}\u{0491}\u{0491}\u{0491}x\0y\u{1F600}";
+        let n = thread_name_for(hostile);
+        assert!(n.is_ascii() && !n.contains('\0'));
+        assert!(thread::Builder::new().name(n).spawn(|| ()).unwrap().join().is_ok());
+        assert_eq!(thread_name_for(""), "tray-");
+    }
+
+    #[test]
+    fn test_next_plugin_id_overflow_safe() {
+        let mut m = HashMap::new();
+        assert_eq!(next_plugin_id(&m), Some(1));
+        m.insert(-5, "x".into());
+        assert_eq!(next_plugin_id(&m), Some(1));
+        m.insert(41, "systray".into());
+        assert_eq!(next_plugin_id(&m), Some(42));
+        m.insert(i32::MAX, "corrupt".into());
+        assert_eq!(next_plugin_id(&m), None);
+    }
+
+    #[test]
+    fn test_chaos_systemd_unescape_cgroup_and_desktop_parsing() {
+        // Truncated / invalid escapes are kept literally
+        assert_eq!(unescape_systemd("a\\x"), "a\\x");
+        assert_eq!(unescape_systemd("a\\x2"), "a\\x2");
+        assert_eq!(unescape_systemd("a\\xzz"), "a\\xzz");
+        assert_eq!(unescape_systemd("\\xff"), "\u{FFFD}");
+        assert_eq!(parse_cgroup_app_id(""), None);
+        assert_eq!(parse_cgroup_app_id("garbage\n0::/\n0::/app-.service"), None);
+        assert_eq!(parse_cgroup_app_id("0::/app-x-.scope"), None);
+        assert!(!safe_id(""));
+        assert!(!safe_id(".hidden"));
+        assert!(!safe_id("\u{0491}"));
+        assert!(!safe_id(&"a".repeat(201)));
+        assert!(find_desktop("../../etc/passwd").is_none());
+        assert!(desktop_icon_for("a/b").is_none());
+
+        let d = scratch_dir("desk");
+        let p = d.join("x.desktop");
+        fs::write(&p, b"[Desktop Entry]\nName=Ok\nExec=\xff\xfe\n").unwrap();
+        assert!(read_desktop(&p).is_empty(), "invalid UTF-8 file reads as empty");
+        fs::write(
+            &p,
+            "junk=1\n[Desktop Entry]\nName = A\nName=B\nIcon=\nnoequals\n[Desktop Action x]\nName=C\n",
+        )
+        .unwrap();
+        let de = read_desktop(&p);
+        assert_eq!(de.get("Name").map(String::as_str), Some("A"));
+        assert_eq!(de.get("Icon").map(String::as_str), Some(""));
+        assert!(!de.contains_key("junk"));
+        assert!(read_desktop(&d.join("missing.desktop")).is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_set_choice_and_optimistic_apply_edge_cases() {
+        let st = parse_taskbar_status_json(&json!({
+            "items": [], "tray": {"cfg_order": [], "cfg_shown": []}
+        }))
+        .unwrap();
+        // Unknown id -> Auto is a no-op request
+        assert!(set_choice(&st, "nobody", Choice::Auto, false).is_empty());
+        assert!(set_choice(&st, "bar:volume", Choice::Off, true).is_empty());
+        let req = set_choice(&st, "new", Choice::Show, false);
+        let mut st2 = st.clone();
+        apply_optimistic(&mut st2, &req);
+        assert_eq!(st2.shown, vec!["new"]);
+        // Empty items list -> system icon inserted at position 0, no panic
+        let items = build_taskbar_items_set(&st, &["bar:clock".into()]).unwrap();
+        assert_eq!(items, vec!["clock"]);
+        assert!(build_taskbar_tray_set(&st, &TrayWriteReq::default()).is_none());
     }
 
     #[test]

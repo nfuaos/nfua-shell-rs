@@ -17,7 +17,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,9 +56,20 @@ const APP: &str = "nfua-cad";
 const ID: &str = "cad";
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Write end of the event loop's wake pipe (-1 = none). The handler pokes it so a SIGTERM that
+/// lands between the loop's `STOP_REQUESTED` check and `poll(-1)` still ends the wait at once.
+static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+    let fd = SIGNAL_WAKE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let b = [b's'];
+        // SAFETY: write(2) is async-signal-safe; the pipe is non-blocking.
+        unsafe {
+            let _ = libc::write(fd, b.as_ptr().cast(), 1);
+        }
+    }
 }
 
 fn install_signals() {
@@ -319,10 +330,21 @@ impl WakePipe {
 
 impl Drop for WakePipe {
     fn drop(&mut self) {
+        let _ = SIGNAL_WAKE_FD.compare_exchange(self.wfd, -1, Ordering::SeqCst, Ordering::SeqCst);
         unsafe {
             libc::close(self.rfd);
             libc::close(self.wfd);
         }
+    }
+}
+
+/// Status line for an action that did not start. Dry-run gets the same wording as the
+/// row actions' "Dry-run mode: …" text instead of reading like a failure.
+fn not_started_text(prefix: &str, detail: &str) -> String {
+    if detail == "dry-run" {
+        "Dry-run mode: nothing was started.".to_string()
+    } else {
+        format!("{prefix}: {detail}")
     }
 }
 
@@ -907,7 +929,7 @@ impl<'a> DaemonCtx<'a> {
                     }),
                 );
                 if !ok {
-                    self.say(format!("Sign out could not start: {detail}"));
+                    self.say(not_started_text("Sign out could not start", &detail));
                 }
             }
             "troubleshoot" => {
@@ -953,7 +975,7 @@ impl<'a> DaemonCtx<'a> {
                     }),
                 );
                 if !ok {
-                    self.say(format!("Could not start: {detail}"));
+                    self.say(not_started_text("Could not start", &detail));
                 }
             }
             a if a.starts_with("end:") || a.starts_with("force:") || a.starts_with("game:") => {
@@ -1081,15 +1103,16 @@ impl<'a> DaemonCtx<'a> {
             row.app.clone()
         };
         let has_group = !row.group.is_empty();
-        self.model.confirm = Some(ConfirmState {
-            row,
-            title: format!("End {title_name}?"),
-            lines,
-            has_group,
-            no_end: false,
-        });
-        self.model.page = "confirm";
-        self.model.focus_to(primary, true);
+        self.model.open_confirm(
+            ConfirmState {
+                row,
+                title: format!("End {title_name}?"),
+                lines,
+                has_group,
+                no_end: false,
+            },
+            primary,
+        );
     }
 
     fn confirm_action(&mut self, what: &str) {
@@ -1182,7 +1205,7 @@ impl<'a> DaemonCtx<'a> {
                                 x11_cad::close_window(&wconn, &watoms, win)
                             };
                             if sent {
-                                let dl = Instant::now() + Duration::from_secs_f64(wait_s);
+                                let dl = Instant::now() + procs::secs_dur(wait_s);
                                 while Instant::now() < dl {
                                     let alive_w = {
                                         let _g = act_lock.lock();
@@ -1852,7 +1875,7 @@ fn env_f64(name: &str, default: f64) -> f64 {
     env::var(name)
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
-        .filter(|&v| v >= 0.0)
+        .filter(|&v| v.is_finite() && v >= 0.0)
         .unwrap_or(default)
 }
 
@@ -1882,7 +1905,7 @@ fn run_daemon_with_retry(initial_show: bool) -> i32 {
             tries + 1,
             pause
         );
-        thread::sleep(Duration::from_secs_f64(pause));
+        thread::sleep(procs::secs_dur(pause));
     }
 }
 
@@ -2055,6 +2078,7 @@ fn run_interactive(mode: RunMode) -> i32 {
         eprintln!("nfua-cad: pipe2 failed");
         return 1;
     };
+    SIGNAL_WAKE_FD.store(wake_pipe.wfd, Ordering::SeqCst);
     let (tx, rx) = mpsc::channel::<WorkerMsg>();
 
     let mut model = Model::new(scr_w, scr_h, scale, Some(mon));
@@ -2205,7 +2229,9 @@ fn run_interactive(mode: RunMode) -> i32 {
                     Event::ButtonRelease(e) if (ctx.shown || ctx.picking) && !ctx.xi2_ok => {
                         ctx.handle_button(e.detail, e.time, false, e.root_x as i32, e.root_y as i32);
                     }
-                    Event::MotionNotify(e) if (ctx.shown || ctx.picking) && !ctx.xi2_ok => {
+                    // Accepted with XI2 too: a pointer warp makes no raw event, only core motion.
+                    // Still one `handle_motion` per drain (raw motion wins below).
+                    Event::MotionNotify(e) if ctx.shown || ctx.picking => {
                         pending_core_motion = Some((e.root_x as i32, e.root_y as i32));
                     }
                     Event::XinputRawKeyPress(e) if ctx.shown || ctx.picking => {
@@ -3006,6 +3032,24 @@ fn __nfua_orig_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_not_started_text_dry_run_wording() {
+        assert_eq!(not_started_text("Could not start", "dry-run"), "Dry-run mode: nothing was started.");
+        assert_eq!(not_started_text("Sign out could not start", "dry-run"), "Dry-run mode: nothing was started.");
+        assert_eq!(not_started_text("Could not start", "display-fix is not installed"), "Could not start: display-fix is not installed");
+    }
+
+    #[test]
+    fn test_env_f64_rejects_non_finite() {
+        // Unique names so parallel tests never race on the same variable.
+        let k = "NFUA_CAD_TEST_ENV_F64_W2";
+        for (v, want) in [("inf", 2.0), ("NaN", 2.0), ("-1", 2.0), ("1e400", 2.0), ("0.5", 0.5), ("", 2.0)] {
+            env::set_var(k, v);
+            assert_eq!(env_f64(k, 2.0), want, "value {v:?}");
+        }
+        env::remove_var(k);
+    }
 
     #[test]
     fn test_parse_show_and_page_bg() {

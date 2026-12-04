@@ -9,7 +9,8 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -485,14 +486,13 @@ fn load_via_7z(
     stamp: (i64, u64),
     password: Option<&str>,
 ) -> Result<ArchiveIndex, ArchiveError> {
-    let pw_arg = format!("-p{}", password.unwrap_or(""));
-    let out = Command::new("7z")
-        .args(["l", "-slt", "-ba", &pw_arg, "--"])
-        .arg(archive_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let mut cmd = Command::new("7z");
+    cmd.args(["l", "-slt", "-ba"]);
+    if password.is_none() {
+        cmd.arg("-p");
+    }
+    cmd.arg("--").arg(archive_path);
+    let out = run_7z(cmd, password)
         .map_err(|e| ArchiveError::Message(format!("7z not available: {e}")))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -565,14 +565,46 @@ impl ArchiveCache {
     }
 }
 
+/// Run a prepared `7z` command. A password is written to 7z's stdin (it asks for one there)
+/// instead of a `-p<password>` argument, which every local user could read from
+/// `/proc/<pid>/cmdline`. Callers pass an empty `-p` when there is no password, so 7z never
+/// waits for one.
+fn run_7z(mut cmd: Command, password: Option<&str>) -> io::Result<std::process::Output> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let Some(pw) = password else {
+        return cmd.stdin(Stdio::null()).output();
+    };
+    let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut line = Vec::with_capacity(pw.len() + 1);
+        line.extend_from_slice(pw.as_bytes());
+        line.push(b'\n');
+        // A few bytes always fit the pipe buffer; an archive that needs no password lets 7z
+        // exit without reading them (EPIPE is fine). Dropping `stdin` sends EOF.
+        let _ = stdin.write_all(&line);
+    }
+    child.wait_with_output()
+}
+
+/// Fresh private (`0700`) folder in the temp dir for extracted members. It is always newly
+/// created, never an existing (possibly foreign or symlinked) folder, and other users can't
+/// read decrypted archive content from it.
 fn make_temp_extract_dir(tag: &str) -> io::Result<PathBuf> {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("nfua-cmd-arc-{tag}-{}-{ts}", std::process::id()));
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
+    let base = std::env::temp_dir();
+    let mut last_err = None;
+    for attempt in 0..16u32 {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!("nfua-cmd-arc-{tag}-{}-{ts}-{attempt}", std::process::id()));
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("no free temp folder name")))
 }
 
 fn extract_raw_to_dir(
@@ -641,19 +673,18 @@ fn extract_raw_to_dir(
     }
 
     // 7z handles .zip, .7z, .rar, .iso, encrypted zips, etc.
-    let pw_arg = format!("-p{}", password.unwrap_or(""));
-    let out_arg = format!("-o{}", temp_dir.display());
+    let mut out_arg = std::ffi::OsString::from("-o");
+    out_arg.push(temp_dir.as_os_str());
     let mut cmd = Command::new("7z");
-    cmd.args(["x", "-y", "-bb0", &pw_arg, &out_arg, "--"])
-        .arg(archive_path);
+    cmd.args(["x", "-y", "-bb0"]);
+    if password.is_none() {
+        cmd.arg("-p");
+    }
+    cmd.arg(out_arg).arg("--").arg(archive_path);
     for p in inner_paths {
         cmd.arg(p);
     }
-    let out = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let out = run_7z(cmd, password)
         .map_err(|e| {
             // Fallback to unzip for .zip if 7z isn't installed
             if is_zip_archive(archive_path) {
@@ -942,6 +973,56 @@ mod tests {
 
         let (vt, ef) = extract_member_to_temp(&tar_path, "sub/hello.txt", None).unwrap();
         assert_eq!(fs::read_to_string(&ef).unwrap(), "tar-content");
+        let _ = fs::remove_dir_all(&vt);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn w2_temp_extract_dir_is_private_and_fresh() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = make_temp_extract_dir("w2priv").unwrap();
+        let b = make_temp_extract_dir("w2priv").unwrap();
+        assert_ne!(a, b, "every call gets its own new folder");
+        let mode = fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "extracted (maybe decrypted) members stay private");
+        let _ = fs::remove_dir_all(&a);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn w2_archive_password_goes_through_stdin_not_argv() {
+        if Command::new("7z").arg("i").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
+            return; // 7z not installed
+        }
+        let tmp = mk_tmp("w2pw");
+        let src = tmp.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("secret.txt"), "hidden payload").unwrap();
+        let arc = tmp.join("locked.7z");
+        // Header encryption: even the listing needs the password.
+        let st = Command::new("7z")
+            .args(["a", "-pw2-test-pass", "-mhe=on", "-bd", "-y"])
+            .arg(&arc)
+            .arg(src.join("secret.txt"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        assert!(matches!(load_archive_index(&arc, None), Err(ArchiveError::NeedPassword { wrong: false })));
+        assert!(matches!(
+            load_archive_index(&arc, Some("not-it")),
+            Err(ArchiveError::NeedPassword { wrong: true })
+        ));
+        let idx = load_archive_index(&arc, Some("w2-test-pass")).expect("listing with password");
+        assert!(idx.list_entries("", true).iter().any(|e| e.name == "secret.txt"));
+        let (vt, ef) = extract_member_to_temp(&arc, "secret.txt", Some("w2-test-pass")).unwrap();
+        assert_eq!(fs::read_to_string(&ef).unwrap(), "hidden payload");
+        assert!(matches!(
+            extract_member_to_temp(&arc, "secret.txt", Some("nope")),
+            Err(ArchiveError::NeedPassword { wrong: true })
+        ));
         let _ = fs::remove_dir_all(&vt);
         let _ = fs::remove_dir_all(&tmp);
     }

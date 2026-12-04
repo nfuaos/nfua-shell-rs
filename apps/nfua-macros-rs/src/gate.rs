@@ -210,6 +210,36 @@ pub fn writes_allowed(
     (true, String::new())
 }
 
+/// Export destination check: outside an automation session any path is fine; inside one an
+/// export may not land in the real home folder (only in the session's stand-in HOME or
+/// elsewhere, e.g. a private temp folder).
+pub fn export_target_allowed(
+    path: &Path,
+    env_map: Option<&HashMap<String, String>>,
+) -> Result<(), String> {
+    let found = agent_vars(env_map);
+    if found.is_empty() {
+        return Ok(());
+    }
+    let real = real_home();
+    if !is_under(path, &real) {
+        return Ok(());
+    }
+    let home = env_get(env_map, "HOME");
+    let home = home.trim();
+    if !home.is_empty() {
+        // A stand-in HOME (even one nested inside the real home) may receive exports.
+        let stand_in = PathBuf::from(home);
+        if resolve_best(&stand_in) != resolve_best(&real) && is_under(path, &stand_in) {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "started from an automation session ({}): exports into the real home folder are refused",
+        found.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+    ))
+}
+
 /// Return `Err(reason)` when writes are refused in the current session.
 pub fn require_write(
     env_map: Option<&HashMap<String, String>>,
@@ -220,5 +250,31 @@ pub fn require_write(
         Ok(())
     } else {
         Err(why)
+    }
+}
+
+#[cfg(test)]
+mod export_gate_tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn automation_sessions_cannot_export_into_the_real_home() {
+        let real = real_home();
+        let in_real = real.join("nfua-macros-export.json");
+        // Normal user session: anything goes.
+        assert!(export_target_allowed(&in_real, Some(&env(&[]))).is_ok());
+        // Automation session with the real HOME: refused inside it, fine in /tmp.
+        let e = env(&[("NFUA_AUTOMATION", "1"), ("HOME", real.to_str().unwrap_or("/"))]);
+        assert!(export_target_allowed(&in_real, Some(&e)).is_err());
+        assert!(export_target_allowed(Path::new("/tmp/x/export.json"), Some(&e)).is_ok());
+        // Automation session with a stand-in HOME nested in the real home: only that folder.
+        let stand_in = real.join(".cache/nfua-macros-stand-in-home");
+        let e2 = env(&[("NFUA_AUTOMATION", "1"), ("HOME", stand_in.to_str().unwrap_or("/"))]);
+        assert!(export_target_allowed(&stand_in.join("e.json"), Some(&e2)).is_ok());
+        assert!(export_target_allowed(&in_real, Some(&e2)).is_err());
     }
 }

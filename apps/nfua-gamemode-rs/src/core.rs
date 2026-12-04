@@ -474,6 +474,17 @@ pub fn cpu_choice(settings: Option<&Value>) -> topo::Topology {
     topo::choose(s, Some(sys::num_cpus()), None)
 }
 
+/// Key under `manual_game` that [`cpu_choice`] reads for this machine (`"<model>|<cpus>"`).
+/// Writers of the manual CPU map must use it, or the map is silently ignored.
+pub fn manual_key() -> String {
+    cpu_layout().machine_key()
+}
+
+/// The CPU layout [`cpu_choice`] works on (cores = sibling-thread groups).
+pub fn cpu_layout() -> topo::Layout {
+    topo::Layout::read(Some(sys::num_cpus()))
+}
+
 // ------------------------------------------------------------------ preflight hook
 
 fn syscheck_cmd() -> Option<PathBuf> {

@@ -11,6 +11,7 @@ mod journal;
 mod menu;
 mod modal;
 mod palette;
+mod typing;
 mod ui;
 
 use std::env;
@@ -65,6 +66,30 @@ static SIG_QUIT: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_sig(_sig: libc::c_int) {
     SIG_QUIT.store(true, Ordering::Relaxed);
+}
+
+/// Theme / fonts file signature poll interval.
+const CFG_POLL_EVERY: Duration = Duration::from_millis(350);
+/// Embedded mode: host window geometry / liveness check interval.
+const HOST_CHECK_EVERY: Duration = Duration::from_millis(400);
+/// Longest single idle `poll(2)` wait.
+const IDLE_WAIT_CAP_MS: u64 = 1000;
+
+/// Milliseconds until the earliest pending deadline (0 if one already passed), capped at
+/// `cap_ms`. X11 / IPC input still wakes `poll(2)` at once.
+fn idle_wait_ms(now: Instant, deadlines: &[Option<Instant>], cap_ms: u64) -> libc::c_int {
+    let ms = deadlines
+        .iter()
+        .flatten()
+        .map(|d| {
+            let left = d.saturating_duration_since(now);
+            // Round up so the wake lands at or after the deadline (no 0 ms spin before it).
+            (left.as_micros() as u64).div_ceil(1000)
+        })
+        .min()
+        .unwrap_or(cap_ms)
+        .min(cap_ms);
+    ms.min(libc::c_int::MAX as u64) as libc::c_int
 }
 
 fn install_signal_handlers() {
@@ -1355,6 +1380,7 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut clip = ClipboardManager::new(&conn)?;
     let pkeys = PhysicalKeys::from_connection(&conn);
+    typing::enable_group_reporting(&conn);
 
     let embedded = opts.embed_into.is_some();
     let geom_store = WindowGeomStore::for_app(APP_NAME).ok();
@@ -1405,6 +1431,9 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
     if let Some(host_xid) = opts.embed_into {
         conn.reparent_window(win.window, host_xid, 0, 0)
             .map_err(|e| format!("reparent_window: {e}"))?;
+        let _ = conn.flush();
+        // Computer Management handshake: upgrade from plain XEmbed to the embed protocol.
+        nfua_common_rs::cli::announce_embed(win.window, "nfua-eventviewer", Default::default());
     }
 
     let mut state = AppState::new(embedded, init_w, init_h, scale, light, th.accent.clone());
@@ -1562,7 +1591,7 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
         }
 
         // 4. Poll live theme.json / fonts.json changes
-        if last_cfg_poll.elapsed() >= Duration::from_millis(350) {
+        if last_cfg_poll.elapsed() >= CFG_POLL_EVERY {
             last_cfg_poll = Instant::now();
             let ns = config::signature(&theme::theme_file());
             let fs = config::signature(&theme::fonts_file());
@@ -1580,7 +1609,7 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
 
         // 5. Embedded host health check (quit cleanly if host window disappears)
         if let Some(host_xid) = opts.embed_into {
-            if last_host_check.elapsed() >= Duration::from_millis(400) {
+            if last_host_check.elapsed() >= HOST_CHECK_EVERY {
                 last_host_check = Instant::now();
                 if let Ok(cookie) = conn.get_geometry(host_xid) {
                     match cookie.reply() {
@@ -1604,6 +1633,11 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                     }
                 }
             }
+        }
+
+        // 5b. Clear an expired status bar message once (no per-tick repaint)
+        if state.expire_status_msg() {
+            need_paint = true;
         }
 
         // 6. Poll Unix domain IPC commands
@@ -2037,14 +2071,7 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                             });
                         }
                         Some(HitTarget::ColHeader(col)) => {
-                            let target = SortCol::from_index(col);
-                            if state.sort_col == target {
-                                state.sort_desc = !state.sort_desc;
-                            } else {
-                                state.sort_col = target;
-                                state.sort_desc = target == SortCol::DateTime;
-                            }
-                            state.recompute_view();
+                            state.click_sort_column(SortCol::from_index(col));
                             need_paint = true;
                         }
                         Some(HitTarget::TableRow(vr)) => {
@@ -2301,11 +2328,9 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                 }
                 Event::KeyPress(k) if k.event == win.window => {
                     let mods = u16::from(k.state);
-                    let shift = (mods & u16::from(KeyButMask::SHIFT)) != 0;
                     let ctrl = (mods & u16::from(KeyButMask::CONTROL)) != 0;
                     let alt = (mods & u16::from(KeyButMask::MOD1)) != 0;
                     let g0 = pkeys.group0_keysym(k.detail);
-                    let ks = pkeys.shifted_keysym(k.detail, shift);
 
                     if g0 == XK_F1 {
                         execute_command(
@@ -2464,13 +2489,10 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                             let max_c = state.filter.search.chars().count();
                             state.search_cursor = (state.search_cursor + 1).min(max_c);
                             need_paint = true;
-                        } else if (0x20..=0x7e).contains(&ks) {
-                            if let Some(ch) = char::from_u32(ks) {
-                                let mut chars: Vec<char> = state.filter.search.chars().collect();
-                                let idx = state.search_cursor.min(chars.len());
-                                chars.insert(idx, ch);
-                                state.search_cursor = idx + 1;
-                                state.filter.search = chars.into_iter().collect();
+                        } else if !ctrl {
+                            if let Some(ch) = typing::typed_char(&conn, k.detail, k.state) {
+                                state.search_cursor =
+                                    typing::insert_at(&mut state.filter.search, state.search_cursor, ch);
                                 state.recompute_view();
                                 need_paint = true;
                             }
@@ -2627,10 +2649,26 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                 });
             }
         }
-        let timeout_ms: libc::c_int = if !state.store.history_done || stream_dirty {
+        // Idle: sleep until the next real deadline (theme poll, embed host check, status
+        // message expiry, autoclose / shot fallback) instead of a fixed 80 ms tick. After a
+        // frame, `present()` has synced and may have queued events: don't block then.
+        let timeout_ms: libc::c_int = if need_paint {
+            0
+        } else if !state.store.history_done || stream_dirty {
             10
         } else {
-            80
+            let now = Instant::now();
+            idle_wait_ms(
+                now,
+                &[
+                    Some(last_cfg_poll + CFG_POLL_EVERY),
+                    opts.embed_into.map(|_| last_host_check + HOST_CHECK_EVERY),
+                    state.status_msg_deadline(),
+                    autoclose_ms.map(|ms| started_at + Duration::from_millis(ms)),
+                    shot_pending.as_ref().map(|_| started_at + Duration::from_secs(2)),
+                ],
+                IDLE_WAIT_CAP_MS,
+            )
         };
         unsafe {
             libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
@@ -2863,5 +2901,267 @@ mod tests {
             let el = text.elide_right(&lbl, avail, ui::UI_LPX * 0.92, sc, FontRole::UiRegular);
             assert_eq!(el, lbl, "TimeRange '{}' truncated to '{}'", lbl, el);
         }
+    }
+
+    // ---- Manual-QA regressions (2026-12-03) ----
+
+    fn qa_event(i: usize, host: &str, msg: &str) -> journal::RawEvent {
+        journal::RawEvent {
+            rt_usec: 1_764_669_627_000_000 - (i as i64) * 61_000_000,
+            prio: 3,
+            level: journal::ERROR,
+            cat: 3,
+            eid: (1000 + i) as u16,
+            uid: journal::NO_UID,
+            pid: 100 + i as u32,
+            source: format!("qa-source-{}", i % 7),
+            unit: "qa.service".into(),
+            comm: "qa".into(),
+            hostname: host.into(),
+            boot_id: "b1".into(),
+            transport: "journal".into(),
+            message_id: String::new(),
+            message: msg.into(),
+            fields: vec![],
+        }
+    }
+
+    fn qa_state(n: usize) -> AppState {
+        let mut st = AppState::new(false, 2800, 1720, 2.0, false, "#0078d7".into());
+        for i in 0..n {
+            st.store.push_raw(qa_event(i, "qa-host", &format!("Message number {i} WWWW")));
+        }
+        st.recompute_view();
+        st
+    }
+
+    fn band_pixels(surf: &ShmSurface, r: ui::Rect) -> Vec<u8> {
+        let stride = surf.width() as usize * 4;
+        let px = surf.pixels();
+        let mut out = Vec::new();
+        for y in r.y..r.y + r.h {
+            let off = y as usize * stride + r.x as usize * 4;
+            out.extend_from_slice(&px[off..off + r.w as usize * 4]);
+        }
+        out
+    }
+
+    fn render_at(st: &mut AppState, text: &mut TextEngine, w: u32, h: u32) {
+        st.width = w;
+        st.height = h;
+        let mut surf = ShmSurface::new_offscreen(w, h);
+        ui::render_app(st, &mut surf, text);
+    }
+
+    #[test]
+    fn test_short_table_body_never_panics_on_scrollbar_thumb() {
+        // The thumb used `clamp(min_thumb, body_h)` gated on `body_h > spx(24)`, with
+        // `min_thumb = spx(26)`: a body 49-51 px tall at 200% (25 px at 100%) panicked
+        // (min > max). With the preview pane hidden the body follows the window height.
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        let mut st = qa_state(400);
+        st.show_preview = false;
+        // Coarse pass: find the window height where the body crosses 50 px.
+        let mut lo = None;
+        for h in (100..1200u32).step_by(10) {
+            render_at(&mut st, &mut text, 2800, h);
+            if st.table_rect.h >= 50 {
+                lo = Some(h.saturating_sub(12));
+                break;
+            }
+        }
+        let lo = lo.expect("table body never reached 50 px");
+        let mut hit_band = false;
+        for h in lo..lo + 24 {
+            render_at(&mut st, &mut text, 2800, h);
+            let bh = st.table_rect.h;
+            if (49..=51).contains(&bh) {
+                hit_band = true;
+                assert!(
+                    st.table_thumb_rect.h <= bh,
+                    "thumb {} taller than body {bh}",
+                    st.table_thumb_rect.h
+                );
+            }
+        }
+        assert!(hit_band, "sweep never produced a 49-51 px body (layout changed?)");
+    }
+
+    #[test]
+    fn test_tiny_and_degenerate_window_sizes_render_without_panic() {
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        let mut st = qa_state(50);
+        for (w, h) in [(1, 1), (2, 3), (40, 30), (200, 160), (320, 240), (1360, 840), (5000, 90)] {
+            render_at(&mut st, &mut text, w, h);
+            st.move_selection(1);
+            st.ensure_selected_visible();
+        }
+        let mut empty = qa_state(0);
+        for (w, h) in [(1, 1), (200, 160), (2800, 1720)] {
+            render_at(&mut empty, &mut text, w, h);
+            empty.move_selection(-1);
+            assert_eq!(empty.selected_view_row, None);
+        }
+    }
+
+    #[test]
+    fn test_idle_wait_sleeps_until_the_next_deadline() {
+        let now = Instant::now();
+        let ms = |d: u64| Some(now + Duration::from_millis(d));
+        // Nothing pending: the cap.
+        assert_eq!(idle_wait_ms(now, &[], 1000), 1000);
+        assert_eq!(idle_wait_ms(now, &[None, None], 1000), 1000);
+        // Earliest deadline wins, rounded up so the wake never lands early.
+        assert_eq!(idle_wait_ms(now, &[ms(350), None, ms(120)], 1000), 120);
+        assert_eq!(
+            idle_wait_ms(now, &[Some(now + Duration::from_micros(1500))], 1000),
+            2
+        );
+        // Far deadline: capped. Passed deadline: no sleep.
+        assert_eq!(idle_wait_ms(now, &[ms(9_000_000)], 1000), 1000);
+        assert_eq!(idle_wait_ms(now + Duration::from_secs(1), &[ms(5)], 1000), 0);
+        // Huge cap never overflows c_int.
+        assert_eq!(idle_wait_ms(now, &[], u64::MAX), libc::c_int::MAX);
+    }
+
+    #[test]
+    fn test_status_message_expires_once_with_a_deadline() {
+        let mut st = qa_state(1);
+        assert_eq!(st.status_msg_deadline(), None);
+        assert!(!st.expire_status_msg());
+        st.set_status("Copied.");
+        let dl = st.status_msg_deadline().expect("deadline");
+        assert!(dl > Instant::now());
+        assert!(!st.expire_status_msg(), "fresh message stays");
+        assert_eq!(st.active_status_msg(), Some("Copied."));
+        // Age it past the TTL.
+        st.status_msg = Some(("Copied.".into(), Instant::now() - ui::STATUS_MSG_TTL - Duration::from_millis(1)));
+        assert!(st.expire_status_msg(), "expired message is dropped once");
+        assert!(!st.expire_status_msg());
+        assert_eq!(st.status_msg_deadline(), None, "no further wakeups for it");
+    }
+
+    #[test]
+    fn test_snapshot_restore_band_round_trip_and_clipping() {
+        let mut surf = ShmSurface::new_offscreen(64, 32);
+        surf.clear((10, 20, 30));
+        surf.fill_rect(4, 4, 20, 10, (200, 100, 50));
+        let before = surf.pixels().to_vec();
+        // Partly off-surface on the top/left: must clip, not panic.
+        let saved = ui::snapshot_band(&surf, ui::Rect::new(-5, -5, 40, 20));
+        surf.fill_rect(0, 0, 64, 32, (255, 255, 255));
+        ui::restore_band(&mut surf, saved);
+        let after = surf.pixels().to_vec();
+        let stride = 64 * 4;
+        for y in 0..15usize {
+            for x in 0..35usize {
+                let o = y * stride + x * 4;
+                assert_eq!(&after[o..o + 4], &before[o..o + 4], "pixel {x},{y} not restored");
+            }
+        }
+        // Outside the saved band the scribble stays.
+        let o = 20 * stride + 50 * 4;
+        assert_eq!(&after[o..o + 3], &[255, 255, 255]);
+        assert!(ui::snapshot_band(&surf, ui::Rect::new(100, 100, 10, 10)).is_none());
+        ui::restore_band(&mut surf, None);
+    }
+
+    #[test]
+    fn test_partially_scrolled_table_rows_show_text_and_header_stays_clean() {
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        let mut st = qa_state(200);
+        let mut surf = ShmSurface::new_offscreen(2800, 1720);
+        ui::render_app(&mut st, &mut surf, &mut text);
+        let body = st.table_rect;
+        let row_h = st.row_h_px();
+        let header = ui::Rect::new(body.x, body.y - row_h, body.w, row_h);
+        let header_aligned = band_pixels(&surf, header);
+
+        // Half a row scrolled: the first visible row is cut in half.
+        st.table_scroll = row_h * 3 + row_h / 2;
+        ui::render_app(&mut st, &mut surf, &mut text);
+        assert_eq!(st.table_rect, body);
+        // Header strip is identical: text of the cut row never bleeds into it.
+        assert_eq!(band_pixels(&surf, header), header_aligned, "header was overdrawn");
+
+        // The visible half of the cut row must carry text (before the fix it was
+        // a blank band of one flat colour plus a separator line).
+        let strip = ui::Rect::new(body.x, body.y, body.w, row_h / 2 - 2);
+        let px = band_pixels(&surf, strip);
+        let mut colours = std::collections::HashSet::new();
+        for c in px.chunks_exact(4) {
+            colours.insert((c[0], c[1], c[2]));
+        }
+        assert!(
+            colours.len() > 4,
+            "partly visible row drew no text ({} colours)",
+            colours.len()
+        );
+    }
+
+    #[test]
+    fn test_header_sort_keeps_selected_event_visible() {
+        let mut st = qa_state(300);
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        let mut surf = ShmSurface::new_offscreen(2800, 1720);
+        ui::render_app(&mut st, &mut surf, &mut text);
+        st.selected_view_row = Some(0);
+        let ev_idx = st.current_event_idx().unwrap();
+        st.click_sort_column(SortCol::from_index(2)); // Source
+        assert_eq!(st.current_event_idx(), Some(ev_idx), "selection must follow the event");
+        let row = st.selected_view_row.unwrap() as i32;
+        let row_h = st.row_h_px();
+        let top = row * row_h - st.table_scroll;
+        assert!(
+            top >= 0 && top + row_h <= st.table_rect.h,
+            "selected row {row} scrolled out of view (top={top}, view_h={})",
+            st.table_rect.h
+        );
+        // Same column again flips the order.
+        let desc = st.sort_desc;
+        st.click_sort_column(SortCol::from_index(2));
+        assert_eq!(st.sort_desc, !desc);
+    }
+
+    #[test]
+    fn test_friendly_details_value_keeps_line_breaks_as_spaces() {
+        assert_eq!(ui::single_line_value("plain"), "plain");
+        assert_eq!(
+            ui::single_line_value("first line\nsecond\r\nthird\rfourth\tfifth"),
+            "first line second third fourth fifth"
+        );
+    }
+
+    #[test]
+    fn test_wrap_breaks_words_longer_than_the_box() {
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        let sc = 2.0;
+        let max_w = 300;
+        let long = "x".repeat(400);
+        let msg = format!("third line {long} tail");
+        let lines = ui::wrap_text_lines(&mut text, &msg, max_w, ui::MONO_LPX, sc, FontRole::Mono);
+        assert!(lines.len() > 3, "long word was not broken: {lines:?}");
+        for ln in &lines {
+            let w = text.measure_width(ln, ui::MONO_LPX, sc, FontRole::Mono);
+            assert!(w <= max_w, "line wider than box ({w} > {max_w}): {ln:?}");
+        }
+        // Nothing is lost: all characters survive, in order.
+        let joined: String = lines.concat().chars().filter(|c| !c.is_whitespace()).collect();
+        let expect: String = msg.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(joined, expect);
+        // Short text still wraps on spaces only.
+        let short = ui::wrap_text_lines(&mut text, "a b c", max_w, ui::MONO_LPX, sc, FontRole::Mono);
+        assert_eq!(short, vec!["a b c".to_string()]);
+    }
+
+    #[test]
+    fn test_event_host_is_shown_not_local_hostname() {
+        let mut store = journal::EventStore::new();
+        store.push_raw(qa_event(0, "remote-box", "m"));
+        store.push_raw(qa_event(1, "", "m"));
+        assert_eq!(store.host_display(0), "remote-box");
+        assert_eq!(store.host_display(1), journal::local_hostname());
+        let txt = store.format_details_text(0, "System", LogKind::System);
+        assert!(txt.contains("Computer:      remote-box"), "{txt}");
     }
 }

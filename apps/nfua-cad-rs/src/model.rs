@@ -540,6 +540,11 @@ impl Model {
             return;
         }
         self.auto = false;
+        if self.power_open {
+            // The open power menu shows ONE highlight: the keyboard takes it over from
+            // the mouse, so a stale hover row never stays lit next to the focused row.
+            self.hover = None;
+        }
         let pos = items.iter().position(|it| it.id == self.focus);
         if !self.focus_visible && pos.is_some() {
             self.focus_visible = true;
@@ -604,6 +609,18 @@ impl Model {
 
         self.focus = items[next_idx].id.clone();
         self.focus_visible = true;
+    }
+
+    /// Switch to the confirm page for `cf`, focusing `primary`. Clears any status line
+    /// left by an earlier action: a stale "no process was signalled" / "Could not start"
+    /// under the new question read as if the pending choice had already run.
+    pub fn open_confirm(&mut self, cf: ConfirmState, primary: &str) {
+        self.confirm = Some(cf);
+        self.page = "confirm";
+        self.power_open = false;
+        self.hover = None;
+        self.status.clear();
+        self.focus_to(primary, true);
     }
 
     pub fn focus_to(&mut self, iid: &str, visible: bool) {
@@ -904,7 +921,18 @@ impl Model {
             .item_at(x, y)
             .filter(|it| it.enabled)
             .map(|it| it.id);
-        let changed = new != self.hover;
+        let mut changed = new != self.hover;
+        if self.power_open {
+            if let Some(id) = new.as_deref() {
+                // Hovering a power-menu row moves the menu focus there (single highlight,
+                // Enter activates what the user sees lit).
+                if self.focus != id {
+                    let vis = self.focus_visible;
+                    self.focus_to(id, vis);
+                    changed = true;
+                }
+            }
+        }
         self.hover = new;
         changed
     }
@@ -1004,6 +1032,59 @@ mod tests {
 
         // Escape on main -> cancel
         assert_eq!(m.escape(), Some("cancel".to_string()));
+    }
+
+    #[test]
+    fn test_power_menu_single_highlight_hover_and_keys() {
+        // QA 2026-12-04: hover and keyboard focus lit two different power-menu rows at once.
+        let mut m = Model::new(3840, 2160, 2.0, None);
+        m.power_open = true;
+        m.focus_to(POWER_ROWS[0].0, true);
+        let menu: Vec<Item> = m.layout().into_iter().filter(|it| it.kind == "menu").collect();
+        assert!(menu.len() >= 3);
+        let center = |it: &Item| (it.rect.0 + it.rect.2 / 2, it.rect.1 + it.rect.3 / 2);
+
+        // Hovering the 2nd row moves focus there: one lit row, Enter acts on it.
+        let (x, y) = center(&menu[1]);
+        assert!(m.motion(x, y));
+        assert_eq!(m.hover.as_deref(), Some(menu[1].id.as_str()));
+        assert_eq!(m.focus, menu[1].id);
+        assert_eq!(m.key(XK_RETURN, true), Some(menu[1].id.clone()));
+
+        // Keyboard takes the highlight back from the mouse.
+        m.power_open = true;
+        m.focus_to(&menu[1].id, true);
+        assert!(m.motion(x, y) || m.hover.is_some());
+        m.key(XK_DOWN, true);
+        assert_eq!(m.focus, menu[2].id);
+        assert_eq!(m.hover, None, "stale hover must not stay lit next to focus");
+    }
+
+    #[test]
+    fn test_open_confirm_clears_stale_status() {
+        // QA 2026-12-04: "Dry-run mode: no process was signalled." from an earlier Force kill
+        // stayed under the new "End …?" question (and after Esc on it).
+        let mut m = Model::new(3840, 2160, 2.0, None);
+        let row = mk_row(7, "Hung App", 4242, true, Protection::None);
+        m.set_rows(vec![row.clone()]);
+        m.status = "Dry-run mode: no process was signalled.".into();
+        m.hover = Some("lock".into());
+        m.open_confirm(
+            ConfirmState {
+                row,
+                title: "End Hung App?".into(),
+                lines: vec![],
+                has_group: false,
+                no_end: false,
+            },
+            "confirm:force",
+        );
+        assert_eq!(m.page, "confirm");
+        assert!(m.status.is_empty());
+        assert_eq!(m.hover, None);
+        assert_eq!(m.focus, "confirm:force");
+        assert!(m.focus_visible);
+        assert!(m.find("confirm:force").is_some());
     }
 
     #[test]

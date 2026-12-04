@@ -401,14 +401,16 @@ pub fn keysym_ascii_lower(sym: u32) -> Option<char> {
     }
 }
 
+/// `EuroSign` keysym (`keysymdef.h`), sent by layouts with a euro key.
+const XK_EURO_SIGN: u32 = 0x20ac;
+
+/// Keysym -> printable `char`: the shared NFUA decoder (Latin-1, Unicode keysyms and the legacy
+/// X11 Cyrillic keysyms of the Ukrainian alphabet only) plus the legacy `EuroSign` keysym.
 pub fn keysym_to_char(sym: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&sym) || (0x00a0..=0x00ff).contains(&sym) {
-        return char::from_u32(sym);
+    if sym == XK_EURO_SIGN {
+        return Some('\u{20ac}');
     }
-    if (0x0100_0000..=0x0110_ffff).contains(&sym) {
-        return char::from_u32(sym - 0x0100_0000);
-    }
-    None
+    nfua_common_rs::xkb::keysym_to_char(sym)
 }
 
 #[cfg(test)]
@@ -428,5 +430,74 @@ mod tests {
         tf.clear();
         assert!(tf.text.is_empty());
         assert_eq!(tf.cursor, 0);
+    }
+
+    #[test]
+    fn test_legacy_cyrillic_keysyms_map_to_ukrainian_letters() {
+        // Keysyms the XKB "ua" layout actually sends.
+        let cases = [
+            (0x06c1, 'а'),
+            (0x06e1, 'А'),
+            (0x06c0, 'ю'),
+            (0x06a4, 'є'),
+            (0x06b4, 'Є'),
+            (0x06a6, 'і'),
+            (0x06b6, 'І'),
+            (0x06a7, 'ї'),
+            (0x06b7, 'Ї'),
+            (0x06ad, 'ґ'),
+            (0x06bd, 'Ґ'),
+            (0x06b0, '№'),
+            (0x06de, 'ч'),
+            (0x06db, 'ш'),
+            (0x20ac, '€'),
+            (0x0100_20ac, '€'),
+        ];
+        for (sym, want) in cases {
+            assert_eq!(keysym_to_char(sym), Some(want), "keysym {sym:#06x}");
+        }
+        assert_eq!(keysym_to_char(0x06a0), None);
+        let mut tf = TextField::new("Preview text...", true);
+        for sym in [0x06bd_u32, 0x06c5, 0x06c4, 0x06da, 0x06d8] {
+            tf.insert_str(&keysym_to_char(sym).unwrap().to_string());
+        }
+        assert_eq!(tf.text, "Ґедзь");
+    }
+
+    #[test]
+    fn test_no_russian_only_letters_are_typed() {
+        // Zero-Russian rule: the legacy keysyms of letters outside the Ukrainian alphabet
+        // (ё ы э ъ and their capitals) never produce text.
+        for sym in [0x06a3_u32, 0x06b3, 0x06d9, 0x06f9, 0x06dc, 0x06fc, 0x06df, 0x06ff] {
+            assert_eq!(keysym_to_char(sym), None, "keysym {sym:#06x}");
+        }
+    }
+
+    #[test]
+    fn test_shared_keymap_follows_group_shift_caps_and_altgr() {
+        use nfua_common_rs::xkb::CoreKeymap;
+        // Keycode 10 = "g" key on a US + Ukrainian keymap (g G | п П); keycode 11 = "u" key with
+        // AltGr+г = ґ in group 2 levels 3/4 (packed into columns 4/5 as the server does).
+        let km = CoreKeymap::from_parts(
+            10,
+            6,
+            vec![
+                0x67, 0x47, 0x06d0, 0x06f0, 0, 0, //
+                0x75, 0x55, 0x06c7, 0x06e7, 0x06ad, 0x06bd,
+            ],
+        );
+        let g1: u16 = 1 << 13;
+        assert_eq!(km.text_char(10, 0), Some('g'));
+        assert_eq!(km.text_char(10, 0x1), Some('G'));
+        assert_eq!(km.text_char(10, g1), Some('п'));
+        assert_eq!(km.text_char(10, g1 | 0x1), Some('П'));
+        assert_eq!(km.text_char(10, g1 | 0x2), Some('П'), "Caps Lock uppercases");
+        assert_eq!(km.text_char(10, g1 | 0x3), Some('п'), "Caps + Shift = lower");
+        assert_eq!(km.text_char(11, g1 | 0x80), Some('ґ'), "AltGr level 3");
+        assert_eq!(km.text_char(11, g1 | 0x81), Some('Ґ'), "Shift+AltGr level 4");
+        // Unknown keycodes and an empty keymap never panic.
+        assert_eq!(km.lookup(9, 0), 0);
+        assert_eq!(km.lookup(255, g1), 0);
+        assert_eq!(CoreKeymap::default().lookup(10, 0), 0);
     }
 }

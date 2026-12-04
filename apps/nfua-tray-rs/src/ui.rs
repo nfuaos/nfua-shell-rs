@@ -18,6 +18,7 @@ use nfua_common_rs::shm_surface::{
     self, create_popup_window, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END,
     XK_ESCAPE, XK_HOME, XK_RETURN, XK_SPACE, XK_UP,
 };
+use nfua_common_rs::scrollbar;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeCache, ThemeMode};
 use nfua_common_rs::wheel::WheelCoalescer;
@@ -25,8 +26,9 @@ use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::x11::{self, KeyboardGrabGuard, PointerGrabGuard, Rect};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -294,7 +296,9 @@ impl Layout {
         }
         let thumb_h = ((self.viewport_h as f32 / self.content_h as f32) * self.viewport_h as f32)
             .round() as i32;
-        let thumb_h = thumb_h.clamp(24, self.viewport_h);
+        // `clamp(24, vh)` panicked when a WM ignored the min-size hint and shrank the window
+        // below 24 logical px while the content still scrolled.
+        let thumb_h = scrollbar::clamp_len(thumb_h, 24, self.viewport_h);
         let travel = (self.viewport_h - thumb_h).max(1);
         let ty = ((scroll_y as f32 / max_s as f32) * travel as f32).round() as i32;
         LRect::new(track.x + 1, ty.clamp(0, travel), track.w - 2, thumb_h)
@@ -1562,6 +1566,99 @@ impl TrayApp {
 }
 
 // ---------------------------------------------------------------------------
+// Clean SIGTERM / SIGINT: leave the event loop, save geometry, free X11 + SHM
+// ---------------------------------------------------------------------------
+
+static TERM_REQUESTED: AtomicBool = AtomicBool::new(false);
+static TERM_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Async-signal-safe: one atomic swap + one `write(2)` on an eventfd. A second signal while the
+/// first is still being handled ends the process at once (a stuck exit can always be forced).
+extern "C" fn on_term_signal(_sig: libc::c_int) {
+    if TERM_REQUESTED.swap(true, Ordering::SeqCst) {
+        unsafe { libc::_exit(130) };
+    }
+    let fd = TERM_WAKE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let one: u64 = 1;
+        unsafe {
+            let _ = libc::write(fd, (&one as *const u64).cast(), 8);
+        }
+    }
+}
+
+fn term_requested() -> bool {
+    TERM_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// Installs the SIGTERM / SIGINT handler and owns the eventfd the handler pokes so a blocking
+/// `poll(2)` wakes at once. The shared confirm dialog chains in front of this handler
+/// (`dialogs::ensure_term_chain`), so a pending "Forget this icon?" dialog closes too.
+struct TermSignals {
+    fd: Option<OwnedFd>,
+}
+
+impl TermSignals {
+    fn install() -> Self {
+        TERM_REQUESTED.store(false, Ordering::SeqCst);
+        let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        let fd = (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) });
+        TERM_WAKE_FD.store(raw, Ordering::SeqCst);
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_term_signal as *const () as usize;
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        }
+        Self { fd }
+    }
+
+    fn raw_fd(&self) -> Option<RawFd> {
+        self.fd.as_ref().map(AsRawFd::as_raw_fd)
+    }
+}
+
+impl Drop for TermSignals {
+    fn drop(&mut self) {
+        // Detach the fd before it closes so a late signal never writes to a recycled fd number.
+        TERM_WAKE_FD.store(-1, Ordering::SeqCst);
+    }
+}
+
+/// Wait in `poll(2)` on the X11 socket plus optional extra fds; `timeout_ms < 0` blocks until
+/// one of them is readable (no idle wakeups at all).
+fn wait_readable(x_fd: RawFd, extra: &[Option<RawFd>], timeout_ms: i32) {
+    let mut fds: Vec<libc::pollfd> = std::iter::once(x_fd)
+        .chain(extra.iter().flatten().copied())
+        .map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    unsafe {
+        libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
+    }
+}
+
+/// Poll timeout for the main loop: sleep exactly until the next 2.5 s D-Bus refresh is due
+/// (instead of waking every 500 ms for nothing); demo / screenshot data never changes, so
+/// demo mode blocks until an X11 event or a signal arrives.
+pub fn main_loop_timeout_ms(demo: bool, since_refresh: Duration) -> i32 {
+    if demo {
+        return -1;
+    }
+    let rem = REFRESH_EVERY.saturating_sub(since_refresh);
+    // Round up so we never wake a hair early and spin once more with a 0 ms timeout.
+    let ms = rem.as_micros().div_ceil(1000);
+    (ms as i32).clamp(1, REFRESH_EVERY.as_millis() as i32)
+}
+
+const REFRESH_EVERY: Duration = Duration::from_millis(2500);
+
+// ---------------------------------------------------------------------------
 // Override-redirect ChoicePopup with RAII keyboard + pointer grab guards
 // ---------------------------------------------------------------------------
 
@@ -1576,6 +1673,7 @@ fn show_choice_popup(
     choices: &[(Choice, &str)],
     current: Choice,
     field_screen: LRect,
+    term_fd: Option<RawFd>,
     on_parent_expose: &mut dyn FnMut(),
 ) -> Option<Choice> {
     if choices.is_empty() {
@@ -1694,7 +1792,19 @@ fn show_choice_popup(
     let mut open = true;
     while open {
         let mut dirty = false;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        if term_requested() {
+            break;
+        }
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(_) => {
+                    // X server gone: close instead of spinning on a dead socket.
+                    open = false;
+                    break;
+                }
+            };
             match ev {
                 Event::Expose(e) if e.window == pop_win && e.count == 0 => {
                     dirty = true;
@@ -1770,14 +1880,10 @@ fn show_choice_popup(
             paint_popup(&mut surf, text, hover);
             let _ = surf.present(conn, pop_win, pop_gc, depth);
         }
-        let mut pfd = libc::pollfd {
-            fd: conn.stream().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        unsafe {
-            libc::poll(&mut pfd, 1, 50);
-        }
+        // Everything the popup reacts to arrives on the X11 socket (or as a signal): block
+        // instead of the old 50 ms polling tick.
+        let _ = conn.flush();
+        wait_readable(conn.stream().as_raw_fd(), &[term_fd], -1);
     }
 
     drop(_ptr_grab);
@@ -1899,17 +2005,32 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
         return Ok(());
     }
 
+    let term = TermSignals::install();
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let pkeys = PhysicalKeys::from_connection(&conn);
     let mut last_refresh = Instant::now();
     let mut running = true;
+    let mut x_lost: Option<String> = None;
 
     while running {
         let mut dirty = false;
+        if term_requested() {
+            break;
+        }
 
         // 1. Drain X11 events (coalescing motion & expose events for zero-flicker 160 Hz UX)
         let mut last_motion: Option<(i32, i32)> = None;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(e) => {
+                    // A dead X socket polls readable forever: stop instead of busy-looping.
+                    x_lost = Some(format!("X11 connection lost: {e}"));
+                    running = false;
+                    break;
+                }
+            };
             match ev {
                 Event::Expose(e) if e.window == zwin.window && e.count == 0 => {
                     dirty = true;
@@ -2097,6 +2218,7 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
                                 choices,
                                 cur_ch,
                                 field_screen,
+                                term.raw_fd(),
                                 &mut repaint_parent,
                             ) {
                                 app.on_choose(&iid, chosen, is_sys);
@@ -2253,7 +2375,7 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
         }
 
         // 4. Periodic 2.5 s D-Bus refresh (mirrors app.py QTimer 2500 ms)
-        if !opts.demo && last_refresh.elapsed() >= Duration::from_millis(2500) {
+        if !opts.demo && last_refresh.elapsed() >= REFRESH_EVERY {
             last_refresh = Instant::now();
             if let Some(ref loader) = app.loader {
                 loader.refresh();
@@ -2269,38 +2391,23 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
             let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
         }
 
-        // 5. Block cleanly in poll(2) across X11, loader eventfd, and inotify fd
-        let mut fds = Vec::with_capacity(3);
-        fds.push(libc::pollfd {
-            fd: conn.stream().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        if let Some(ref loader) = app.loader {
-            fds.push(libc::pollfd {
-                fd: loader.wake_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
-        }
-        if let Some(ref fw) = watcher {
-            fds.push(libc::pollfd {
-                fd: fw.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
-        }
-        let timeout_ms = if opts.demo {
-            200
-        } else {
-            let rem = Duration::from_millis(2500)
-                .saturating_sub(last_refresh.elapsed())
-                .as_millis() as i32;
-            rem.clamp(20, 500)
-        };
-        unsafe {
-            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
-        }
+        // 5. Block cleanly in poll(2) across X11, loader eventfd, inotify fd and the signal
+        //    eventfd; the only timer is the next 2.5 s refresh.
+        let _ = conn.flush();
+        wait_readable(
+            conn.stream().as_raw_fd(),
+            &[
+                app.loader.as_ref().map(Loader::wake_raw_fd),
+                watcher.as_ref().map(|fw| fw.as_raw_fd()),
+                term.raw_fd(),
+            ],
+            main_loop_timeout_ms(opts.demo, last_refresh.elapsed()),
+        );
+    }
+
+    if let Some(err) = x_lost {
+        // Nothing left to save or free on a dead connection.
+        return Err(err);
     }
 
     // Save exact outer geometry on close
@@ -2366,6 +2473,47 @@ mod tests {
         assert!(rows600 > rows900);
         assert_eq!(24 + l600.tb_box.h + 4, 24 + 12 + rows600 * STRIP_CELL + 4);
         assert!(l600.scrollbar_visible);
+    }
+
+    #[test]
+    fn test_tiny_and_huge_windows_never_panic() {
+        // Window shrunk below the min-size hint by the WM while content still scrolls
+        for vh in [0, 1, 5, 23, 24, 25] {
+            for vw in [0, 1, 50, 119] {
+                let l = Layout::compute(vw, vh, true, 40, 40, 100, 6);
+                assert!(l.scrollbar_visible);
+                for sy in [-10, 0, l.max_scroll(), l.max_scroll() + 999] {
+                    let t = l.scrollbar_thumb(sy);
+                    assert!(t.h >= 0 && t.h <= vh.max(1), "vw {vw} vh {vh} sy {sy}: {t:?}");
+                }
+            }
+        }
+        // Empty everything
+        let l = Layout::compute(720, 860, false, 0, 0, 0, 0);
+        assert_eq!(l.max_scroll(), 0);
+        assert_eq!(l.scrollbar_thumb(0).h, 860);
+        // Huge lists
+        let big = Layout::compute(320, 240, false, 5000, 5000, 5000, 5000);
+        assert!(big.content_h > 0 && big.max_scroll() > 0);
+        assert_eq!(fit_size(720, 860, 0, 0, 0.9), (320, 240));
+        assert_eq!(fit_size(720, 860, -50, -50, 0.9), (320, 240));
+    }
+
+    #[test]
+    fn test_popup_spot_bigger_than_area_stays_on_top_left() {
+        let area = LRect::new(100, 50, 300, 200);
+        let (x, y) = popup_spot(LRect::new(150, 100, 250, 36), 900, 900, area);
+        assert_eq!((x, y), (100, 50));
+    }
+
+    #[test]
+    fn test_main_loop_timeout_sleeps_until_refresh_not_500ms() {
+        assert_eq!(main_loop_timeout_ms(true, Duration::ZERO), -1);
+        assert_eq!(main_loop_timeout_ms(false, Duration::ZERO), 2500);
+        assert_eq!(main_loop_timeout_ms(false, Duration::from_millis(1000)), 1500);
+        // Sub-ms remainder rounds up instead of a 0 ms spin
+        assert_eq!(main_loop_timeout_ms(false, Duration::from_micros(2_499_400)), 1);
+        assert_eq!(main_loop_timeout_ms(false, Duration::from_secs(60)), 1);
     }
 
     #[test]

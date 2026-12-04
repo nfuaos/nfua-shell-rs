@@ -750,6 +750,20 @@ impl Snapshot {
     }
 }
 
+/// The longest prefix of `s` that is at most `max` bytes and ends on a char boundary.
+/// Byte-slicing (`&s[..s.len().min(n)]`) panics when byte `n` falls inside a
+/// multi-byte character, e.g. a non-ASCII unit name or path quoted in an error.
+pub fn clip_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 pub fn active_order<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Vec<&'a Task> {
     let mut v: Vec<&'a Task> = tasks.into_iter().collect();
     v.sort_by(|a, b| {
@@ -946,7 +960,7 @@ pub fn read_timers(
         } else {
             out.trim()
         };
-        errors.push(format!("{scope} timers: {}", &msg[..msg.len().min(200)]));
+        errors.push(format!("{scope} timers: {}", clip_bytes(msg, 200)));
         return Vec::new();
     }
     let files: Vec<Value> = serde_json::from_str(&out).unwrap_or_default();
@@ -1016,7 +1030,7 @@ pub fn read_timers(
         }
     } else {
         let msg = err.trim();
-        errors.push(format!("{scope} timers show: {}", &msg[..msg.len().min(200)]));
+        errors.push(format!("{scope} timers show: {}", clip_bytes(msg, 200)));
     }
 
     let mut services: HashMap<String, String> = HashMap::new();
@@ -1525,7 +1539,7 @@ pub fn read_cron(tools: &Tools, errors: &mut Vec<String>) -> Vec<Task> {
             sources.push((format!("crontab of {me}"), out, false, "crontab -l".to_string()));
         } else if !err.to_ascii_lowercase().contains("no crontab") {
             let m = err.trim();
-            errors.push(format!("crontab: {}", &m[..m.len().min(200)]));
+            errors.push(format!("crontab: {}", clip_bytes(m, 200)));
         }
     }
 
@@ -1950,7 +1964,7 @@ pub fn history(tools: &Tools, task: &Task, limit: usize) -> Option<Vec<HistoryRo
             category: String::new(),
             op: String::new(),
             correlation: String::new(),
-            message: format!("The journal could not be read: {}", &m[..m.len().min(200)]),
+            message: format!("The journal could not be read: {}", clip_bytes(m, 200)),
         }]);
     }
     let mut rows = Vec::new();
@@ -2569,7 +2583,7 @@ impl Changes {
             let detail = if msg.is_empty() {
                 format!("exit {rc}")
             } else {
-                msg[..msg.len().min(300)].to_string()
+                clip_bytes(msg, 300).to_string()
             };
             return Err(format!(
                 "systemctl {}{}: {detail}",
@@ -2639,7 +2653,7 @@ impl Changes {
             let detail = if msg.is_empty() {
                 format!("exit {rc} (password refused?)")
             } else {
-                msg[..msg.len().min(300)].to_string()
+                clip_bytes(msg, 300).to_string()
             };
             return Err(format!("The root helper could not {op} {path}: {detail}"));
         }
@@ -2987,7 +3001,7 @@ impl Changes {
             let (rc, o, err) = self.tools.run(&["crontab", &tmp_s], 15);
             if rc != 0 {
                 let m = if !err.trim().is_empty() { err.trim() } else { o.trim() };
-                return Err(format!("crontab: {}", &m[..m.len().min(300)]));
+                return Err(format!("crontab: {}", clip_bytes(m, 300)));
             }
             undo = format!("crontab {}", bname.display());
         }
@@ -3131,9 +3145,90 @@ pub fn bus_escape(name: &str) -> String {
     out
 }
 
+/// Units the open window shows (timers and the services they start), shared with the
+/// bus listener threads so they can ignore signals about every other unit.
+#[derive(Debug, Default, Clone)]
+pub struct WatchedUnits {
+    names: HashSet<String>,
+    labels: HashSet<String>,
+}
+
+impl WatchedUnits {
+    pub fn from_snapshot(snap: &Snapshot) -> Self {
+        let mut w = Self::default();
+        for t in snap.tasks.iter().filter(|t| t.kind == "timer") {
+            for name in [&t.unit, &t.service] {
+                if !name.is_empty() {
+                    w.labels.insert(bus_escape(name));
+                    w.names.insert(name.clone());
+                }
+            }
+        }
+        w
+    }
+}
+
+pub type SharedWatchedUnits = Arc<std::sync::RwLock<WatchedUnits>>;
+
+const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
+const SYSTEMD_UNIT_PREFIX: &str = "/org/freedesktop/systemd1/unit/";
+
+/// Whether a systemd signal can change what Task Scheduler shows.
+///
+/// systemd sends signals for every unit on the machine (sessions, scopes, mounts, any
+/// service starting or stopping). Treating all of them as "tasks changed" made a busy
+/// machine rescan every few hundred milliseconds; each rescan blocks the window for about
+/// a second, so clicks and keys only showed up after long delays. Worse, a scan itself
+/// makes systemd load the units it asks about and unload them again (hundreds of
+/// `UnitNew` / `UnitRemoved` pairs per scan), so the window kept rescanning itself every
+/// ~2 s. Only timers, the services of shown timers, their jobs and unit-file reloads
+/// matter; a new timer always comes with `Reloading` / `UnitFilesChanged`.
+pub fn bus_signal_relevant(
+    path: &str,
+    member: &str,
+    unit_arg: Option<&str>,
+    watched: &WatchedUnits,
+) -> bool {
+    if path == SYSTEMD_PATH {
+        return match member {
+            "UnitFilesChanged" | "Reloading" => true,
+            "JobNew" | "JobRemoved" => unit_arg
+                .is_some_and(|u| u.ends_with(".timer") || watched.names.contains(u)),
+            // Load / garbage-collect churn, caused among others by our own scans.
+            "UnitNew" | "UnitRemoved" => false,
+            _ => false,
+        };
+    }
+    if let Some(label) = path.strip_prefix(SYSTEMD_UNIT_PREFIX) {
+        return label.ends_with("_2etimer") || watched.labels.contains(label);
+    }
+    false
+}
+
+fn bus_signal_unit_arg(m: &zbus::Message, member: &str) -> Option<String> {
+    use zbus::zvariant::OwnedObjectPath;
+    let body = m.body();
+    match member {
+        "JobNew" => body
+            .deserialize::<(u32, OwnedObjectPath, String)>()
+            .ok()
+            .map(|(_, _, u)| u),
+        "JobRemoved" => body
+            .deserialize::<(u32, OwnedObjectPath, String, String)>()
+            .ok()
+            .map(|(_, _, u, _)| u),
+        _ => None,
+    }
+}
+
 /// Optional background D-Bus systemd signal listener (user + system bus).
 /// Disabled whenever `NFUA_TASKSCHED_BIN` is set or `NFUA_TASKSCHED_BUS=off`.
-pub fn spawn_bus_watcher(dirty: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
+/// Only signals that [`bus_signal_relevant`] accepts mark the list dirty.
+pub fn spawn_bus_watcher(
+    dirty: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    watched: SharedWatchedUnits,
+) {
     if !env::var("NFUA_TASKSCHED_BIN").unwrap_or_default().is_empty()
         || env::var("NFUA_TASKSCHED_BUS").unwrap_or_default() == "off"
     {
@@ -3142,6 +3237,7 @@ pub fn spawn_bus_watcher(dirty: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
     for is_session in [true, false] {
         let dirty = Arc::clone(&dirty);
         let stop = Arc::clone(&stop);
+        let watched = Arc::clone(&watched);
         let _ = std::thread::Builder::new()
             .name(if is_session { "dbus-user" } else { "dbus-sys" }.to_string())
             .spawn(move || {
@@ -3174,15 +3270,24 @@ pub fn spawn_bus_watcher(dirty: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Ok(m) = msg {
-                        let header = m.header();
-                        let path = header.path().map(|p| p.as_str()).unwrap_or("");
-                        if path == "/org/freedesktop/systemd1"
-                            || path.starts_with("/org/freedesktop/systemd1/unit/")
-                            || path.ends_with(&bus_escape(".timer"))
-                        {
-                            dirty.store(true, Ordering::Relaxed);
-                        }
+                    let Ok(m) = msg else {
+                        continue;
+                    };
+                    let header = m.header();
+                    let path = header.path().map(|p| p.as_str()).unwrap_or("");
+                    let member = header.member().map(|n| n.as_str()).unwrap_or("");
+                    let unit_arg = if path == SYSTEMD_PATH {
+                        bus_signal_unit_arg(&m, member)
+                    } else {
+                        None
+                    };
+                    let relevant = watched
+                        .read()
+                        .map(|w| bus_signal_relevant(path, member, unit_arg.as_deref(), &w))
+                        .unwrap_or(true);
+                    if relevant {
+                        dirty.store(true, Ordering::Relaxed);
+                        crate::wake::notify();
                     }
                 }
             });
@@ -3192,6 +3297,89 @@ pub fn spawn_bus_watcher(dirty: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn watched(names: &[&str]) -> WatchedUnits {
+        let mut w = WatchedUnits::default();
+        for n in names {
+            w.names.insert(n.to_string());
+            w.labels.insert(bus_escape(n));
+        }
+        w
+    }
+
+    #[test]
+    fn bus_signals_about_unrelated_units_are_ignored() {
+        let w = watched(&["logrotate.timer", "logrotate.service"]);
+        // Sessions, scopes and unrelated services change all the time on a busy machine.
+        assert!(!bus_signal_relevant(
+            "/org/freedesktop/systemd1/unit/session_2d3_2escope",
+            "PropertiesChanged",
+            None,
+            &w
+        ));
+        assert!(!bus_signal_relevant(
+            "/org/freedesktop/systemd1/unit/xvfb_2dtest_2eservice",
+            "PropertiesChanged",
+            None,
+            &w
+        ));
+        assert!(!bus_signal_relevant(
+            "/org/freedesktop/systemd1",
+            "JobRemoved",
+            Some("run-u42.service"),
+            &w
+        ));
+        assert!(!bus_signal_relevant("/org/freedesktop/systemd1", "JobNew", None, &w));
+        assert!(!bus_signal_relevant(
+            "/org/freedesktop/systemd1",
+            "UnitNew",
+            Some("session-9.scope"),
+            &w
+        ));
+        assert!(!bus_signal_relevant("/org/freedesktop/login1", "PropertiesChanged", None, &w));
+    }
+
+    #[test]
+    fn bus_signals_about_shown_tasks_are_kept() {
+        let w = watched(&["logrotate.timer", "logrotate.service"]);
+        assert!(bus_signal_relevant(
+            "/org/freedesktop/systemd1/unit/logrotate_2eservice",
+            "PropertiesChanged",
+            None,
+            &w
+        ));
+        // Any timer, even one that is not in the list yet.
+        assert!(bus_signal_relevant(
+            "/org/freedesktop/systemd1/unit/brand_2dnew_2etimer",
+            "PropertiesChanged",
+            None,
+            &w
+        ));
+        assert!(bus_signal_relevant(
+            "/org/freedesktop/systemd1",
+            "JobRemoved",
+            Some("logrotate.service"),
+            &w
+        ));
+        // Loading / unloading a shown unit (what every scan's `systemctl show` causes)
+        // is not a change: reacting to it made each scan trigger the next one.
+        for member in ["UnitNew", "UnitRemoved"] {
+            assert!(!bus_signal_relevant(
+                "/org/freedesktop/systemd1",
+                member,
+                Some("logrotate.service"),
+                &w
+            ));
+            assert!(!bus_signal_relevant(
+                "/org/freedesktop/systemd1",
+                member,
+                Some("brand-new.timer"),
+                &w
+            ));
+        }
+        assert!(bus_signal_relevant("/org/freedesktop/systemd1", "UnitFilesChanged", None, &w));
+        assert!(bus_signal_relevant("/org/freedesktop/systemd1", "Reloading", None, &w));
+    }
 
     #[test]
     fn bus_escape_matches_systemd() {
@@ -3270,5 +3458,28 @@ mod tests {
 
         let _ = fs::set_permissions(&sd_env, fs::Permissions::from_mode(0o600));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clip_bytes_never_splits_a_character() {
+        assert_eq!(clip_bytes("abc", 10), "abc");
+        assert_eq!(clip_bytes("abcdef", 3), "abc");
+        assert_eq!(clip_bytes("", 0), "");
+        // 'ї' is 2 bytes: a cut at 1 must back off to 0, not panic.
+        assert_eq!(clip_bytes("їжак", 1), "");
+        assert_eq!(clip_bytes("їжак", 3), "ї");
+        let long = format!("Failed to start {}.timer: unit not found", "завдання".repeat(40));
+        for n in 0..long.len() + 2 {
+            let c = clip_bytes(&long, n);
+            assert!(c.len() <= n && long.starts_with(c));
+        }
+    }
+
+    #[test]
+    fn source_has_no_byte_slice_truncation_of_messages() {
+        let src = include_str!("model.rs");
+        let pat = concat!(".len().min(", "200)]");
+        let pat2 = concat!(".len().min(", "300)]");
+        assert!(!src.contains(pat) && !src.contains(pat2), "use clip_bytes()");
     }
 }

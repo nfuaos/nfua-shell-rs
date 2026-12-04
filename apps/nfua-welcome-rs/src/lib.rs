@@ -455,8 +455,21 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
     std::process::Termination::report(__nfua_orig_main())
 }
 
-fn __nfua_orig_main() -> ExitCode  {
-    let args: Vec<String> = env::args().skip(1).collect();
+/// Command-line arguments as UTF-8; a non-UTF-8 argument is a usage error (exit 2), never
+/// a panic like `env::args()`.
+fn utf8_args(raw: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    raw.map(|a| {
+        a.into_string()
+            .map_err(|bad| format!("argument is not valid UTF-8: {}", bad.to_string_lossy()))
+    })
+    .collect()
+}
+
+fn __nfua_orig_main() -> ExitCode {
+    let args = match utf8_args(env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(bad) => return ExitCode::from(fail(&bad, 2) as u8),
+    };
     let code = run_cli(args);
     ExitCode::from((code & 0xff) as u8)
 }
@@ -573,6 +586,16 @@ mod tests {
         };
         let p = keyboard::plan(&ch, Some(&st)).unwrap();
         assert!(p.steps.iter().any(|s| s.dbus.as_deref() == Some("locale1.SetX11Keyboard")));
+        // No bare "Layout variants" line in "What Finish will do"
+        assert!(p.steps.iter().any(|s| s.what == "Layout variants: the standard ones"));
+        let ch_var = KeyboardChoice {
+            layouts: vec!["us".into(), "ua".into()],
+            variants: vec!["".into(), "phonetic".into()],
+            switch: "keep".into(),
+            system: false,
+        };
+        let pv = keyboard::plan(&ch_var, Some(&st)).unwrap();
+        assert!(pv.steps.iter().any(|s| s.what == "Layout variants: standard, phonetic"));
         assert!(p.red.iter().any(|r| r.contains("caps:swapescape")));
         assert!(p.red.iter().any(|r| r.contains("administrator password")));
 
@@ -881,6 +904,111 @@ mod tests {
         restore("NFUA_WELCOME_READONLY", prev_ro);
         restore("NFUA_SHELL_THEME_FILE", prev_th);
         restore("NFUA_SHELL_UI_STYLE", prev_us);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wifi_password_never_on_the_command_line() {
+        let (argv, input) = network::connect_command("Home Net", Some("s3cr3t pass"));
+        assert!(argv.iter().all(|a| !a.contains("s3cr3t")), "{argv:?}");
+        assert!(!argv.contains(&"password"));
+        assert!(argv.contains(&"--ask"));
+        assert_eq!(argv.last(), Some(&"Home Net"));
+        assert_eq!(input.as_deref(), Some("s3cr3t pass\n"));
+
+        // Open network (or an empty field): plain connect, nothing on stdin, no prompt.
+        for pw in [None, Some("")] {
+            let (argv, input) = network::connect_command("Cafe", pw);
+            assert_eq!(argv, vec!["nmcli", "dev", "wifi", "connect", "Cafe"]);
+            assert!(input.is_none());
+        }
+    }
+
+    #[test]
+    fn test_run_with_input_feeds_stdin_and_never_hangs() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if safety::which("cat").is_none() || safety::which("true").is_none() {
+            return;
+        }
+        let r = safety::run_with_input(&["cat"], Some(b"secret-line\n"), 5, true).unwrap();
+        assert_eq!(r.code, 0);
+        assert_eq!(r.stdout, "secret-line\n");
+
+        // A child that never reads its stdin, fed more than a pipe buffer: no deadlock.
+        let big = vec![b'x'; 1 << 20];
+        let t0 = std::time::Instant::now();
+        let r = safety::run_with_input(&["true"], Some(&big), 5, true).unwrap();
+        assert_eq!(r.code, 0);
+        assert!(t0.elapsed() < Duration::from_secs(4));
+
+        // Plain `run` keeps stdin closed (EOF at once).
+        let r = safety::run(&["cat"], 5, true).unwrap();
+        assert_eq!(r.code, 0);
+        assert!(r.stdout.is_empty());
+    }
+
+    #[test]
+    fn test_non_utf8_arguments_are_a_usage_error_not_a_panic() {
+        use std::os::unix::ffi::OsStringExt;
+        let good = vec![std::ffi::OsString::from("--status")];
+        assert_eq!(utf8_args(good.into_iter()).unwrap(), vec!["--status"]);
+        let bad = vec![
+            std::ffi::OsString::from("--layouts"),
+            std::ffi::OsString::from_vec(vec![b'u', b's', 0xff, 0xfe]),
+        ];
+        let err = utf8_args(bad.into_iter()).unwrap_err();
+        assert!(err.contains("not valid UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn test_catalog_offers_no_russian_language_layouts() {
+        let dir = env::temp_dir().join(format!("nfua-welcome-ru-filter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rules = dir.join("evdev.lst");
+        fs::write(
+            &rules,
+            "! layout\n  us              English (US)\n  ua              Ukrainian\n  ru              Russian\n  by              Belarusian\n\n! variant\n  rus             us: Russian (US, phonetic)\n  phonetic        ua: Ukrainian (phonetic)\n  ru              by: Russian (Belarus)\n  latin           by: Belarusian (Latin)\n  tt              ru: Tatar\n",
+        )
+        .unwrap();
+        let cat = keyboard::catalog(Some(&rules));
+        let ids: Vec<&str> = cat.layouts.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(ids, vec!["us", "ua", "by"]);
+        let all_names = cat
+            .layouts
+            .iter()
+            .map(|(_, n)| n.clone())
+            .chain(cat.variants.values().flatten().map(|(_, n)| n.clone()))
+            .collect::<Vec<_>>();
+        assert!(all_names.iter().all(|n| !n.to_ascii_lowercase().contains("russian")), "{all_names:?}");
+        assert_eq!(cat.variants.get("ua").map(Vec::len), Some(1));
+        assert_eq!(cat.variants.get("by").map(Vec::len), Some(1));
+        assert!(keyboard::is_russian_language("  Russian (legacy)"));
+        assert!(!keyboard::is_russian_language("Belarusian"));
+        assert!(!keyboard::is_russian_language("Rus"));
+        assert!(!keyboard::is_russian_language(""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_marker_survives_corrupt_empty_and_non_object_files() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = env::temp_dir().join(format!("nfua-welcome-marker-chaos-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let prev = env::var_os("XDG_CONFIG_HOME");
+        env::set_var("XDG_CONFIG_HOME", &tmp);
+        fs::create_dir_all(marker::folder()).unwrap();
+        for body in ["", "{", "[1,2]", "null", "\u{0}\u{ff}garbage"] {
+            fs::write(marker::path(), body).unwrap();
+            let v = marker::read().expect("a present marker file always reads as Some");
+            assert!(v.is_object(), "{body:?} -> {v}");
+        }
+        fs::write(marker::path(), [0xffu8, 0xfe, 0x00]).unwrap();
+        assert_eq!(marker::read().unwrap()["how"], "unknown");
+        match prev {
+            Some(v) => env::set_var("XDG_CONFIG_HOME", v),
+            None => env::remove_var("XDG_CONFIG_HOME"),
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

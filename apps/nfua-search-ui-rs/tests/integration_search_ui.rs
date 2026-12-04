@@ -40,7 +40,14 @@ impl Drop for ProcGuard {
     }
 }
 
+/// Serializes display picking inside this test binary: two tests running in parallel used to
+/// both see `:295` free, both spawn Xvfb, and the loser (which exits at once with "server
+/// already active") still found the winner's socket, so both daemons shared one display and
+/// stole each other's keyboard grab.
+static XVFB_PICK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn spawn_xvfb_in_slice() -> (u32, String, ProcGuard) {
+    let _pick = XVFB_PICK.lock().unwrap_or_else(|e| e.into_inner());
     for d in 295..=299 {
         if PathBuf::from(format!("/tmp/.X{d}-lock")).exists()
             || PathBuf::from(format!("/tmp/.X11-unix/X{d}")).exists()
@@ -62,8 +69,14 @@ fn spawn_xvfb_in_slice() -> (u32, String, ProcGuard) {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
+            // Only accept the display if OUR Xvfb is the one serving it (another process may
+            // have won the race for this number and our child already exited).
             if xsock.exists() {
-                return (d, disp, ProcGuard(Some(ch)));
+                std::thread::sleep(Duration::from_millis(60));
+                if ch.try_wait().ok().flatten().is_none() {
+                    return (d, disp, ProcGuard(Some(ch)));
+                }
+                continue;
             }
             let _ = ch.kill();
             let _ = ch.wait();
@@ -569,6 +582,135 @@ fn test_search_ui_xtest_clipboard_roundtrip_and_click_outside_dismiss() {
     let st = ask_stats(&fsock);
     assert_eq!(st["visible"], false);
     assert_eq!(st["shm_bytes"], 0);
+
+    let _ = ipc::ask(&fsock, "QUIT", Duration::from_secs(2));
+    if let Some(mut c) = daemon.0.take() {
+        let _ = c.wait();
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Manual-QA regressions (2026-12-03):
+/// 1. A keyboard remap after the daemon started (layout switch, `setxkbmap`, a tool binding a
+///    spare keycode) must be picked up: the daemon used to keep its startup keymap forever, so
+///    keys on the remapped keycode typed nothing.
+/// 2. Rows activate on the RELEASE over the same row; pressing a row and dragging away cancels
+///    (it used to launch on the press).
+#[test]
+fn test_search_ui_live_keymap_reload_and_click_on_release() {
+    let (_d, disp, _xvfb) = spawn_xvfb_in_slice();
+    let tmp = std::env::temp_dir().join(format!("nfua-rust-lab-sui-e-{}", std::process::id()));
+    let rt = tmp.join("rt");
+    let cfg = tmp.join("cfg");
+    fs::create_dir_all(&rt).unwrap();
+    fs::create_dir_all(cfg.join("nfua/shell")).unwrap();
+    fs::write(
+        cfg.join("nfua/shell/theme.json"),
+        r##"{"shell":"dark","apps":"dark","accent":"#0078d7"}"##,
+    )
+    .unwrap();
+    fs::write(cfg.join("nfua/shell/fonts.json"), r#"{"smoothing":"off"}"#).unwrap();
+
+    let fsock = rt.join("flyout-remap.sock");
+    let bin = env!("CARGO_BIN_EXE_nfua-search-ui-rs");
+    let mut daemon = ProcGuard(Some(
+        Command::new(bin)
+            .arg("--daemon")
+            .env("DISPLAY", &disp)
+            .env("HOME", &tmp)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_RUNTIME_DIR", &rt)
+            .env("XDG_DATA_HOME", tmp.join("data"))
+            .env("XDG_DATA_DIRS", tmp.join("no-system-apps"))
+            .env("QT_SCREEN_SCALE_FACTORS", "2")
+            .env("NFUA_SEARCH_FLYOUT_SOCKET", &fsock)
+            .env("NFUA_SEARCH_SOCKET", rt.join("offline-searchd.sock"))
+            .env("NFUA_SEARCH_UI_TEST", "1")
+            .env("NFUA_SEARCH_DRYRUN", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn search-ui daemon"),
+    ));
+    wait_pong(&fsock);
+
+    assert!(matches!(ipc::ask(&fsock, "QUERY 2+2", Duration::from_secs(2)), AskResult::Reply(ref r) if r == "OK"));
+    std::thread::sleep(Duration::from_millis(80));
+    let st = ask_stats(&fsock);
+    assert_eq!(st["visible"], true);
+    assert_eq!(st["text"], "2+2");
+
+    let (conn, _) = RustConnection::connect(Some(&disp)).unwrap();
+
+    // --- 1. Remap a spare (empty) keycode to Cyrillic ze AFTER the daemon started ---
+    let min_kc = conn.setup().min_keycode;
+    let max_kc = conn.setup().max_keycode;
+    let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+    let rep = conn.get_keyboard_mapping(min_kc, count).unwrap().reply().unwrap();
+    let per = rep.keysyms_per_keycode as usize;
+    let spare = (0..count as usize)
+        .rev()
+        .find(|&i| rep.keysyms[i * per..(i + 1) * per].iter().all(|&k| k == 0))
+        .map(|i| min_kc + i as u8)
+        .expect("a spare keycode");
+    let mut syms = vec![0u32; per];
+    syms[0] = 0x06da; // Cyrillic_ze
+    syms[1] = 0x06fa; // Cyrillic_ZE
+    conn.change_keyboard_mapping(1, spare, per as u8, &syms).unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    // Put the caret at the end (QUERY leaves it there) and type the remapped key
+    conn.xtest_fake_input(x11rb::protocol::xproto::KEY_PRESS_EVENT, spare, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    conn.xtest_fake_input(x11rb::protocol::xproto::KEY_RELEASE_EVENT, spare, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(ask_stats(&fsock)["text"], "2+2з", "remapped key must type through the fresh keymap");
+
+    // Back to a clean calculator query
+    let bs = keycode_for_keysym(&conn, 0xff08);
+    conn.xtest_fake_input(x11rb::protocol::xproto::KEY_PRESS_EVENT, bs, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    conn.xtest_fake_input(x11rb::protocol::xproto::KEY_RELEASE_EVENT, bs, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    let st = ask_stats(&fsock);
+    assert_eq!(st["text"], "2+2");
+    assert_eq!(st["selected_name"], "= 4");
+
+    // --- 2. Click on release: press the best-match row, drag off it, release -> nothing ---
+    let g = st["geometry"].as_array().unwrap();
+    let (wx, wy) = (g[0].as_i64().unwrap() as i16, g[1].as_i64().unwrap() as i16);
+    // Best match row sits at logical y ~84..146 inside the list (x 0..330)
+    let (row_x, row_y) = (wx + 2 * 150, wy + 2 * 115);
+    let mv = |x: i16, y: i16| {
+        conn.xtest_fake_input(x11rb::protocol::xproto::MOTION_NOTIFY_EVENT, 0, 0, x11rb::NONE, x, y, 0)
+            .unwrap();
+        conn.sync().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    let btn = |press: bool| {
+        let t = if press {
+            x11rb::protocol::xproto::BUTTON_PRESS_EVENT
+        } else {
+            x11rb::protocol::xproto::BUTTON_RELEASE_EVENT
+        };
+        conn.xtest_fake_input(t, 1, 0, x11rb::NONE, 0, 0, 0).unwrap();
+        conn.sync().unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+    };
+    mv(row_x, row_y);
+    btn(true);
+    assert_eq!(ask_stats(&fsock)["visible"], true, "a press alone must not activate the row");
+    mv(row_x, wy + 2 * 400); // empty list area below the rows
+    btn(false);
+    let st = ask_stats(&fsock);
+    assert_eq!(st["visible"], true, "dragging off the row before release cancels the click");
+
+    // A real click (press + release on the row) activates: calc result -> Copy -> flyout closes
+    mv(row_x, row_y);
+    btn(true);
+    btn(false);
+    let st = ask_stats(&fsock);
+    assert_eq!(st["visible"], false);
 
     let _ = ipc::ask(&fsock, "QUIT", Duration::from_secs(2));
     if let Some(mut c) = daemon.0.take() {

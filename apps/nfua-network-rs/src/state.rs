@@ -498,14 +498,8 @@ impl UiState {
             ViewMode::Adapters => crate::consts::ADAPTERS_NAME.to_string(),
             ViewMode::StatusDialog { iface } => {
                 let name = model::find_device(&self.snap, iface)
-                    .map(|d| {
-                        if d.connection_id.is_empty() {
-                            d.iface.as_str()
-                        } else {
-                            d.connection_id.as_str()
-                        }
-                    })
-                    .unwrap_or(iface.as_str());
+                    .map(|d| model::tile_name(&self.snap, d))
+                    .unwrap_or_else(|| iface.clone());
                 format!("{name} Status")
             }
             ViewMode::DetailsDialog { .. } => "Network Connection Details".to_string(),

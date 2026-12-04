@@ -16,7 +16,7 @@ use crate::catalog::{
 use crate::gfx::{
     blend_rgb, draw_app_icon, draw_category_icon, draw_folder_preview_2x2, draw_link_icon,
     draw_modern_glyph, draw_rounded_border_only, draw_rounded_rect, draw_search_input_text,
-    draw_text_centered_hv, draw_text_centered_v, draw_triangle, draw_user_avatar, elide_two_lines,
+    draw_text_centered_hv, draw_text_centered_v, draw_triangle, draw_triangle_down, draw_user_avatar, elide_two_lines,
     ModernGlyph, SearchTextMetrics,
 };
 use crate::render_classic::{HitAction, HitBox, HitCursor, PageMode};
@@ -167,6 +167,7 @@ pub fn build_modern_palette(mode: ThemeMode, accent: Rgb) -> ModernPalette {
 }
 
 pub struct ModernDragVisual {
+    pub dragging_tile: Option<usize>,
     pub group_target_tile: Option<usize>,
     pub insert_before_tile: Option<usize>,
 }
@@ -197,6 +198,7 @@ pub fn paint_modern(
     scroll_offset: usize,
     selected_idx: Option<usize>,
     hover_idx: Option<usize>,
+    pressed_idx: Option<usize>,
     power_flyout_open: bool,
     active_tooltip: Option<(usize, &str)>,
     drag_vis: &ModernDragVisual,
@@ -357,7 +359,9 @@ pub fn paint_modern(
             let all_w = all_tw + p(28);
             let all_x = w - pad - all_w;
             let all_idx = hit_boxes.len();
-            let all_bg = if hover_idx == Some(all_idx) {
+            let all_bg = if pressed_idx == Some(all_idx) && hover_idx == Some(all_idx) {
+                pal.tile_sel
+            } else if hover_idx == Some(all_idx) {
                 pal.btn_hover
             } else {
                 pal.btn_bg
@@ -416,7 +420,9 @@ pub fn paint_modern(
             let fg_w = fg_tw + g_ico + p(24);
             let fg_x = all_x - p(8) - fg_w;
             let fg_idx = hit_boxes.len();
-            let fg_bg = if hover_idx == Some(fg_idx) {
+            let fg_bg = if pressed_idx == Some(fg_idx) && hover_idx == Some(fg_idx) {
+                pal.tile_sel
+            } else if hover_idx == Some(fg_idx) {
                 pal.btn_hover
             } else {
                 pal.btn_bg
@@ -505,9 +511,16 @@ pub fn paint_modern(
                 }
 
                 let hb_idx = hit_boxes.len();
+                let is_drag_src = drag_vis.dragging_tile == Some(abs_idx);
                 let is_group_tgt = drag_vis.group_target_tile == Some(abs_idx);
+                let is_pressed = drag_vis.dragging_tile.is_none()
+                    && pressed_idx == Some(hb_idx)
+                    && hover_idx == Some(hb_idx)
+                    && open_folder_id.is_none();
                 let is_sel = selected_idx == Some(hb_idx);
-                let is_hov = hover_idx == Some(hb_idx) && open_folder_id.is_none();
+                let is_hov = drag_vis.dragging_tile.is_none()
+                    && hover_idx == Some(hb_idx)
+                    && open_folder_id.is_none();
 
                 if is_group_tgt {
                     draw_rounded_rect(
@@ -519,6 +532,28 @@ pub fn paint_modern(
                         tile_rad,
                         pal.tile_sel,
                         Some((pal.accent, 2.0 * scale)),
+                    );
+                } else if is_drag_src {
+                    draw_rounded_rect(
+                        surface,
+                        tx + 2,
+                        ty + 2,
+                        tile_w - 4,
+                        tile_h - 4,
+                        tile_rad,
+                        pal.tile_hover,
+                        Some((pal.dragline, bw)),
+                    );
+                } else if is_pressed {
+                    draw_rounded_rect(
+                        surface,
+                        tx + 2,
+                        ty + 2,
+                        tile_w - 4,
+                        tile_h - 4,
+                        tile_rad,
+                        pal.tile_sel,
+                        Some((pal.tile_sel_border, bw)),
                     );
                 } else if is_sel {
                     draw_rounded_rect(
@@ -732,7 +767,21 @@ pub fn paint_modern(
                             break;
                         }
                         let hb_idx = hit_boxes.len();
-                        if hover_idx == Some(hb_idx) && open_folder_id.is_none() {
+                        if pressed_idx == Some(hb_idx)
+                            && hover_idx == Some(hb_idx)
+                            && open_folder_id.is_none()
+                        {
+                            draw_rounded_rect(
+                                surface,
+                                rx + 1,
+                                ry + 1,
+                                r_col_w - 2,
+                                r_row_h - 2,
+                                btn_r_px,
+                                pal.tile_sel,
+                                Some((pal.tile_sel_border, bw)),
+                            );
+                        } else if hover_idx == Some(hb_idx) && open_folder_id.is_none() {
                             draw_rounded_rect(
                                 surface,
                                 rx + 1,
@@ -890,7 +939,8 @@ pub fn paint_modern(
 
             for r in rows.iter().skip(off).take(max_vis) {
                 let hb_idx = hit_boxes.len();
-                let is_sel = selected_idx == Some(hb_idx);
+                let is_sel = selected_idx == Some(hb_idx)
+                    || (pressed_idx == Some(hb_idx) && hover_idx == Some(hb_idx));
                 let is_hov = hover_idx == Some(hb_idx);
                 if is_sel {
                     draw_rounded_rect(
@@ -909,14 +959,7 @@ pub fn paint_modern(
                 match r {
                     Row::Cat(cat) => {
                         let exp = expanded_category == Some(cat.as_str());
-                        draw_triangle(
-                            surface,
-                            (pad + p(8)) as f32,
-                            cy as f32 + row_h as f32 * 0.5,
-                            !exp,
-                            3.5 * scale,
-                            pal.dim,
-                        );
+                        draw_tree_chevron(surface, (pad + p(8)) as f32, cy, row_h, exp, scale, pal.dim);
                         let ix = pad + p(20);
                         draw_category_icon(
                             surface,
@@ -986,14 +1029,7 @@ pub fn paint_modern(
                     }
                     Row::LinksHeader => {
                         let exp = expanded_category == Some("NFUA OS Links");
-                        draw_triangle(
-                            surface,
-                            (pad + p(8)) as f32,
-                            cy as f32 + row_h as f32 * 0.5,
-                            !exp,
-                            3.5 * scale,
-                            pal.dim,
-                        );
+                        draw_tree_chevron(surface, (pad + p(8)) as f32, cy, row_h, exp, scale, pal.dim);
                         let ix = pad + p(20);
                         // Strict 90-degree sharp NFUA 3x3 emblem
                         surface.draw_nfua_logo_3x3(ix, cy + (row_h - ico_px) / 2, ico_px);
@@ -1200,7 +1236,8 @@ pub fn paint_modern(
                                 break;
                             }
                             let hb_idx = hit_boxes.len();
-                            let is_sel = selected_idx == Some(hb_idx);
+                            let is_sel = selected_idx == Some(hb_idx)
+                                || (pressed_idx == Some(hb_idx) && hover_idx == Some(hb_idx));
                             let is_hov = hover_idx == Some(hb_idx);
                             if is_sel {
                                 draw_rounded_rect(
@@ -1366,7 +1403,9 @@ pub fn paint_modern(
     let acc_x = pad;
     let acc_y = body_bottom + 1 + (footer_h - acc_h) / 2;
     let acc_idx = hit_boxes.len();
-    if hover_idx == Some(acc_idx) && open_folder_id.is_none() {
+    if pressed_idx == Some(acc_idx) && hover_idx == Some(acc_idx) && open_folder_id.is_none() {
+        draw_rounded_rect(surface, acc_x, acc_y, acc_w, acc_h, btn_r_px, pal.tile_sel, Some((pal.tile_sel_border, bw)));
+    } else if hover_idx == Some(acc_idx) && open_folder_id.is_none() {
         draw_rounded_rect(surface, acc_x, acc_y, acc_w, acc_h, btn_r_px, pal.tile_hover, None);
     }
     draw_user_avatar(
@@ -1422,7 +1461,9 @@ pub fn paint_modern(
     for (glyph, tip_label, act) in footer_btns {
         let hb_idx = hit_boxes.len();
         let is_power_hot = matches!(act, HitAction::PowerMenu) && power_flyout_open;
-        if (hover_idx == Some(hb_idx) || is_power_hot) && open_folder_id.is_none() {
+        if pressed_idx == Some(hb_idx) && hover_idx == Some(hb_idx) && open_folder_id.is_none() {
+            draw_rounded_rect(surface, bx, btn_y, btn_sz, btn_sz, btn_r_px, pal.tile_sel, Some((pal.tile_sel_border, bw)));
+        } else if (hover_idx == Some(hb_idx) || is_power_hot) && open_folder_id.is_none() {
             draw_rounded_rect(surface, bx, btn_y, btn_sz, btn_sz, btn_r_px, pal.tile_hover, None);
         }
         draw_modern_glyph(
@@ -1537,7 +1578,13 @@ pub fn paint_modern(
             ));
 
             let ung_idx = hit_boxes.len();
-            let ung_bg = if hover_idx == Some(ung_idx) { pal.btn_hover } else { pal.btn_bg };
+            let ung_bg = if pressed_idx == Some(ung_idx) && hover_idx == Some(ung_idx) {
+                pal.tile_sel
+            } else if hover_idx == Some(ung_idx) {
+                pal.btn_hover
+            } else {
+                pal.btn_bg
+            };
             draw_rounded_rect(surface, ung_x, hy, ung_w, hh, pill_r_px, ung_bg, Some((pal.btn_border, bw)));
             draw_text_centered_hv(
                 surface,
@@ -1562,7 +1609,13 @@ pub fn paint_modern(
             ));
 
             let cl_idx = hit_boxes.len();
-            let cl_bg = if hover_idx == Some(cl_idx) { pal.btn_hover } else { pal.btn_bg };
+            let cl_bg = if pressed_idx == Some(cl_idx) && hover_idx == Some(cl_idx) {
+                pal.tile_sel
+            } else if hover_idx == Some(cl_idx) {
+                pal.btn_hover
+            } else {
+                pal.btn_bg
+            };
             draw_rounded_rect(surface, close_x, hy, close_w, hh, pill_r_px, cl_bg, Some((pal.btn_border, bw)));
             draw_text_centered_hv(
                 surface,
@@ -1603,7 +1656,9 @@ pub fn paint_modern(
                     break;
                 }
                 let hb_idx = hit_boxes.len();
-                if selected_idx == Some(hb_idx) {
+                if selected_idx == Some(hb_idx)
+                    || (pressed_idx == Some(hb_idx) && hover_idx == Some(hb_idx))
+                {
                     draw_rounded_rect(
                         surface,
                         tx + 2,
@@ -1842,5 +1897,23 @@ fn draw_two_line_tile_label(
             FontRole::UiRegular,
             color,
         );
+    }
+}
+
+/// All apps tree node marker: right-pointing when collapsed, down-pointing when expanded.
+fn draw_tree_chevron(
+    surface: &mut ShmSurface,
+    x: f32,
+    row_y: i32,
+    row_h: i32,
+    expanded: bool,
+    scale: f32,
+    color: Rgb,
+) {
+    let cy = row_y as f32 + row_h as f32 * 0.5;
+    if expanded {
+        draw_triangle_down(surface, x, cy, 3.5 * scale, color);
+    } else {
+        draw_triangle(surface, x, cy, true, 3.5 * scale, color);
     }
 }

@@ -1865,16 +1865,14 @@ fn decode_hex_addr(hexa: &str) -> String {
             let b = v.to_be_bytes();
             return format!("{}.{}.{}.{}:{port}", b[3], b[2], b[1], b[0]);
         }
-    } else if ip.len() == 32 {
+    } else if ip.len() == 32 && ip.is_ascii() {
         let mut bytes = [0u8; 16];
         let mut ok = true;
         for chunk in 0..4 {
             let slice = &ip[chunk * 8..(chunk + 1) * 8];
             if let Ok(v) = u32::from_str_radix(slice, 16) {
-                let le = v.to_le_bytes();
                 // /proc/net/tcp6 stores four 32-bit host-endian words -> reverse each 4 bytes
                 let be = v.to_be_bytes();
-                let _ = le;
                 bytes[chunk * 4] = be[3];
                 bytes[chunk * 4 + 1] = be[2];
                 bytes[chunk * 4 + 2] = be[1];
@@ -2502,4 +2500,23 @@ pub fn export_json(s: &mut Src, start_path: Option<&[&str]>) -> String {
         categories: cats,
     };
     serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string()) + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_hex_addr_rejects_non_ascii_without_panicking() {
+        assert_eq!(decode_hex_addr("0100007F:0016"), "127.0.0.1:22");
+        // 32 bytes but multibyte: chunk slicing at 8-byte steps used to panic mid-char.
+        let hostile = format!("0{}0:0050", "\u{456}".repeat(15));
+        assert_eq!(hostile.split(':').next().unwrap().len(), 32);
+        let out = decode_hex_addr(&hostile);
+        assert!(out.ends_with(":80"));
+        assert_eq!(decode_hex_addr("nocolon"), "nocolon");
+        assert_eq!(decode_hex_addr(":"), ":0");
+        let v6 = decode_hex_addr("00000000000000000000000001000000:0035");
+        assert!(v6.contains("53"), "{v6}");
+    }
 }

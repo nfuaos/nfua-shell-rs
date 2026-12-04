@@ -16,6 +16,8 @@ mod drag_ghost;
 mod icons;
 mod item_dialogs;
 mod item_ops;
+use item_ops::unique_path;
+mod keytext;
 mod labels;
 mod lasso;
 mod layout;
@@ -954,24 +956,6 @@ fn scan_desktop_items(cfg: &DesktopConfig) -> Vec<DesktopItem> {
 // File Operations (Unique names, Copy/Move, Freedesktop Trash)
 // ---------------------------------------------------------------------------
 
-fn unique_path(dir: &Path, base_name: &str) -> PathBuf {
-    let cand = dir.join(base_name);
-    if !cand.exists() && fs::symlink_metadata(&cand).is_err() {
-        return cand;
-    }
-    let (stem, ext) = match base_name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (base_name.to_string(), String::new()),
-    };
-    for n in 2..=9999 {
-        let p = dir.join(format!("{stem} ({n}){ext}"));
-        if !p.exists() && fs::symlink_metadata(&p).is_err() {
-            return p;
-        }
-    }
-    dir.join(format!("{stem}_{}{ext}", std::process::id()))
-}
-
 fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     let md = fs::symlink_metadata(src)?;
     if md.file_type().is_symlink() {
@@ -1046,7 +1030,9 @@ fn move_to_trash_tracked(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
     Ok((dst, info_path))
 }
 
-fn find_nvidia_settings() -> Option<PathBuf> {
+/// The proprietary GPU driver's own settings tool (looked up by its real executable name, which
+/// is functional and never shown; the menu label stays generic).
+fn find_gpu_driver_settings() -> Option<PathBuf> {
     if let Ok(path_var) = env::var("PATH") {
         for dir in env::split_paths(&path_var) {
             let cand = dir.join("nvidia-settings");
@@ -1217,6 +1203,15 @@ fn read_free_area_logical(
 // Inline Rename State (`F2` / Slow Second Click)
 // ---------------------------------------------------------------------------
 
+/// An inline rename that hit a name already in use (kept so the user can pick what to do).
+#[derive(Debug, Clone)]
+struct RenameConflict {
+    edit: InlineRename,
+    old_path: PathBuf,
+    taken: String,
+    suggested: String,
+}
+
 #[derive(Debug, Clone)]
 struct InlineRename {
     item_id: String,
@@ -1226,6 +1221,18 @@ struct InlineRename {
 }
 
 impl InlineRename {
+    /// Same edit, with the part before the extension selected again (after a refused name).
+    fn reopened(mut self) -> Self {
+        let total = self.text.chars().count();
+        let stem = match self.text.rfind('.') {
+            Some(b) if b > 0 => self.text[..b].chars().count(),
+            _ => total,
+        };
+        self.sel_anchor = 0;
+        self.cursor = stem;
+        self
+    }
+
     fn start(it: &DesktopItem) -> Self {
         let text = if it.launcher.is_some() || it.is_special {
             it.label.clone()
@@ -1312,27 +1319,6 @@ impl InlineRename {
             return self.text.clone();
         }
         self.text.chars().skip(a).take(b - a).collect()
-    }
-}
-
-fn keysym_to_char(sym: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&sym) || (0x00a0..=0x00ff).contains(&sym) {
-        return char::from_u32(sym);
-    }
-    if (0x0100_0100..=0x0110_ffff).contains(&sym) {
-        return char::from_u32(sym & 0x00ff_ffff);
-    }
-    // Common X11 Cyrillic keysyms (Ukrainian + Cyrillic)
-    match sym {
-        0x06a4 => Some('є'),
-        0x06b4 => Some('Є'),
-        0x06a6 => Some('і'),
-        0x06b6 => Some('І'),
-        0x06a7 => Some('ї'),
-        0x06b7 => Some('Ї'),
-        0x06ad => Some('ґ'),
-        0x06bd => Some('Ґ'),
-        _ => None,
     }
 }
 
@@ -1711,8 +1697,16 @@ impl DesktopState {
         lines
     }
 
+    /// Items whose label is shown untruncated: a lone selected item, or with a multi-selection
+    /// only the focused one. Expanding every selected long name (e.g. after Ctrl+A) piled the
+    /// labels over the icons below them.
     fn full_ids(&self) -> HashSet<String> {
-        let mut s = self.selected.clone();
+        let mut s = HashSet::new();
+        if self.selected.len() == 1 {
+            s.extend(self.selected.iter().cloned());
+        } else if let Some(c) = self.current.as_ref().filter(|c| self.selected.contains(*c)) {
+            s.insert(c.clone());
+        }
         if self.kbd_focus {
             if let Some(ref c) = self.current {
                 s.insert(c.clone());
@@ -1993,6 +1987,27 @@ impl DesktopState {
         if self.layout.arrange(&ordered) {
             let _ = self.store.save(&self.layout);
         }
+    }
+
+    /// Rename a plain desktop file/folder on disk and carry its grid spot, selection and an
+    /// undo entry over to the new name. Returns true when the rename happened.
+    fn apply_file_rename(&mut self, old_id: &str, old_p: &Path, new_p: &Path) -> bool {
+        let Some(new_name) = new_p.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+            return false;
+        };
+        if fs::rename(old_p, new_p).is_err() {
+            return false;
+        }
+        self.undo.push(DesktopUndoAction::Rename {
+            from: old_p.to_path_buf(),
+            to: new_p.to_path_buf(),
+        });
+        self.layout.rename(old_id, &new_name);
+        let _ = self.store.save(&self.layout);
+        self.selected.clear();
+        self.selected.insert(new_name.clone());
+        self.current = Some(new_name);
+        true
     }
 
     fn undo_last(&mut self) -> bool {
@@ -2487,6 +2502,8 @@ fn draw_desktop_base_icons(
             late.push(id.clone());
             continue;
         }
+        // Selected items of a multi-selection keep their highlight even with a short label.
+        let sel = st.selected.contains(id);
         let hot = include_hover && st.hover.as_deref() == Some(id.as_str());
         let drop_hot = include_hover && st.drop_hot.as_deref() == Some(id.as_str());
         let editing = editing_id.as_deref() == Some(id.as_str());
@@ -2496,7 +2513,7 @@ fn draw_desktop_base_icons(
             eng,
             icon_loader,
             id,
-            false,
+            sel,
             hot,
             drop_hot,
             editing,
@@ -2675,7 +2692,7 @@ fn draw_rename_box(
         if n == caret_line {
             let to = ren.cursor.clamp(a, b);
             let cx = tx + e.measure_width(&part(a, to), lpx, scale, FontRole::UiRegular);
-            surface.fill_rect(cx.clamp(bx + t, right - t), y0, t, y1 - y0, edit_fg);
+            surface.fill_rect(cx.min(right - t).max(bx + t), y0, t, y1 - y0, edit_fg);
         }
     }
 }
@@ -2723,7 +2740,7 @@ fn build_desktop_empty_menu_raw(
     st: &DesktopState,
     has_clip: bool,
     _live_scene: &LiveScene,
-    has_nvidia: bool,
+    has_gpu_tool: bool,
 ) -> Vec<MenuItem> {
     let mut view_sub = vec![
         MenuItem::action("view_large", "Large icons").with_mark(if st.cfg.icon_size == 96 {
@@ -2837,10 +2854,10 @@ fn build_desktop_empty_menu_raw(
         MenuItem::action("terminal", "Open in Terminal"),
         MenuItem::action("arrange_menu", menu_order::TOOL_ARRANGE),
     ];
-    if has_nvidia {
+    if has_gpu_tool {
         out.push(MenuItem::Separator);
         out.push(
-            MenuItem::action("nvidia_settings", "NVIDIA Graphics Settings")
+            MenuItem::action("gpu_driver_settings", "Graphics Driver Settings")
                 .with_icon("nvidia-settings"),
         );
     }
@@ -2886,10 +2903,10 @@ fn build_desktop_empty_menu_opts(
     st: &DesktopState,
     has_clip: bool,
     live_scene: &LiveScene,
-    has_nvidia: bool,
+    has_gpu_tool: bool,
     show_tools: bool,
 ) -> Vec<MenuItem> {
-    let raw = build_desktop_empty_menu_raw(st, has_clip, live_scene, has_nvidia);
+    let raw = build_desktop_empty_menu_raw(st, has_clip, live_scene, has_gpu_tool);
     menu_order::apply_menu_order(
         raw,
         st.menu_custom.order_for("desktop"),
@@ -2899,7 +2916,7 @@ fn build_desktop_empty_menu_opts(
 }
 
 fn build_desktop_empty_menu(st: &DesktopState, has_clip: bool, live_scene: &LiveScene) -> Vec<MenuItem> {
-    build_desktop_empty_menu_opts(st, has_clip, live_scene, find_nvidia_settings().is_some(), false)
+    build_desktop_empty_menu_opts(st, has_clip, live_scene, find_gpu_driver_settings().is_some(), false)
 }
 
 /// Background the desktop's context menu is drawn on (same rule as the common menu renderer).
@@ -3554,6 +3571,10 @@ impl BgWakeChannel {
         self.read_end.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1)
     }
 
+    fn write_end_handle(&self) -> Option<Arc<File>> {
+        self.write_end.clone()
+    }
+
     fn drain(&self) -> Vec<BgJobDone> {
         if let Some(ref rf) = self.read_end {
             let mut buf = [0u8; 64];
@@ -3696,6 +3717,57 @@ fn dispatch_copy_move_job(
         });
     });
     true
+}
+
+/// Ask what to do when an inline rename targets a name already in use: "Yes" renames to the
+/// next free `name (N).ext`, "No" reopens the rename box with the typed text so it can be fixed.
+/// Returns (redraw, rescan).
+fn resolve_rename_conflict(
+    st: &mut DesktopState,
+    conflict: RenameConflict,
+    ui: &mut DesktopOpenUi<'_>,
+) -> (bool, bool) {
+    let accept = if let Some(ref mut eng) = ui.text_engine {
+        eng.set_mode(ui.shell_text_mode);
+        let light = theme::current_theme().apps_mode == ThemeMode::Light;
+        let (conn, win, gc, depth) = (ui.conn, ui.win, ui.gc, ui.depth);
+        let surface = &mut *ui.surface;
+        let mut repaint = || {
+            let _ = surface.present(conn, win, gc, depth);
+            let _ = conn.flush();
+        };
+        let body = rename_conflict_body(&conflict.edit.item_id, &conflict.taken, &conflict.suggested);
+        dialogs::show_confirm_dialog(
+            conn,
+            ui.screen_num,
+            win,
+            eng,
+            ui.scale,
+            light,
+            &ConfirmOpts {
+                title: "Rename File",
+                heading: "This name is already in use",
+                body: &body,
+                confirm_label: "Yes",
+                cancel_label: "No",
+                danger: false,
+            },
+            &mut repaint,
+        )
+    } else {
+        false
+    };
+    if accept {
+        let new_p = st.cfg.desktop_dir.join(&conflict.suggested);
+        let done = st.apply_file_rename(&conflict.edit.item_id, &conflict.old_path, &new_p);
+        return (true, done);
+    }
+    st.rename = Some(conflict.edit.reopened());
+    (true, false)
+}
+
+fn rename_conflict_body(old: &str, taken: &str, suggested: &str) -> String {
+    format!("'{taken}' is already in use. Would you like to rename '{old}' to '{suggested}' instead?")
 }
 
 struct DesktopOpenUi<'a> {
@@ -5417,6 +5489,7 @@ fn run_daemon(standalone: bool) -> i32 {
             return 75;
         }
     };
+    keytext::announce_xkb(&conn);
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
     let depth = screen.root_depth;
@@ -5438,8 +5511,13 @@ fn run_daemon(standalone: bool) -> i32 {
             .event_mask(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE),
     );
 
-    let win = conn.generate_id().unwrap();
-    let gc = conn.generate_id().unwrap();
+    let (win, gc) = match (conn.generate_id(), conn.generate_id()) {
+        (Ok(w), Ok(g)) => (w, g),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("{APP}: X11 id allocation failed: {e}");
+            return 1;
+        }
+    };
     let _ = conn.create_window(
         depth,
         win,
@@ -5531,6 +5609,7 @@ fn run_daemon(standalone: bool) -> i32 {
     let scale = detect_scale_strict(Some(&conn), screen_num);
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let phys_keys = PhysicalKeys::from_connection(&conn);
+    let mut text_keys = keytext::TextKeymap::from_connection(&conn);
     let keys = key_table();
     let cfg = load_config();
     let _ = fs::create_dir_all(&cfg.desktop_dir);
@@ -5637,6 +5716,16 @@ fn run_daemon(standalone: bool) -> i32 {
         g.set_paused(live_paused);
     }
 
+    let xfd = conn.stream().as_raw_fd();
+    let sfd = server.as_ref().map(|s| s.listener_fd()).unwrap_or(-1);
+    let ifd = watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
+    let dfd = desk_dir_watch.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
+    let bg_wake = BgWakeChannel::new();
+    let bg_wake_handle = bg_wake.handle();
+    let wfd = bg_wake.read_fd();
+    let _thumb_wake_guard = crate::icons::install_thumb_wake(bg_wake.write_end_handle());
+    let mut last_seen_thumb_gen = crate::icons::video_thumb_generation();
+
     let mut icon_loader = IconLoader::new();
     let mut clean_tiles = CleanTileCache::new();
     let mut sparse_overlay = SparseOverlayCache::new();
@@ -5656,14 +5745,6 @@ fn run_daemon(standalone: bool) -> i32 {
     let _ = surface.present(&conn, win, gc, depth);
     let _ = conn.sync();
     shm_surface::trim_heap();
-
-    let xfd = conn.stream().as_raw_fd();
-    let sfd = server.as_ref().map(|s| s.listener_fd()).unwrap_or(-1);
-    let ifd = watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
-    let dfd = desk_dir_watch.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
-    let bg_wake = BgWakeChannel::new();
-    let bg_wake_handle = bg_wake.handle();
-    let wfd = bg_wake.read_fd();
 
     let test_mode = env::var("NFUA_DESKTOP_TEST").as_deref() == Ok("1")
         || env::var("NFUA_COMMON_RESTART_TEST")
@@ -5708,6 +5789,13 @@ fn run_daemon(standalone: bool) -> i32 {
             }
         }
 
+        // Repaint automatically when async folder previews or video thumbnails finish!
+        let cur_thumb_gen = crate::icons::video_thumb_generation();
+        if cur_thumb_gen != last_seen_thumb_gen {
+            last_seen_thumb_gen = cur_thumb_gen;
+            need_full_redraw = true;
+        }
+
         // Fire pending slow second-click rename timer
         if let Some((rid, fire_at)) = st.pending_slow_rename.clone() {
             if Instant::now() >= fire_at {
@@ -5727,16 +5815,18 @@ fn run_daemon(standalone: bool) -> i32 {
         }
 
         // Helper: commit active inline rename
-        let commit_rename = |st: &mut DesktopState| -> (bool, bool) {
+        // Returns (redraw, rescan, conflict): `conflict` carries the closed rename box plus the
+        // taken name and a free suggestion so the caller can ask instead of silently dropping it.
+        let commit_rename = |st: &mut DesktopState| -> (bool, bool, Option<RenameConflict>) {
             let Some(ren) = st.rename.take() else {
-                return (false, false);
+                return (false, false, None);
             };
             let new_name = ren.text.trim().replace('/', " ");
             if new_name.is_empty() {
-                return (true, false);
+                return (true, false, None);
             }
             let Some(&idx) = st.by_id.get(&ren.item_id) else {
-                return (true, false);
+                return (true, false, None);
             };
             let it = st.items[idx].clone();
             if it.is_special {
@@ -5746,7 +5836,7 @@ fn run_daemon(standalone: bool) -> i32 {
                     "::trash" => "trash",
                     "::network" => "network",
                     "::control_panel" => "control_panel",
-                    _ => return (true, false),
+                    _ => return (true, false, None),
                 };
                 if new_name != it.label {
                     st.cfg.special_names.insert(key.into(), new_name.clone());
@@ -5755,39 +5845,45 @@ fn run_daemon(standalone: bool) -> i32 {
                         obj.insert(k.clone(), json!(v));
                     }
                     persist_config_key("special_names", Value::Object(obj));
-                    return (true, true);
+                    return (true, true, None);
                 }
-                return (true, false);
+                return (true, false, None);
             }
             if !allow_file_mutation(&st.cfg.desktop_dir, test_mode) {
-                return (true, false);
+                return (true, false, None);
             }
             if it.launcher.is_some() {
                 if let Some(ref p) = it.path {
                     if new_name != it.label && rename_desktop_entry_name(p, &new_name).is_ok() {
-                        return (true, true);
+                        return (true, true, None);
                     }
                 }
-                return (true, false);
+                return (true, false, None);
             }
             if let Some(ref old_p) = it.path {
-                if new_name != it.id {
-                    let new_p = st.cfg.desktop_dir.join(&new_name);
-                    if !new_p.exists() && fs::rename(old_p, &new_p).is_ok() {
-                        st.undo.push(DesktopUndoAction::Rename {
-                            from: old_p.clone(),
-                            to: new_p,
-                        });
-                        st.layout.rename(&it.id, &new_name);
-                        let _ = st.store.save(&st.layout);
-                        st.selected.clear();
-                        st.selected.insert(new_name.clone());
-                        st.current = Some(new_name);
-                        return (true, true);
+                let dir = st.cfg.desktop_dir.clone();
+                match item_ops::plan_rename(&dir, &it.id, &new_name) {
+                    item_ops::RenamePlan::Rename(new_p) => {
+                        return (true, st.apply_file_rename(&it.id, old_p, &new_p), None);
                     }
+                    item_ops::RenamePlan::Conflict { name, suggested } => {
+                        let mut kept = ren.clone();
+                        kept.text = new_name.clone();
+                        return (
+                            true,
+                            false,
+                            Some(RenameConflict {
+                                edit: kept,
+                                old_path: old_p.clone(),
+                                taken: name,
+                                suggested,
+                            }),
+                        );
+                    }
+                    item_ops::RenamePlan::Invalid(_) | item_ops::RenamePlan::Unchanged => {}
                 }
             }
-            (true, false)
+            (true, false, None)
         };
 
         // Helper: paste files from clipboard (copy or cut) into dest_dir (non-blocking!)
@@ -6060,10 +6156,31 @@ fn run_daemon(standalone: bool) -> i32 {
                             .active_rename_box(text_engine.as_mut())
                             .is_some_and(|r| r.contains(lx, ly));
                         if !inside_box {
-                            let (redr, resc) = commit_rename(&mut st);
+                            let (redr, resc, conflict) = commit_rename(&mut st);
                             cursors.set(&conn, win, CursorKind::Arrow);
                             need_full_redraw |= redr;
                             need_rescan |= resc;
+                            if let Some(c) = conflict {
+                                let mut ui = DesktopOpenUi {
+                                    conn: &conn,
+                                    screen_num,
+                                    win,
+                                    gc,
+                                    depth,
+                                    surface: &mut surface,
+                                    text_engine: &mut text_engine,
+                                    scale,
+                                    shell_text_mode,
+                                };
+                                let (r2, s2) = resolve_rename_conflict(&mut st, c, &mut ui);
+                                need_full_redraw |= r2;
+                                need_rescan |= s2;
+                                if st.rename.is_some() {
+                                    // Back to editing: this click only closed the question.
+                                    cursors.set(&conn, win, CursorKind::Text);
+                                    continue;
+                                }
+                            }
                         } else {
                             continue;
                         }
@@ -6160,17 +6277,17 @@ fn run_daemon(standalone: bool) -> i32 {
                             .as_ref()
                             .map(|cm| cm.has_owner(&conn, win))
                             .unwrap_or(false);
-                        let has_nvidia = find_nvidia_settings().is_some();
+                        let has_gpu_tool = find_gpu_driver_settings().is_some();
                         let shift_held = (u16::from(e.state) & 1) != 0;
                         let light_menu = theme::current_theme().apps_mode == ThemeMode::Light;
                         let menu_items = if let Some(ref hid) = hit {
                             if let Some(&idx) = st.by_id.get(hid) {
                                 build_desktop_item_menu_opts(&st, &st.items[idx], has_clip, light_menu, shift_held)
                             } else {
-                                build_desktop_empty_menu_opts(&st, has_clip, &live_scene, has_nvidia, shift_held)
+                                build_desktop_empty_menu_opts(&st, has_clip, &live_scene, has_gpu_tool, shift_held)
                             }
                         } else {
-                            build_desktop_empty_menu_opts(&st, has_clip, &live_scene, has_nvidia, shift_held)
+                            build_desktop_empty_menu_opts(&st, has_clip, &live_scene, has_gpu_tool, shift_held)
                         };
 
                         let (gx, gy) = st.grid_pos(lx, ly);
@@ -6378,7 +6495,7 @@ fn run_daemon(standalone: bool) -> i32 {
                                 "arrange_menu" => {
                                     if let Some(ref mut eng) = text_engine {
                                         eng.set_mode(shell_text_mode);
-                                        let raw = build_desktop_empty_menu_raw(&st, has_clip, &live_scene, has_nvidia);
+                                        let raw = build_desktop_empty_menu_raw(&st, has_clip, &live_scene, has_gpu_tool);
                                         let defaults = menu_order::default_menu_keys(&raw);
                                         let start = menu_order::merge_order_keys(
                                             st.menu_custom.order_for("desktop"),
@@ -6408,8 +6525,8 @@ fn run_daemon(standalone: bool) -> i32 {
                                         }
                                     }
                                 }
-                                "nvidia_settings" if !test_mode && !paths::in_automation() => {
-                                    if let Some(nv) = find_nvidia_settings() {
+                                "gpu_driver_settings" if !test_mode && !paths::in_automation() => {
+                                    if let Some(nv) = find_gpu_driver_settings() {
                                         spawn_detached(&nv.to_string_lossy(), &[], Some(&paths::home_dir()));
                                     }
                                 }
@@ -6982,7 +7099,9 @@ fn run_daemon(standalone: bool) -> i32 {
                                             .collect();
                                         if !file_paths.is_empty() {
                                             if tid == "::trash" {
-                                                trash_in_background(file_paths, false, &bg_wake_handle);
+                                                // Undoable like Delete: otherwise Ctrl+Z would skip
+                                                // this and revert an older, unrelated action.
+                                                trash_in_background(file_paths, true, &bg_wake_handle);
                                             } else {
                                                 let dest = if tid == "::home" {
                                                     Some(paths::home_dir())
@@ -7064,21 +7183,44 @@ fn run_daemon(standalone: bool) -> i32 {
                         need_lasso_redraw = true;
                     }
                 }
+                ref ev if keytext::is_keymap_change(ev) => {
+                    // Layouts changed at runtime (e.g. a second layout added): re-read the full
+                    // keymap so typed text keeps following the active layout.
+                    text_keys = keytext::TextKeymap::from_connection(&conn);
+                }
                 Event::KeyPress(e) if e.event == win => {
                     let kc = e.detail;
                     let ctrl = e.state.contains(KeyButMask::CONTROL);
                     let shift = e.state.contains(KeyButMask::SHIFT);
                     let alt = e.state.contains(KeyButMask::MOD1);
                     let sym0 = phys_keys.group0_keysym(kc);
-                    let sym_s = phys_keys.shifted_keysym(kc, shift);
 
                     // Active inline F2 rename mode!
                     if st.rename.is_some() {
                         if phys_keys.is_keycode(kc, XK_RETURN) || sym0 == XK_KP_ENTER {
-                            let (redr, resc) = commit_rename(&mut st);
+                            let (redr, resc, conflict) = commit_rename(&mut st);
                             cursors.set(&conn, win, CursorKind::Arrow);
                             need_full_redraw |= redr;
                             need_rescan |= resc;
+                            if let Some(c) = conflict {
+                                let mut ui = DesktopOpenUi {
+                                    conn: &conn,
+                                    screen_num,
+                                    win,
+                                    gc,
+                                    depth,
+                                    surface: &mut surface,
+                                    text_engine: &mut text_engine,
+                                    scale,
+                                    shell_text_mode,
+                                };
+                                let (r2, s2) = resolve_rename_conflict(&mut st, c, &mut ui);
+                                need_full_redraw |= r2;
+                                need_rescan |= s2;
+                                if st.rename.is_some() {
+                                    cursors.set(&conn, win, CursorKind::Text);
+                                }
+                            }
                         } else if phys_keys.is_keycode(kc, XK_ESCAPE) {
                             st.rename = None;
                             cursors.set(&conn, win, CursorKind::Arrow);
@@ -7147,7 +7289,7 @@ fn run_daemon(standalone: bool) -> i32 {
                                 }
                             }
                         } else if !ctrl && !alt {
-                            if let Some(ch) = keysym_to_char(sym_s) {
+                            if let Some(ch) = text_keys.typed_char(kc, u16::from(e.state)) {
                                 if let Some(ref mut ren) = st.rename {
                                     let mut buf = [0u8; 4];
                                     ren.insert_str(ch.encode_utf8(&mut buf));
@@ -7572,7 +7714,7 @@ fn run_daemon(standalone: bool) -> i32 {
                             }
                         }
                     } else if !ctrl && !alt {
-                        if let Some(ch) = keysym_to_char(sym_s) {
+                        if let Some(ch) = text_keys.typed_char(kc, u16::from(e.state)) {
                             if !ch.is_control() {
                                 st.type_ahead(ch);
                                 need_full_redraw = true;
@@ -8537,6 +8679,19 @@ fn run_daemon(standalone: bool) -> i32 {
             };
         }
 
+        // Never block in poll if an async folder preview / video thumbnail just finished,
+        // and cap poll timeout to 100 ms while background thumbnail workers are in flight.
+        if crate::icons::video_thumb_generation() != last_seen_thumb_gen {
+            continue;
+        }
+        if crate::icons::has_pending_thumb_work() {
+            timeout_ms = if timeout_ms < 0 {
+                100
+            } else {
+                timeout_ms.min(100)
+            };
+        }
+
         // Never block in poll(xfd) if synchronous X11 replies already buffered events in x11rb!
         while let Ok(Some(ev)) = conn.poll_for_event() {
             deferred_events.push(ev);
@@ -9105,7 +9260,7 @@ mod tests {
     }
 
     #[test]
-    fn test_desktop_bg_menu_has_undo_redo_arrange_and_nvidia() {
+    fn test_desktop_bg_menu_has_undo_redo_arrange_and_gpu_driver_settings() {
         let dir = PathBuf::from(format!("/tmp/nfua-desktop-test-menu-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -9123,7 +9278,7 @@ mod tests {
             "Redo",
             "Open in Terminal",
             "Arrange this menu...",
-            "NVIDIA Graphics Settings",
+            "Graphics Driver Settings",
             "New",
             "Display settings",
             "Personalize",
@@ -9149,8 +9304,8 @@ mod tests {
         let labels2 = top_labels(&menu2);
         assert!(labels2.iter().any(|l| l == "Undo Delete"), "expected 'Undo Delete': {labels2:?}");
         assert!(
-            !labels2.iter().any(|l| l == "NVIDIA Graphics Settings"),
-            "NVIDIA entry should be omitted when nvidia-settings is absent"
+            !labels2.iter().any(|l| l == "Graphics Driver Settings"),
+            "driver settings entry should be omitted when its tool is absent"
         );
         for it in &menu2 {
             if let MenuItem::Action { id, enabled, .. } = it {
@@ -9947,6 +10102,91 @@ mod tests {
 
     /// While an item is renamed no pass may paint its label: not the still desktop, not the cached
     /// overlay of the moving wallpapers.
+    #[test]
+    fn file_rename_keeps_spot_selection_and_undo() {
+        let dir = env::temp_dir().join(format!("nfua-desktop-apply-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("readme.txt"), "x").unwrap();
+        let mut st = make_test_desktop_state(&dir);
+        st.rescan();
+        let spot = st.layout.pos.get("readme.txt").copied();
+        assert!(spot.is_some());
+        assert!(st.apply_file_rename("readme.txt", &dir.join("readme.txt"), &dir.join("notes (2).txt")));
+        assert!(dir.join("notes (2).txt").exists() && !dir.join("readme.txt").exists());
+        assert_eq!(st.layout.pos.get("notes (2).txt").copied(), spot);
+        assert!(st.selected.contains("notes (2).txt"));
+        assert_eq!(st.current.as_deref(), Some("notes (2).txt"));
+        assert!(st.undo_last());
+        assert!(dir.join("readme.txt").exists());
+        // A failing rename (source gone) changes nothing.
+        assert!(!st.apply_file_rename("ghost", &dir.join("ghost"), &dir.join("x")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_focused_item_of_a_multi_selection_shows_its_full_label() {
+        let dir = env::temp_dir().join(format!("nfua-desktop-fullids-{}", std::process::id()));
+        let mut st = make_test_desktop_state(&dir);
+        st.selected = HashSet::from(["a".to_string()]);
+        st.current = Some("a".into());
+        assert_eq!(st.full_ids(), HashSet::from(["a".to_string()]));
+        st.selected = HashSet::from(["a".to_string(), "b".to_string(), "c".to_string()]);
+        st.current = Some("b".into());
+        assert_eq!(st.full_ids(), HashSet::from(["b".to_string()]));
+        st.current = None;
+        assert!(st.full_ids().is_empty());
+        // Keyboard focus on an unselected item still shows that item's full name.
+        st.kbd_focus = true;
+        st.current = Some("z".into());
+        assert_eq!(st.full_ids(), HashSet::from(["z".to_string()]));
+    }
+
+    #[test]
+    fn every_item_of_a_multi_selection_keeps_its_highlight() {
+        let dir = env::temp_dir().join(format!("nfua-desktop-multisel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "a").unwrap();
+        fs::write(dir.join("b.txt"), "b").unwrap();
+        let mut st = make_test_desktop_state(&dir);
+        st.cfg.show_icons = true;
+        st.rescan();
+        let mut eng = TextEngine::new(None);
+        let mut icons = IconLoader::new();
+        let probe = |st: &mut DesktopState, eng: &mut Option<TextEngine>, icons: &mut IconLoader| -> [u8; 4] {
+            let fr = st.frame_rect("b.txt", false, None, eng.as_mut());
+            let (x, y) = (((fr.x + 2.0) * 2.0) as usize, ((fr.y + 2.0) * 2.0) as usize);
+            let mut s = ShmSurface::new_offscreen(1920, 1000);
+            s.clear((10, 20, 30));
+            draw_desktop_base_icons(&mut s, st, eng, icons, TextMode::HardPixel, false, None);
+            let i = (y * 1920 + x) * 4;
+            s.pixels()[i..i + 4].try_into().unwrap()
+        };
+        let plain = probe(&mut st, &mut eng, &mut icons);
+        st.selected = HashSet::from(["a.txt".to_string(), "b.txt".to_string()]);
+        st.current = Some("a.txt".into());
+        st.label_cache.clear();
+        let selected = probe(&mut st, &mut eng, &mut icons);
+        assert_ne!(plain, selected, "b.txt is selected (not focused) and must still be highlighted");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_rename_reopens_with_typed_text_and_stem_selected() {
+        let ren = InlineRename {
+            item_id: "readme.txt".into(),
+            text: "big.bin".into(),
+            cursor: 7,
+            sel_anchor: 7,
+        }
+        .reopened();
+        assert_eq!(ren.text, "big.bin");
+        assert_eq!((ren.sel_anchor, ren.cursor), (0, 3));
+        let body = rename_conflict_body("readme.txt", "big.bin", "big (2).bin");
+        assert!(body.contains("'big.bin'") && body.contains("'readme.txt'") && body.contains("'big (2).bin'"));
+    }
+
     #[test]
     fn renamed_item_never_shows_its_label() {
         let dir = env::temp_dir().join(format!("nfua-desktop-rename-{}", std::process::id()));

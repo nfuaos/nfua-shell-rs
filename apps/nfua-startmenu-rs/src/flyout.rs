@@ -16,7 +16,9 @@ use crate::catalog::{
     app_sub_entries, ordered_folder_apps, ControlPanelEntry, DesktopApp, IconCache, RecentFile,
     Rgb, NFUA_OS_LINKS,
 };
-use crate::gfx::{draw_app_icon, draw_link_icon, draw_text_centered_v, draw_vertical_gradient};
+use crate::gfx::{
+    blend_rgb, draw_app_icon, draw_link_icon, draw_text_centered_v, draw_vertical_gradient,
+};
 use crate::render_classic::{build_classic_palette, HitAction, HitBox, PageMode};
 use crate::settings::{MenuLayout, MenuSettings};
 
@@ -215,6 +217,7 @@ pub struct OpenFlyout {
     pub items: Vec<FlyoutItem>,
     pub hovered_idx: Option<usize>,
     pub selected_idx: Option<usize>,
+    pub pressed_idx: Option<usize>,
     pub left_style: bool,
     pub has_icons: bool,
     pub cols: usize,
@@ -881,6 +884,7 @@ pub fn layout_flyout(
         items,
         hovered_idx: None,
         selected_idx: None,
+        pressed_idx: None,
         left_style,
         has_icons,
         cols,
@@ -984,8 +988,29 @@ pub fn paint_flyout(
             continue;
         }
 
+        let is_pressed =
+            flyout.pressed_idx == Some(idx) && flyout.hovered_idx == Some(idx) && item.is_selectable();
         let is_hot = active == Some(idx) && item.is_selectable();
-        if is_hot {
+        if is_pressed {
+            if light_grad {
+                let pt = blend_rgb(pal.hl_top, pal.hl_border, 0.28);
+                let pb = blend_rgb(pal.hl_bottom, pal.hl_border, 0.34);
+                draw_vertical_gradient(
+                    surface,
+                    rx + 1,
+                    ry + 1,
+                    (rw - 2).max(1),
+                    (rh - 2).max(1),
+                    pt,
+                    pb,
+                );
+                surface.stroke_rect(rx, ry, rw, rh, 1, pal.hl_border);
+            } else {
+                let p_fill = blend_rgb(sel_bg, sel_border, 0.32);
+                surface.fill_rect(rx, ry, rw, rh, p_fill);
+                surface.stroke_rect(rx, ry, rw, rh, 1, sel_border);
+            }
+        } else if is_hot {
             if light_grad {
                 draw_vertical_gradient(
                     surface,

@@ -1,6 +1,7 @@
 //! Exact 1:1 color palette (`look.py`), crisp HiDPI vector glyphs, scrollbars, and font paper tiles.
 
 use crate::fontface::FaceRenderer;
+use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::theme::{self, ThemeMode};
 
@@ -488,8 +489,12 @@ pub fn calc_scrollbar(
     let min_thumb = (24.0 * scale).round().max(16.0) as i32;
     let track = Rect::new(viewport.x + viewport.w - sb_w, viewport.y, sb_w, viewport.h);
     let max_scroll = (content_h - viewport.h).max(1);
-    let thumb_h = ((viewport.h as f64 * viewport.h as f64 / content_h as f64).round() as i32)
-        .clamp(min_thumb, viewport.h);
+    // `clamp_len`: a viewport shorter than the minimum thumb (tiny window) must not panic.
+    let thumb_h = clamp_len(
+        (viewport.h as f64 * viewport.h as f64 / content_h as f64).round() as i32,
+        min_thumb,
+        viewport.h,
+    );
     let avail = (viewport.h - thumb_h).max(1);
     let ratio = (scroll_y.clamp(0, max_scroll) as f64) / (max_scroll as f64);
     let thumb_y = track.y + (ratio * avail as f64).round() as i32;
@@ -538,5 +543,22 @@ mod contrast_tests {
                 assert_eq!(p.on_accent, nfua_common_rs::theme::contrast_ink(p.accent), "{acc} light={light}");
             }
         }
+    }
+
+    /// A window squeezed shorter than the minimum scrollbar thumb used to panic in
+    /// `clamp(min_thumb, viewport.h)`; every tiny viewport must now yield a sane thumb.
+    #[test]
+    fn scrollbar_never_panics_on_tiny_viewports() {
+        for scale in [1.0_f32, 2.0, 3.0] {
+            for h in 1..64 {
+                let vp = Rect::new(0, 0, 40, h);
+                let sb = calc_scrollbar(vp, 10_000, 5_000, scale).expect("content overflows");
+                assert!(sb.thumb.h >= 1 && sb.thumb.h <= h.max(1), "h={h} scale={scale}");
+                assert!(sb.max_scroll >= 1);
+            }
+        }
+        assert!(calc_scrollbar(Rect::new(0, 0, 40, 0), 100, 0, 2.0).is_none());
+        assert!(calc_scrollbar(Rect::new(0, 0, 40, -5), 100, 0, 2.0).is_none());
+        assert!(calc_scrollbar(Rect::new(0, 0, 40, 100), 50, 0, 2.0).is_none());
     }
 }

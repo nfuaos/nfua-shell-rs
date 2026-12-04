@@ -46,6 +46,36 @@ pub fn hotkey_default(action: &str) -> &'static str {
     }
 }
 
+/// Readable row title for a hotkey action (the raw names are config keys, not UI text).
+pub fn hotkey_title(action: &str) -> &'static str {
+    match action {
+        "panel" => "Overlay panel",
+        "save_replay" => "Save replay",
+        "replay" => "Instant replay",
+        "record" => "Record",
+        "mic" => "Microphone",
+        "screenshot" => "Screenshot",
+        "open_last" => "Open last clip",
+        "fps" => "Performance HUD",
+        "hud_reset" => "Reset HUD stats",
+        "bench" => "Benchmark",
+        _ => "",
+    }
+}
+
+/// The other action already bound to `combo` (case-insensitive), if any.
+pub fn hotkey_conflict(cfg: &OverlaySettings, action: &str, combo: &str) -> Option<&'static str> {
+    let combo = combo.trim();
+    if combo.is_empty() {
+        return None;
+    }
+    HOTKEY_ACTIONS
+        .iter()
+        .copied()
+        .filter(|&a| a != action)
+        .find(|&a| cfg.key_for(a).trim().eq_ignore_ascii_case(combo))
+}
+
 pub fn hotkey_help(action: &str) -> &'static str {
     match action {
         "panel" => "open / close the overlay panel",

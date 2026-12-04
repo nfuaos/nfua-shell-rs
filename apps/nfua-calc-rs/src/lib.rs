@@ -16,13 +16,14 @@ mod x11_util;
 use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::config;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::shm_surface::{self, detect_scale_strict, PhysicalKeys, ShmSurface};
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
@@ -221,21 +222,25 @@ fn resolve_mode_arg(mode: &str) -> Option<(String, Option<String>)> {
     None
 }
 
-fn spawn_rates_fetch(tx: mpsc::Sender<Result<RatesRecord, String>>) {
+fn rates_url() -> String {
+    env::var("NFUA_CALC_RATES_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://bank.gov.ua/NBUStatService/v1/statdirectory/exchange?json".to_string())
+}
+
+fn spawn_rates_fetch(tx: mpsc::Sender<Result<RatesRecord, String>>, wake: Option<UnixStream>, url: String) {
     std::thread::spawn(move || {
-        let url = env::var("NFUA_CALC_RATES_URL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                "https://bank.gov.ua/NBUStatService/v1/statdirectory/exchange?json".to_string()
-            });
         let res = if let Some(path) = url.strip_prefix("file://") {
             std::fs::read_to_string(path)
                 .map_err(|e| e.to_string())
                 .and_then(|body| parse_nbu_json(&body).ok_or_else(|| "invalid json".into()))
+        } else if !(url.starts_with("https://") || url.starts_with("http://")) {
+            // Never hand curl an argument that could read as an option ("-o …").
+            Err("unsupported rates URL".into())
         } else {
             std::process::Command::new("curl")
-                .args(["-fsSL", "--max-time", "10", "-A", "Mozilla/5.0 (X11; Linux x86_64)", &url])
+                .args(["-fsSL", "--proto", "=http,https", "--max-time", "10", "-A", "nfua-calc", &url])
                 .output()
                 .map_err(|e| e.to_string())
                 .and_then(|out| {
@@ -247,7 +252,33 @@ fn spawn_rates_fetch(tx: mpsc::Sender<Result<RatesRecord, String>>) {
                 })
         };
         let _ = tx.send(res);
+        // Wake the GUI loop, which sleeps in poll(2) without a timeout while idle.
+        if let Some(mut w) = wake {
+            let _ = w.write_all(&[1]);
+        }
     });
+}
+
+/// poll(2) timeout for the GUI loop: -1 (sleep until input) when idle, else the time left
+/// until the key-flash deadline, or 300 ms / 50 ms fallbacks when inotify or the rates wake
+/// socket are unavailable or an IPC client is mid-request (`short_poll`).
+fn idle_poll_timeout(flash_until: Option<Instant>, no_inotify: bool, short_poll: bool, now: Instant) -> i32 {
+    let mut t: i32 = -1;
+    let mut take = |ms: i32| {
+        t = if t < 0 { ms } else { t.min(ms) };
+    };
+    if let Some(until) = flash_until {
+        let left = until.saturating_duration_since(now).as_millis().min(10_000) as i32;
+        // Round up by 1 ms so the deadline has surely passed when poll returns.
+        take(left + 1);
+    }
+    if no_inotify {
+        take(300);
+    }
+    if short_poll {
+        take(50);
+    }
+    t
 }
 
 fn run_gui(opts: LaunchOpts) -> i32 {
@@ -498,6 +529,22 @@ fn run_gui(opts: LaunchOpts) -> i32 {
     let mut theme_sig = config::signature(&theme_path);
     let mut fonts_sig = config::signature(&fonts_path);
     let mut last_sig_check = Instant::now();
+    // inotify on theme.json / fonts.json: zero idle wakeups. Without inotify fall back to a
+    // 300 ms signature poll.
+    let mut file_watcher = FileWatcher::new(&[theme_path.clone(), fonts_path.clone()]).ok();
+    let mut sig_dirty = false;
+    // The rates thread writes one byte to `rates_wake_tx` after sending its result.
+    let (rates_wake_rx, rates_wake_tx) = match UnixStream::pair() {
+        Ok((a, b)) => {
+            let _ = a.set_nonblocking(true);
+            (Some(a), Some(b))
+        }
+        Err(_) => (None, None),
+    };
+    let mut rates_pending = 0usize;
+    // An event x11rb had already buffered, found by the last check before sleeping.
+    let mut stashed_ev: Option<Event> = None;
+    let mut x_lost = false;
 
     let apply_mode_resize = |st: &mut AppState,
                              cfg_state: &mut CalcSettings,
@@ -558,7 +605,12 @@ fn run_gui(opts: LaunchOpts) -> i32 {
         }
 
         // 2. Check background currency rates job
-        if let Ok(res) = rates_rx.try_recv() {
+        if let Some(mut w) = rates_wake_rx.as_ref() {
+            let mut buf = [0u8; 64];
+            while matches!(std::io::Read::read(&mut w, &mut buf), Ok(n) if n > 0) {}
+        }
+        while let Ok(res) = rates_rx.try_recv() {
+            rates_pending = rates_pending.saturating_sub(1);
             match res {
                 Ok(rec) => {
                     let _ = save_rates_cache(&rates_cache_file(), &rec);
@@ -572,8 +624,13 @@ fn run_gui(opts: LaunchOpts) -> i32 {
             need_redraw = true;
         }
 
-        // 3. Watch live theme.json / fonts.json (every 300 ms)
-        if last_sig_check.elapsed() >= Duration::from_millis(300) {
+        // 3. Watch live theme.json / fonts.json (inotify, or every 300 ms without it)
+        let sig_due = if file_watcher.is_some() {
+            std::mem::take(&mut sig_dirty)
+        } else {
+            last_sig_check.elapsed() >= Duration::from_millis(300)
+        };
+        if sig_due {
             last_sig_check = Instant::now();
             let ns = config::signature(&theme_path);
             if ns != theme_sig {
@@ -605,7 +662,9 @@ fn run_gui(opts: LaunchOpts) -> i32 {
         // 4. Handle single-instance IPC socket commands
         if let Some(ref mut srv) = ipc_server {
             let mut should_quit = false;
-            srv.poll_once(|line, _pid| {
+            // A handled request may have sent X11 queries whose replies left events buffered
+            // inside x11rb, so treat it as work (re-check the event queue before sleeping).
+            did_work |= srv.poll_once(|line, _pid| {
                 let mut parts = line.splitn(3, '\t');
                 let cmd = parts.next().unwrap_or("");
                 let reply = match cmd {
@@ -925,7 +984,21 @@ fn run_gui(opts: LaunchOpts) -> i32 {
 
         // 6. Drain X11 events (coalescing MotionNotify for zero flicker!)
         let mut last_motion: Option<(i32, i32)> = None;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match stashed_ev.take() {
+                Some(ev) => ev,
+                None => match conn.poll_for_event() {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => break,
+                    Err(e) => {
+                        // X server gone: quit instead of spinning on a dead socket.
+                        eprintln!("nfua-calc-rs: X11 connection lost: {e}");
+                        x_lost = true;
+                        running = false;
+                        break;
+                    }
+                },
+            };
             did_work = true;
             match ev {
                 Event::Expose(_) => need_redraw = true,
@@ -1121,7 +1194,12 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                                 let is_cur_upd = st.mode == "currency" && k == "update";
                                 st.act_key(&k, win_w, scale);
                                 if is_cur_upd {
-                                    spawn_rates_fetch(rates_tx.clone());
+                                    rates_pending += 1;
+                                    spawn_rates_fetch(
+                                        rates_tx.clone(),
+                                        rates_wake_tx.as_ref().and_then(|w| w.try_clone().ok()),
+                                        rates_url(),
+                                    );
                                 }
                             }
                             HitAction::SelectBase(b) => st.prog_calc.set_base(&b),
@@ -1502,10 +1580,41 @@ fn run_gui(opts: LaunchOpts) -> i32 {
         if did_work && running {
             continue;
         }
+        // QUIT from the IPC / test socket: leave now, poll(2) below may never return.
+        if !running {
+            break;
+        }
 
-        // Poll X11 + IPC + test socket cleanly (25ms timeout when flash active, else 50ms)
-        let timeout_ms = if st.flash_key.is_some() { 20 } else { 50 };
+        // Sleep in poll(2) until X11 / IPC / test socket / inotify / rates wake-up has input.
+        // Idle = no timeout at all (0 wakeups); only a pending key flash, a missing inotify or
+        // a rates fetch without a wake socket set a deadline. Signals interrupt poll(2) (EINTR).
+        // Never sleep on events x11rb already read into its own buffer (e.g. during a reply).
+        match conn.poll_for_event() {
+            Ok(Some(ev)) => {
+                stashed_ev = Some(ev);
+                continue;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                x_lost = true;
+                break;
+            }
+        }
+        let ipc_clients = ipc_server.as_ref().is_some_and(|srv| !srv.client_fds().is_empty());
+        let timeout_ms = idle_poll_timeout(
+            st.flash_key.as_ref().map(|(_, until)| *until),
+            file_watcher.is_none(),
+            (rates_pending > 0 && rates_wake_rx.is_none()) || ipc_clients,
+            Instant::now(),
+        );
         let mut fds = vec![libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 }];
+        let watch_idx = file_watcher.as_ref().map(|w| {
+            fds.push(libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            fds.len() - 1
+        });
+        if let Some(ref w) = rates_wake_rx {
+            fds.push(libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
         if let Some(ref srv) = ipc_server {
             fds.push(libc::pollfd { fd: srv.listener_fd(), events: libc::POLLIN, revents: 0 });
             for cfd in srv.client_fds() {
@@ -1515,12 +1624,27 @@ fn run_gui(opts: LaunchOpts) -> i32 {
         if let Some(ref tl) = test_listener {
             fds.push(libc::pollfd { fd: tl.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         }
-        unsafe {
-            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
+        // SAFETY: `fds` is a valid, live array of `fds.len()` pollfd entries.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if rc > 0 {
+            if let (Some(i), Some(w)) = (watch_idx, file_watcher.as_mut()) {
+                if fds[i].revents != 0 && !w.drain_changes().is_empty() {
+                    sig_dirty = true;
+                }
+            }
         }
     }
 
-    // Gate 4: Save exact outer geometry & state on exit!
+    // Gate 4: Save exact outer geometry & state on exit! (Without X every query would answer
+    // 0 / false, so only the non-geometry settings are saved then.)
+    if x_lost {
+        st.sync_to_settings(&mut cfg_state);
+        cfg_state.save_to(&cfg_path);
+        if let Some(ref p) = opts.test_sock {
+            let _ = std::fs::remove_file(p);
+        }
+        return 1;
+    }
     if !st.compact && !is_window_maximized(&conn, win, &atoms) {
         let (ox, oy) = outer_frame_origin(&conn, win, root, &atoms);
         normal_rect = [ox, oy, win_w, win_h];
@@ -2505,5 +2629,172 @@ mod tests {
             elapsed * 1000.0,
             ops_per_sec
         );
+    }
+
+    // --- 2026-12-03 manual QA regressions -----------------------------------------
+
+    #[test]
+    fn rad_trig_is_exact_at_multiples_of_half_pi() {
+        use crate::bigmath::{pi_frac, sci_trig};
+        let pi = pi_frac();
+        let half = pi.div(&BigRat::from_i64(2)).unwrap();
+        let zero = BigRat::zero();
+        // sin(pi) used to show -6.2e-46 (pi is stored with 44 digits)
+        assert_eq!(sci_trig("sin", &pi, "RAD").unwrap(), zero);
+        assert_eq!(sci_trig("tan", &pi, "RAD").unwrap(), zero);
+        assert_eq!(sci_trig("cos", &pi, "RAD").unwrap(), BigRat::from_i64(-1));
+        assert_eq!(sci_trig("cos", &half, "RAD").unwrap(), zero);
+        assert_eq!(sci_trig("sin", &half.neg(), "RAD").unwrap(), BigRat::from_i64(-1));
+        assert_eq!(sci_trig("sin", &pi.mul(&BigRat::from_i64(100)), "RAD").unwrap(), zero);
+        // tan(pi/2) / cot(pi) are undefined like tan(90 deg), not 3.2e45
+        assert!(sci_trig("tan", &half, "RAD").is_err());
+        assert!(sci_trig("cot", &pi, "RAD").is_err());
+        // genuine tiny / near-pi inputs keep their real value
+        let tiny = BigRat::parse_decimal("1e-40").unwrap();
+        assert_eq!(sci_trig("sin", &tiny, "RAD").unwrap(), tiny);
+        let near = BigRat::parse_decimal("3.14159265358979").unwrap();
+        let s = sci_trig("sin", &near, "RAD").unwrap();
+        assert!(!s.is_zero() && !s.neg, "sin(3.14159265358979) must stay ~3.2e-15");
+        // the scientific keypad path shows a clean 0
+        let mut c = ScientificCalc::new();
+        c.angle = "RAD".into();
+        c.constant("pi");
+        c.apply("sin");
+        assert_eq!(c.display(), "0");
+    }
+
+    #[test]
+    fn dropdown_pill_label_never_runs_into_the_chevron() {
+        use crate::ui::drop_label_width;
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        for scale in [1.0f32, 1.5, 2.0] {
+            for lab in ["Trigonometry", "Function", "Bitwise", "Bit shift"] {
+                let bold = text.measure_width(lab, 13.0, scale, FontRole::UiBold);
+                assert!(drop_label_width(&mut text, lab, scale) >= bold, "{lab} @ {scale}");
+            }
+            // Opening the flyout (bold label) must not change the pill size.
+            let w = px(384.0, scale);
+            let mut surf = ShmSurface::new_offscreen(w as u32, px(650.0, scale) as u32);
+            for (mode, id, pk) in [
+                ("scientific", "trig", PopupKind::SciTrig),
+                ("scientific", "func", PopupKind::SciFunc),
+                ("programmer", "bitwise", PopupKind::ProgBitwise),
+                ("programmer", "bitshift", PopupKind::ProgBitshift),
+            ] {
+                let mut st = AppState::from_settings(&CalcSettings::default(), true);
+                st.mode = mode.into();
+                let rect = |hits: &[HitRect]| {
+                    hits.iter()
+                        .find(|h| h.key_id.as_deref() == Some(id))
+                        .map(|h| (h.x, h.w))
+                        .expect("pill hit rect")
+                };
+                let closed = rect(&render(&mut surf, &mut text, &mut st, scale));
+                st.popup = pk;
+                let open = rect(&render(&mut surf, &mut text, &mut st, scale));
+                assert_eq!(closed, open, "{id} @ {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn currency_status_wraps_instead_of_cutting_words() {
+        use crate::engine::{CURRENCY_ERR_NONE, CURRENCY_ERR_UPDATE};
+        use crate::ui::currency_info_lines;
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        for scale in [1.0f32, 2.0] {
+            for logical_w in [150, 190, 230, 300, 420] {
+                let max_w = px(logical_w as f32, scale);
+                // No rates yet: the whole hint must be readable over the 3 card lines.
+                let lines = currency_info_lines(&mut text, "", CURRENCY_ERR_NONE, "", max_w, scale, 3);
+                assert!(!lines.is_empty() && lines.len() <= 3);
+                for ln in &lines {
+                    let w = text.measure_width(&ln.text, ln.size, scale, ln.role);
+                    assert!(w <= max_w, "{:?} is {w} > {max_w} @ {logical_w}x{scale}", ln.text);
+                }
+                if logical_w >= 190 {
+                    let joined: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+                    assert_eq!(joined.join(" "), CURRENCY_ERR_NONE, "@ {logical_w}x{scale}");
+                }
+                // Rate + date + failure text: capped at 3 lines, overflow ends with an ellipsis.
+                let lines = currency_info_lines(
+                    &mut text, "1 UAH = 0.0241 USD", "Updated 03.12.2026", CURRENCY_ERR_UPDATE,
+                    max_w, scale, 3,
+                );
+                assert!(lines.len() <= 3);
+                for ln in &lines {
+                    assert!(text.measure_width(&ln.text, ln.size, scale, ln.role) <= max_w);
+                }
+                let last = &lines.last().unwrap().text;
+                if lines.len() == 3 && last != CURRENCY_ERR_UPDATE {
+                    assert!(last.ends_with('\u{2026}'), "{last:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idle_poll_timeout_sleeps_forever_when_idle() {
+        let now = Instant::now();
+        // Idle with inotify + wake socket: no timeout at all (0 wakeups per second).
+        assert_eq!(idle_poll_timeout(None, false, false, now), -1);
+        // Key flash pending: wake right after its deadline, never earlier, never 0.
+        let t = idle_poll_timeout(Some(now + Duration::from_millis(110)), false, false, now);
+        assert_eq!(t, 111);
+        assert_eq!(idle_poll_timeout(Some(now), false, false, now), 1);
+        assert_eq!(idle_poll_timeout(Some(now - Duration::from_secs(5)), false, false, now), 1);
+        // Absurd deadlines stay bounded.
+        assert_eq!(idle_poll_timeout(Some(now + Duration::from_secs(3600)), false, false, now), 10_001);
+        // Fallbacks: no inotify -> 300 ms, short poll -> 50 ms, the earliest deadline wins.
+        assert_eq!(idle_poll_timeout(None, true, false, now), 300);
+        assert_eq!(idle_poll_timeout(None, true, true, now), 50);
+        assert_eq!(idle_poll_timeout(Some(now + Duration::from_millis(20)), true, true, now), 21);
+    }
+
+    #[test]
+    fn oversized_saved_window_sizes_are_dropped() {
+        let dir = std::env::temp_dir().join(format!("nfua-rust-lab-calc-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"sizes": {"standard": [99999999999, 600], "scientific": [-5, 600],
+                 "programmer": [700, 900], "currency": [1, 2, 3], "bogus": [500, 500]}}"#,
+        )
+        .unwrap();
+        let s = CalcSettings::load_from(&path);
+        assert!(!s.sizes.contains_key("standard"), "i64 that wraps in `as i32` must be rejected");
+        assert!(!s.sizes.contains_key("scientific"));
+        assert!(!s.sizes.contains_key("currency"));
+        assert!(!s.sizes.contains_key("bogus"));
+        assert_eq!(s.sizes.get("programmer"), Some(&(700, 900)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rates_fetch_wakes_the_loop_and_reports_bad_files() {
+        let dir = std::env::temp_dir().join(format!("nfua-rust-lab-calc-rates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("rates.json");
+        std::fs::write(&bad, b"{\"truncated\": [").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (mut wake_rx, wake_tx) = UnixStream::pair().unwrap();
+        // A local file URL: no network is touched.
+        spawn_rates_fetch(tx, Some(wake_tx), format!("file://{}", bad.display()));
+        wake_rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut b = [0u8; 1];
+        assert_eq!(std::io::Read::read(&mut wake_rx, &mut b).unwrap(), 1, "thread must wake the loop");
+        assert!(rx.try_recv().unwrap().is_err(), "corrupt rates file must be an error, not a panic");
+
+        // An option-looking URL is refused before curl ever runs.
+        let (tx, rx) = mpsc::channel();
+        let (mut wake_rx, wake_tx) = UnixStream::pair().unwrap();
+        spawn_rates_fetch(tx, Some(wake_tx), "-o/tmp/x".into());
+        wake_rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(std::io::Read::read(&mut wake_rx, &mut b).unwrap(), 1);
+        assert_eq!(rx.try_recv().unwrap().unwrap_err(), "unsupported rates URL");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

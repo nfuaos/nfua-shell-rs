@@ -469,10 +469,24 @@ pub fn run_overlay() -> i32 {
                 break;
             }
         }
-        while let Ok(Some(ev)) = conn.poll_for_event() {
-            if matches!(ev, x11rb::protocol::Event::Expose(_)) {
-                let _ = surf.present(&conn, win, gc, depth);
+        let mut lost = false;
+        loop {
+            match conn.poll_for_event() {
+                Ok(Some(x11rb::protocol::Event::Expose(_))) => {
+                    let _ = surf.present(&conn, win, gc, depth);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    lost = true;
+                    break;
+                }
             }
+        }
+        if lost {
+            // X server gone: do not keep ticking for up to `idle_s` against a dead socket.
+            ended_why = "display closed".into();
+            break;
         }
         ticks = ticks.wrapping_add(1);
         let held = held_keycodes(&conn);

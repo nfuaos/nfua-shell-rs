@@ -442,3 +442,33 @@ impl UsersSnapshot {
         self.accounts.iter().filter(|a| a.kind == "user").count()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_malformed_passwd_and_group_lines_are_skipped() {
+        let acc = parse_passwd_lines(&lines(&[
+            "",
+            ":::::::",
+            "short:x:1",
+            "neg:x:-1:5:,,,:/h:/bin/sh",
+            "huge:x:99999999999:5::/h:/bin/sh",
+            "ok:x:1000:1000:Ok User,,,:/h/ok:/bin/sh",
+            "extra:x:1001:1001::/h:/bin/sh:trailing:fields",
+            "\u{fffd}\u{0}:x:1002:1002::/:/bin/false",
+        ]));
+        let names: Vec<&str> = acc.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["ok", "extra", "\u{fffd}\u{0}"]);
+
+        let grp = parse_group_lines(&lines(&["", "g", "g:x:abc:", "wheel:x:10:,,a,,b,", "big:x:1:" ]));
+        assert_eq!(grp.len(), 2);
+        assert_eq!(grp[0].members, ["a", "b"]);
+        assert!(grp[1].members.is_empty());
+    }
+}

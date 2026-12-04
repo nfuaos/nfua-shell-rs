@@ -119,7 +119,8 @@ impl TsPalette {
                     hairline_strong: (0x4a, 0x57, 0x72),
                     text: (0xff, 0xff, 0xff),
                     text_dim: (0x8f, 0x9b, 0xb0),
-                    text_muted: (0x68, 0x74, 0x8a),
+                    // 4.5:1+ on canvas / card / buttons (was 3.0-3.9:1)
+                    text_muted: (0x80, 0x8c, 0xa2),
                     accent,
                     accent_hover,
                     on_accent,
@@ -166,7 +167,8 @@ impl TsPalette {
                     hairline_strong: (0xc6, 0xcd, 0xd7),
                     text: (0x11, 0x18, 0x27),
                     text_dim: (0x4b, 0x55, 0x63),
-                    text_muted: (0x6b, 0x72, 0x80),
+                    // 4.5:1+ on every light surface incl. muted pills (was 4.1-4.8:1)
+                    text_muted: (0x5f, 0x66, 0x73),
                     accent,
                     accent_hover,
                     on_accent,
@@ -778,6 +780,31 @@ mod contrast_tests {
                 assert!(r >= 3.5, "{acc} light={light}: {r:.2}");
                 assert_eq!(p.on_accent, nfua_common_rs::theme::contrast_ink(p.accent), "{acc} light={light}");
             }
+        }
+    }
+
+    /// Body, secondary and muted text stay readable (WCAG AA 4.5:1) on every surface
+    /// they are drawn on; muted text stays at least large-text legible (3:1) on hover.
+    #[test]
+    fn text_tiers_are_readable_on_every_surface() {
+        use nfua_common_rs::theme::contrast_ratio_rgb as cr;
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = TsPalette::for_mode(mode, "#0078d7");
+            let mut surfaces = vec![("canvas", p.canvas), ("card", p.card), ("btn", p.btn_bg)];
+            if p.light {
+                surfaces.push(("muted_bg", p.muted_bg));
+            }
+            for (name, bg) in &surfaces {
+                for (tier, fg) in [("text", p.text), ("dim", p.text_dim), ("muted", p.text_muted)] {
+                    let r = cr(fg, *bg);
+                    assert!(r >= 4.5, "{mode:?} {tier} on {name}: {r:.2}");
+                }
+            }
+            assert!(cr(p.text_muted, p.card_hover) >= 4.0, "{mode:?} muted on hover");
+            assert!(cr(p.muted_fg, p.muted_bg) >= 4.5, "{mode:?} muted pill");
+            // The tiers must stay visibly ordered: text > dim > muted.
+            assert!(cr(p.text, p.card) > cr(p.text_dim, p.card));
+            assert!(cr(p.text_dim, p.card) > cr(p.text_muted, p.card));
         }
     }
 }

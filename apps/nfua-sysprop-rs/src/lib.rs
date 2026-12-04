@@ -1,6 +1,8 @@
 //! System Properties (`nfua-sysprop-rs`) — 1:1 native Rust drop-in replacement for `nfua-sysprop`.
 
 mod envd;
+mod idle;
+mod keymap;
 mod palette;
 mod rules;
 mod sysbus;
@@ -585,6 +587,46 @@ mod tests {
         let sv: Value = serde_json::from_slice(&out6.stdout).unwrap();
         assert_eq!(sv["import_all"], false);
         assert!(sv["export"].as_array().unwrap().iter().any(|x| x == "DEMO_VAR"));
+    }
+
+    #[test]
+    fn test_cli_list_values_hides_secret_looking_values() {
+        let exe = bin();
+        if !exe.is_file() {
+            return;
+        }
+        let te = TempEnv::new("secrets");
+        fs::write(
+            te.cfg.join("environment.d").join("99-nfua-sysprop.conf"),
+            "REPO_TOKEN=ghp_abcdef1234567890\nDB_URL=postgres://bob:pw123@db/x\nEDITOR=nano\n",
+        )
+        .unwrap();
+        fs::write(te.fake_sys.join("etc").join("environment"), "API_TOKEN=supersecret123\n").unwrap();
+        let mut c = Command::new(&exe);
+        te.apply_cmd(&mut c);
+        let out = c.args(["--list", "--json", "--values"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        for leak in ["ghp_abcdef1234567890", "pw123", "supersecret123"] {
+            assert!(!text.contains(leak), "{leak} leaked: {text}");
+        }
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let row = |key: &str, name: &str| -> Value {
+            v[key].as_array().unwrap().iter().find(|r| r["name"] == name).cloned().unwrap()
+        };
+        assert_eq!(row("user_variables", "REPO_TOKEN")["value"], rules::HIDDEN_VALUE);
+        assert_eq!(row("user_variables", "REPO_TOKEN")["hidden"], true);
+        assert_eq!(row("user_variables", "DB_URL")["value"], rules::HIDDEN_VALUE);
+        assert_eq!(row("user_variables", "EDITOR")["value"], "nano");
+        assert!(row("user_variables", "EDITOR").get("hidden").is_none());
+        assert_eq!(row("system_variables", "API_TOKEN")["value"], rules::HIDDEN_VALUE);
+
+        // The plain-text listing hides them too.
+        let mut c2 = Command::new(&exe);
+        te.apply_cmd(&mut c2);
+        let out2 = c2.args(["--list", "--values"]).output().unwrap();
+        let text2 = String::from_utf8_lossy(&out2.stdout);
+        assert!(!text2.contains("ghp_abcdef") && !text2.contains("supersecret") && text2.contains("nano"));
     }
 
     #[test]

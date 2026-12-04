@@ -32,6 +32,7 @@ use crate::model::{
     PlanItem, LOG_LEVELS,
 };
 use crate::theme::{px, Palette};
+use crate::typing;
 use crate::ui_draw::{
     button_width, draw_badge_pill_clipped, draw_button, draw_card_clipped,
     draw_toggle_modern_clipped, draw_text_centered_y_clipped, draw_text_elided_cy_clipped,
@@ -129,33 +130,6 @@ fn is_close_event(ev: &Event, win: Window, wm_proto: u32, wm_del: u32) -> bool {
         }
         Event::DestroyNotify(dn) if dn.window == win => true,
         _ => false,
-    }
-}
-
-fn keycode_to_char(conn: &RustConnection, keycode: u8, shift: bool) -> Option<char> {
-    let setup = conn.setup();
-    let min_kc = setup.min_keycode;
-    if keycode < min_kc {
-        return None;
-    }
-    let reply = conn
-        .get_keyboard_mapping(keycode, 1)
-        .ok()?
-        .reply()
-        .ok()?;
-    let per = reply.keysyms_per_keycode as usize;
-    if per == 0 || reply.keysyms.is_empty() {
-        return None;
-    }
-    let sym = if shift && per > 1 && reply.keysyms[1] != 0 {
-        reply.keysyms[1]
-    } else {
-        reply.keysyms[0]
-    };
-    if (0x20..=0x7e).contains(&sym) {
-        char::from_u32(sym)
-    } else {
-        None
     }
 }
 
@@ -2436,11 +2410,8 @@ pub fn show_rule_editor_dialog(
                         if sym == 0xff08 {
                             buf.pop();
                         } else {
-                            let shift = u16::from(k.state) & 1 != 0;
-                            if let Some(ch) = keycode_to_char(conn, k.detail, shift) {
-                                if buf.len() < 80 {
-                                    buf.push(ch);
-                                }
+                            if let Some(ch) = typing::typed_char(conn, k.detail, k.state) {
+                                typing::push_char(buf, ch, 80);
                             }
                         }
                     }
@@ -3047,7 +3018,6 @@ pub fn show_add_app_dialog(
             }
             Event::KeyPress(kp) if kp.event == win.window => {
                 let sym = keycode_keysym(conn, kp.detail);
-                let shift = (u16::from(kp.state) & 1) != 0;
                 if sym == 0xff1b {
                     break;
                 } else if sym == 0xff0d {
@@ -3068,9 +3038,10 @@ pub fn show_add_app_dialog(
                     if sym == 0xff08 {
                         target.pop();
                         err_msg.clear();
-                    } else if let Some(ch) = keycode_to_char(conn, kp.detail, shift) {
-                        target.push(ch);
-                        err_msg.clear();
+                    } else if let Some(ch) = typing::typed_char(conn, kp.detail, kp.state) {
+                        if typing::push_char(target, ch, 4096) {
+                            err_msg.clear();
+                        }
                     }
                 }
                 draw(

@@ -4,6 +4,7 @@ use crate::alerts::NoteKey;
 use crate::draw::{self, Palette, Rgb};
 use crate::durations;
 use crate::engine::{self, Engine, FocusPhase, FocusRunState, Settings, TimerState};
+use crate::typing::keysym_to_char;
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
@@ -204,6 +205,9 @@ enum BtnStyle {
     Preset,
 }
 
+/// Longest name a timer or alarm takes from the keyboard (in characters, not bytes).
+const MAX_LABEL_CHARS: usize = 60;
+
 const DAY_SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const DAY_LETTER: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
 const DAY_PRESETS: [(&str, &[u8]); 4] = [
@@ -212,6 +216,54 @@ const DAY_PRESETS: [(&str, &[u8]); 4] = [
     ("Weekdays", &[0, 1, 2, 3, 4]),
     ("Weekends", &[5, 6]),
 ];
+
+/// Pixel rows just outside a scrolling list viewport, saved before the list paints and
+/// put back afterwards. The surface has no clip rectangle, so this lets a row that has
+/// scrolled partly out of view be painted whole and then clipped, instead of vanishing
+/// and leaving an empty band.
+struct ViewportClip {
+    above_y0: i32,
+    above: Vec<u8>,
+    below_y0: i32,
+    below: Vec<u8>,
+}
+
+impl ViewportClip {
+    fn begin(surf: &ShmSurface, top: i32, bot: i32, overhang: i32) -> Self {
+        let h = surf.height() as i32;
+        let stride = surf.width() as usize * 4;
+        let px = surf.pixels();
+        let rows = |y0: i32, y1: i32| -> (i32, Vec<u8>) {
+            let y0 = y0.clamp(0, h);
+            let y1 = y1.clamp(y0, h);
+            let (a, b) = (y0 as usize * stride, y1 as usize * stride);
+            if b <= px.len() {
+                (y0, px[a..b].to_vec())
+            } else {
+                (y0, Vec::new())
+            }
+        };
+        let (above_y0, above) = rows(top - overhang.max(0), top);
+        let (below_y0, below) = rows(bot, bot + overhang.max(0));
+        Self {
+            above_y0,
+            above,
+            below_y0,
+            below,
+        }
+    }
+
+    fn end(self, surf: &mut ShmSurface) {
+        let stride = surf.width() as usize * 4;
+        let px = surf.pixels_mut();
+        for (y0, saved) in [(self.above_y0, &self.above), (self.below_y0, &self.below)] {
+            let a = y0 as usize * stride;
+            if let Some(dst) = px.get_mut(a..a + saved.len()) {
+                dst.copy_from_slice(saved);
+            }
+        }
+    }
+}
 
 pub struct ClockUi {
     pub tab: ClockTab,
@@ -234,6 +286,8 @@ pub struct ClockUi {
     pub alarm_label_text: String,
     pub alarm_days: Vec<u8>,
     pub alarm_typing_fresh: bool,
+    /// Digits typed so far into the focused Focus-tab spinbox (`None` = next digit starts over).
+    pub spin_typed: Option<i64>,
     pub editing_alarm_id: Option<String>,
     pub editing_alarm_on: bool,
 
@@ -280,6 +334,7 @@ impl ClockUi {
             alarm_label_text: String::new(),
             alarm_days: Vec::new(),
             alarm_typing_fresh: true,
+            spin_typed: None,
             editing_alarm_id: None,
             editing_alarm_on: true,
             timer_scroll: 0,
@@ -607,6 +662,52 @@ impl ClockUi {
         changed
     }
 
+    /// Whether the alarm editor's Once / Daily / Weekdays / Weekends chips need a row of
+    /// their own at window width `w` (they never get silently dropped), plus their widths.
+    fn alarm_preset_layout(&self, w: i32) -> (bool, [i32; 4]) {
+        let pad = self.px(14);
+        let ed_pad = self.px(12);
+        let day_w = self.px(36);
+        let day_gap = self.px(4);
+        let widths = [self.px(46), self.px(46), self.px(68), self.px(68)];
+        let days_end = pad + ed_pad + 7 * (day_w + day_gap);
+        let presets_total: i32 = widths.iter().sum::<i32>() + 3 * day_gap;
+        let ex_end = w - pad - ed_pad;
+        (days_end + self.px(6) + presets_total > ex_end + self.px(2), widths)
+    }
+
+    /// Width and gap of the seven M T W T F S S day chips in an alarm row with `avail`
+    /// pixels: full size when they fit, squeezed when the window is narrow, and `None` when
+    /// even squeezed chips would not fit (the row then shows the repeat text instead), so
+    /// no weekday is ever silently cut off.
+    fn day_chip_metrics(&self, avail: i32) -> Option<(i32, i32)> {
+        let (full_w, full_gap) = (self.px(22), self.px(4));
+        if 7 * full_w + 6 * full_gap <= avail {
+            return Some((full_w, full_gap));
+        }
+        let gap = self.px(2);
+        let w = (avail - 6 * gap) / 7;
+        (w >= self.px(15)).then_some((w, gap))
+    }
+
+    /// Trim the hit areas pushed since `from` to the visible list band `top..bot`, so a row
+    /// scrolled partly out of view never steals clicks from the controls above or below it.
+    fn clip_hits_since(&mut self, from: usize, top: i32, bot: i32) {
+        if from >= self.hits.len() {
+            return;
+        }
+        let tail = self.hits.split_off(from);
+        for mut hr in tail {
+            let y0 = hr.y.max(top);
+            let y1 = (hr.y + hr.h).min(bot);
+            if y1 > y0 {
+                hr.y = y0;
+                hr.h = y1 - y0;
+                self.hits.push(hr);
+            }
+        }
+    }
+
     fn hit_test(&self, px: i32, py: i32) -> Option<&HitRect> {
         if self.popup != Popup::None {
             return self
@@ -882,6 +983,7 @@ impl ClockUi {
             }
             HitId::FocusSpinField(idx) => {
                 self.focus = FocusField::FocusSpin(*idx);
+                self.spin_typed = None;
                 (true, UiEffect::None)
             }
             HitId::FocusSpinUp(idx) => self.adjust_focus_spin(*idx, 1, settings),
@@ -1073,28 +1175,28 @@ impl ClockUi {
         delta: i64,
         settings: &mut Settings,
     ) -> (bool, UiEffect) {
+        let cur = focus_spin_value(idx, settings);
+        self.set_focus_spin(idx, cur + delta, settings)
+    }
+
+    /// Store a Focus-tab spinbox value (clamped to its range) and save it.
+    fn set_focus_spin(&mut self, idx: usize, value: i64, settings: &mut Settings) -> (bool, UiEffect) {
         if self.gated_reason.is_some() {
             return (false, UiEffect::None);
         }
-        let (key, val) = match idx {
-            0 => {
-                settings.focus_minutes = (settings.focus_minutes + delta).clamp(1, 180);
-                ("focus_minutes", settings.focus_minutes)
-            }
-            1 => {
-                settings.short_break_minutes = (settings.short_break_minutes + delta).clamp(1, 60);
-                ("short_break_minutes", settings.short_break_minutes)
-            }
-            2 => {
-                settings.long_break_minutes = (settings.long_break_minutes + delta).clamp(1, 120);
-                ("long_break_minutes", settings.long_break_minutes)
-            }
-            3 => {
-                settings.rounds_before_long = (settings.rounds_before_long + delta).clamp(1, 12);
-                ("rounds_before_long", settings.rounds_before_long)
-            }
+        let (min, max) = focus_spin_range(idx);
+        let val = value.clamp(min, max);
+        let (key, slot) = match idx {
+            0 => ("focus_minutes", &mut settings.focus_minutes),
+            1 => ("short_break_minutes", &mut settings.short_break_minutes),
+            2 => ("long_break_minutes", &mut settings.long_break_minutes),
+            3 => ("rounds_before_long", &mut settings.rounds_before_long),
             _ => return (false, UiEffect::None),
         };
+        if *slot == val {
+            return (true, UiEffect::None);
+        }
+        *slot = val;
         let _ = settings.save_key(key, json!(val));
         (true, UiEffect::SettingChanged)
     }
@@ -1166,9 +1268,25 @@ impl ClockUi {
         }
     }
 
+    /// Key press as plain ASCII typing (the test harness's entry point).
+    #[cfg(test)]
     pub fn on_key_press(
         &mut self,
         keysym: u32,
+        eng: &mut Engine,
+        settings: &mut Settings,
+        now: f64,
+    ) -> (bool, UiEffect) {
+        self.on_key_press_typed(keysym, keysym_to_char(keysym), eng, settings, now)
+    }
+
+    /// Key press with the character it types in the active keyboard layout. `keysym` is
+    /// the layout-independent (group 0) keysym used for shortcuts, lengths and times;
+    /// `typed` goes into the free-text name fields.
+    pub fn on_key_press_typed(
+        &mut self,
+        keysym: u32,
+        typed: Option<char>,
         eng: &mut Engine,
         settings: &mut Settings,
         now: f64,
@@ -1244,8 +1362,8 @@ impl ClockUi {
                     self.timer_label_text.pop();
                     return (true, UiEffect::None);
                 }
-                if let Some(ch) = keysym_to_char(keysym) {
-                    if self.timer_label_text.len() < 60 {
+                if let Some(ch) = typed {
+                    if self.timer_label_text.chars().count() < MAX_LABEL_CHARS {
                         self.timer_label_text.push(ch);
                         return (true, UiEffect::None);
                     }
@@ -1256,8 +1374,8 @@ impl ClockUi {
                     self.alarm_label_text.pop();
                     return (true, UiEffect::None);
                 }
-                if let Some(ch) = keysym_to_char(keysym) {
-                    if self.alarm_label_text.len() < 60 {
+                if let Some(ch) = typed {
+                    if self.alarm_label_text.chars().count() < MAX_LABEL_CHARS {
                         self.alarm_label_text.push(ch);
                         return (true, UiEffect::None);
                     }
@@ -1371,10 +1489,32 @@ impl ClockUi {
             }
             FocusField::FocusSpin(idx) => {
                 if keysym == XK_UP {
+                    self.spin_typed = None;
                     return self.adjust_focus_spin(idx, 1, settings);
                 }
                 if keysym == XK_DOWN {
+                    self.spin_typed = None;
                     return self.adjust_focus_spin(idx, -1, settings);
+                }
+                if keysym == XK_BACKSPACE || keysym == XK_DELETE {
+                    let raw = if keysym == XK_DELETE {
+                        0
+                    } else {
+                        self.spin_typed.unwrap_or_else(|| focus_spin_value(idx, settings)) / 10
+                    };
+                    self.spin_typed = Some(raw);
+                    return self.set_focus_spin(idx, raw, settings);
+                }
+                if let Some(d) = keysym_to_char(keysym).and_then(|c| c.to_digit(10)) {
+                    let d = i64::from(d);
+                    let (_, max) = focus_spin_range(idx);
+                    let mut raw = self.spin_typed.map_or(d, |r| r * 10 + d);
+                    if raw > max {
+                        raw = d;
+                    }
+                    // Once another digit could only overflow, the next one starts a new number.
+                    self.spin_typed = if raw * 10 > max { None } else { Some(raw) };
+                    return self.set_focus_spin(idx, raw, settings);
                 }
             }
             FocusField::None => {}
@@ -2372,12 +2512,14 @@ impl ClockUi {
         let (asc15, _, _) = text.line_metrics(15.0, self.scale, FontRole::UiBold);
         let (asc12, desc12, _) = text.line_metrics(12.0, self.scale, FontRole::UiRegular);
 
+        let clip = ViewportClip::begin(surf, area_top, area_bot, card_h);
+        let hits_from = self.hits.len();
         for (idx, t) in eng.timers.iter().enumerate() {
             let row = (idx / cols) as i32;
             let col = (idx % cols) as i32;
             let cx = pad + col * (card_w + col_gap);
             let cy = area_top + row * row_step - self.timer_scroll;
-            if cy < area_top - self.px(4) || cy >= area_bot {
+            if cy + card_h <= area_top || cy >= area_bot {
                 continue;
             }
 
@@ -2672,6 +2814,9 @@ impl ClockUi {
             }
         }
 
+        clip.end(surf);
+        self.clip_hits_since(hits_from, area_top, area_bot);
+
         // Clean bottom margin mask
         if area_bot < h {
             surf.fill_rect(0, area_bot, w, h - area_bot, pal.window);
@@ -2719,11 +2864,11 @@ impl ClockUi {
 
         let sw = &eng.stopwatch;
         let (st_lbl, st_bg, st_fg, st_dot) = if sw.running {
-            ("RUNNING", pal.success_soft, pal.best, Some(pal.break_col))
+            ("Running", pal.success_soft, pal.best, Some(pal.break_col))
         } else if sw.base > 0.0 {
-            ("PAUSED", pal.warning_soft, pal.ring_done, Some(pal.ring_done))
+            ("Paused", pal.warning_soft, pal.ring_done, Some(pal.ring_done))
         } else {
-            ("READY", pal.card2, pal.text_dim, Some(pal.text_faint))
+            ("Ready", pal.card2, pal.text_dim, Some(pal.text_faint))
         };
         let badge_h = self.px(22);
         let est_w = text.measure_width(st_lbl, 10.5, self.scale, FontRole::UiBold)
@@ -2944,8 +3089,9 @@ impl ClockUi {
         self.sw_scroll = self.sw_scroll.clamp(0, max_scroll);
 
         let mut ry = body_top - self.sw_scroll;
+        let clip = ViewportClip::begin(surf, body_top, body_bot, row_h);
         for (idx, (n, lp, tot)) in rows.into_iter().rev().enumerate() {
-            if ry >= body_top && ry + row_h <= body_bot {
+            if ry + row_h > body_top && ry < body_bot {
                 if idx > 0 {
                     surf.fill_rect(
                         list_x + self.px(12),
@@ -3024,6 +3170,7 @@ impl ClockUi {
             }
             ry += row_h;
         }
+        clip.end(surf);
         let sb_w = self.px(5).max(4);
         self.active_sb = VScrollbar::compute(
             list_x + list_w - sb_w - self.px(4),
@@ -3064,7 +3211,11 @@ impl ClockUi {
         let right_x = pad + left_w + col_gap;
         let right_w = w - pad - right_x;
         let card_y = top_y + pad;
-        let card_h = (h - card_y - pad).clamp(self.px(356), self.px(440));
+        // Never taller than the window: at the minimum window height the whole tab
+        // (including Start / Skip / Reset) must stay on screen.
+        let card_h = (h - card_y - pad).min(self.px(440)).max(self.px(200));
+        let tight = card_h < self.px(356);
+        let gap_v = if tight { self.px(8) } else { self.px(12) };
 
         // ---- Left Hero Card ----
         draw_card(surf, pad, card_y, left_w, card_h, self.scale, &pal.tok);
@@ -3082,7 +3233,7 @@ impl ClockUi {
                     "Ready",
                     pal.accent,
                     format!("Focus · {rbl} rounds before long break"),
-                    "FOCUS READY",
+                    "Ready",
                     pal.accent_soft,
                     pal.accent,
                     Some(pal.accent),
@@ -3145,10 +3296,28 @@ impl ClockUi {
             badge_dot,
         );
 
-        // Smooth anti-aliased progress ring with rounded caps
-        let ring_d = self.px(196).min(left_w - self.px(40)).max(self.px(140));
+        // Smooth anti-aliased progress ring with rounded caps; it shrinks to leave room for
+        // the round dots, phase line, buttons and today counter below it.
+        let (_, _, lh13_est) = text.line_metrics(13.0, self.scale, FontRole::UiBold);
+        let (_, _, lh12_est) = text.line_metrics(12.0, self.scale, FontRole::UiRegular);
+        let below_ring = gap_v
+            + self.px(8)
+            + self.px(8)
+            + lh13_est
+            + gap_v
+            + self.px(30)
+            + gap_v
+            + lh12_est
+            + self.px(10);
+        let ring_top = if tight { self.px(40) } else { self.px(44) };
+        let ring_d = self
+            .px(196)
+            .min(left_w - self.px(40))
+            .min(card_h - ring_top - below_ring)
+            .max(self.px(90));
         let ring_x = left_cx - ring_d / 2;
-        let ring_y = card_y + self.px(44);
+        let ring_y = card_y + ring_top;
+        let big_pt = (36.0 * ring_d as f32 / self.px(196) as f32).clamp(22.0, 36.0);
         let ring_stroke = self.px(7).max(3);
         draw::draw_ring(
             surf,
@@ -3161,8 +3330,8 @@ impl ClockUi {
             arc_col,
         );
 
-        let (asc36, desc36, lh36) = text.line_metrics(36.0, self.scale, FontRole::UiBold);
-        let rtw = text.measure_width(&rtext, 36.0, self.scale, FontRole::UiBold);
+        let (asc36, desc36, lh36) = text.line_metrics(big_pt, self.scale, FontRole::UiBold);
+        let rtw = text.measure_width(&rtext, big_pt, self.scale, FontRole::UiBold);
         let y_shift = if sub.is_empty() { 0 } else { -lh36 / 4 };
         surf.draw_text(
             text,
@@ -3170,7 +3339,7 @@ impl ClockUi {
             ring_y + (ring_d + asc36 - desc36) / 2 + y_shift,
             ring_x + ring_d,
             &rtext,
-            36.0,
+            big_pt,
             self.scale,
             FontRole::UiBold,
             pal.big_text,
@@ -3192,7 +3361,7 @@ impl ClockUi {
         }
 
         // Round progress dots + phase subtitle
-        let dot_y = ring_y + ring_d + self.px(12);
+        let dot_y = ring_y + ring_d + gap_v;
         let dot_sz = self.px(8);
         let dot_gap = self.px(6);
         let vis_dots = rbl.min(12) as i32;
@@ -3242,7 +3411,7 @@ impl ClockUi {
 
         // 3 equal fixed-slot full-pill buttons: [Start/Pause/Resume] [Skip] [Reset]
         let btn_pad = self.px(14);
-        let btn_y = phase_y + lh13 + self.px(12);
+        let btn_y = phase_y + lh13 + gap_v;
         let btn_h = self.px(30);
         let bgap = self.px(6);
         let btn_area_w = left_w - 2 * btn_pad;
@@ -3315,7 +3484,7 @@ impl ClockUi {
         surf.draw_text(
             text,
             left_cx - tw / 2,
-            btn_y + btn_h + self.px(12) + asc12,
+            btn_y + btn_h + gap_v + asc12,
             pad + left_w - self.px(10),
             &today_txt,
             12.0,
@@ -3343,7 +3512,7 @@ impl ClockUi {
             FontRole::UiBold,
             pal.text,
         );
-        sy += lh14 + self.px(14);
+        sy += lh14 + if tight { self.px(8) } else { self.px(14) };
 
         let spin_rows: [(&str, i64); 4] = [
             ("Focus (min)", settings.focus_minutes),
@@ -3352,7 +3521,8 @@ impl ClockUi {
             ("Rounds before long", settings.rounds_before_long),
         ];
         let spin_w = self.px(78);
-        let spin_h = self.px(30);
+        let spin_h = if tight { self.px(26) } else { self.px(30) };
+        let spin_step = spin_h + if tight { self.px(4) } else { self.px(10) };
         let spin_x = rx0 + rw_in - spin_w;
         for (idx, (lbl, val)) in spin_rows.iter().enumerate() {
             let elided_lbl = text.elide_right(
@@ -3390,13 +3560,13 @@ impl ClockUi {
                 HitId::FocusSpinUp(idx),
                 HitId::FocusSpinDown(idx),
             );
-            sy += spin_h + self.px(10);
+            sy += spin_step;
         }
 
         // Hairline divider before toggles
-        sy += self.px(4);
+        sy += if tight { self.px(2) } else { self.px(4) };
         surf.fill_rect(rx0, sy, rw_in, b1, pal.line);
-        sy += self.px(14);
+        sy += if tight { self.px(8) } else { self.px(14) };
 
         self.draw_toggle_row(
             surf,
@@ -3410,7 +3580,7 @@ impl ClockUi {
             true,
             HitId::FocusAutoCheck,
         );
-        sy += self.px(32);
+        sy += if tight { self.px(28) } else { self.px(32) };
         let dnd_en = self.dnd_available || settings.focus_dnd;
         self.draw_toggle_row(
             surf,
@@ -3425,7 +3595,7 @@ impl ClockUi {
             HitId::FocusDndCheck,
         );
         if !self.dnd_available {
-            sy += self.px(30);
+            sy += if tight { self.px(24) } else { self.px(30) };
             surf.draw_text(
                 text,
                 rx0,
@@ -3555,14 +3725,16 @@ impl ClockUi {
         let ed_hdr_h = if is_editing { self.px(18) } else { 0 };
         let row1_h = self.px(32);
         let row2_h = self.px(26);
+        let ed_w = w - 2 * pad;
+        let (presets_on_own_row, _) = self.alarm_preset_layout(w);
         let ed_h = ed_pad
             + ed_hdr_h
             + (if is_editing { self.px(6) } else { 0 })
             + row1_h
             + self.px(10)
             + row2_h
+            + (if presets_on_own_row { self.px(8) + row2_h } else { 0 })
             + ed_pad;
-        let ed_w = w - 2 * pad;
         draw::draw_modern_card(
             surf,
             pad,
@@ -3749,9 +3921,15 @@ impl ClockUi {
             dx += day_w + day_gap;
         }
 
-        let preset_widths = [self.px(46), self.px(46), self.px(68), self.px(68)];
+        let (presets_on_own_row, preset_widths) = self.alarm_preset_layout(w);
         let presets_total: i32 = preset_widths.iter().sum::<i32>() + 3 * day_gap;
-        let mut px_p = (ex_end - presets_total).max(dx + self.px(6));
+        let mut px_p = if presets_on_own_row {
+            // Too narrow for days + presets on one line: presets get their own row.
+            ey += row2_h + self.px(8);
+            ex0
+        } else {
+            (ex_end - presets_total).max(dx + self.px(6))
+        };
         for (p_idx, (p_lbl, p_days)) in DAY_PRESETS.iter().enumerate() {
             let pw = preset_widths[p_idx];
             if px_p + pw <= ex_end + self.px(2) {
@@ -3918,8 +4096,10 @@ impl ClockUi {
 
             let alarms_clone = eng.alarms.clone();
             let mut ry = area_top - self.alarm_scroll;
+            let clip = ViewportClip::begin(surf, area_top, area_bot, card_h);
+            let hits_from = self.hits.len();
             for a in &alarms_clone {
-                if ry >= area_top - self.px(4) && ry < area_bot {
+                if ry + card_h > area_top && ry < area_bot {
                     let row_id = HitId::AlarmRow(a.id.clone());
                     let tog_id = HitId::AlarmToggle(a.id.clone());
                     let edit_id = HitId::AlarmEdit(a.id.clone());
@@ -4052,7 +4232,8 @@ impl ClockUi {
                     // Bottom line: Weekday pill chips (M T W T F S S) or "Once" pill
                     let chip_y = ry + self.px(42);
                     let chip_h = self.px(20);
-                    if a.days.is_empty() {
+                    let day_chips = self.day_chip_metrics(mid_r - mid_x);
+                    if a.days.is_empty() || day_chips.is_none() {
                         let rep_lbl = engine::days_label(&a.days);
                         self.draw_pill_badge(
                             surf,
@@ -4067,13 +4248,9 @@ impl ClockUi {
                             None,
                         );
                     } else {
-                        let chip_w = self.px(22);
-                        let chip_gap = self.px(4);
+                        let (chip_w, chip_gap) = day_chips.unwrap_or_default();
                         let mut cx = mid_x;
                         for (d_idx, letter) in DAY_LETTER.iter().enumerate() {
-                            if cx + chip_w > mid_r {
-                                break;
-                            }
                             let d = d_idx as u8;
                             let active_day = a.days.contains(&d);
                             let cr = ModernTokens::radius_px(999, chip_w, chip_h, self.scale);
@@ -4144,6 +4321,8 @@ impl ClockUi {
                 }
                 ry += step;
             }
+            clip.end(surf);
+            self.clip_hits_since(hits_from, area_top, area_bot);
             let area_h = (area_bot - area_top).max(1);
             let sb_w = self.px(6).max(4);
             self.active_sb = VScrollbar::compute(
@@ -4491,15 +4670,348 @@ impl ClockUi {
     }
 }
 
-fn keysym_to_char(ks: u32) -> Option<char> {
-    if (0x0020..=0x007e).contains(&ks) {
-        char::from_u32(ks)
-    } else if (0xffb0..=0xffb9).contains(&ks) {
-        // Keypad 0..9
-        char::from_u32(('0' as u32) + (ks - 0xffb0))
-    } else if ks == 0xffae {
-        Some('.')
-    } else {
-        None
+/// Allowed range of each Focus-tab spinbox (same limits as the `--set` keys).
+fn focus_spin_range(idx: usize) -> (i64, i64) {
+    match idx {
+        0 => (1, 180),
+        1 => (1, 60),
+        2 => (1, 120),
+        _ => (1, 12),
+    }
+}
+
+fn focus_spin_value(idx: usize, settings: &Settings) -> i64 {
+    match idx {
+        0 => settings.focus_minutes,
+        1 => settings.short_break_minutes,
+        2 => settings.long_break_minutes,
+        _ => settings.rounds_before_long,
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T0: f64 = 1_800_000_000.0;
+    const XK_BACKSPACE_T: u32 = 0xff08;
+
+    fn new_ui(tab: ClockTab) -> ClockUi {
+        let mut loader = IconLoader::new();
+        ClockUi::new(tab, 2.0, &mut loader, false, false, None)
+    }
+
+    /// Render one frame into an offscreen surface of `w`×`h` physical pixels (200%).
+    fn render_at(ui: &mut ClockUi, eng: &mut Engine, settings: &Settings, w: u32, h: u32, light: bool) -> ShmSurface {
+        let mut surf = ShmSurface::new_offscreen(w, h);
+        let mut text = TextEngine::new(None).expect("libfreetype + libfontconfig available");
+        let pal = Palette::for_mode(light, "#0078d7");
+        ui.render(&mut surf, &mut text, eng, settings, &pal, T0);
+        surf
+    }
+
+    fn hit<'a>(ui: &'a ClockUi, id: &HitId) -> Option<&'a HitRect> {
+        ui.hits.iter().find(|h| &h.id == id)
+    }
+
+    // Bug: a row scrolled partly above a list vanished, leaving an empty band.
+    #[test]
+    fn test_viewport_clip_restores_rows_outside_the_list() {
+        let mut surf = ShmSurface::new_offscreen(4, 10);
+        surf.fill_rect(0, 0, 4, 10, (10, 20, 30));
+        let clip = ViewportClip::begin(&surf, 3, 7, 3);
+        surf.fill_rect(0, 0, 4, 10, (200, 0, 0)); // a row painted across the whole surface
+        clip.end(&mut surf);
+        let px = |y: usize| surf.pixels()[y * 16..y * 16 + 3].to_vec();
+        for y in 0..3 {
+            assert_eq!(px(y), vec![30, 20, 10], "row {y} above the list is restored");
+        }
+        for y in 3..7 {
+            assert_eq!(px(y), vec![0, 0, 200], "row {y} inside the list keeps the paint");
+        }
+        for y in 7..10 {
+            assert_eq!(px(y), vec![30, 20, 10], "row {y} below the list is restored");
+        }
+    }
+
+    #[test]
+    fn test_clip_hits_trims_rows_to_the_visible_band() {
+        let mut ui = new_ui(ClockTab::Timer);
+        let mk = |y, h, id| HitRect { x: 0, y, w: 10, h, id, enabled: true };
+        ui.hits = vec![mk(0, 50, HitId::Tab(ClockTab::Timer))];
+        ui.hits.push(mk(80, 40, HitId::CardMain("above".into()))); // fully above the band
+        ui.hits.push(mk(90, 40, HitId::CardMain("partial".into())));
+        ui.hits.push(mk(150, 20, HitId::CardMain("inside".into())));
+        ui.hits.push(mk(190, 30, HitId::CardMain("below".into())));
+        ui.clip_hits_since(1, 120, 200);
+        assert_eq!(ui.hits[0].h, 50, "hits pushed before the list are untouched");
+        assert!(hit(&ui, &HitId::CardMain("above".into())).is_none());
+        let p = hit(&ui, &HitId::CardMain("partial".into())).unwrap();
+        assert_eq!((p.y, p.h), (120, 10));
+        let i = hit(&ui, &HitId::CardMain("inside".into())).unwrap();
+        assert_eq!((i.y, i.h), (150, 20));
+        let b = hit(&ui, &HitId::CardMain("below".into())).unwrap();
+        assert_eq!((b.y, b.h), (190, 10));
+    }
+
+    #[test]
+    fn test_scrolled_timer_list_draws_partial_card_but_keeps_header_clickable() {
+        let mut ui = new_ui(ClockTab::Timer);
+        let mut eng = Engine::default();
+        let settings = Settings::default();
+        for i in 0..6 {
+            eng.add_timer(60 * (i + 1), None, false, T0);
+        }
+        render_at(&mut ui, &mut eng, &settings, 1280, 1120, false);
+        let start = hit(&ui, &HitId::TimerStartBtn).cloned().expect("Start button");
+        // Scroll by half a card: the first card is now partly above the list.
+        ui.timer_scroll = ui.px(60);
+        render_at(&mut ui, &mut eng, &settings, 1280, 1120, false);
+        let first = eng.timers[0].id.clone();
+        assert!(
+            ui.hits.iter().any(|h| h.id == HitId::CardRemove(first.clone())
+                || h.id == HitId::CardMain(first.clone())),
+            "the half-visible first card is still drawn and clickable"
+        );
+        let list_top = start.y + start.h;
+        for h in &ui.hits {
+            if matches!(h.id, HitId::CardMain(_) | HitId::CardPlus(_) | HitId::CardRemove(_) | HitId::CardReset(_)) {
+                assert!(h.y >= list_top, "card hit {:?} at y={} leaks above the list", h.id, h.y);
+            }
+        }
+        let still = hit(&ui, &HitId::TimerStartBtn).expect("Start still hit-testable");
+        assert_eq!((still.x, still.y), (start.x, start.y));
+    }
+
+    // Bug: the Focus spinboxes took focus but ignored typed digits and Backspace.
+    #[test]
+    fn test_focus_spinbox_accepts_typed_digits_and_backspace() {
+        let mut ui = new_ui(ClockTab::Focus);
+        let mut eng = Engine::default();
+        let mut settings = Settings::default();
+        let key = |ui: &mut ClockUi, eng: &mut Engine, s: &mut Settings, k: u32| {
+            ui.on_key_press(k, eng, s, T0)
+        };
+        ui.activate_hit(&HitId::FocusSpinField(0), &mut eng, &mut settings, T0);
+        assert_eq!(ui.focus, FocusField::FocusSpin(0));
+        key(&mut ui, &mut eng, &mut settings, '4' as u32);
+        let (_, eff) = key(&mut ui, &mut eng, &mut settings, '5' as u32);
+        assert_eq!(settings.focus_minutes, 45);
+        assert_eq!(eff, UiEffect::SettingChanged);
+        // A third digit that would overflow 180 starts a new number.
+        key(&mut ui, &mut eng, &mut settings, '9' as u32);
+        assert_eq!(settings.focus_minutes, 9);
+        // Backspace drops the last digit; the value never goes below the minimum.
+        ui.activate_hit(&HitId::FocusSpinField(2), &mut eng, &mut settings, T0);
+        key(&mut ui, &mut eng, &mut settings, XK_BACKSPACE_T);
+        assert_eq!(settings.long_break_minutes, 1, "15 → 1 like a text field");
+        key(&mut ui, &mut eng, &mut settings, '9' as u32);
+        assert_eq!(settings.long_break_minutes, 19);
+        // Erased completely: the stored value stays at the minimum, typing starts over.
+        key(&mut ui, &mut eng, &mut settings, XK_BACKSPACE_T);
+        key(&mut ui, &mut eng, &mut settings, XK_BACKSPACE_T);
+        assert_eq!(settings.long_break_minutes, 1);
+        key(&mut ui, &mut eng, &mut settings, '2' as u32);
+        key(&mut ui, &mut eng, &mut settings, '0' as u32);
+        assert_eq!(settings.long_break_minutes, 20);
+        // Rounds before long is 1..12: "99" can only ever be 9.
+        ui.activate_hit(&HitId::FocusSpinField(3), &mut eng, &mut settings, T0);
+        key(&mut ui, &mut eng, &mut settings, '9' as u32);
+        key(&mut ui, &mut eng, &mut settings, '9' as u32);
+        assert_eq!(settings.rounds_before_long, 9);
+        key(&mut ui, &mut eng, &mut settings, '1' as u32);
+        key(&mut ui, &mut eng, &mut settings, '2' as u32);
+        assert_eq!(settings.rounds_before_long, 12);
+        // Letters do nothing.
+        let (dirty, _) = key(&mut ui, &mut eng, &mut settings, 'x' as u32);
+        assert!(!dirty);
+        assert_eq!(settings.rounds_before_long, 12);
+    }
+
+    #[test]
+    fn test_focus_spinbox_read_only_session_changes_nothing() {
+        let mut loader = IconLoader::new();
+        let mut ui = ClockUi::new(ClockTab::Focus, 2.0, &mut loader, false, false, Some("read-only".into()));
+        let mut eng = Engine::default();
+        let mut settings = Settings::default();
+        ui.focus = FocusField::FocusSpin(0);
+        ui.on_key_press('7' as u32, &mut eng, &mut settings, T0);
+        assert_eq!(settings.focus_minutes, Settings::default().focus_minutes);
+    }
+
+    // Bug: name fields only took ASCII, so Ukrainian names could not be typed.
+    #[test]
+    fn test_name_fields_take_layout_characters_and_count_chars_not_bytes() {
+        let mut ui = new_ui(ClockTab::Timer);
+        let mut eng = Engine::default();
+        let mut settings = Settings::default();
+        ui.focus = FocusField::TimerLabel;
+        // keysym = group-0 key ('x'), typed = what the active Ukrainian layout produces.
+        for (ks, ch) in [('x', 'Ч'), ('f', 'а'), ('q', 'й')] {
+            ui.on_key_press_typed(ks as u32, Some(ch), &mut eng, &mut settings, T0);
+        }
+        assert_eq!(ui.timer_label_text, "Чай");
+        // The length field keeps the layout-independent key, so "5m" works on any layout.
+        ui.focus = FocusField::TimerLength;
+        ui.on_key_press_typed('5' as u32, Some('5'), &mut eng, &mut settings, T0);
+        ui.on_key_press_typed('m' as u32, Some('ь'), &mut eng, &mut settings, T0);
+        assert_eq!(ui.timer_len_text, "5m");
+        ui.on_key_press_typed(0xff0d, None, &mut eng, &mut settings, T0);
+        assert_eq!(eng.timers.len(), 1);
+        assert_eq!(eng.timers[0].label, "Чай");
+
+        ui.focus = FocusField::AlarmLabel;
+        for _ in 0..80 {
+            ui.on_key_press_typed('s' as u32, Some('і'), &mut eng, &mut settings, T0);
+        }
+        assert_eq!(ui.alarm_label_text.chars().count(), MAX_LABEL_CHARS);
+        ui.on_key_press_typed(XK_BACKSPACE_T, None, &mut eng, &mut settings, T0);
+        assert_eq!(ui.alarm_label_text.chars().count(), MAX_LABEL_CHARS - 1);
+    }
+
+    // Bug: at narrow widths the Weekdays / Weekends chips were silently dropped.
+    #[test]
+    fn test_alarm_repeat_presets_wrap_instead_of_disappearing() {
+        let mut eng = Engine::default();
+        let settings = Settings::default();
+        for (w, h) in [(1280, 1120), (960, 720)] {
+            let mut ui = new_ui(ClockTab::Alarm);
+            render_at(&mut ui, &mut eng, &settings, w, h, true);
+            for p in 0..DAY_PRESETS.len() {
+                let r = hit(&ui, &HitId::AlarmDayPreset(p))
+                    .unwrap_or_else(|| panic!("preset {p} missing at {w}x{h}"));
+                assert!(r.x + r.w <= w as i32 - ui.px(14), "preset {p} clipped at {w}x{h}");
+            }
+            let sun = hit(&ui, &HitId::AlarmDayToggle(6)).unwrap().clone();
+            let daily = hit(&ui, &HitId::AlarmDayPreset(1)).unwrap();
+            let wrapped = ui.alarm_preset_layout(w as i32).0;
+            assert_eq!(wrapped, w == 960, "presets get their own row only when narrow");
+            if wrapped {
+                assert!(daily.y > sun.y, "wrapped presets sit below the day chips");
+            } else {
+                assert_eq!(daily.y, sun.y);
+            }
+        }
+    }
+
+    // Bug: at narrow widths an alarm row lost its Sunday dot.
+    #[test]
+    fn test_alarm_row_day_chips_always_show_all_seven_days() {
+        let ui = new_ui(ClockTab::Alarm);
+        let full = ui.day_chip_metrics(ui.px(300)).unwrap();
+        assert_eq!(full, (ui.px(22), ui.px(4)));
+        // The 480-px-wide minimum window leaves ~170 logical px for the chips.
+        let avail = ui.px(170);
+        let (cw, gap) = ui.day_chip_metrics(avail).expect("seven chips fit squeezed");
+        assert!(7 * cw + 6 * gap <= avail);
+        assert!(cw >= ui.px(15));
+        assert_eq!(ui.day_chip_metrics(ui.px(80)), None, "too narrow: falls back to text");
+    }
+
+    // Bug: at the minimum window height the Focus Start / Skip / Reset buttons were off-screen.
+    #[test]
+    fn test_focus_tab_controls_stay_on_screen_at_minimum_size() {
+        let mut eng = Engine::default();
+        let settings = Settings::default();
+        for (w, h) in [(960, 720), (1280, 1120), (1600, 900)] {
+            let mut ui = new_ui(ClockTab::Focus);
+            render_at(&mut ui, &mut eng, &settings, w, h, false);
+            for id in [
+                HitId::FocusMain,
+                HitId::FocusSkip,
+                HitId::FocusStop,
+                HitId::FocusSpinField(3),
+                HitId::FocusAutoCheck,
+                HitId::FocusDndCheck,
+            ] {
+                let r = hit(&ui, &id).unwrap_or_else(|| panic!("{id:?} missing at {w}x{h}"));
+                assert!(r.y + r.h <= h as i32, "{id:?} off-screen at {w}x{h}: bottom {}", r.y + r.h);
+            }
+        }
+        // The default size keeps the full-size layout.
+        let mut ui = new_ui(ClockTab::Focus);
+        render_at(&mut ui, &mut eng, &settings, 1280, 1120, false);
+        let spin0 = hit(&ui, &HitId::FocusSpinField(0)).unwrap().h;
+        let spin1 = hit(&ui, &HitId::FocusSpinField(1)).unwrap().y - hit(&ui, &HitId::FocusSpinField(0)).unwrap().y;
+        assert_eq!(spin1 - spin0, ui.px(10), "a roomy window keeps the 10 px spinbox gap");
+    }
+}
+
+#[cfg(test)]
+mod chaos_tests {
+    use super::*;
+    use serde_json::{json, Map, Value};
+
+    const T0: f64 = 1_800_000_000.0;
+
+    fn hostile_state() -> Map<String, Value> {
+        let v = json!({
+            "next_id": u64::MAX,
+            "timers": [
+                {"id": "a", "total": 1e300, "state": "running", "ends_at": 1e300, "left": -1e300},
+                {"id": "b", "total": -5.0, "state": "paused", "left": 1e300, "label": "x".repeat(5000)},
+                {"id": "c", "total": 0.0, "state": "done", "done_at": -1e300},
+                {"id": "d", "total": 60.0, "state": "running", "ends_at": T0 - 1e9},
+                {"id": 7, "total": "nope"},
+                "garbage", null, []
+            ],
+            "stopwatch": {"running": true, "started_at": -1e300, "base": 1e300,
+                          "laps": [1e300, -1e300, 0.0, "x", null]},
+            "focus": {"phase": "focus", "state": "running", "ends_at": 1e300,
+                      "round": 4_294_967_296u64, "left": -1.0, "total": 1e300,
+                      "today": {"date": "", "count": u64::MAX}},
+            "alarms": [
+                {"id": "z", "time": "99:99", "days": [9, -1, "x"], "on": true, "next": 1e300},
+                {"id": "y", "time": "", "on": true},
+                {"time": "07:00"}
+            ],
+            "ringing_alarms": [{"id": "z", "at": 1e300}, "bad"]
+        });
+        v.as_object().cloned().unwrap_or_default()
+    }
+
+    // Chaos: a corrupted / hand-edited state file never panics the engine or any tab's render,
+    // at the default size and at the published minimum size (480x360 logical at 200%).
+    #[test]
+    fn test_hostile_state_file_never_panics_engine_or_render() {
+        let mut eng = Engine::default();
+        eng.from_map(&hostile_state());
+        let settings = Settings::default();
+        let _ = eng.due(T0, Some(T0), &settings);
+        let _ = eng.next_deadline();
+        let _ = eng.needs_holder(T0);
+        let _ = eng.live_items(T0);
+        let _ = eng.focus_status(T0, &settings);
+        let _ = eng.to_map();
+        let _ = eng.add_timer(60, None, true, T0);
+        let _ = eng.sw_action("lap", T0);
+        let _ = eng.focus_skip(T0, &settings);
+        let _ = eng.focus_pause(T0, &settings);
+        let _ = eng.focus_resume(T0, &settings);
+        for tab in [ClockTab::Timer, ClockTab::Stopwatch, ClockTab::Focus, ClockTab::Alarm] {
+            for (w, h) in [(1280u32, 1120u32), (960, 720), (2, 2)] {
+                for light in [false, true] {
+                    let mut loader = IconLoader::new();
+                    let mut ui = ClockUi::new(tab, 2.0, &mut loader, false, false, None);
+                    let mut surf = ShmSurface::new_offscreen(w, h);
+                    let mut text = TextEngine::new(None).expect("libfreetype + libfontconfig available");
+                    let pal = Palette::for_mode(light, "#0078d7");
+                    ui.render(&mut surf, &mut text, &mut eng, &settings, &pal, T0);
+                    let _ = ui.window_title(&eng, T0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_empty_and_wrong_typed_state_loads_defaults() {
+        for v in [json!({}), json!({"timers": {}, "stopwatch": [], "focus": 3, "alarms": "x"})] {
+            let mut eng = Engine::default();
+            eng.from_map(v.as_object().expect("object"));
+            assert!(eng.timers.is_empty());
+            assert!(eng.alarms.is_empty());
+            assert!(eng.next_deadline().is_none());
+        }
     }
 }

@@ -882,11 +882,21 @@ fn check_label(label: &str, fs: &str) -> Result<String, String> {
     {
         return Err("A volume label cannot contain quotes, slashes or tabs.".into());
     }
+    if fs == "vfat" && !label.is_ascii() {
+        return Err("A FAT32 volume label can only use English letters, digits and symbols.".into());
+    }
+    if label.chars().any(char::is_control) {
+        return Err("A volume label cannot contain control characters.".into());
+    }
     let max = fs_label_max(fs).unwrap_or(32);
     if label.len() > max {
-        return Err(format!(
-            "A {fs} volume label can be at most {max} characters."
-        ));
+        return Err(if label.is_ascii() {
+            format!("A {fs} volume label can be at most {max} characters.")
+        } else {
+            format!(
+                "A {fs} volume label can be at most {max} bytes (a Ukrainian letter takes two)."
+            )
+        });
     }
     Ok(if fs == "vfat" {
         label.to_ascii_uppercase()
@@ -2445,4 +2455,25 @@ pub fn fstab_paths_for(v: &Volume) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::check_label;
+
+    #[test]
+    fn test_check_label_edge_cases() {
+        assert_eq!(check_label("data", "vfat").unwrap(), "DATA");
+        assert!(check_label("Дані", "vfat").is_err(), "FAT32 labels must be ASCII");
+        assert_eq!(check_label("Дані", "ext4").unwrap(), "Дані");
+        assert_eq!(check_label("Мої фото", "ntfs").unwrap(), "Мої фото");
+        // ext4 allows 16 bytes: 8 Ukrainian letters fit, 9 do not.
+        assert!(check_label(&"ї".repeat(8), "ext4").is_ok());
+        let err = check_label(&"ї".repeat(9), "ext4").unwrap_err();
+        assert!(err.contains("bytes"), "{err}");
+        assert!(check_label(&"a".repeat(17), "ext4").unwrap_err().contains("characters"));
+        assert!(check_label("bad\u{7}bell", "ext4").is_err());
+        assert!(check_label("a/b", "ntfs").is_err());
+        assert_eq!(check_label("", "ext4").unwrap(), "");
+    }
 }

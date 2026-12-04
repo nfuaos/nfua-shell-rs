@@ -17,6 +17,22 @@ pub fn argv_of(act: &Action, probe: &Probe) -> Option<Vec<String>> {
     probe.app_argv(&act.app, &arg_refs)
 }
 
+/// Human-readable command line for the UI: the home folder is shown as `~` so the
+/// account name never appears in the window (or in screenshots of it).
+pub fn display_argv(argv: &[String], home: Option<&str>) -> String {
+    let home = home
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| !h.is_empty());
+    argv.iter()
+        .map(|a| match home {
+            Some(h) if a == h => "~".to_string(),
+            Some(h) if a.starts_with(&format!("{h}/")) => format!("~{}", &a[h.len()..]),
+            _ => a.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Build the `--plan open AREA` JSON payload (always read-only).
 pub fn plan(tile: &Tile, probe: &Probe) -> Value {
     let mut buttons = Vec::new();
@@ -107,7 +123,16 @@ pub fn open_action(act: &Action, probe: &Probe) -> (bool, String) {
         });
     }
     match cmd.spawn() {
-        Ok(_) => (true, "started".to_string()),
+        Ok(mut child) => {
+            // The opened app outlives nothing here but is still our child: reap it when it
+            // exits so a long-running Security window never collects zombies.
+            let _ = std::thread::Builder::new()
+                .name("reap-opened-app".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            (true, "started".to_string())
+        }
         Err(e) => {
             let base = Path::new(&argv[0])
                 .file_name()
@@ -115,5 +140,95 @@ pub fn open_action(act: &Action, probe: &Probe) -> (bool, String) {
                 .unwrap_or(&argv[0]);
             (false, format!("Could not start {base}: {e}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Regression (2026-12-04 manual QA): the gated "Would open:" hint printed the full
+    /// home path, putting the account name into the window and its screenshots.
+    #[test]
+    fn test_display_argv_hides_home_folder() {
+        let argv = v(&["/home/someone/.local/bin/nfua-firewall", "--page", "onoff"]);
+        assert_eq!(
+            display_argv(&argv, Some("/home/someone")),
+            "~/.local/bin/nfua-firewall --page onoff"
+        );
+        assert_eq!(
+            display_argv(&argv, Some("/home/someone/")),
+            "~/.local/bin/nfua-firewall --page onoff"
+        );
+        // A sibling folder that merely shares the prefix is not the home folder.
+        let other = v(&["/home/someone2/bin/app"]);
+        assert_eq!(display_argv(&other, Some("/home/someone")), "/home/someone2/bin/app");
+        // System paths and an unknown / empty home are left alone.
+        let sys = v(&["/usr/bin/nfua-settings", "--page", "performance"]);
+        assert_eq!(
+            display_argv(&sys, Some("/home/someone")),
+            "/usr/bin/nfua-settings --page performance"
+        );
+        assert_eq!(display_argv(&argv, None), argv.join(" "));
+        assert_eq!(display_argv(&argv, Some("")), argv.join(" "));
+    }
+
+    fn zombie_children() -> Vec<String> {
+        let mut out = Vec::new();
+        let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+            return out;
+        };
+        for t in tasks.flatten() {
+            let kids = std::fs::read_to_string(t.path().join("children")).unwrap_or_default();
+            for pid in kids.split_whitespace() {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                // "<pid> (<comm>) <state> ..."
+                if let Some(rest) = stat.rsplit_once(") ") {
+                    if rest.1.starts_with('Z') && stat.contains("(true)") {
+                        out.push(pid.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Wave-2 regression: an opened app that exits was never waited for and stayed a
+    /// zombie for the lifetime of the Security window.
+    #[test]
+    fn test_opened_app_is_reaped() {
+        let mut env = std::collections::HashMap::new();
+        env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        let probe = Probe::from_env(env);
+        let act = Action::new("Open true", "true", &[]);
+        let (ok, why) = open_action(&act, &probe);
+        assert!(ok, "{why}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if zombie_children().is_empty() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "zombie left: {:?}", zombie_children());
+        }
+    }
+
+    #[test]
+    fn test_open_action_refused_when_gated_or_missing() {
+        let mut env = std::collections::HashMap::new();
+        env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        env.insert("NFUA_SECURITY_READONLY".to_string(), "1".to_string());
+        let act = Action::new("Open true", "true", &[]);
+        let (ok, why) = open_action(&act, &Probe::from_env(env.clone()));
+        assert!(!ok && why.contains("Read-only"));
+
+        env.remove("NFUA_SECURITY_READONLY");
+        let missing = Action::new("Open x", "nfua-no-such-app-xyz", &[]);
+        let (ok, why) = open_action(&missing, &Probe::from_env(env));
+        assert!(!ok && why.contains("not installed"), "{why}");
     }
 }

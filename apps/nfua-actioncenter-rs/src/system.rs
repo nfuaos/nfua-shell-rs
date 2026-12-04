@@ -233,16 +233,58 @@ fn which_exe(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Upper bound for one status / toggle helper (`bluetoothctl show` blocks forever while
+/// `bluetooth.service` is disabled).
+const RUN_CMD_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn run_cmd(prog: &str, args: &[&str]) -> Option<(i32, String)> {
-    let out = Command::new(prog)
+    run_cmd_bounded(prog, args, RUN_CMD_TIMEOUT).0
+}
+
+/// Run `prog` with a hard `timeout`: stdout is drained on a reader thread (no 64 KiB pipe
+/// deadlock), and on timeout the child is killed by PID and reaped, so it never outlives us.
+/// Returns `(Some((exit_code, stdout)) | None on spawn failure / timeout, child pid)`.
+fn run_cmd_bounded(prog: &str, args: &[&str], timeout: Duration) -> (Option<(i32, String)>, u32) {
+    let deadline = Instant::now() + timeout;
+    let Ok(mut child) = Command::new(prog)
         .args(args)
         .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    Some((
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-    ))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return (None, 0);
+    };
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    if let Some(mut stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+    } else {
+        drop(tx);
+    }
+    // Stdout EOF normally means the process is exiting; sleep on the channel, not a busy loop.
+    let output = rx.recv_timeout(timeout).ok();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => break None,
+        }
+    };
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return (None, pid);
+    };
+    let out = output.unwrap_or_default();
+    (
+        Some((status.code().unwrap_or(-1), String::from_utf8_lossy(&out).into_owned())),
+        pid,
+    )
 }
 
 pub fn spawn_detached(prog: &str, args: &[&str]) {
@@ -1490,6 +1532,8 @@ pub fn load_ha_config() -> Option<HaConfig> {
     parse_ha_config(&txt)
 }
 
+const HTTP_MAX_RESPONSE: u64 = 1 << 20;
+
 fn http_plain_request(
     base_url: &str,
     method: &str,
@@ -1497,6 +1541,12 @@ fn http_plain_request(
     token: &str,
     body: Option<&str>,
 ) -> Option<Value> {
+    // Config / entity ids / token end up in the request head: refuse anything that
+    // could inject an extra header line or request.
+    let has_ctl = |v: &str| v.chars().any(|c| c.is_control());
+    if has_ctl(base_url) || has_ctl(method) || has_ctl(path) || has_ctl(token) || path.contains(' ') {
+        return None;
+    }
     let rest = base_url.strip_prefix("http://")?;
     let (host_port, base_path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/')),
@@ -1518,8 +1568,10 @@ fn http_plain_request(
         payload.len()
     );
     stream.write_all(req.as_bytes()).ok()?;
-    let mut resp = String::new();
-    let _ = stream.read_to_string(&mut resp);
+    // Cap the reply: a misbehaving endpoint must not grow the daemon's memory.
+    let mut raw = Vec::new();
+    let _ = (&mut stream).take(HTTP_MAX_RESPONSE).read_to_end(&mut raw);
+    let resp = String::from_utf8_lossy(&raw);
     let (headers, body_str) = resp.split_once("\r\n\r\n")?;
     let status_ok = headers
         .lines()
@@ -2164,5 +2216,45 @@ impl DragThrottle {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_cmd_bounded_kills_and_reaps_a_hung_child() {
+        let t0 = Instant::now();
+        let (res, pid) = run_cmd_bounded("sleep", &["30"], Duration::from_millis(200));
+        assert!(res.is_none(), "hung command must time out");
+        assert!(pid > 0);
+        assert!(t0.elapsed() < Duration::from_secs(5), "timeout not enforced: {:?}", t0.elapsed());
+        // Killed AND reaped: no process (not even a zombie) is left behind.
+        assert!(!Path::new(&format!("/proc/{pid}")).exists(), "child {pid} leaked");
+    }
+
+    #[test]
+    fn run_cmd_bounded_returns_output_and_drains_big_pipes() {
+        let (res, _) = run_cmd_bounded("sh", &["-c", "echo hi; exit 3"], Duration::from_secs(5));
+        assert_eq!(res, Some((3, "hi\n".to_string())));
+        // > 64 KiB of stdout must not deadlock the pipe.
+        let (res, _) =
+            run_cmd_bounded("sh", &["-c", "yes x | head -c 200000"], Duration::from_secs(5));
+        let (code, out) = res.expect("big output command finished");
+        assert_eq!(code, 0);
+        assert_eq!(out.len(), 200_000);
+        assert_eq!(run_cmd_bounded("/nonexistent/nfua-no-such-cmd", &[], Duration::from_secs(1)).0, None);
+    }
+
+    #[test]
+    fn http_request_refuses_header_injection_before_any_network_io() {
+        // Unroutable/closed target: the guard must return before connecting.
+        let base = "http://127.0.0.1:1";
+        assert!(http_plain_request(base, "GET", "/api/states/x\r\nX-Evil: 1", "t", None).is_none());
+        assert!(http_plain_request(base, "GET", "/api/states/a b", "t", None).is_none());
+        assert!(http_plain_request(base, "GET", "/api/states/x", "tok\nX: y", None).is_none());
+        assert!(http_plain_request("http://h\r\n:80", "GET", "/", "t", None).is_none());
+        assert!(http_plain_request("https://example.invalid", "GET", "/", "t", None).is_none());
     }
 }

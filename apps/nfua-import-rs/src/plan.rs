@@ -499,4 +499,19 @@ mod tests {
         assert_eq!(gap_step_for(0.0), GAPS.len() - 1);
         assert_eq!(gap_step_for(4.0), 4);
     }
+
+    #[test]
+    fn group_names_can_never_escape_the_destination() {
+        let ts = crate::media::make_local_timestamp(2026, 11, 20, 9, 0, 0).unwrap();
+        for evil in ["../../etc", "..", "/abs/path", "a/../../b", "\\..\\x", "\u{0}\n..", ""] {
+            let out = folder_name("YYYY/Name/../Name", ts, evil);
+            assert!(!out.starts_with('/'), "{evil:?} -> {out:?}");
+            for seg in out.split('/') {
+                assert!(!seg.is_empty() && seg != "." && seg != "..", "{evil:?} -> {out:?}");
+                assert!(!seg.chars().any(|c| (c as u32) < 0x20), "{evil:?} -> {out:?}");
+            }
+        }
+        // A pattern that collapses to nothing still yields the dated folder.
+        assert_eq!(folder_name("../..//", ts, ""), "2026-11-20");
+    }
 }

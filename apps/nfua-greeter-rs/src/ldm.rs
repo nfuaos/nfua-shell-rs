@@ -185,6 +185,168 @@ pub trait GreeterBackend {
     fn authentication_user(&self) -> String;
     fn start_session(&mut self, session: Option<&str>) -> Result<(), LdmError>;
     fn pump_events(&mut self) -> Vec<LdmEvent>;
+
+    /// True when events are already queued and the next `pump_events` must not wait.
+    fn has_pending(&self) -> bool {
+        false
+    }
+
+    /// Start one blocking-wait cycle: the file descriptors the backend needs watched and the
+    /// longest the caller may sleep (ms, `-1` = no backend deadline). `None` = the backend
+    /// can't tell, so the caller must fall back to short polling. Every `Some` must be
+    /// followed by exactly one [`GreeterBackend::poll_finish`] with the same fds (revents filled).
+    fn poll_prepare(&mut self) -> Option<(Vec<libc::pollfd>, i32)> {
+        Some((Vec::new(), -1))
+    }
+
+    /// Finish the cycle opened by [`GreeterBackend::poll_prepare`] (dispatches ready sources).
+    fn poll_finish(&mut self, _fds: &mut [libc::pollfd]) {}
+}
+
+// ---------------------------------------------------------------------------
+// GLib default-main-context integration (prepare / query / poll / check / dispatch)
+// ---------------------------------------------------------------------------
+
+type FnGMainContextDefault = unsafe extern "C" fn() -> *mut c_void;
+type FnGMainContextAcquire = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnGMainContextRelease = unsafe extern "C" fn(*mut c_void);
+type FnGMainContextPrepare = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
+type FnGMainContextQuery =
+    unsafe extern "C" fn(*mut c_void, c_int, *mut c_int, *mut libc::pollfd, c_int) -> c_int;
+type FnGMainContextCheck = unsafe extern "C" fn(*mut c_void, c_int, *mut libc::pollfd, c_int) -> c_int;
+type FnGMainContextDispatch = unsafe extern "C" fn(*mut c_void);
+
+/// Lets the X11 loop sleep in one `poll()` on the X socket **and** GLib's sources (the LightDM
+/// pipes, GDBus wakeups, the autologin timer) instead of waking every few ms to iterate GLib.
+/// `GPollFD` (`gint fd; gushort events; gushort revents`) has the same layout as `struct pollfd`
+/// on Linux, and GLib's `G_IO_*` bits equal the `POLL*` bits.
+pub struct GlibPoll {
+    lib: *mut c_void,
+    ctx: *mut c_void,
+    acquire: FnGMainContextAcquire,
+    release: FnGMainContextRelease,
+    prepare: FnGMainContextPrepare,
+    query: FnGMainContextQuery,
+    check: FnGMainContextCheck,
+    dispatch: FnGMainContextDispatch,
+    max_priority: c_int,
+    open_cycle: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<libc::pollfd>() == 8);
+
+impl GlibPoll {
+    /// Load the GLib main-context API; `None` when `libglib-2.0.so.0` or a symbol is missing.
+    pub fn open() -> Option<Self> {
+        unsafe {
+            let name = CString::new("libglib-2.0.so.0").ok()?;
+            let lib = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            if lib.is_null() {
+                return None;
+            }
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    let cs = CString::new($name).ok()?;
+                    let p = libc::dlsym(lib, cs.as_ptr());
+                    if p.is_null() {
+                        libc::dlclose(lib);
+                        return None;
+                    }
+                    std::mem::transmute::<*mut c_void, $ty>(p)
+                }};
+            }
+            let ctx_default = sym!("g_main_context_default", FnGMainContextDefault);
+            let acquire = sym!("g_main_context_acquire", FnGMainContextAcquire);
+            let release = sym!("g_main_context_release", FnGMainContextRelease);
+            let prepare = sym!("g_main_context_prepare", FnGMainContextPrepare);
+            let query = sym!("g_main_context_query", FnGMainContextQuery);
+            let check = sym!("g_main_context_check", FnGMainContextCheck);
+            let dispatch = sym!("g_main_context_dispatch", FnGMainContextDispatch);
+            let ctx = ctx_default();
+            if ctx.is_null() {
+                libc::dlclose(lib);
+                return None;
+            }
+            Some(Self {
+                lib,
+                ctx,
+                acquire,
+                release,
+                prepare,
+                query,
+                check,
+                dispatch,
+                max_priority: 0,
+                open_cycle: false,
+            })
+        }
+    }
+
+    /// `g_main_context_acquire` + `prepare` + `query`: fds to watch and GLib's timeout in ms
+    /// (`0` when a source is already ready, `-1` for none). `None` if the context is owned by
+    /// another thread.
+    pub fn prepare(&mut self) -> Option<(Vec<libc::pollfd>, i32)> {
+        if self.open_cycle {
+            // A previous cycle was never finished: close it so acquire/release stay balanced.
+            self.finish(&mut []);
+        }
+        unsafe {
+            if (self.acquire)(self.ctx) == 0 {
+                return None;
+            }
+            let mut prio: c_int = 0;
+            let ready = (self.prepare)(self.ctx, &mut prio) != 0;
+            let mut timeout: c_int = -1;
+            let mut fds: Vec<libc::pollfd> = vec![libc::pollfd { fd: -1, events: 0, revents: 0 }; 8];
+            loop {
+                let cap = fds.len().min(c_int::MAX as usize) as c_int;
+                let n = (self.query)(self.ctx, prio, &mut timeout, fds.as_mut_ptr(), cap);
+                let n = n.max(0) as usize;
+                if n > fds.len() && n <= 4096 {
+                    fds.resize(n, libc::pollfd { fd: -1, events: 0, revents: 0 });
+                    continue;
+                }
+                fds.truncate(n.min(fds.len()));
+                break;
+            }
+            for f in fds.iter_mut() {
+                f.revents = 0;
+            }
+            self.max_priority = prio;
+            self.open_cycle = true;
+            Some((fds, if ready { 0 } else { timeout }))
+        }
+    }
+
+    /// `g_main_context_check` + `dispatch` + `release` with the fds from [`GlibPoll::prepare`].
+    pub fn finish(&mut self, fds: &mut [libc::pollfd]) {
+        if !self.open_cycle {
+            return;
+        }
+        self.open_cycle = false;
+        unsafe {
+            let n = fds.len().min(c_int::MAX as usize) as c_int;
+            let ptr = if fds.is_empty() { ptr::null_mut() } else { fds.as_mut_ptr() };
+            (self.check)(self.ctx, self.max_priority, ptr, n);
+            (self.dispatch)(self.ctx);
+            (self.release)(self.ctx);
+        }
+    }
+}
+
+impl Drop for GlibPoll {
+    fn drop(&mut self) {
+        if self.open_cycle {
+            self.finish(&mut []);
+        }
+        // The library stays loaded for the process lifetime (GLib can't be safely unloaded
+        // once its default context exists); drop only our extra handle reference.
+        if !self.lib.is_null() {
+            unsafe {
+                libc::dlclose(self.lib);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -336,6 +498,7 @@ pub struct RealLightDmBackend {
     g_error_free: FnGErrorFree,
     g_main_iter: FnGMainContextIter,
     g_object_unref: FnGObjectUnref,
+    glib_poll: Option<GlibPoll>,
 
     set_resettable: FnSetResettable,
     connect_sync: FnConnectSync,
@@ -451,6 +614,7 @@ impl RealLightDmBackend {
                 g_error_free,
                 g_main_iter,
                 g_object_unref,
+                glib_poll: GlibPoll::open(),
                 set_resettable: sym!(lib_ldm, "lightdm_greeter_set_resettable", FnSetResettable),
                 connect_sync: sym!(
                     lib_ldm,
@@ -737,10 +901,26 @@ impl GreeterBackend for RealLightDmBackend {
         }
         out
     }
+
+    fn has_pending(&self) -> bool {
+        self.events.lock().map(|q| !q.is_empty()).unwrap_or(false)
+    }
+
+    fn poll_prepare(&mut self) -> Option<(Vec<libc::pollfd>, i32)> {
+        self.glib_poll.as_mut()?.prepare()
+    }
+
+    fn poll_finish(&mut self, fds: &mut [libc::pollfd]) {
+        if let Some(gp) = self.glib_poll.as_mut() {
+            gp.finish(fds);
+        }
+    }
 }
 
 impl Drop for RealLightDmBackend {
     fn drop(&mut self) {
+        // Close any open GLib poll cycle while libglib is still certainly loaded.
+        drop(self.glib_poll.take());
         unsafe {
             if !self.greeter.is_null() {
                 (self.g_object_unref)(self.greeter);
@@ -994,5 +1174,9 @@ impl GreeterBackend for MockBackend {
 
     fn pump_events(&mut self) -> Vec<LdmEvent> {
         self.pending_events.drain(..).collect()
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending_events.is_empty()
     }
 }

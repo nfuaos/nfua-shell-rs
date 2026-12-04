@@ -22,13 +22,14 @@ use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem};
 use nfua_common_rs::dialogs::{self, AboutInfo};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::LineServer;
 use nfua_common_rs::session;
 use nfua_common_rs::shm_surface::{
     detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_LEFT, XK_RETURN, XK_RIGHT, XK_TAB,
 };
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
-use nfua_common_rs::theme::{ThemeCache, ThemeMode, ThemeTarget};
+use nfua_common_rs::theme::{self, ThemeCache, ThemeMode, ThemeTarget};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
@@ -944,6 +945,7 @@ pub fn run_gui(
     let mut clip = ClipboardManager::new(&conn).map_err(|e| format!("clipboard: {e}"))?;
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let keys = PhysicalKeys::from_connection(&conn);
+    crate::keymap::init(&conn);
     let geom_store = WindowGeomStore::for_app("sysprop").unwrap_or_else(|_| {
         WindowGeomStore::from_path(settings_path().with_file_name("windows.json"))
     });
@@ -1046,24 +1048,44 @@ pub fn run_gui(
     let x11_fd = conn.stream().as_raw_fd();
     let ipc_fd = server.as_deref().map(|s| s.listener_fd()).unwrap_or(-1);
     let keys_spec = app_keys();
+    // inotify on theme.json / fonts.json replaces the old 120 ms stat polling: zero idle wakeups.
+    let mut watcher = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+    let watch_fd = watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
+    let sig_wake = crate::idle::SignalWake::install();
+    let sig_fd = sig_wake.as_ref().map(|s| s.fd()).unwrap_or(-1);
+    // An event x11rb already read into its own buffer (during a reply) leaves the socket empty:
+    // pick it up before sleeping, or poll(2) would wait for the next unrelated X event.
+    let mut stashed: Option<Event> = None;
 
     while running {
-        // Poll X11 fd + optional IPC fd with 120ms timeout for live ThemeCache refresh
-        let mut fds = [
-            libc::pollfd {
-                fd: x11_fd,
+        if stashed.is_none() {
+            match conn.poll_for_event() {
+                Ok(ev) => stashed = ev,
+                Err(_) => break, // X server gone: never spin on a hung-up socket
+            }
+        }
+        let timeout = crate::idle::loop_poll_ms(stashed.is_some(), watcher.is_some());
+        let mut fds = [x11_fd, ipc_fd, watch_fd, sig_fd]
+            .into_iter()
+            .filter(|fd| *fd >= 0)
+            .map(|fd| libc::pollfd {
+                fd,
                 events: libc::POLLIN,
                 revents: 0,
-            },
-            libc::pollfd {
-                fd: ipc_fd,
-                events: if ipc_fd >= 0 { libc::POLLIN } else { 0 },
-                revents: 0,
-            },
-        ];
-        let nfds = if ipc_fd >= 0 { 2 } else { 1 };
+            })
+            .collect::<Vec<_>>();
+        if let Some(sw) = sig_wake.as_ref() {
+            sw.set_polling(true);
+        }
+        // SAFETY: `fds` is a valid, initialised pollfd array of the given length.
         unsafe {
-            libc::poll(fds.as_mut_ptr(), nfds, 120);
+            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout);
+        }
+        if let Some(sw) = sig_wake.as_ref() {
+            sw.set_polling(false);
+            if sw.drain() {
+                break;
+            }
         }
 
         // Handle IPC commands
@@ -1180,8 +1202,12 @@ pub fn run_gui(
             }
         }
 
-        // Live theme / font smoothing refresh
-        if theme_cache.refresh() {
+        // Live theme / font smoothing refresh (on inotify changes, or each pass without inotify)
+        let theme_files_changed = match watcher.as_mut() {
+            Some(w) => !w.drain_changes().is_empty(),
+            None => true,
+        };
+        if theme_files_changed && theme_cache.refresh() {
             text.set_mode(TextMode::from(theme_cache.snapshot().font_smoothing));
             pal = Palette::for_mode(
                 effective_mode(&state.theme_setting, &theme_cache),
@@ -1194,7 +1220,19 @@ pub fn run_gui(
         // Drain all pending X11 events (coalescing motion!)
         let mut dirty = false;
         let mut last_motion: Option<(i32, i32)> = None;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        loop {
+            let ev = match stashed.take() {
+                Some(ev) => ev,
+                None => match conn.poll_for_event() {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => break,
+                    Err(_) => {
+                        running = false;
+                        break;
+                    }
+                },
+            };
+            crate::keymap::observe(&conn, &ev);
             match ev {
                 Event::ClientMessage(cm)
                     if cm.window == created.window
@@ -1583,7 +1621,7 @@ pub fn run_gui(
                                     let exec = if sun.flatpak {
                                         format!("flatpak run {}", sysinfo::SUNSHINE_FLATPAK)
                                     } else {
-                                        sun.binary.clone().unwrap_or_else(|| "sunshine".into())
+                                        sun.binary.as_deref().map(sysinfo::desktop_exec_arg).unwrap_or_else(|| "sunshine".into())
                                     };
                                     sysinfo::set_sunshine_autostart_desktop(want, &exec)
                                 };
@@ -1733,7 +1771,8 @@ pub fn run_gui(
         let _ = geom_store.save("main", SavedGeom::new(ox, oy, ow, oh, false, scale));
     }
 
-    if state.restart_needed {
+    // SIGTERM / SIGINT (log-off): never block the session on a modal restart prompt.
+    if state.restart_needed && !crate::idle::stop_requested() {
         let mut ctx = UiCtx {
             conn: &conn,
             screen_num,

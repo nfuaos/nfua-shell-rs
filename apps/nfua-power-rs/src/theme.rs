@@ -98,7 +98,7 @@ impl Palette {
                 btn_hover: (0xe5, 0xf1, 0xfb),
                 btn_border: (0xad, 0xad, 0xad),
                 btn_text: (0x00, 0x00, 0x00),
-                btn_disabled_text: (0x83, 0x83, 0x83),
+                btn_disabled_text: (0x7a, 0x7a, 0x7a), // 3.3:1 on btn_bg (0x83 was 2.9:1)
                 scroll_track: (0xf0, 0xf0, 0xf0),
                 scroll_handle: (0xcd, 0xcd, 0xcd),
                 scroll_handle_hover: (0xa6, 0xa6, 0xa6),
@@ -143,7 +143,7 @@ impl Palette {
                 btn_hover: (0x45, 0x45, 0x45),
                 btn_border: (0x66, 0x66, 0x66),
                 btn_text: (0xff, 0xff, 0xff),
-                btn_disabled_text: (0x78, 0x78, 0x78),
+                btn_disabled_text: (0x80, 0x80, 0x80), // 3.2:1 on btn_bg (0x78 was 2.86:1)
                 scroll_track: (0x1f, 0x1f, 0x1f),
                 scroll_handle: (0x52, 0x52, 0x52),
                 scroll_handle_hover: (0x72, 0x72, 0x72),
@@ -166,5 +166,51 @@ impl Palette {
             }
         };
         Self::for_mode(light, &snap.accent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nfua_common_rs::theme::contrast_ratio_rgb;
+
+    #[test]
+    fn text_roles_stay_legible_in_dark_and_light() {
+        // Body text, links, headings, warnings and menu text: WCAG AA (4.5:1); disabled text
+        // must still be readable (3:1) on its own background, in both themes and any accent.
+        for light in [false, true] {
+            for accent in ["#0078d7", "#ffff00", "#101010", "not-a-colour", ""] {
+                let p = Palette::for_mode(light, accent);
+                let aa = [
+                    ("text", p.cp_text, p.cp_bg),
+                    ("bar", p.cp_bar_text, p.cp_bar),
+                    ("heading", p.cp_heading, p.cp_bg),
+                    ("link", p.cp_link, p.cp_bg),
+                    ("dim", p.cp_dim, p.cp_bg),
+                    ("group", p.cp_group, p.cp_bg),
+                    ("warn", p.cp_warn, p.cp_bg),
+                    ("ok", p.cp_ok, p.cp_bg),
+                    ("info", p.cp_text, p.cp_info_bg),
+                    ("menu", p.cp_text, p.cp_menu),
+                    ("menu hover", p.cp_text, p.cp_menu_hover),
+                    ("field", p.field_text, p.field_bg),
+                    ("button", p.btn_text, p.btn_bg),
+                    ("button hover", p.btn_text, p.btn_hover),
+                    ("side link", p.cp_link, p.cp_side),
+                ];
+                for (role, fg, bg) in aa {
+                    let r = contrast_ratio_rgb(fg, bg);
+                    assert!(r >= 4.5, "light={light} accent={accent:?} {role}: {r:.2}");
+                }
+                for (role, fg, bg) in [
+                    ("disabled", p.cp_text_disabled, p.cp_bg),
+                    ("btn disabled", p.btn_disabled_text, p.btn_bg),
+                    ("accent", p.accent, p.cp_bg),
+                ] {
+                    let r = contrast_ratio_rgb(fg, bg);
+                    assert!(r >= 3.0, "light={light} accent={accent:?} {role}: {r:.2}");
+                }
+            }
+        }
     }
 }

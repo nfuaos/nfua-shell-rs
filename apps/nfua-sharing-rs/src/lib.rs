@@ -16,6 +16,7 @@ mod dialogs;
 mod icons;
 mod shares;
 mod theme_pal;
+mod typing;
 mod widgets;
 
 use crate::dialogs::UiCtx;
@@ -423,7 +424,15 @@ fn dispatch(raw_args: &[String]) -> i32 {
             return 1;
         }
     };
-    let mut ctx = UiCtx::new(&conn, screen_num, theme_override, standalone, shot_path);
+    // Key events must carry the active layout group so text fields type Ukrainian letters.
+    typing::enable_xkb_group_reporting(&conn);
+    let mut ctx = match UiCtx::new(&conn, screen_num, theme_override, standalone, shot_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{}: {e}", shares::APP);
+            return 1;
+        }
+    };
 
     match mode {
         Mode::Share(p) => {
@@ -563,6 +572,117 @@ mod tests {
         assert!(!sh.guest_ok);
         assert_eq!(sh.acl.len(), 2);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_hostile_names_paths_and_comments_are_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = make_temp_dir("hostile");
+        let smb = dir.join("smb.conf");
+        fs::write(&smb, "[global]\n").unwrap();
+        let conf = Conf::load(Some(&smb));
+        for bad in ["a\u{7f}b", "a\u{85}b", "tab\tname", "line\nbreak", "a,b"] {
+            assert!(shares::name_problem(bad, &conf, &[], &[]).is_some(), "{bad:?}");
+        }
+        assert_eq!(shares::clean_name("Фото\u{7f}\u{9b}\n 2026"), "Фото 2026");
+        assert_eq!(shares::clean_name("\u{1}\u{7f}"), "Share");
+        // Non-UTF-8 paths and line breaks in a path never reach `net usershare add`.
+        let raw = std::ffi::OsStr::from_bytes(b"/tmp/bad\xff\xfename");
+        assert!(shares::share_path_arg(Path::new(raw)).is_err());
+        assert!(shares::share_path_arg(Path::new("/tmp/x\nusershare_acl=S-1-1-0:F")).is_err());
+        assert_eq!(
+            shares::share_path_arg(Path::new("/tmp/Фото відпустка")).as_deref(),
+            Ok("/tmp/Фото відпустка")
+        );
+        // Empty / truncated / binary usershare files parse to nothing or a sane share, never panic.
+        for (i, body) in [
+            &b""[..],
+            &b"path"[..],
+            &b"\xff\xfe\x00garbage=\n=\n"[..],
+            &b"path=/tmp/p\nusershare_acl=S-1-:Q,,::,S-1-1-0\nguest_ok=\n"[..],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let f = dir.join(format!("share{i}"));
+            fs::write(&f, body).unwrap();
+            if let Some(sh) = shares::parse_share_file(&f) {
+                assert!(!sh.name.is_empty());
+                assert!(!sh.guest_ok);
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_folder_picker_output_parsing() {
+        use crate::cpl::picked_dir;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = make_temp_dir("picker");
+        let spaced = dir.join("Фото відпустка ");
+        fs::create_dir_all(&spaced).unwrap();
+        let mut out = spaced.as_os_str().as_bytes().to_vec();
+        out.extend_from_slice(b"\r\n");
+        assert_eq!(picked_dir(&out), Some(spaced.clone()), "trailing space kept");
+        let raw = dir.join(std::ffi::OsStr::from_bytes(b"bin\xff"));
+        fs::create_dir_all(&raw).unwrap();
+        assert_eq!(picked_dir(raw.as_os_str().as_bytes()), Some(raw.clone()));
+        assert_eq!(picked_dir(b""), None);
+        assert_eq!(picked_dir(b"\n"), None);
+        assert_eq!(picked_dir(b"relative/dir\n"), None);
+        assert_eq!(picked_dir(b"/nonexistent/nfua-sharing-picker\n"), None);
+        let file = dir.join("file.txt");
+        fs::write(&file, "x").unwrap();
+        assert_eq!(picked_dir(file.as_os_str().as_bytes()), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_scrollbar_thumb_never_panics_and_stays_in_track() {
+        use crate::widgets::thumb_geometry;
+        // Normal case
+        let (y, h) = thumb_geometry(100, 400, 1600, 400, 0, 56, 6);
+        assert_eq!((y, h), (106, 100));
+        let (y, h) = thumb_geometry(100, 400, 1600, 400, 1200, 56, 6);
+        assert_eq!(y + h, 500 - 6);
+        // Tiny tracks, zero / negative sizes, scroll offsets beyond the range
+        for track_h in [-5, 0, 1, 10, 30, 57, 62] {
+            for scroll in [i32::MIN / 2, -50, 0, 7, 10_000, i32::MAX / 2] {
+                for content in [0, 1, 500, 100_000] {
+                    let (y, h) = thumb_geometry(20, track_h, content, 40, scroll, 56, 6);
+                    assert!(h >= 1 && h <= track_h.max(1), "h={h} track={track_h}");
+                    assert!(y >= 20 && y + h <= 20 + track_h.max(1), "y={y} h={h} track={track_h}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_idle_loops_sleep_until_an_event_or_deadline() {
+        use crate::dialogs::{idle_timeout_ms, WORKER_POLL_MS};
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        // Idle with inotify: no timeout at all (0 wakeups).
+        assert_eq!(idle_timeout_ms(now, &[], false, true), -1);
+        assert_eq!(idle_timeout_ms(now, &[None, None], false, true), -1);
+        // Without inotify the theme is checked once a second, never faster.
+        assert_eq!(idle_timeout_ms(now, &[], false, false), 1000);
+        // A pending worker (mpsc has no fd) polls briefly.
+        assert_eq!(idle_timeout_ms(now, &[], true, true), WORKER_POLL_MS);
+        // Deadlines: rounded up, at least 1 ms, past ones fire at once.
+        let d = now + Duration::from_micros(1_500_400);
+        assert_eq!(idle_timeout_ms(now, &[Some(d)], false, true), 1501);
+        assert_eq!(idle_timeout_ms(now, &[Some(now)], false, true), 1);
+        let past = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
+        assert_eq!(idle_timeout_ms(now, &[Some(past)], false, true), 1);
+        // The nearest wins.
+        let near = now + Duration::from_millis(300);
+        let far = now + Duration::from_secs(9);
+        assert_eq!(idle_timeout_ms(now, &[Some(far), None, Some(near)], false, false), 300);
+        assert_eq!(idle_timeout_ms(now, &[Some(far)], true, true), WORKER_POLL_MS);
+        // Far-future deadlines never overflow into a negative (infinite) timeout.
+        let huge = now + Duration::from_secs(60 * 60 * 24 * 365 * 30);
+        assert!(idle_timeout_ms(now, &[Some(huge)], false, true) > 0);
     }
 
     #[test]
@@ -815,6 +935,10 @@ mod tests {
         assert_eq!(ml.text, "a\nb");
         assert_eq!(widgets::keysym_to_char(0x0041), Some('A'));
         assert_eq!(widgets::keysym_to_char(0x06c1), Some('а'));
+        // Regression: the old hand-written table had no Ukrainian ghe with upturn.
+        assert_eq!(widgets::keysym_to_char(0x06ad), Some('ґ'));
+        assert_eq!(widgets::keysym_to_char(0x06bd), Some('Ґ'));
+        assert_eq!(widgets::keysym_to_char(0x06b0), Some('№'));
     }
 
     #[test]

@@ -56,25 +56,35 @@ fn parse_json_rect(v: Option<&Value>) -> Option<Rect> {
     if arr.len() != 4 {
         return None;
     }
-    let vals: Option<Vec<i32>> = arr
+    let vals: Option<Vec<i64>> = arr
         .iter()
         .map(|n| {
             n.as_i64()
-                .and_then(|i| i32::try_from(i).ok())
-                .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i32))
+                .and_then(|i| i32::try_from(i).ok().map(i64::from))
+                .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i32 as i64))
         })
         .collect();
     let vals = vals?;
     if vals[2] > 0 && vals[3] > 0 {
         Some(Rect {
-            x: vals[0],
-            y: vals[1],
-            w: vals[2],
-            h: vals[3],
+            x: state::clamp_coord(vals[0]),
+            y: state::clamp_coord(vals[1]),
+            w: state::clamp_size(vals[2]),
+            h: state::clamp_size(vals[3]),
         })
     } else {
         None
     }
+}
+
+/// Small JSON side files (taskbar geometry, shell scale) are a few hundred bytes; refuse anything
+/// that is not a regular file or is larger than 64 KiB so a FIFO or a huge file never blocks/bloats.
+fn read_small(path: &std::path::Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return None;
+    }
+    fs::read_to_string(path).ok()
 }
 
 /// Read the taskbar geometry file once (`$NFUA_TASKBAR_GEOMETRY_FILE`, else
@@ -89,7 +99,7 @@ pub fn bar_geometry() -> Option<BarGeometry> {
                 .join("taskbar")
                 .join("geometry.json")
         });
-    let text = fs::read_to_string(path).ok()?;
+    let text = read_small(&path)?;
     let val: Value = serde_json::from_str(&text).ok()?;
     let obj = val.as_object()?;
     let workarea = parse_json_rect(obj.get("workarea"));
@@ -123,7 +133,11 @@ fn run_with_timeout(prog: &str, args: &[&str], timeout: Duration) -> Result<(i32
             }
         })?;
 
-    let mut stdout = child.stdout.take().unwrap();
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(RunErr::Other("no stdout pipe".to_string()));
+    };
     let fd = stdout.as_raw_fd();
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -270,7 +284,7 @@ pub fn shell_scale_if_set() -> Option<f64> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| paths::shell_file("scale.json"));
-    let text = fs::read_to_string(path).ok()?;
+    let text = read_small(&path)?;
     let val: Value = serde_json::from_str(&text).ok()?;
     let scale_val = val.as_object()?.get("scale")?;
     match scale_val {
@@ -337,7 +351,7 @@ pub fn browser_rect(geo: Spot, k: f64) -> (i32, i32, i32, i32) {
         let n1 = (vf / k).ceil() as i64;
         let key = |n: i64| -> (i64, i64) {
             let mapped = ((n as f64) * k).floor() as i64;
-            ((mapped - i64::from(v)).abs(), -n)
+            (mapped.saturating_sub(i64::from(v)).saturating_abs(), n.saturating_neg())
         };
         if key(n0) <= key(n1) { n0 } else { n1 }
     };
@@ -348,16 +362,17 @@ pub fn browser_rect(geo: Spot, k: f64) -> (i32, i32, i32, i32) {
         let n1 = (vf / k).ceil() as i64;
         let key = |n: i64| -> (i64, i64) {
             let mapped = ((n as f64) * k).ceil() as i64;
-            ((mapped - i64::from(v)).abs(), n)
+            (mapped.saturating_sub(i64::from(v)).saturating_abs(), n)
         };
         if key(n0) <= key(n1) { n0 } else { n1 }
     };
 
+    let sat = |v: i64| -> i32 { v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32 };
     let lx = lead(geo.x);
     let ly = lead(geo.y);
-    let lw = (trail(geo.x + geo.w) - lx).max(1);
-    let lh = (trail(geo.y + geo.h) - ly).max(1);
-    (lx as i32, ly as i32, lw as i32, lh as i32)
+    let lw = trail(geo.x.saturating_add(geo.w)).saturating_sub(lx).max(1);
+    let lh = trail(geo.y.saturating_add(geo.h)).saturating_sub(ly).max(1);
+    (sat(lx), sat(ly), sat(lw), sat(lh))
 }
 
 /// Parse monitor rectangles from `xrandr --listmonitors` or `$NFUA_WINDOW_MEMORY_MONITORS`.
@@ -452,13 +467,18 @@ pub fn parse_monitors_text(text: &str) -> Vec<Rect> {
         let y_end = i;
 
         if let (Ok(w), Ok(h), Ok(x), Ok(y)) = (
-            text[w_start..w_end].parse::<i32>(),
-            text[h_start..h_end].parse::<i32>(),
-            text[x_start..x_end].parse::<i32>(),
-            text[y_start..y_end].parse::<i32>(),
+            text[w_start..w_end].parse::<i64>(),
+            text[h_start..h_end].parse::<i64>(),
+            text[x_start..x_end].parse::<i64>(),
+            text[y_start..y_end].parse::<i64>(),
         ) {
             if w > 0 && h > 0 {
-                let r = Rect { x, y, w, h };
+                let r = Rect {
+                    x: state::clamp_coord(x),
+                    y: state::clamp_coord(y),
+                    w: state::clamp_size(w),
+                    h: state::clamp_size(h),
+                };
                 if !out.contains(&r) {
                     out.push(r);
                 }
@@ -498,8 +518,8 @@ pub fn screen_size() -> Option<(i32, i32)> {
                 && w_s.bytes().all(|b| b.is_ascii_digit())
                 && h_s.bytes().all(|b| b.is_ascii_digit())
             {
-                if let (Ok(w), Ok(h)) = (w_s.parse::<i32>(), h_s.parse::<i32>()) {
-                    return Some((w, h));
+                if let (Ok(w), Ok(h)) = (w_s.parse::<i64>(), h_s.parse::<i64>()) {
+                    return Some((state::clamp_size(w), state::clamp_size(h)));
                 }
             }
         }
@@ -523,10 +543,10 @@ fn distance2(rect: Rect, area: Rect) -> f64 {
     let cy = f64::from(rect.y) + f64::from(rect.h) / 2.0;
     let dx = (f64::from(area.x) - cx)
         .max(0.0)
-        .max(cx - f64::from(area.x + area.w));
+        .max(cx - (f64::from(area.x) + f64::from(area.w)));
     let dy = (f64::from(area.y) - cy)
         .max(0.0)
-        .max(cy - f64::from(area.y + area.h));
+        .max(cy - (f64::from(area.y) + f64::from(area.h)));
     dx * dx + dy * dy
 }
 
@@ -570,7 +590,9 @@ pub fn fit(geo: Spot, frame: Option<Frame>, bar: Option<&BarGeometry>, mons: &[R
     let Some(areas) = work_areas(bar, mons) else {
         return geo;
     };
-    let (left, top) = frame.map(|f| (f.left, f.top)).unwrap_or((0, 0));
+    // Range-limit every input so the i32 arithmetic below can never overflow, whatever the source.
+    let geo = geo.sanitized();
+    let (left, top) = frame.map(|f| f.sanitized()).map(|f| (f.left, f.top)).unwrap_or((0, 0));
     let outer = Rect {
         x: geo.x,
         y: geo.y,
@@ -740,5 +762,116 @@ mod tests {
         assert_eq!(parse_first_number("HDMI-0=1.5;DP-1=2"), Some(1.5));
         assert_eq!(parse_first_number(""), None);
         assert_eq!(parse_first_number("0"), None);
+    }
+
+    #[test]
+    fn test_browser_rect_extremes_never_panic() {
+        let extremes = [
+            Spot { x: i32::MAX, y: i32::MIN, w: i32::MAX, h: i32::MAX },
+            Spot { x: i32::MIN, y: i32::MAX, w: i32::MIN, h: 0 },
+            Spot { x: 0, y: 0, w: 0, h: 0 },
+            Spot { x: -5, y: -7, w: 100, h: 100 },
+        ];
+        for k in [1.0, 1.25, 1.5, 2.0, 3.75, 1e-300, 1e300, f64::MIN_POSITIVE, 4.0] {
+            for g in extremes {
+                let (_, _, lw, lh) = browser_rect(g, k);
+                assert!(lw >= 1 || (k - k.trunc()).abs() == 0.0);
+                assert!(lh >= 1 || (k - k.trunc()).abs() == 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_fit_extreme_inputs_never_panic() {
+        let bar = BarGeometry {
+            workarea: Some(Rect { x: 0, y: 0, w: 3840, h: 2068 }),
+            monitor: Some(Rect { x: 0, y: 0, w: 3840, h: 2160 }),
+            scale: Some(2.0),
+        };
+        let tiny_bar = BarGeometry {
+            workarea: Some(Rect { x: 0, y: 0, w: 200, h: 200 }),
+            monitor: None,
+            scale: None,
+        };
+        let geos = [
+            Spot { x: i32::MAX, y: i32::MAX, w: i32::MAX, h: i32::MAX },
+            Spot { x: i32::MIN, y: i32::MIN, w: 100, h: 100 },
+            Spot { x: 10, y: 10, w: 100, h: 100 },
+        ];
+        let frames = [
+            None,
+            Some(Frame { left: i32::MAX, top: i32::MAX }),
+            Some(Frame { left: i32::MIN, top: i32::MIN }),
+        ];
+        let mons = [Rect { x: 0, y: 0, w: 3840, h: 2160 }, Rect { x: 3840, y: 0, w: 1, h: 1 }];
+        for b in [&bar, &tiny_bar] {
+            for g in geos {
+                for f in frames {
+                    let out = fit(g, f, Some(b), &mons);
+                    assert!(out.in_range());
+                    let _ = fit(g, f, Some(b), &[]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_json_rect_and_monitors_are_range_limited() {
+        let v: Value = serde_json::from_str("[1e300, -1e300, 99999999999, 5]").unwrap();
+        // Out-of-i32 integers fall back to the saturating float path, then get range-limited.
+        assert_eq!(
+            parse_json_rect(Some(&v)),
+            Some(Rect {
+                x: state::COORD_LIMIT,
+                y: -state::COORD_LIMIT,
+                w: state::COORD_LIMIT,
+                h: 5
+            })
+        );
+        let v: Value = serde_json::from_str("[1e300, -1e300, 1e12, 5.5]").unwrap();
+        let r = parse_json_rect(Some(&v)).unwrap();
+        assert!(r.x <= state::COORD_LIMIT && r.y >= -state::COORD_LIMIT);
+        assert!(r.w <= state::COORD_LIMIT);
+        for bad in ["[]", "[1,2,3]", "[1,2,0,4]", "[\"a\",2,3,4]", "{}", "null", "[1,2,3,4,5]"] {
+            let v: Value = serde_json::from_str(bad).unwrap();
+            assert_eq!(parse_json_rect(Some(&v)), None, "{bad}");
+        }
+        assert_eq!(parse_json_rect(None), None);
+
+        let mons = parse_monitors_text("99999999999x99999999999+-99999999999+99999999999");
+        assert_eq!(
+            mons,
+            vec![Rect {
+                x: -state::COORD_LIMIT,
+                y: state::COORD_LIMIT,
+                w: state::COORD_LIMIT,
+                h: state::COORD_LIMIT
+            }]
+        );
+        for junk in ["", "x+", "1920x", "1920x1080+", "1920x1080+0+", "1/x2", "/", "+-+-", "1x1+-+-"] {
+            let _ = parse_monitors_text(junk);
+        }
+        assert!(parse_monitors_text("0x1080+0+0").is_empty());
+        assert_eq!(parse_first_number("nan;inf;-2;0.0;x=3"), Some(3.0));
+    }
+
+    #[test]
+    fn test_read_small_rejects_fifo_dir_and_large_files() {
+        let dir = std::env::temp_dir().join(format!("nfua-rust-lab-wm-geom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("geometry.json");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_small(&fifo), None);
+        assert_eq!(read_small(&dir), None);
+        let big = dir.join("big.json");
+        fs::write(&big, vec![b' '; 70 * 1024]).unwrap();
+        assert_eq!(read_small(&big), None);
+        let ok = dir.join("ok.json");
+        fs::write(&ok, "{}").unwrap();
+        assert_eq!(read_small(&ok).as_deref(), Some("{}"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

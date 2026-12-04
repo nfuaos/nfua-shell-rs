@@ -200,10 +200,15 @@ pub fn sanitize_share_url(url: Option<&str>) -> String {
     {
         return String::new();
     }
-    if s.len() <= 8 || !s[..8].eq_ignore_ascii_case("https://") {
+    // `get` instead of `[..8]`: a multi-byte char straddling byte 8 must not panic.
+    let Some(rest) = s
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .and_then(|_| s.get(8..))
+        .filter(|r| !r.is_empty())
+    else {
         return String::new();
-    }
-    let rest = &s[8..];
+    };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.starts_with(':') {
         return String::new();
@@ -545,6 +550,7 @@ fn http_post_json(url: &str, body: &[u8], timeout_sec: u64) -> Result<(u16, Stri
             "\n%{http_code}",
             "--data-binary",
             "@-",
+            "--url",
             url,
         ])
         .stdin(Stdio::piped())

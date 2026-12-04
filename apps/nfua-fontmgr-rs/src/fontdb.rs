@@ -1082,15 +1082,14 @@ pub fn write_hidden(paths: &[String]) -> Result<PathBuf, Refused> {
 
     let mut body = String::from(HIDDEN_HEAD);
     body.push_str(" <selectfont>\n  <rejectfont>\n");
+    // Always an exact `file` pattern, never `<glob>`: fontconfig ignores an absolute glob
+    // whenever the program's working directory is an ancestor of the font (cwd `/` for system
+    // fonts, cwd `$HOME` for user fonts), so hidden fonts stayed visible to most programs.
     for p in unique {
-        if p.chars().any(|c| matches!(c, '*' | '?' | '[' | ']')) {
-            body.push_str(&format!(
-                "   <pattern><patelt name=\"file\"><string>{}</string></patelt></pattern>\n",
-                xml_escape(p)
-            ));
-        } else {
-            body.push_str(&format!("   <glob>{}</glob>\n", xml_escape(p)));
-        }
+        body.push_str(&format!(
+            "   <pattern><patelt name=\"file\"><string>{}</string></patelt></pattern>\n",
+            xml_escape(p)
+        ));
     }
     body.push_str("  </rejectfont>\n </selectfont>\n</fontconfig>\n");
 
@@ -1108,6 +1107,18 @@ pub fn write_hidden(paths: &[String]) -> Result<PathBuf, Refused> {
     drop(f);
     fs::rename(&tmp, &path).map_err(|e| Refused(e.to_string()))?;
     Ok(path)
+}
+
+/// Rewrite a hidden-fonts file still using the old `<glob>` entries into exact `file`
+/// patterns (see `write_hidden`). Returns true when the file was rewritten.
+pub fn migrate_hidden_globs() -> bool {
+    let Ok(text) = fs::read_to_string(hidden_file()) else {
+        return false;
+    };
+    if !text.contains("<glob>") {
+        return false;
+    }
+    write_hidden(&hidden_files()).is_ok()
 }
 
 pub fn aliases(paths: &[String]) -> Vec<String> {
@@ -1790,6 +1801,44 @@ mod tests {
             show_all().unwrap();
             assert!(!hidden_file().exists());
             assert!(hidden_files().is_empty());
+        });
+    }
+
+    #[test]
+    fn test_hidden_font_stays_hidden_whatever_the_working_directory() {
+        with_fenced_home(|tmp| {
+            let sys = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+            if !Path::new(sys).is_file() || Command::new("fc-list").arg("--version").output().is_err() {
+                return; // no fontconfig / sample font on this machine
+            }
+            // An old-style glob file is migrated to exact file patterns.
+            let path = hidden_file();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                &path,
+                format!("<fontconfig><selectfont><rejectfont><glob>{sys}</glob></rejectfont></selectfont></fontconfig>\n"),
+            )
+            .unwrap();
+            assert!(migrate_hidden_globs());
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("<glob>"), "{text}");
+            assert_eq!(hidden_files(), vec![sys.to_string()]);
+            assert!(!migrate_hidden_globs(), "second run has nothing to do");
+
+            // cwd `/` and `/usr` are ancestors of the font: the old glob form failed there.
+            for cwd in ["/", "/usr", "/usr/share/fonts", "/tmp"] {
+                let out = Command::new("fc-list")
+                    .args(["--format", "%{file}\\n"])
+                    .current_dir(cwd)
+                    .env("XDG_CACHE_HOME", tmp.join(".cache"))
+                    .output()
+                    .unwrap();
+                let listed = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    !listed.lines().any(|l| l == sys),
+                    "hidden font still listed by fc-list run from {cwd}"
+                );
+            }
         });
     }
 

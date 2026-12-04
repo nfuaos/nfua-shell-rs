@@ -14,7 +14,7 @@ use crate::media::{
     ThumbCache, VideoInfo,
 };
 use crate::theme::{
-    format_int_sep, format_local_datetime, format_pct, format_size, Palette, Rgb, ViewerConfig,
+    format_int_sep, format_local_datetime, format_pct, format_size, format_size_exact, Palette, Rgb, ViewerConfig,
     PT_TO_PX,
 };
 use crate::video::VideoHudState;
@@ -1452,15 +1452,19 @@ fn draw_info_panel(
     y = draw_wrapped_clipped(surf, text, ir, content_x, y, content_w, &folder, f_body, scale, FontRole::UiRegular, pal.panel_head);
     y += dp(10, scale);
 
+    // A damaged / missing file has no pixels: no empty histogram box, and its size is shown
+    // under FILE rather than PICTURE.
+    let unreadable = v.error_msg.is_some() && v.image.is_none() && !is_video_path(path);
+
     // Histogram (`96dp` tall)
-    let hist_h = dp(96, scale);
+    let hist_h = if unreadable { 0 } else { dp(96, scale) };
     let hr = Rect {
         x: content_x,
         y,
         w: content_w,
         h: hist_h,
     };
-    if hr.y + hr.h > ir.y && hr.y < ir.y + ir.h {
+    if hist_h > 0 && hr.y + hr.h > ir.y && hr.y < ir.y + ir.h {
         draw_histogram(
             surf,
             hr,
@@ -1470,7 +1474,9 @@ fn draw_info_panel(
             scale,
         );
     }
-    y += hist_h + dp(4, scale);
+    if hist_h > 0 {
+        y += hist_h + dp(4, scale);
+    }
 
     // Gather sections
     let meta = std::fs::metadata(path).ok();
@@ -1509,19 +1515,20 @@ fn draw_info_panel(
     } else {
         let mut pic_rows: Vec<(String, String)> = Vec::new();
         if let Some(img) = v.image {
-            let mp = (img.w as f64 * img.h as f64) / 1e6;
+            let (dw, dh) = img.display_size();
+            let mp = (dw as f64 * dh as f64) / 1e6;
             let dim = if mp >= 1.0 {
                 format!(
                     "{} \u{00d7} {}  ({:.1} MP)",
-                    format_int_sep(img.w as u64),
-                    format_int_sep(img.h as u64),
+                    format_int_sep(dw as u64),
+                    format_int_sep(dh as u64),
                     mp
                 )
             } else {
                 format!(
                     "{} \u{00d7} {}",
-                    format_int_sep(img.w as u64),
-                    format_int_sep(img.h as u64)
+                    format_int_sep(dw as u64),
+                    format_int_sep(dh as u64)
                 )
             };
             pic_rows.push(("Dimensions".into(), dim));
@@ -1536,7 +1543,8 @@ fn draw_info_panel(
                 pic_rows.push(("Animation".into(), "yes".into()));
             }
         }
-        y = draw_info_section(surf, text, ir, content_x, y, content_w, "PICTURE", &pic_rows, f_head, f_body, scale, pal);
+        let head = if unreadable { "FILE" } else { "PICTURE" };
+        y = draw_info_section(surf, text, ir, content_x, y, content_w, head, &pic_rows, f_head, f_body, scale, pal);
     }
 
     let cam_desc = v.camera.describe();
@@ -1684,16 +1692,30 @@ fn draw_wrapped_clipped(
                 hi = mid - 1;
             }
         }
-        let cut = chars.get(lo).map(|c| c.0).unwrap_or(rest.len());
-        let piece = &rest[..cut];
+        let cut = word_wrap_cut(rest, chars.get(lo).map(|c| c.0).unwrap_or(rest.len()));
+        let piece = rest[..cut].trim_end();
         if y >= clip.y && y + lh <= clip.y + clip.h {
             surf.draw_text(text, x, y + asc, x + max_w, piece, font_px, scale, role, col);
         }
         y += lh;
-        rest = &rest[cut..];
+        rest = rest[cut..].trim_start();
         lines += 1;
     }
     y
+}
+
+/// Move a line break at byte `cut` (the longest prefix that fits) back to just after the last
+/// space, so words aren't split mid-word. Text with no usable space (a long path) keeps the
+/// character cut. Always returns a char boundary in `1..=s.len()` for non-empty `s`.
+pub(crate) fn word_wrap_cut(s: &str, cut: usize) -> usize {
+    let cut = cut.min(s.len());
+    if cut == s.len() || s[cut..].starts_with(' ') {
+        return cut.max(1).min(s.len());
+    }
+    match s[..cut].rfind(' ') {
+        Some(sp) if sp > 0 => sp + 1,
+        _ => cut.max(s.chars().next().map_or(0, char::len_utf8)),
+    }
 }
 
 /// RGB + brightness histogram matching `panels.py` `Histogram` (additive on dark, multiplicative on light).
@@ -1882,6 +1904,13 @@ fn draw_message_screen(
     }
 }
 
+/// Left edge of a popup `pw` wide, kept `margin` inside a `win_w` window. On a window
+/// narrower than the popup the margin wins (never `clamp(min > max)`, which panics).
+pub(crate) fn popup_left(want: i32, win_w: i32, pw: i32, margin: i32) -> i32 {
+    let hi = (win_w - pw - margin).max(margin);
+    want.clamp(margin, hi)
+}
+
 fn draw_zoom_popup(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -1893,7 +1922,7 @@ fn draw_zoom_popup(
     let pal = v.pal;
     let pw = dp(46, scale);
     let ph = dp(208, scale);
-    let px = (zoom_btn.x + zoom_btn.w / 2 - pw / 2).clamp(dp(4, scale), (win_w - pw - dp(4, scale)).max(0));
+    let px = popup_left(zoom_btn.x + zoom_btn.w / 2 - pw / 2, win_w, pw, dp(4, scale));
     let py = (zoom_btn.y - ph - dp(4, scale)).max(dp(4, scale));
     let pr = Rect { x: px, y: py, w: pw, h: ph };
 
@@ -2009,7 +2038,7 @@ fn draw_properties_modal(
         if let Ok(m) = std::fs::metadata(p) {
             rows.push((
                 "Size".into(),
-                format!("{} ({} bytes)", format_size(m.len()), format_int_sep(m.len())),
+                format_size_exact(m.len()),
             ));
             if let Ok(mt) = m.modified() {
                 if let Ok(d) = mt.duration_since(UNIX_EPOCH) {
@@ -2019,19 +2048,20 @@ fn draw_properties_modal(
         }
     }
     if let Some(img) = v.image {
-        let mp = (img.w as f64 * img.h as f64) / 1e6;
+        let (dw, dh) = img.display_size();
+        let mp = (dw as f64 * dh as f64) / 1e6;
         let dim = if mp >= 1.0 {
             format!(
                 "{} \u{00d7} {} ({:.1} megapixels)",
-                format_int_sep(img.w as u64),
-                format_int_sep(img.h as u64),
+                format_int_sep(dw as u64),
+                format_int_sep(dh as u64),
                 mp
             )
         } else {
             format!(
                 "{} \u{00d7} {}",
-                format_int_sep(img.w as u64),
-                format_int_sep(img.h as u64)
+                format_int_sep(dw as u64),
+                format_int_sep(dh as u64)
             )
         };
         rows.push(("Dimensions".into(), dim));
@@ -2095,15 +2125,23 @@ fn draw_delete_confirm_modal(
 ) {
     fill_rect_alpha(surf, 0, 0, win_w, win_h, (0, 0, 0), 135);
     let mw = dp(420, scale).min(win_w - dp(40, scale));
-    let mh = dp(154, scale);
+    let f_title = 10.0 * PT_TO_PX;
+    let f_body = 9.0 * PT_TO_PX;
+    let (tasc, _, tlh) = text.line_metrics(f_title, scale, FontRole::UiBold);
+    let msg = format!("Move \"{filename}\" to the Recycle Bin?");
+    // Size the dialog to the wrapped message (1-3 lines) instead of always reserving three
+    // lines: a short name used to leave a large empty gap above the buttons. An empty clip
+    // measures without drawing.
+    let no_clip = Rect { x: 0, y: 0, w: 0, h: 0 };
+    let body_h = draw_wrapped_clipped(surf, text, no_clip, 0, 0, mw - dp(36, scale), &msg, f_body, scale, FontRole::UiRegular, pal.dim)
+        .min(dp(54, scale));
+    let btn_h = dp(28, scale);
+    let mh = dp(24, scale) + tlh + body_h + dp(18, scale) + btn_h + dp(14, scale);
     let mx = (win_w - mw) / 2;
     let my = (win_h - mh) / 2;
     surf.fill_rect(mx, my, mw, mh, pal.bar);
     surf.stroke_rect(mx, my, mw, mh, dp(1, scale).max(1), pal.menu_border);
 
-    let f_title = 10.0 * PT_TO_PX;
-    let f_body = 9.0 * PT_TO_PX;
-    let (tasc, _, tlh) = text.line_metrics(f_title, scale, FontRole::UiBold);
     surf.draw_text(
         text,
         mx + dp(18, scale),
@@ -2115,17 +2153,15 @@ fn draw_delete_confirm_modal(
         FontRole::UiBold,
         pal.text,
     );
-    let msg = format!("Move \"{filename}\" to the Recycle Bin?");
     let clip = Rect {
         x: mx + dp(18, scale),
         y: my + dp(24, scale) + tlh,
         w: mw - dp(36, scale),
-        h: dp(54, scale),
+        h: body_h,
     };
     let _ = draw_wrapped_clipped(surf, text, clip, clip.x, clip.y, clip.w, &msg, f_body, scale, FontRole::UiRegular, pal.dim);
 
     let btn_w = dp(86, scale);
-    let btn_h = dp(28, scale);
     let by = my + mh - btn_h - dp(14, scale);
     let cancel_r = Rect {
         x: mx + mw - btn_w - dp(16, scale),

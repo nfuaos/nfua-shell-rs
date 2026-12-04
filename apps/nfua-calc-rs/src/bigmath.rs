@@ -1796,6 +1796,30 @@ fn to_angle_unit(rad: &BigDec, unit: &str) -> Result<BigRat, CalcError> {
     d.to_rat_keep()
 }
 
+/// Radian input that is a non-zero multiple of pi/2 to within the precision a stored
+/// value keeps (`KEEP` significant digits): returns the quarter-turn index mod 4.
+/// Stored values (the pi key included) carry `KEEP` digits, so without this snap
+/// sin(pi) showed a residual like -6.2e-46 and tan(pi/2) a huge number instead of an error.
+fn rad_quarter_turn(d: &BigDec, pi: &BigDec, p: usize) -> Option<u32> {
+    if d.is_zero() {
+        return None;
+    }
+    let half_pi = pi.div_u32(2, p);
+    let q = d.div(&half_pi, p).ok()?;
+    let k = q.add(&BigDec::from_rat(&BigRat::new(false, BigUint::one(), BigUint::from_u64(2)), p), p)
+        .to_rat()
+        .floor_rat();
+    if k.is_zero() {
+        return None;
+    }
+    let resid = d.sub(&half_pi.mul(&BigDec::from_rat(&k, p), p), p);
+    if !resid.is_zero() && resid.adjusted() > d.adjusted() - (KEEP as i64 - 2) {
+        return None;
+    }
+    let (_, r) = k.num.div_rem_u32(4);
+    Some(if k.neg { (4 - r) % 4 } else { r })
+}
+
 fn sin_cos_exact_or_dec(x: &BigRat, unit: &str) -> Result<(Result<BigRat, BigDec>, Result<BigRat, BigDec>), CalcError> {
     let p = WORK + 10;
     let pi = pi_dec(p);
@@ -1829,6 +1853,15 @@ fn sin_cos_exact_or_dec(x: &BigRat, unit: &str) -> Result<(Result<BigRat, BigDec
         let d = BigDec::from_rat(x, p);
         if d.adjusted() > 40 {
             return Err(CalcError(ERR_INVALID));
+        }
+        if let Some(q_idx) = rad_quarter_turn(&d, &pi, p) {
+            let (s, c) = match q_idx {
+                0 => (BigRat::zero(), BigRat::one()),
+                1 => (BigRat::one(), BigRat::zero()),
+                2 => (BigRat::zero(), BigRat::from_i64(-1)),
+                _ => (BigRat::from_i64(-1), BigRat::zero()),
+            };
+            return Ok((Ok(s), Ok(c)));
         }
         // d - 2pi * floor(d / 2pi)
         let q_dec = d.div(&two_pi, p)?;

@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
-use std::time::Duration;
 
 use nfua_common_rs::paths;
 use zbus::blocking::connection::Builder as BusBuilder;
@@ -640,8 +639,9 @@ pub fn spawn_dbus_thread(
             }
         });
 
-        while !stop.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(40));
+        // Sleep until the daemon asks us to stop (it unparks this thread): zero idle wakeups.
+        while !stop.load(Ordering::SeqCst) {
+            thread::park();
         }
 
         if let Ok(s) = subj_slot.lock() {

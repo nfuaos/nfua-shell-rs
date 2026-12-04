@@ -413,7 +413,9 @@ fn valid_appid(val: &str) -> Option<String> {
 
 fn appid_from_argv(argv: &[String]) -> Option<String> {
     for a in argv {
-        if a.len() >= 6 && a[..6].eq_ignore_ascii_case("appid=") {
+        // `get` instead of `[..6]`: argv of foreign processes may hold multibyte text, and
+        // slicing inside a UTF-8 char would panic the whole emergency screen.
+        if a.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("appid=")) {
             if let Some(v) = valid_appid(&a[6..]) {
                 return Some(v);
             }
@@ -1314,6 +1316,16 @@ pub fn send_signal(pid: u32, sig: libc::c_int, expected_start: Option<u64>) -> b
     unsafe { libc::kill(pid as libc::pid_t, sig) == 0 }
 }
 
+/// Seconds to a `Duration` that never panics: NaN / negative give zero, huge / infinite
+/// values are capped at one day (`Duration::from_secs_f64` panics on both).
+pub fn secs_dur(secs: f64) -> Duration {
+    if secs.is_nan() || secs <= 0.0 {
+        Duration::ZERO
+    } else {
+        Duration::try_from_secs_f64(secs.min(86_400.0)).unwrap_or(Duration::ZERO)
+    }
+}
+
 pub fn wait_gone(list: &[u32], seconds: f64, starts: Option<&HashMap<u32, u64>>) -> bool {
     let root = proc_root();
     let is_up = |p: u32| -> bool {
@@ -1324,7 +1336,7 @@ pub fn wait_gone(list: &[u32], seconds: f64, starts: Option<&HashMap<u32, u64>>)
         }
         alive_in(&root, p)
     };
-    let deadline = Instant::now() + Duration::from_secs_f64(seconds.max(0.0));
+    let deadline = Instant::now() + secs_dur(seconds);
     while Instant::now() < deadline {
         if !list.iter().any(|&p| is_up(p)) {
             return true;
@@ -1474,6 +1486,32 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::create_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn test_appid_from_argv_multibyte_never_panics() {
+        // Byte 6 falls inside a 2-byte Cyrillic char: `a[..6]` used to panic here.
+        let argv: Vec<String> = ["a\u{43f}\u{440}\u{445}\u{456}\u{442}", "\u{457}\u{457}\u{457}", "\u{20ac}\u{20ac}", "AppId=730"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(appid_from_argv(&argv), Some("730".to_string()));
+        let none: Vec<String> = vec!["\u{457}\u{457}\u{457}x".into(), String::new(), "appid=".into(), "appid=0".into(), "appid=12x".into()];
+        assert_eq!(appid_from_argv(&none), None);
+        assert_eq!(appid_from_argv(&["APPID=12210".to_string()]), Some("12210".to_string()));
+    }
+
+    #[test]
+    fn test_secs_dur_never_panics() {
+        assert_eq!(secs_dur(f64::NAN), Duration::ZERO);
+        assert_eq!(secs_dur(-3.0), Duration::ZERO);
+        assert_eq!(secs_dur(f64::NEG_INFINITY), Duration::ZERO);
+        assert_eq!(secs_dur(f64::INFINITY), Duration::from_secs(86_400));
+        assert_eq!(secs_dur(1e300), Duration::from_secs(86_400));
+        assert_eq!(secs_dur(1.5), Duration::from_millis(1500));
+        // wait_gone with absurd input must return, not panic (empty list = all gone).
+        assert!(wait_gone(&[], f64::NAN, None));
+        assert!(wait_gone(&[], f64::INFINITY, None));
     }
 
     fn write_proc(

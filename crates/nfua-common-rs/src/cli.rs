@@ -913,9 +913,71 @@ where
     }
 }
 
+/// Computer Management embed protocol version announced in the `EMBED` stdout handshake.
+pub const EMBED_PROTO: u32 = 1;
+
+/// Optional embed-protocol features a snap-in implements (host sends `@TOOLBAR` / `@TREE` /
+/// `@PANE` only for the ones set).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EmbedCaps {
+    pub pane: bool,
+    pub tree: bool,
+    pub toolbar: bool,
+}
+
+/// The `EMBED {...}` handshake line (no trailing newline) a snap-in started with
+/// `--embed-into` prints so Computer Management upgrades it from plain XEmbed to the full
+/// protocol: `{"proto":1,"wid":…,"pid":…,"app":…,"pane":…,"tree":…,"toolbar":…}`.
+pub fn embed_hello_line(wid: u32, pid: u32, app: &str, caps: EmbedCaps) -> String {
+    let payload = json!({
+        "proto": EMBED_PROTO,
+        "wid": wid,
+        "pid": pid,
+        "app": app,
+        "pane": caps.pane,
+        "tree": caps.tree,
+        "toolbar": caps.toolbar,
+    });
+    format!("EMBED {payload}")
+}
+
+/// Write + flush the `EMBED` handshake for this process to `out` (normally stdout).
+pub fn write_embed_hello<W: Write>(out: &mut W, wid: u32, app: &str, caps: EmbedCaps) -> std::io::Result<()> {
+    writeln!(out, "{}", embed_hello_line(wid, std::process::id(), app, caps))?;
+    out.flush()
+}
+
+/// Print the `EMBED` handshake on stdout (errors ignored: a closed pipe just means no host).
+pub fn announce_embed(wid: u32, app: &str, caps: EmbedCaps) {
+    let _ = write_embed_hello(&mut std::io::stdout(), wid, app, caps);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_embed_hello_line_format_and_write() {
+        let line = embed_hello_line(0x1c0_0003, 4242, "nfua-devmgr", EmbedCaps::default());
+        let (verb, rest) = line.split_once(' ').unwrap();
+        assert_eq!(verb, "EMBED");
+        let v: Value = serde_json::from_str(rest).unwrap();
+        assert_eq!(v["proto"], json!(1));
+        assert_eq!(v["wid"], json!(0x1c0_0003));
+        assert_eq!(v["pid"], json!(4242));
+        assert_eq!(v["app"], json!("nfua-devmgr"));
+        assert_eq!((v["pane"].as_bool(), v["tree"].as_bool(), v["toolbar"].as_bool()), (Some(false), Some(false), Some(false)));
+        assert!(!line.contains('\n'));
+
+        let mut buf = Vec::new();
+        write_embed_hello(&mut buf, 77, "nfua-eventviewer", EmbedCaps { toolbar: true, ..Default::default() }).unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.starts_with("EMBED {") && out.ends_with("}\n") && out.lines().count() == 1);
+        let v: Value = serde_json::from_str(out.trim().strip_prefix("EMBED ").unwrap()).unwrap();
+        assert_eq!(v["wid"], json!(77));
+        assert_eq!(v["pid"], json!(std::process::id()));
+        assert_eq!(v["toolbar"], json!(true));
+    }
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 

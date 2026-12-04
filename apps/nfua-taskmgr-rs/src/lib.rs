@@ -62,6 +62,8 @@ const FEWER_H_LOGICAL: i32 = 480;
 
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_DELETE: u32 = 0xffff;
+const XK_TAB: u32 = 0xff09;
+const XK_ISO_LEFT_TAB: u32 = 0xfe20;
 const XK_F5: u32 = 0xffc2;
 const XK_PAGE_UP: u32 = 0xff55;
 const XK_PAGE_DOWN: u32 = 0xff56;
@@ -70,6 +72,12 @@ static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// True once SIGTERM / SIGINT arrived. Nested modal loops (dialogs) check it so
+/// a stop request never hangs behind an open dialog.
+pub(crate) fn stop_requested() -> bool {
+    STOP_REQUESTED.load(Ordering::SeqCst)
 }
 
 fn install_signals() {
@@ -854,14 +862,13 @@ fn spawn_detached(cmd: &str) {
     if env::var("NFUA_TASKMGR_AUTOMATION").is_ok() {
         return;
     }
-    let _ = Command::new(cmd)
+    let _ = paths::spawn_reaped(Command::new(cmd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null()));
 }
 
-fn in_automation_session() -> Option<&'static str> {
+pub(crate) fn in_automation_session() -> Option<&'static str> {
     for var in [
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",
@@ -920,23 +927,21 @@ fn open_file_location(exe_path: &str) {
         }
     }
     // Fallback: nfua-explorer --select <path> (or parent folder)
-    if Command::new("nfua-explorer")
+    if paths::spawn_reaped(Command::new("nfua-explorer")
         .args(["--select", &abs_str])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+        .stderr(std::process::Stdio::null()))
         .is_ok()
     {
         return;
     }
     if let Some(par) = abs.parent() {
-        let _ = Command::new("nfua-explorer")
+        let _ = paths::spawn_reaped(Command::new("nfua-explorer")
             .arg(par)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+            .stderr(std::process::Stdio::null()));
     }
 }
 
@@ -972,12 +977,11 @@ fn search_online(query: &str) {
         return;
     }
     let url = format!("https://duckduckgo.com/?q={}", percent_encode_query(q));
-    let _ = Command::new("xdg-open")
+    let _ = paths::spawn_reaped(Command::new("xdg-open")
         .arg(&url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null()));
 }
 
 /// Detect whether a process is an NFUA shell component (Explorer, Taskbar, Desktop, etc.)
@@ -1007,12 +1011,11 @@ fn restart_shell_app(short: &str) {
     if in_automation_session().is_some() {
         return;
     }
-    let _ = Command::new("nfua-shell")
+    let _ = paths::spawn_reaped(Command::new("nfua-shell")
         .args(["--restart", short])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null()));
 }
 
 fn split_command_words(input: &str) -> Vec<String> {
@@ -1117,7 +1120,7 @@ fn execute_run_new_task(xui: &mut XUi, cfg: &TaskMgrConfig, cmd_text: &str, as_a
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        if let Err(e) = cmd.spawn() {
+        if let Err(e) = paths::spawn_reaped(&mut cmd) {
             let surf = &xui.surf;
             dialogs::show_notice_dialog(
                 conn,
@@ -1143,12 +1146,11 @@ fn execute_run_new_task(xui: &mut XUi, cfg: &TaskMgrConfig, cmd_text: &str, as_a
     }
 
     let ok = if !is_url && !std::path::Path::new(&expanded).is_dir() {
-        Command::new(prog)
+        paths::spawn_reaped(Command::new(prog)
             .args(rest)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+            .stderr(std::process::Stdio::null()))
             .is_ok()
     } else {
         false
@@ -1159,12 +1161,11 @@ fn execute_run_new_task(xui: &mut XUi, cfg: &TaskMgrConfig, cmd_text: &str, as_a
         } else {
             prog.as_str()
         };
-        if let Err(e) = Command::new("xdg-open")
+        if let Err(e) = paths::spawn_reaped(Command::new("xdg-open")
             .arg(open_target)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+            .stderr(std::process::Stdio::null()))
         {
             let surf = &xui.surf;
             dialogs::show_notice_dialog(
@@ -2546,12 +2547,11 @@ fn show_tab_context_menu(
                             } else {
                                 format!("{}.service", svc.name)
                             };
-                            let _ = Command::new("nfua-eventviewer")
+                            let _ = paths::spawn_reaped(Command::new("nfua-eventviewer")
                                 .args(["--unit", &unit])
                                 .stdin(std::process::Stdio::null())
                                 .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .spawn();
+                                .stderr(std::process::Stdio::null()));
                         }
                     }
                     "go_details" => {
@@ -3037,28 +3037,156 @@ fn show_tab_context_menu(
     }
 }
 
+fn vscroll_thumb(ui: &UiState) -> (i32, i32) {
+    crate::render::scrollbar_thumb(
+        ui.scroll_track_y,
+        ui.scroll_track_h,
+        ui.scroll_row as i64,
+        ui.last_total_rows.saturating_sub(ui.last_vis_rows) as i64,
+        ui.last_vis_rows as f64,
+        ui.last_total_rows as f64,
+    )
+}
+
+fn hscroll_thumb(ui: &UiState) -> (i32, i32) {
+    crate::render::scrollbar_thumb(
+        ui.hscroll_track_x,
+        ui.hscroll_track_w,
+        ui.h_scroll as i64,
+        (ui.last_table_total_w_log - ui.last_table_view_w_log).max(0) as i64,
+        ui.last_table_view_w_log as f64,
+        ui.last_table_total_w_log as f64,
+    )
+}
+
+/// Press on the vertical scrollbar: grabbing the thumb keeps its offset;
+/// pressing the bare track centres the thumb on the pointer, then drags.
+fn begin_scroll_drag(ui: &mut UiState, py: i32) -> bool {
+    let (ty, th) = vscroll_thumb(ui);
+    ui.scroll_grab_off = if py >= ty && py < ty + th { py - ty } else { th / 2 };
+    update_scroll_from_y(ui, py)
+}
+
+fn begin_hscroll_drag(ui: &mut UiState, px: i32) -> bool {
+    let (tx, tw) = hscroll_thumb(ui);
+    ui.hscroll_grab_off = if px >= tx && px < tx + tw { px - tx } else { tw / 2 };
+    update_hscroll_from_x(ui, px)
+}
+
 fn update_scroll_from_y(ui: &mut UiState, py: i32) -> bool {
     let old = ui.scroll_row;
     let max_scroll = ui.last_total_rows.saturating_sub(ui.last_vis_rows);
-    if max_scroll == 0 || ui.scroll_track_h <= 1 {
-        ui.scroll_row = 0;
-    } else {
-        let frac = ((py - ui.scroll_track_y) as f64 / ui.scroll_track_h as f64).clamp(0.0, 1.0);
-        ui.scroll_row = (frac * max_scroll as f64).round() as usize;
-    }
+    let (_, th) = vscroll_thumb(ui);
+    ui.scroll_row = crate::render::scroll_offset_for_drag(
+        py,
+        ui.scroll_grab_off,
+        ui.scroll_track_y,
+        ui.scroll_track_h,
+        th,
+        max_scroll as i64,
+    ) as usize;
     ui.scroll_row != old
 }
 
 fn update_hscroll_from_x(ui: &mut UiState, px: i32) -> bool {
     let old = ui.h_scroll;
     let max_h = (ui.last_table_total_w_log - ui.last_table_view_w_log).max(0);
-    if max_h == 0 || ui.hscroll_track_w <= 1 {
-        ui.h_scroll = 0;
-    } else {
-        let frac = ((px - ui.hscroll_track_x) as f64 / ui.hscroll_track_w as f64).clamp(0.0, 1.0);
-        ui.h_scroll = (frac * max_h as f64).round() as i32;
-    }
+    let (_, tw) = hscroll_thumb(ui);
+    ui.h_scroll = crate::render::scroll_offset_for_drag(
+        px,
+        ui.hscroll_grab_off,
+        ui.hscroll_track_x,
+        ui.hscroll_track_w,
+        tw,
+        max_h as i64,
+    ) as i32;
     ui.h_scroll != old
+}
+
+fn clear_process_selection(ui: &mut UiState) {
+    ui.selected_pid = None;
+    ui.selected_proc_key = None;
+}
+
+/// Del ends the selected task only where a process list is on screen
+/// (Fewer details list, Processes, Details). On Performance, Startup,
+/// Services, ... the old Processes selection is invisible and must not be
+/// ended by a stray key press.
+fn delete_key_ends_task(ui: &UiState) -> bool {
+    ui.fewer || matches!(ui.tab, MainTab::Processes | MainTab::Details)
+}
+
+fn switch_main_tab(x: &mut XUi, ui: &mut UiState, tel: &mut Telemetry, t: MainTab) {
+    if ui.tab == t {
+        return;
+    }
+    ui.tab = t;
+    ui.scroll_row = 0;
+    ui.h_scroll = 0;
+    ui.hover_col_divider = None;
+    x.set_cursor(CursorKind::Arrow);
+    if t == MainTab::Startup {
+        tel.ensure_startup_loaded();
+    } else if t == MainTab::Services {
+        tel.ensure_services_loaded();
+    } else if t == MainTab::AppHistory {
+        tel.ensure_history_loaded();
+    }
+}
+
+/// Ctrl+Tab / Ctrl+Shift+Tab: the next / previous main tab, wrapping around.
+fn cycle_main_tab(t: MainTab, back: bool) -> MainTab {
+    const ORDER: [MainTab; 7] = [
+        MainTab::Processes,
+        MainTab::Performance,
+        MainTab::AppHistory,
+        MainTab::Startup,
+        MainTab::Users,
+        MainTab::Details,
+        MainTab::Services,
+    ];
+    let i = ORDER.iter().position(|&o| o == t).unwrap_or(0);
+    let n = ORDER.len();
+    ORDER[if back { (i + n - 1) % n } else { (i + 1) % n }]
+}
+
+/// What a key press does to the search box text. Ctrl+letter must never be
+/// typed as a plain letter: Ctrl+A / Ctrl+U / Ctrl+Backspace clear the box
+/// (it has no caret or selection), other Ctrl chords are ignored.
+#[derive(Debug, PartialEq, Eq)]
+enum SearchEdit {
+    Clear,
+    Pop,
+    Push(char),
+    Ignore,
+}
+
+fn search_edit_for_key(ks: u32, ctrl: bool) -> SearchEdit {
+    if ks == XK_BACKSPACE {
+        return if ctrl { SearchEdit::Clear } else { SearchEdit::Pop };
+    }
+    if ctrl {
+        return match ks {
+            k if k == b'a' as u32 || k == b'A' as u32 || k == b'u' as u32 || k == b'U' as u32 => SearchEdit::Clear,
+            _ => SearchEdit::Ignore,
+        };
+    }
+    match keycode_to_char(ks) {
+        Some(ch) => SearchEdit::Push(ch),
+        None => SearchEdit::Ignore,
+    }
+}
+
+/// Sleep budget of the main loop when nothing is queued: short slices only while a
+/// background worker (services / sessions) is due to hand back results, otherwise
+/// straight to the next telemetry tick, so an idle window wakes once per tick.
+fn main_loop_wait_ms(until_tick: Duration, async_in_flight: bool) -> i32 {
+    let ms = until_tick.as_millis().min(i32::MAX as u128) as i32;
+    if async_in_flight {
+        ms.min(50)
+    } else {
+        ms
+    }
 }
 
 fn keycode_to_char(keysym: u32) -> Option<char> {
@@ -3318,10 +3446,10 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
         // 1. Poll IPC commands + X11 fd + tray wake pipe cleanly using libc::poll (zero busy-wait!)
         let tick_iv = Duration::from_millis(if visible { cfg.interval_ms() } else { 1000 });
         let until_tick = tick_iv.saturating_sub(last_tick.elapsed());
-        let wait_ms = if dirty || !pending_xevents.is_empty() {
+        let wait_ms = if (visible && dirty) || !pending_xevents.is_empty() {
             0
         } else {
-            until_tick.as_millis().min(50) as i32
+            main_loop_wait_ms(until_tick, tel.async_in_flight())
         };
 
         let mut fds = Vec::with_capacity(6);
@@ -4109,20 +4237,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                             deferred_menu = Some((idx, hit.x, hit.y + hit.h));
                                         }
                                         HitTarget::Tab(t) => {
-                                            if ui.tab != t {
-                                                ui.tab = t;
-                                                ui.scroll_row = 0;
-                                                ui.h_scroll = 0;
-                                                ui.hover_col_divider = None;
-                                                x.set_cursor(CursorKind::Arrow);
-                                                if t == MainTab::Startup {
-                                                    tel.ensure_startup_loaded();
-                                                } else if t == MainTab::Services {
-                                                    tel.ensure_services_loaded();
-                                                } else if t == MainTab::AppHistory {
-                                                    tel.ensure_history_loaded();
-                                                }
-                                            }
+                                            switch_main_tab(x, &mut ui, &mut tel, t);
                                         }
                                         HitTarget::TabScrollLeft => {
                                             ui.tab_scroll = ui.tab_scroll.saturating_sub(1);
@@ -4230,6 +4345,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                         }
                                         HitTarget::FewerRow(pid) => {
                                             ui.selected_pid = Some(pid);
+                                            ui.selected_proc_key = None;
                                         }
                                         HitTarget::PerfSidebar { item, id: _, idx } => {
                                             if is_dbl_click {
@@ -4264,6 +4380,10 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                                 let (gx, gy, gw, gh) = x.query_outer_geometry();
                                                 cfg.set_normal_geom(gx, gy, gw, gh);
                                                 ui.fewer = true;
+                                                // The compact list shows apps only: a row picked
+                                                // on another tab must not stay the hidden target
+                                                // of End task / Del.
+                                                clear_process_selection(&mut ui);
                                                 x.resize_logical(FEWER_W_LOGICAL, FEWER_H_LOGICAL);
                                             } else {
                                                 cfg.fewer_w = Some(x.width);
@@ -4299,11 +4419,11 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                         }
                                         HitTarget::ScrollbarTrack => {
                                             ui.dragging_scroll = true;
-                                            update_scroll_from_y(&mut ui, my);
+                                            begin_scroll_drag(&mut ui, my);
                                         }
                                         HitTarget::HScrollbarTrack => {
                                             ui.dragging_hscroll = true;
-                                            update_hscroll_from_x(&mut ui, mx);
+                                            begin_hscroll_drag(&mut ui, mx);
                                         }
                                     }
                                     dirty = true;
@@ -4343,23 +4463,36 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                 } else {
                                     close_requested = true;
                                 }
-                            } else if ui.search_focused {
-                                if ks == XK_BACKSPACE {
-                                    ui.search_text.pop();
-                                    ui.scroll_row = 0;
+                            } else if ctrl && (ks == XK_TAB || ks == XK_ISO_LEFT_TAB) {
+                                if !ui.fewer && ui.summary_mode == 0 {
+                                    let t = cycle_main_tab(ui.tab, shift || ks == XK_ISO_LEFT_TAB);
+                                    switch_main_tab(x, &mut ui, &mut tel, t);
                                     dirty = true;
-                                } else if ks == XK_RETURN {
+                                }
+                            } else if ui.search_focused {
+                                if ks == XK_RETURN {
                                     ui.search_focused = false;
                                     dirty = true;
-                                } else if let Some(ch) = keycode_to_char(ks) {
-                                    if ui.search_text.len() < 48 {
-                                        ui.search_text.push(ch);
-                                        ui.scroll_row = 0;
-                                        dirty = true;
+                                } else {
+                                    match search_edit_for_key(ks, ctrl) {
+                                        SearchEdit::Clear => ui.search_text.clear(),
+                                        SearchEdit::Pop => {
+                                            ui.search_text.pop();
+                                        }
+                                        SearchEdit::Push(ch) => {
+                                            if ui.search_text.chars().count() < 48 {
+                                                ui.search_text.push(ch);
+                                            }
+                                        }
+                                        SearchEdit::Ignore => {}
                                     }
+                                    ui.scroll_row = 0;
+                                    dirty = true;
                                 }
                             } else if ks == XK_DELETE {
-                                confirm_and_end_selected(x, &tel, &cfg, &ui);
+                                if delete_key_ends_task(&ui) {
+                                    confirm_and_end_selected(x, &tel, &cfg, &ui);
+                                }
                                 dirty = true;
                             } else if ks == XK_UP {
                                 ui.scroll_row = ui.scroll_row.saturating_sub(1);
@@ -4528,7 +4661,9 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                     cfg.span = fresh.span;
                     cfg.net_unit = fresh.net_unit;
                 }
-                dirty = true;
+                if visible {
+                    dirty = true;
+                }
             }
         }
 
@@ -4553,6 +4688,8 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                     });
                 }
             }
+            dirty = false;
+        } else if !visible {
             dirty = false;
         }
     }
@@ -5982,5 +6119,185 @@ Memory Device
         uproc.ppid = 1;
         uproc.cmdline = "/usr/bin/app".into();
         assert!(!crate::telemetry::is_kernel_thread(&uproc));
+    }
+
+    // ---- 2026-12-03 manual GUI QA regressions -------------------------------
+
+    fn mk_group(name: &str, key: &str, cpu: f32, mem_kb: u64) -> crate::telemetry::ProcGroup {
+        crate::telemetry::ProcGroup {
+            key: key.into(),
+            display_name: name.into(),
+            icon_key: String::new(),
+            section: ProcSection::Background,
+            children: Vec::new(),
+            cpu_pct: cpu,
+            mem_kb,
+            disk_bps: 0.0,
+            net_bps: 0.0,
+            gpu_pct: 0.0,
+            gpu_engine: String::new(),
+            power_score: 0.0,
+        }
+    }
+
+    fn sorted_names(groups: &[crate::telemetry::ProcGroup], col: SortCol, asc: bool) -> Vec<String> {
+        let mut v: Vec<&crate::telemetry::ProcGroup> = groups.iter().collect();
+        v.sort_by(|a, b| {
+            let o = crate::render::cmp_group_metric(a, b, col);
+            (if asc { o } else { o.reverse() }).then_with(|| crate::render::cmp_group_name(a, b))
+        });
+        v.iter().map(|g| g.display_name.clone()).collect()
+    }
+
+    #[test]
+    fn test_sort_ignores_sub_display_jitter_and_breaks_ties_by_name() {
+        // Tick 1 and tick 2 differ only below the shown 0.1% / 0.1 MB precision.
+        let t1 = vec![mk_group("zeta", "z", 0.04, 1000), mk_group("alpha", "a", 0.01, 1010), mk_group("mid", "m", 2.0, 5000)];
+        let t2 = vec![mk_group("zeta", "z", 0.01, 1010), mk_group("alpha", "a", 0.04, 1000), mk_group("mid", "m", 2.0, 5000)];
+        for col in [SortCol::Cpu, SortCol::Memory] {
+            for asc in [true, false] {
+                assert_eq!(sorted_names(&t1, col, asc), sorted_names(&t2, col, asc), "{col:?} asc={asc}");
+            }
+        }
+        assert_eq!(sorted_names(&t1, SortCol::Cpu, true), ["alpha", "zeta", "mid"]);
+        // Descending keeps the tie-break A to Z.
+        assert_eq!(sorted_names(&t1, SortCol::Cpu, false), ["mid", "alpha", "zeta"]);
+        // Values that differ on screen still sort by value.
+        assert_eq!(crate::render::cmp_shown(0.3, 0.2, crate::render::CPU_QUANTUM), std::cmp::Ordering::Greater);
+    }
+
+    #[test]
+    fn test_scrollbar_drag_keeps_grab_offset_and_reaches_last_row() {
+        // 100 rows, 20 visible, 400 px track at y=100.
+        let (ty, th) = crate::render::scrollbar_thumb(100, 400, 0, 80, 20.0, 100.0);
+        assert_eq!((ty, th), (100, 80));
+        // Grab the thumb 40 px inside without moving: no jump.
+        assert_eq!(crate::render::scroll_offset_for_drag(140, 40, 100, 400, th, 80), 0);
+        // Thumb bottom reaching the track end is the last row (old code needed
+        // the pointer itself at the very track end and stopped short).
+        assert_eq!(crate::render::scroll_offset_for_drag(100 + 400 - th + 40, 40, 100, 400, th, 80), 80);
+        assert_eq!(crate::render::scroll_offset_for_drag(10_000, 40, 100, 400, th, 80), 80);
+        // Painting and dragging agree: thumb at max offset ends at the track end.
+        let (ty2, th2) = crate::render::scrollbar_thumb(100, 400, 80, 80, 20.0, 100.0);
+        assert_eq!(ty2 + th2, 500);
+
+        let mut ui = UiState::default();
+        ui.scroll_track_y = 100;
+        ui.scroll_track_h = 400;
+        ui.last_total_rows = 100;
+        ui.last_vis_rows = 20;
+        assert!(!begin_scroll_drag(&mut ui, 140)); // grab inside thumb: stays at 0
+        assert_eq!(ui.scroll_grab_off, 40);
+        assert!(update_scroll_from_y(&mut ui, 460));
+        assert_eq!(ui.scroll_row, 80);
+    }
+
+    #[test]
+    fn test_ctrl_tab_cycles_all_tabs_both_ways() {
+        let mut t = MainTab::Processes;
+        for _ in 0..7 {
+            t = cycle_main_tab(t, false);
+        }
+        assert_eq!(t, MainTab::Processes);
+        assert_eq!(cycle_main_tab(MainTab::Processes, false), MainTab::Performance);
+        assert_eq!(cycle_main_tab(MainTab::Processes, true), MainTab::Services);
+        assert_eq!(cycle_main_tab(MainTab::Services, false), MainTab::Processes);
+    }
+
+    #[test]
+    fn test_search_box_ctrl_keys_are_not_typed() {
+        assert_eq!(search_edit_for_key(b'a' as u32, true), SearchEdit::Clear);
+        assert_eq!(search_edit_for_key(b'U' as u32, true), SearchEdit::Clear);
+        assert_eq!(search_edit_for_key(XK_BACKSPACE, true), SearchEdit::Clear);
+        assert_eq!(search_edit_for_key(b'c' as u32, true), SearchEdit::Ignore);
+        assert_eq!(search_edit_for_key(b'a' as u32, false), SearchEdit::Push('a'));
+        assert_eq!(search_edit_for_key(XK_BACKSPACE, false), SearchEdit::Pop);
+        assert_eq!(search_edit_for_key(0xffc2, false), SearchEdit::Ignore);
+    }
+
+    #[test]
+    fn test_delete_key_only_ends_visible_selection() {
+        let mut ui = UiState::default();
+        ui.selected_pid = Some(4242);
+        for (tab, want) in [
+            (MainTab::Processes, true),
+            (MainTab::Details, true),
+            (MainTab::Performance, false),
+            (MainTab::AppHistory, false),
+            (MainTab::Startup, false),
+            (MainTab::Users, false),
+            (MainTab::Services, false),
+        ] {
+            ui.tab = tab;
+            ui.fewer = false;
+            assert_eq!(delete_key_ends_task(&ui), want, "{tab:?}");
+        }
+        ui.fewer = true;
+        assert!(delete_key_ends_task(&ui));
+        clear_process_selection(&mut ui);
+        assert_eq!((ui.selected_pid, ui.selected_proc_key.clone()), (None, None));
+    }
+
+    #[test]
+    fn test_env_secrets_are_hidden_in_properties() {
+        use crate::telemetry::{redact_env_entry, ENV_HIDDEN};
+        for secret in ["APP_CSRF_TOKEN=abc", "GITHUB_TOKEN=x", "DB_PASSWORD=p", "MY_API_KEY=k", "SESSION_COOKIE=c", "AWS_SECRET_ACCESS_KEY=s", "SSH_KEY=v"] {
+            let out = redact_env_entry(secret);
+            assert!(out.ends_with(&format!("={ENV_HIDDEN}")), "{secret} -> {out}");
+            assert_eq!(out.split('=').next(), secret.split('=').next());
+        }
+        for plain in ["HOME=/home/u", "SSH_AUTH_SOCK=/run/x", "XAUTHORITY=/tmp/x", "PATH=/bin", "OLDPWD=/", "EMPTY_TOKEN=", "NOEQUALS"] {
+            assert_eq!(redact_env_entry(plain), plain);
+        }
+    }
+
+    #[test]
+    fn test_details_name_restores_truncated_comm() {
+        use crate::telemetry::full_process_name;
+        assert_eq!(full_process_name("at-spi-bus-laun", "/usr/libexec/at-spi-bus-launcher --launch-immediately"), "at-spi-bus-launcher");
+        assert_eq!(full_process_name("example-launche", "/home/u/.local/bin/example-launcher-tool"), "example-launcher-tool");
+        // Short names and unrelated argv0 stay as the kernel name.
+        assert_eq!(full_process_name("bash", "/bin/bash -c x"), "bash");
+        assert_eq!(full_process_name("kworker/u64:2-e", ""), "kworker/u64:2-e");
+        assert_eq!(full_process_name("python3.14-wrap", "/usr/bin/python3 x.py"), "python3.14-wrap");
+    }
+
+    #[test]
+    fn test_compact_mounts_survives_duplicate_mount_points() {
+        use crate::telemetry::compact_mounts;
+        // Stacked mounts list the same target twice: used to index past the end / underflow.
+        assert_eq!(compact_mounts(&["/".into(), "/".into()], true), "C: (/)");
+        assert_eq!(compact_mounts(&["/home".into(), "/home".into()], false), "/home");
+        assert_eq!(compact_mounts(&["/data".into(), "/data".into(), "/data".into()], true), "C: (/data)");
+        assert_eq!(
+            compact_mounts(&["/".into(), "/boot/efi".into(), "/".into()], true),
+            "C: (/, /boot/efi)"
+        );
+        assert_eq!(compact_mounts(&[], true), "Not mounted");
+    }
+
+    #[test]
+    fn test_main_loop_sleeps_until_tick_when_idle() {
+        // Idle: one wakeup per tick, not 20 per second.
+        assert_eq!(main_loop_wait_ms(Duration::from_millis(1000), false), 1000);
+        assert_eq!(main_loop_wait_ms(Duration::from_millis(0), false), 0);
+        // A background worker is due: short polling slices.
+        assert_eq!(main_loop_wait_ms(Duration::from_millis(1000), true), 50);
+        assert_eq!(main_loop_wait_ms(Duration::from_millis(20), true), 20);
+        // Absurd durations never overflow the poll() timeout.
+        assert_eq!(main_loop_wait_ms(Duration::from_secs(u64::MAX / 2), false), i32::MAX);
+    }
+
+    #[test]
+    fn test_user_writes_blocked_only_in_real_home_from_automation() {
+        use crate::telemetry::user_write_blocked_for;
+        let home = std::path::Path::new("/home/u");
+        let real = std::path::Path::new("/home/u/.config/autostart");
+        let private = std::path::Path::new("/tmp/test-home/.config/autostart");
+        assert!(!user_write_blocked_for(real, false, Some(home)), "the user's own click always works");
+        assert!(user_write_blocked_for(real, true, Some(home)), "automation never writes the real home");
+        assert!(!user_write_blocked_for(private, true, Some(home)), "private test HOME stays writable");
+        assert!(user_write_blocked_for(private, true, None), "unknown home: refuse");
+        assert!(user_write_blocked_for(private, true, Some(std::path::Path::new("/"))), "root home: refuse");
     }
 }

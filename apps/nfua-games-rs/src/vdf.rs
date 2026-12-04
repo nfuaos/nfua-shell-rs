@@ -69,6 +69,9 @@ pub fn parse_vdf(text: &str) -> VdfNode {
     parse_vdf_impl(text)
 }
 
+/// Deepest block nesting kept by the text scanners (Steam's own files stay well under 16).
+const MAX_TEXT_DEPTH: usize = 64;
+
 fn parse_vdf_impl(text: &str) -> VdfNode {
     let bytes = text.as_bytes();
     let n = bytes.len();
@@ -76,6 +79,9 @@ fn parse_vdf_impl(text: &str) -> VdfNode {
     let mut maps: Vec<Vec<(String, VdfNode)>> = vec![Vec::new()];
     let mut keys: Vec<Option<String>> = vec![None];
     let mut pending_key: Option<String> = None;
+    // Blocks nested deeper than MAX_TEXT_DEPTH are flattened into their ancestor, so a
+    // corrupt or hostile file can never overflow the stack (recursive drop / lookups).
+    let mut overflow = 0usize;
 
     while i < n {
         let b = bytes[i];
@@ -102,6 +108,11 @@ fn parse_vdf_impl(text: &str) -> VdfNode {
         }
         if b == b'{' {
             i += 1;
+            if maps.len() > MAX_TEXT_DEPTH {
+                overflow += 1;
+                pending_key = None;
+                continue;
+            }
             keys.push(pending_key.take());
             maps.push(Vec::new());
             continue;
@@ -109,6 +120,10 @@ fn parse_vdf_impl(text: &str) -> VdfNode {
         if b == b'}' {
             i += 1;
             pending_key = None;
+            if overflow > 0 {
+                overflow -= 1;
+                continue;
+            }
             if maps.len() > 1 {
                 let finished = maps.pop().unwrap_or_default();
                 let k = keys.pop().flatten();
@@ -135,7 +150,10 @@ fn parse_vdf_impl(text: &str) -> VdfNode {
                     }
                     i += 1;
                 } else {
+                    // A lone trailing backslash (truncated file) is taken literally; without
+                    // this the scan never advances and the whole library scan hangs.
                     let start = i;
+                    i += 1;
                     while i < n && bytes[i] != b'"' && bytes[i] != b'\\' {
                         i += 1;
                     }
@@ -452,7 +470,8 @@ struct SpanBlock {
     children: Vec<SpanBlock>,
 }
 
-fn scan_vdf_spans(raw: &[u8]) -> SpanBlock {
+/// `None` when blocks nest deeper than [`MAX_TEXT_DEPTH`]: such a file is never edited.
+fn scan_vdf_spans(raw: &[u8]) -> Option<SpanBlock> {
     let n = raw.len();
     let mut i = 0usize;
     let mut stack: Vec<SpanBlock> = vec![SpanBlock {
@@ -480,6 +499,9 @@ fn scan_vdf_spans(raw: &[u8]) -> SpanBlock {
         if b == b'{' {
             let ob = i;
             i += 1;
+            if stack.len() > MAX_TEXT_DEPTH {
+                return None;
+            }
             let (k, line_start) = pending.take().unwrap_or_else(|| (String::new(), ob));
             let indent = extract_indent(raw, line_start);
             stack.push(SpanBlock {
@@ -515,7 +537,9 @@ fn scan_vdf_spans(raw: &[u8]) -> SpanBlock {
                     s.push(raw[i] as char);
                     i += 1;
                 } else {
+                    // Always advance (a lone trailing backslash would otherwise spin forever).
                     let s0 = i;
+                    i += 1;
                     while i < n && raw[i] != b'"' && raw[i] != b'\\' {
                         i += 1;
                     }
@@ -565,7 +589,7 @@ fn scan_vdf_spans(raw: &[u8]) -> SpanBlock {
             parent.children.push(blk);
         }
     }
-    stack.pop().unwrap()
+    stack.pop()
 }
 
 fn extract_indent(raw: &[u8], line_start: usize) -> String {
@@ -597,7 +621,7 @@ pub fn edit_vdf_set_value(raw: &[u8], block_path: &[&str], key: &str, value: Opt
     if block_path.is_empty() {
         return None;
     }
-    let root = scan_vdf_spans(raw);
+    let root = scan_vdf_spans(raw)?;
     if let Some(blk) = find_span_block(&root, block_path) {
         if let Some((_, line_s, line_e, val_s, val_e)) = blk
             .values
@@ -654,4 +678,80 @@ pub fn edit_vdf_set_value(raw: &[u8], block_path: &[&str], key: &str, value: Opt
     out.extend_from_slice(chunk.as_bytes());
     out.extend_from_slice(&raw[ls..]);
     Some(out)
+}
+
+#[cfg(test)]
+mod chaos_tests {
+    use super::*;
+
+    /// Deterministic pseudo-random bytes (no external crates, reproducible failures).
+    fn noise(seed: u64, len: usize, alphabet: &[u8]) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                alphabet[(x % alphabet.len() as u64) as usize]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_parser_and_editor_survive_malformed_input() {
+        let alpha = b"{}\"\\/ \n\tab\xc3\xbf0";
+        let sample = b"\"Root\"\n{\n\t\"Apps\"\n\t{\n\t\t\"570\"\t\"x\"\n\t}\n}\n";
+        let mut inputs: Vec<Vec<u8>> = (0..400).map(|s| noise(s, (s as usize * 7) % 300, alpha)).collect();
+        for cut in 0..sample.len() {
+            inputs.push(sample[..cut].to_vec());
+        }
+        inputs.push(b"\"unterminated".to_vec());
+        // Regression: a truncated file ending in a backslash inside a quote used to hang.
+        inputs.push(b"\"Root\" { \"k\" \"v\\".to_vec());
+        inputs.push(b"\"\\".to_vec());
+        let parsed = parse_vdf("\"Root\" { \"k\" \"ab\\");
+        assert_eq!(parsed.get_path(&["Root", "k"]).and_then(|n| n.as_str()), Some("ab\\"));
+        inputs.push(b"}}}}{{{{".to_vec());
+        inputs.push("{".repeat(20_000).into_bytes());
+        for raw in &inputs {
+            let text = String::from_utf8_lossy(raw);
+            let _ = parse_vdf(&text);
+            for path in [&["Root"][..], &["Root", "Apps"], &["Root", "Missing"], &["a"]] {
+                let _ = edit_vdf_set_value(raw, path, "LaunchOptions", Some("x \"y\" \\z"));
+                let _ = edit_vdf_set_value(raw, path, "570", None);
+            }
+        }
+        assert!(edit_vdf_set_value(sample, &[], "k", Some("v")).is_none());
+        // Over-deep files are parsed flat and never edited.
+        let deep = format!("\"Root\" {}{}", "{".repeat(5000), "}".repeat(5000));
+        assert!(edit_vdf_set_value(deep.as_bytes(), &["Root"], "k", Some("v")).is_none());
+        let flat = parse_vdf(&format!("\"a\" {} \"k\" \"v\" {} \"b\" \"c\"", "{".repeat(300), "}".repeat(300)));
+        assert_eq!(flat.get_path(&["b"]).and_then(|n| n.as_str()), Some("c"));
+    }
+
+    #[test]
+    fn binary_and_appinfo_parsers_survive_garbage() {
+        let alpha: Vec<u8> = (0..=255).collect();
+        for s in 0..300u64 {
+            let data = noise(s, (s as usize * 13) % 512, &alpha);
+            let _ = parse_binary_vdf(&data);
+            let _ = parse_appinfo(&data);
+            for magic in [0x0756_4427u32, 0x0756_4428, 0x0756_4429] {
+                let mut d = magic.to_le_bytes().to_vec();
+                d.extend_from_slice(&data);
+                let _ = parse_appinfo(&d);
+            }
+        }
+        // v29 with a string-table offset pointing far past the end.
+        let mut d = 0x0756_4429u32.to_le_bytes().to_vec();
+        d.extend_from_slice(&[0; 4]);
+        d.extend_from_slice(&i64::MAX.to_le_bytes());
+        assert!(parse_appinfo(&d).is_empty());
+        // Deep binary nesting is depth-limited instead of overflowing the stack.
+        let mut deep = Vec::new();
+        for _ in 0..10_000 {
+            deep.extend_from_slice(&[0, b'k', 0]);
+        }
+        let _ = parse_binary_vdf(&deep);
+    }
 }

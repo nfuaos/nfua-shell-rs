@@ -1047,3 +1047,409 @@ fn test_volume_flyout_routes_an_app_and_reapplies_it_to_new_streams() {
 
     assert!(env.base_cmd(tb_bin).arg("--quit").status().unwrap().success());
 }
+
+fn button_ids(st: &Value) -> Vec<String> {
+    st["buttons"]
+        .as_array()
+        .expect("buttons array")
+        .iter()
+        .map(|b| b["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn button_center(st: &Value, id: &str) -> (i16, i16) {
+    let btn = st["buttons"]
+        .as_array()
+        .expect("buttons array")
+        .iter()
+        .find(|b| b["id"].as_str() == Some(id))
+        .unwrap_or_else(|| panic!("missing button {id} in {}", st["buttons"]));
+    let r = btn["rect"].as_array().expect("button rect");
+    let cx = r[0].as_i64().unwrap() + r[2].as_i64().unwrap() / 2;
+    let cy = r[1].as_i64().unwrap() + r[3].as_i64().unwrap() / 2;
+    (cx as i16, cy as i16)
+}
+
+fn create_fake_client_window(conn: &RustConnection, root: u32, class: &str, title: &str) -> u32 {
+    let win = conn.generate_id().unwrap();
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        win,
+        root,
+        100,
+        100,
+        600,
+        400,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new(),
+    )
+    .unwrap();
+    let wm_class = format!("{class}\0{class}\0");
+    conn.change_property8(
+        PropMode::REPLACE,
+        win,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        wm_class.as_bytes(),
+    )
+    .unwrap();
+    conn.change_property8(
+        PropMode::REPLACE,
+        win,
+        AtomEnum::WM_NAME,
+        AtomEnum::STRING,
+        title.as_bytes(),
+    )
+    .unwrap();
+    win
+}
+
+#[test]
+fn test_taskbar_drag_reorder_pinned_and_unpinned_persists_and_survives_refresh() {
+    let mut env = TestEnv::start();
+    let cfg_path = env.tmp.join("home/.config/nfua/taskbar/config.json");
+    fs::write(
+        &cfg_path,
+        r#"{
+            "locked": true,
+            "alignment": "center",
+            "style": "modern",
+            "tasks": {
+                "pinned": ["app-alpha", "app-beta", "app-gamma"]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let tb_bin = env.spawn_taskbar();
+    let (conn, snum) = RustConnection::connect(Some(&env.display)).unwrap();
+    let root = conn.setup().roots[snum].root;
+
+    let send = |kind: u8, detail: u8, x: i16, y: i16| {
+        conn.xtest_fake_input(kind, detail, 0, root, x, y, 0)
+            .unwrap();
+        conn.sync().unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+    };
+
+    let drag_between = |from: (i16, i16), to: (i16, i16)| {
+        send(MOTION_NOTIFY_EVENT, 0, from.0, from.1);
+        send(BUTTON_PRESS_EVENT, 1, from.0, from.1);
+        // Intermediate motion steps to engage threshold & cross slot midpoints smoothly
+        let mid1 = (from.0 + (to.0 - from.0) / 3, from.1);
+        let mid2 = (from.0 + (to.0 - from.0) * 2 / 3, from.1);
+        send(MOTION_NOTIFY_EVENT, 0, mid1.0, mid1.1);
+        send(MOTION_NOTIFY_EVENT, 0, mid2.0, mid2.1);
+        send(MOTION_NOTIFY_EVENT, 0, to.0, to.1);
+        send(BUTTON_RELEASE_EVENT, 1, to.0, to.1);
+    };
+
+    let st0 = env.status(tb_bin);
+    assert_eq!(button_ids(&st0), vec!["app-alpha", "app-beta", "app-gamma"]);
+
+    // 1. Plain click without drag still launches the clicked app and does NOT reorder.
+    let (bx, by) = button_center(&st0, "app-beta");
+    send(MOTION_NOTIFY_EVENT, 0, bx, by);
+    send(BUTTON_PRESS_EVENT, 1, bx, by);
+    send(BUTTON_RELEASE_EVENT, 1, bx, by);
+    let st_click = env.status(tb_bin);
+    assert_eq!(st_click["last_spawned"].as_str(), Some("app-beta"));
+    assert_eq!(button_ids(&st_click), vec!["app-alpha", "app-beta", "app-gamma"]);
+
+    // 2. Drag pinned app-alpha right past app-gamma -> reorders & persists without launching app-alpha!
+    let from_a = button_center(&st_click, "app-alpha");
+    let to_g = button_center(&st_click, "app-gamma");
+    drag_between(from_a, to_g);
+    let st_after_right = env.status(tb_bin);
+    assert_eq!(
+        button_ids(&st_after_right),
+        vec!["app-beta", "app-gamma", "app-alpha"]
+    );
+    assert_eq!(
+        st_after_right["last_spawned"].as_str(),
+        Some("app-beta"),
+        "dragging past threshold must NOT launch the dragged app on release"
+    );
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        saved["tasks"]["pinned"],
+        serde_json::json!(["app-beta", "app-gamma", "app-alpha"])
+    );
+
+    // 3. Drag pinned app-alpha far past the LEFT bound -> clamps cleanly to index 0!
+    let from_a2 = button_center(&st_after_right, "app-alpha");
+    drag_between(from_a2, (10, from_a2.1));
+    let st_after_left = env.status(tb_bin);
+    assert_eq!(
+        button_ids(&st_after_left),
+        vec!["app-alpha", "app-beta", "app-gamma"]
+    );
+
+    // 4. Drag pinned app-alpha far past the RIGHT bound -> clamps cleanly to last index!
+    let from_a3 = button_center(&st_after_left, "app-alpha");
+    drag_between(from_a3, (3820, from_a3.1));
+    let st_after_bound_r = env.status(tb_bin);
+    assert_eq!(
+        button_ids(&st_after_bound_r),
+        vec!["app-beta", "app-gamma", "app-alpha"]
+    );
+    let saved2: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        saved2["tasks"]["pinned"],
+        serde_json::json!(["app-beta", "app-gamma", "app-alpha"])
+    );
+
+    // 5. Add two running unpinned windows, drag run-two left between pinned buttons,
+    //    then trigger _NET_CLIENT_LIST refreshes -> must NOT snap back!
+    let a_cl = conn
+        .intern_atom(false, b"_NET_CLIENT_LIST")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let w1 = create_fake_client_window(&conn, root, "run-one", "Runner One");
+    let w2 = create_fake_client_window(&conn, root, "run-two", "Runner Two");
+    conn.change_property32(PropMode::REPLACE, root, a_cl, AtomEnum::WINDOW, &[w1, w2])
+        .unwrap();
+    conn.flush().unwrap();
+    assert_eq!(ask_sock(&env.sock(), "REFRESH_WINDOWS"), "OK");
+
+    let st_run = env.status(tb_bin);
+    assert_eq!(
+        button_ids(&st_run),
+        vec!["app-beta", "app-gamma", "app-alpha", "run-one", "run-two"]
+    );
+
+    let from_r2 = button_center(&st_run, "run-two");
+    let to_slot1 = button_center(&st_run, "app-gamma");
+    drag_between(from_r2, to_slot1);
+    let st_mixed = env.status(tb_bin);
+    assert_eq!(
+        button_ids(&st_mixed),
+        vec!["app-beta", "run-two", "app-gamma", "app-alpha", "run-one"]
+    );
+
+    // Add a 3rd running unpinned window while _NET_CLIENT_LIST still lists [w1, w2, w3]:
+    // run-two must stay at index 1 and run-three appends at the end!
+    let w3 = create_fake_client_window(&conn, root, "run-three", "Runner Three");
+    conn.change_property32(PropMode::REPLACE, root, a_cl, AtomEnum::WINDOW, &[w1, w2, w3])
+        .unwrap();
+    conn.flush().unwrap();
+    assert_eq!(ask_sock(&env.sock(), "REFRESH_WINDOWS"), "OK");
+    let st_refreshed = env.status(tb_bin);
+    assert_eq!(
+        button_ids(&st_refreshed),
+        vec![
+            "app-beta",
+            "run-two",
+            "app-gamma",
+            "app-alpha",
+            "run-one",
+            "run-three"
+        ]
+    );
+    assert_eq!(st_refreshed["last_spawned"].as_str(), Some("app-beta"));
+
+    // 6. Restart taskbar -> persisted pinned order survives restart!
+    assert!(env.base_cmd(tb_bin).arg("--quit").status().unwrap().success());
+    wait_for("socket gone after quit", || try_ask_sock(&env.sock(), "PING").is_none());
+    conn.change_property32(PropMode::REPLACE, root, a_cl, AtomEnum::WINDOW, &[])
+        .unwrap();
+    conn.flush().unwrap();
+
+    let tb_bin2 = env.spawn_taskbar();
+    let st_restarted = env.status(tb_bin2);
+    assert_eq!(
+        button_ids(&st_restarted),
+        vec!["app-beta", "app-gamma", "app-alpha"]
+    );
+    assert!(env.base_cmd(tb_bin2).arg("--quit").status().unwrap().success());
+}
+
+#[test]
+fn test_taskbar_drag_cancel_escape_vertical_pulloff_and_single_icon() {
+    let mut env = TestEnv::start();
+    let cfg_path = env.tmp.join("home/.config/nfua/taskbar/config.json");
+    fs::write(
+        &cfg_path,
+        r#"{
+            "locked": true,
+            "tasks": {
+                "pinned": ["pin-one", "pin-two", "pin-three"]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let tb_bin = env.spawn_taskbar();
+    let (conn, snum) = RustConnection::connect(Some(&env.display)).unwrap();
+    let root = conn.setup().roots[snum].root;
+    let esc = find_escape_keycode(&conn);
+
+    let send = |kind: u8, detail: u8, x: i16, y: i16| {
+        conn.xtest_fake_input(kind, detail, 0, root, x, y, 0)
+            .unwrap();
+        conn.sync().unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+    };
+
+    let st0 = env.status(tb_bin);
+    assert_eq!(button_ids(&st0), vec!["pin-one", "pin-two", "pin-three"]);
+    assert!(st0["last_spawned"].is_null());
+
+    // 1. Escape during active drag cancels reorder without saving or launching!
+    let p1 = button_center(&st0, "pin-one");
+    let p3 = button_center(&st0, "pin-three");
+    send(MOTION_NOTIFY_EVENT, 0, p1.0, p1.1);
+    send(BUTTON_PRESS_EVENT, 1, p1.0, p1.1);
+    send(MOTION_NOTIFY_EVENT, 0, (p1.0 + p3.0) / 2, p1.1);
+    send(MOTION_NOTIFY_EVENT, 0, p3.0, p3.1);
+    // Mid-drag order should live-update to [pin-two, pin-three, pin-one]
+    let st_mid = env.status(tb_bin);
+    assert_eq!(button_ids(&st_mid), vec!["pin-two", "pin-three", "pin-one"]);
+
+    send(KEY_PRESS_EVENT, esc, 0, 0);
+    send(KEY_RELEASE_EVENT, esc, 0, 0);
+    send(BUTTON_RELEASE_EVENT, 1, p3.0, p3.1);
+
+    let st_esc = env.status(tb_bin);
+    assert_eq!(button_ids(&st_esc), vec!["pin-one", "pin-two", "pin-three"]);
+    assert!(st_esc["last_spawned"].is_null(), "Escape cancel must not launch");
+    let saved_esc: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        saved_esc["tasks"]["pinned"],
+        serde_json::json!(["pin-one", "pin-two", "pin-three"])
+    );
+
+    // 2. Pulling far vertically off taskbar cancels reorder on release without launching!
+    let p1 = button_center(&st_esc, "pin-one");
+    let p3 = button_center(&st_esc, "pin-three");
+    send(MOTION_NOTIFY_EVENT, 0, p1.0, p1.1);
+    send(BUTTON_PRESS_EVENT, 1, p1.0, p1.1);
+    send(MOTION_NOTIFY_EVENT, 0, p3.0, p3.1);
+    // Pull far above bottom taskbar (y = 400 on 2160px screen -> >1600px off bar)
+    send(MOTION_NOTIFY_EVENT, 0, p3.0, 400);
+    send(BUTTON_RELEASE_EVENT, 1, p3.0, 400);
+
+    let st_pull = env.status(tb_bin);
+    assert_eq!(button_ids(&st_pull), vec!["pin-one", "pin-two", "pin-three"]);
+    assert!(
+        st_pull["last_spawned"].is_null(),
+        "vertical pull-off cancel must not launch"
+    );
+
+    // 3. Single icon edge case: dragging past threshold does not crash or launch; plain click launches!
+    assert!(env.base_cmd(tb_bin).arg("--quit").status().unwrap().success());
+    wait_for("socket gone before single-icon restart", || {
+        try_ask_sock(&env.sock(), "PING").is_none()
+    });
+    fs::write(
+        &cfg_path,
+        r#"{
+            "locked": true,
+            "tasks": {
+                "pinned": ["solo-app"]
+            }
+        }"#,
+    )
+    .unwrap();
+    let tb_solo = env.spawn_taskbar();
+    let st_solo = env.status(tb_solo);
+    assert_eq!(button_ids(&st_solo), vec!["solo-app"]);
+    let solo = button_center(&st_solo, "solo-app");
+
+    // Drag past threshold -> cancels click (last_spawned remains null)
+    send(MOTION_NOTIFY_EVENT, 0, solo.0, solo.1);
+    send(BUTTON_PRESS_EVENT, 1, solo.0, solo.1);
+    send(MOTION_NOTIFY_EVENT, 0, solo.0 + 60, solo.1);
+    send(BUTTON_RELEASE_EVENT, 1, solo.0 + 60, solo.1);
+    let st_solo_drag = env.status(tb_solo);
+    assert_eq!(button_ids(&st_solo_drag), vec!["solo-app"]);
+    assert!(
+        st_solo_drag["last_spawned"].is_null(),
+        "dragging single icon past threshold must cancel click activation"
+    );
+
+    // Plain click -> launches solo-app
+    send(MOTION_NOTIFY_EVENT, 0, solo.0, solo.1);
+    send(BUTTON_PRESS_EVENT, 1, solo.0, solo.1);
+    send(BUTTON_RELEASE_EVENT, 1, solo.0, solo.1);
+    let st_solo_click = env.status(tb_solo);
+    assert_eq!(st_solo_click["last_spawned"].as_str(), Some("solo-app"));
+
+    assert!(env.base_cmd(tb_solo).arg("--quit").status().unwrap().success());
+}
+
+/// Regression (manual QA 2026-12-03): the click-opened flyouts never got the keyboard focus,
+/// so Escape could not close them. The clock flyout now takes the focus while open and Escape
+/// closes it; reopening and closing it by its own clock click works the same way.
+#[test]
+fn test_clock_flyout_takes_focus_and_escape_closes_it() {
+    let mut env = TestEnv::start();
+    let tb_bin = env!("CARGO_BIN_EXE_nfua-taskbar-rs");
+    let child = env
+        .base_cmd(tb_bin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    env.children.push(child);
+    wait_for("taskbar start", || try_ask_sock(&env.sock(), "PING").as_deref() == Some("PONG"));
+
+    let (conn, snum) = RustConnection::connect(Some(&env.display)).unwrap();
+    let root = conn.setup().roots[snum].root;
+    let st = env.status(tb_bin);
+    let bar = st["rect"].as_array().expect("bar rect");
+    let bar_y = bar[1].as_i64().unwrap();
+    let cr = st["parts"]["clock"].as_array().expect("clock part");
+    let cx = (cr[0].as_i64().unwrap() + cr[2].as_i64().unwrap() / 2) as i16;
+    let cy = (cr[1].as_i64().unwrap() + cr[3].as_i64().unwrap() / 2) as i16;
+    // The flyout: a mapped top-level above the bar (the bar itself starts at `bar_y`).
+    let flyout = || {
+        let tree = conn.query_tree(root).unwrap().reply().unwrap();
+        tree.children.into_iter().find(|&w| {
+            let Some(a) = conn.get_window_attributes(w).ok().and_then(|c| c.reply().ok()) else {
+                return false;
+            };
+            let Some(g) = conn.get_geometry(w).ok().and_then(|c| c.reply().ok()) else {
+                return false;
+            };
+            u8::from(a.map_state) == 2
+                && a.override_redirect
+                && (g.y as i64) < bar_y
+                && g.height > 200
+        })
+    };
+    let click = |x: i16, y: i16| {
+        conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x, y, 0).unwrap();
+        conn.xtest_fake_input(BUTTON_PRESS_EVENT, 1, 0, root, x, y, 0).unwrap();
+        conn.xtest_fake_input(BUTTON_RELEASE_EVENT, 1, 0, root, x, y, 0).unwrap();
+        conn.flush().unwrap();
+    };
+    let esc = find_escape_keycode(&conn);
+
+    click(cx, cy);
+    wait_for("clock flyout", || flyout().is_some());
+    let fw = flyout().unwrap();
+    wait_for("flyout holds the keyboard focus", || {
+        conn.get_input_focus().unwrap().reply().unwrap().focus == fw
+    });
+    conn.xtest_fake_input(KEY_PRESS_EVENT, esc, 0, root, cx, cy, 0).unwrap();
+    conn.xtest_fake_input(KEY_RELEASE_EVENT, esc, 0, root, cx, cy, 0).unwrap();
+    conn.flush().unwrap();
+    wait_for("Escape closes the flyout", || flyout().is_none());
+    assert_eq!(ask_sock(&env.sock(), "PING"), "PONG");
+
+    // Reopen, then close by the clock itself: no flyout left and the focus left it.
+    click(cx, cy);
+    wait_for("clock flyout again", || flyout().is_some());
+    std::thread::sleep(Duration::from_millis(150));
+    click(cx, cy);
+    wait_for("clock click closes the flyout", || flyout().is_none());
+    let f = conn.get_input_focus().unwrap().reply().unwrap().focus;
+    assert!(f != fw, "focus still on the closed flyout");
+
+    assert!(env.base_cmd(tb_bin).arg("--quit").status().unwrap().success());
+}

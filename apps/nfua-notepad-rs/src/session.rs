@@ -366,6 +366,18 @@ impl SessionSaver {
         true
     }
 
+    /// Time until the debounced snapshot of [`Self::tick`] is due, or `None` when nothing is
+    /// waiting to be saved (the main loop can then sleep without a timeout).
+    pub fn pending_in(&self, doc: &Document, restore_unsaved: bool) -> Option<Duration> {
+        if !self.enabled || !restore_unsaved || !doc.is_modified() {
+            return None;
+        }
+        if self.last_sig == Some(Self::signature(doc)) {
+            return None;
+        }
+        Some(SNAPSHOT_DEBOUNCE.saturating_sub(self.last_save.elapsed()))
+    }
+
     /// Main loop tick: debounced save of changed text, or removal of an entry that is no longer
     /// needed.
     pub fn tick(&mut self, doc: &Document, restore_unsaved: bool) {

@@ -310,6 +310,16 @@ impl SlideshowState {
 // Zero-Bloat Image Loading (Streaming PNG + Lazy gdk-pixbuf for JPEG/WebP/BMP)
 // ---------------------------------------------------------------------------
 
+/// Bytes gdk-pixbuf really owns for a `w` x `h` image with `nc` channels and row stride `rs`:
+/// every row but the last is `rs` long, the last only `w * nc` (it is not padded).
+fn pixbuf_data_len(rs: usize, w: u32, h: u32, nc: usize) -> usize {
+    if h == 0 {
+        return 0;
+    }
+    rs.saturating_mul(h as usize - 1)
+        .saturating_add((w as usize).saturating_mul(nc))
+}
+
 fn blit_rgb_styled(
     surface: &mut ShmSurface,
     sw: u32,
@@ -505,7 +515,8 @@ pub fn decode_thumbnail_rgba(path: &Path, target_px: u32) -> Option<(u32, u32, V
         let nc = f_nc(pixbuf).max(0) as usize;
         let ptr = f_px(pixbuf);
         let out = if sw > 0 && sh > 0 && (nc == 3 || nc == 4) && !ptr.is_null() && rs >= (sw as usize) * nc {
-            let slice = std::slice::from_raw_parts(ptr, rs * (sh as usize));
+            // gdk-pixbuf does not pad the last row: never span `rs * sh` bytes.
+            let slice = std::slice::from_raw_parts(ptr, pixbuf_data_len(rs, sw, sh, nc));
             let mut rgba = Vec::with_capacity((sw as usize) * (sh as usize) * 4);
             for y in 0..sh as usize {
                 let row = &slice[y * rs..y * rs + (sw as usize) * nc];
@@ -589,7 +600,8 @@ fn decode_via_gdk_pixbuf(surface: &mut ShmSurface, path: &Path, style: &str) -> 
         let nc = f_nc(pixbuf).max(0) as usize;
         let ptr = f_px(pixbuf);
         if sw > 0 && sh > 0 && (nc == 3 || nc == 4) && !ptr.is_null() && rs >= (sw as usize) * nc {
-            let slice = std::slice::from_raw_parts(ptr, rs * (sh as usize));
+            // gdk-pixbuf does not pad the last row: never span `rs * sh` bytes.
+            let slice = std::slice::from_raw_parts(ptr, pixbuf_data_len(rs, sw, sh, nc));
             blit_rgb_styled(surface, sw, sh, rs, nc, slice, style);
         }
         if !p_unref.is_null() {
@@ -642,7 +654,8 @@ pub fn render_wallpaper_into_surface(
     let info = reader.info();
     let sw = info.width;
     let sh = info.height;
-    let color_type = info.color_type;
+    // EXPAND turns palette / tRNS images into RGB(A) / gray+alpha: match the output format.
+    let color_type = reader.output_color_type().0;
     let dw = surface.width();
     let dh = surface.height();
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
@@ -725,6 +738,59 @@ pub fn render_wallpaper_into_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("nfua-desktop-wp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn pixbuf_len_never_spans_the_unpadded_last_row() {
+        // 3 rows of 5 RGB pixels with a 16-byte stride: 16 + 16 + 15 bytes, not 48.
+        assert_eq!(pixbuf_data_len(16, 5, 3, 3), 47);
+        assert_eq!(pixbuf_data_len(20, 5, 1, 4), 20);
+        assert_eq!(pixbuf_data_len(16, 5, 0, 3), 0);
+    }
+
+    #[test]
+    fn palette_png_wallpaper_uses_its_real_colour() {
+        let dir = tmp_dir("palette");
+        let p = dir.join("pal.png");
+        {
+            let f = std::fs::File::create(&p).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), 4, 4);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_palette(vec![10u8, 200, 30]);
+            enc.write_header().unwrap().write_image_data(&[0u8; 16]).unwrap();
+        }
+        for (w, h) in [(4, 4), (8, 6)] {
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let drawn = render_wallpaper_into_surface(&mut surf, "picture", p.to_str().unwrap(), "fill", (0, 0, 0));
+            assert_eq!(drawn, Ok(true), "{w}x{h}");
+            let px = &surf.pixels()[..4];
+            assert_eq!((px[2], px[1], px[0]), (10, 200, 30), "{w}x{h}: BGRA of the palette colour");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_wallpaper_files_never_panic() {
+        let dir = tmp_dir("broken");
+        let empty = dir.join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        let trunc = dir.join("trunc.png");
+        std::fs::write(&trunc, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0").unwrap();
+        let missing = dir.join("missing.png");
+        let mut surf = ShmSurface::new_offscreen(8, 8);
+        for p in [&empty, &trunc, &missing, &dir] {
+            let r = render_wallpaper_into_surface(&mut surf, "picture", p.to_str().unwrap(), "fit", (1, 2, 3));
+            assert_ne!(r, Ok(true), "{}", p.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_rodrigues_hue_matrix_identity_and_luminance_preservation() {
