@@ -1,0 +1,5 @@
+bench/** linguist-vendored
+scripts/** linguist-vendored
+tools/** linguist-vendored
+tests/** linguist-vendored
+*.py linguist-vendored
